@@ -1355,6 +1355,7 @@ def terminal_check(common, environment, session, tool_count):
         resume_mark = len(transcript)
         os.write(master, b'resume-check\n')
         read_until(b'resumed correctly', resume_mark)
+        read_until(b'\x1b[?2004h', resume_mark)
         os.write(master, b'/exit\n')
         while True:
             if not select.select([master], [], [], 5)[0]:
