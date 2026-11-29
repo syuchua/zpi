@@ -102,7 +102,7 @@ This means ACP integration is **~1 small module + an event translator**, not a r
 - Persistent ACP session IDs are stable Zpi session-file paths. `session/load` validates the session directory and requested workspace, restores the transcript across ACP process restarts, and replays text and tool updates. `loadSession` is not advertised with `--no-session`.
 - Deliberately not advertised: client `fs/*` and `terminal/*` capabilities, images, MCP server overrides in `session/new`, and plans/modes. Zpi keeps filesystem and tool ownership; unknown sessions and workspace mismatches are rejected.
 - Verified by a black-box fixture covering handshake, text/tool streaming, prompt reuse, ACP process restart, cross-process `session/load`, replayed history and error paths. The fixture is wired into CI.
-- Zed 1.30.2 was exercised with a local `agent_servers.zpi` configuration after removing `--no-session`; a saved thread whose old session ID was process-local (`zpi-1`) remains incompatible and must be replaced with a new thread. New persistent threads use the stable path ID.
+- Zed 1.30.2's `agent_servers.zpi` configuration was updated to remove `--no-session`, and the configured binary was verified to negotiate ACP v1 and advertise `loadSession: true`. A fresh Zed-managed ACP thread was not confirmed end-to-end. Existing threads created by the earlier process-local implementation (`zpi-1`) cannot be loaded and must be replaced; new persistent threads receive stable session-path IDs.
 
 ## Herdr support
 
@@ -171,3 +171,7 @@ During this analysis a `web_search`-then-`web_fetch` chain appeared to error twi
 - `zpi --tools web_fetch` fetched `https://agentclientprotocol.com/protocol/v2/overview` in ~5.3 s (default timeout 30 s, configurable to 120 s).
 
 So `web_search`/`web_fetch` are not a reliability concern at this time.
+
+## `RequestTimeout` diagnosis
+
+`RequestTimeout` is generated locally by each provider adapter (`openai.zig`, `openai_responses.zig`, `anthropic.zig`, `gemini.zig`) when its in-process request deadline expires. The default is now 120 seconds for these clients (raised from 60 during this review, because long reasoning turns and slow gateways were hitting the local deadline). It is not a gateway-specific error. Gateway HTTP statuses and transport failures follow a separate path through `http_transport.zig`, where retryability is inferred from status/transport error and `Retry-After` headers. A gateway 504 can therefore surface as an HTTP request failure with a retry hint, while a client-side deadline surfaces as `RequestTimeout`. Both can be caused by a slow/unresponsive gateway in practice, but their origin and retry classification differ. The RPC/ACP adapter should preserve the distinction in its machine-readable error or stop-reason details.
