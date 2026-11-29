@@ -46,6 +46,15 @@ pub const Theme = struct {
     pub const md_heading = ColorSpec{ .ansi16_fg = 36, .ansi256 = 81, .rgb = .{ .r = 103, .g = 212, .b = 242 }, .bold = true };
     pub const md_code = ColorSpec{ .ansi16_fg = 33, .ansi256 = 180, .rgb = .{ .r = 229, .g = 192, .b = 123 } };
     pub const md_quote = ColorSpec{ .ansi16_fg = 90, .ansi256 = 245, .rgb = .{ .r = 148, .g = 154, .b = 166 }, .italic = true };
+    pub const md_italic = ColorSpec{ .ansi16_fg = 39, .ansi256 = 252, .rgb = .{ .r = 220, .g = 223, .b = 228 }, .italic = true };
+    pub const md_link = ColorSpec{ .ansi16_fg = 34, .ansi256 = 75, .rgb = .{ .r = 97, .g = 175, .b = 239 } };
+    pub const md_fence = ColorSpec{ .ansi16_fg = 90, .ansi256 = 244, .rgb = .{ .r = 132, .g = 140, .b = 154 }, .bold = true };
+    pub const syn_keyword = ColorSpec{ .ansi16_fg = 35, .ansi256 = 176, .rgb = .{ .r = 198, .g = 120, .b = 221 } };
+    pub const syn_string = ColorSpec{ .ansi16_fg = 32, .ansi256 = 114, .rgb = .{ .r = 152, .g = 195, .b = 121 } };
+    pub const syn_comment = ColorSpec{ .ansi16_fg = 90, .ansi256 = 243, .rgb = .{ .r = 127, .g = 132, .b = 142 }, .dim = true, .italic = true };
+    pub const syn_number = ColorSpec{ .ansi16_fg = 33, .ansi256 = 173, .rgb = .{ .r = 209, .g = 154, .b = 102 } };
+    pub const syn_type = ColorSpec{ .ansi16_fg = 36, .ansi256 = 180, .rgb = .{ .r = 229, .g = 192, .b = 123 } };
+    pub const badge_secure = ColorSpec{ .ansi16_fg = 32, .ansi256 = 114, .rgb = .{ .r = 152, .g = 195, .b = 121 }, .bold = true };
     pub const selection = ColorSpec{ .ansi16_fg = 39, .ansi256 = 255, .rgb = .{ .r = 255, .g = 255, .b = 255 }, .reverse = true };
     pub const bold_only = ColorSpec{ .ansi16_fg = 39, .ansi256 = 255, .rgb = .{ .r = 255, .g = 255, .b = 255 }, .bold = true };
 

@@ -506,6 +506,7 @@ const CliAdapter = struct {
     live_thinking_truncated: bool = false,
     live_tool_lines: usize = 0,
     live_tool_truncated: bool = false,
+    tool_started_ms: i64 = 0,
     expanded_details: bool = false,
     has_live_usage: bool = false,
     status_mutex: std.Io.Mutex = .init,
@@ -675,6 +676,8 @@ const CliAdapter = struct {
             .context_window = status.context_window,
             .steering_count = h.steeringCount(),
             .bg_running_count = h.bgRunningCount(),
+            .mcp_count = h.mcp_server_names.len,
+            .secure_mode = h.security_policy.mode == .secure,
             .expanded = expanded,
         };
         info.git_branch_len = tui.components.chrome.detectGitBranch(self.io, status.cwd, &info.git_branch_buf);
@@ -689,7 +692,7 @@ const CliAdapter = struct {
         else if (std.mem.eql(u8, call.name, "grep") or std.mem.eql(u8, call.name, "find"))
             &[_][]const u8{ "pattern", "path" }
         else
-            &[_][]const u8{ "path", "command", "pattern", "query", "url", "name" };
+            &[_][]const u8{ "path", "uri", "command", "pattern", "query", "url", "name" };
         for (keys) |key| {
             if (obj.get(key)) |val| {
                 if (val == .string and val.string.len > 0) return val.string;
@@ -1607,6 +1610,7 @@ const CliAdapter = struct {
                         if (comptime build_options.enable_tui) {
                             self.live_tool_lines = 0;
                             self.live_tool_truncated = false;
+                            self.tool_started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
                             if (self.live_writer) |writer| {
                                 if (writer.set_phase) |set_phase| set_phase(writer.context, .tool, call.name);
                             }
@@ -1628,6 +1632,27 @@ const CliAdapter = struct {
                         try self.json(.{ .type = "tool_execution_update", .id = update.call.id, .name = update.call.name, .result = update.result });
                     } else if (self.mode == .interactive) {
                         if (comptime build_options.enable_tui) {
+                            if (update.result.details) |details_val| {
+                                if (details_val == .object) {
+                                    if (details_val.object.get("mcpProgress")) |prog_val| {
+                                        if (prog_val == .object) {
+                                            if (self.live_writer) |writer| {
+                                                if (writer.set_progress) |set_progress| {
+                                                    const pct: ?u8 = if (prog_val.object.get("percent")) |pv|
+                                                        (if (pv == .integer and pv.integer >= 0 and pv.integer <= 100) @intCast(pv.integer) else null)
+                                                    else
+                                                        null;
+                                                    const msg: []const u8 = if (prog_val.object.get("message")) |mv|
+                                                        (if (mv == .string) mv.string else "")
+                                                    else
+                                                        "";
+                                                    set_progress(writer.context, pct, msg);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             // Fullscreen stores the final result as one foldable preview.
                             if (self.fullscreen_view != null or update.result.text.len == 0) return;
                             const expanded = self.isExpanded();
@@ -1692,7 +1717,11 @@ const CliAdapter = struct {
                                         }
                                     }
                                 }
-                                const ok_line = try tui.components.tool_card.formatEndOkAlloc(self.allocator, self.tui_theme);
+                                const elapsed_ms: u64 = if (self.tool_started_ms > 0) blk: {
+                                    const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+                                    break :blk if (now_ms > self.tool_started_ms) @intCast(now_ms - self.tool_started_ms) else 0;
+                                } else 0;
+                                const ok_line = try tui.components.tool_card.formatEndOkWithDurationAlloc(self.allocator, self.tui_theme, elapsed_ms);
                                 defer self.allocator.free(ok_line);
                                 try self.toolSegment(ok_line, ended.call.id);
                             }

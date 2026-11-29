@@ -2319,7 +2319,8 @@ def check_tui_components(root, environment, server):
         expect(b'\xe2\x9c\x93', start)
         expect(b'\x1b[1;38;2;103;212;242m## Summary\x1b[0m', start)
         expect(b'\xe2\x80\xa2 ', start)
-        reply = expect(b'const ok = true;', start)
+        expect(b'\x1b[38;2;198;120;221mconst\x1b[0m', start)
+        reply = expect(b'\x1b[38;2;198;120;221mtrue\x1b[0m', start)
         expect(b'\x1b[?2004h', reply)
         assert b'\x1b[48;2;36;39;48m' not in transcript[start:]
         user_row = b'> update comp'.ljust(79)

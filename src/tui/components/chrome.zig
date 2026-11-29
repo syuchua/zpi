@@ -16,6 +16,9 @@ pub const Loader = struct {
     phase: Phase = .streaming,
     detail: [64]u8 = undefined,
     detail_len: usize = 0,
+    progress_pct: ?u8 = null,
+    progress_msg: [48]u8 = undefined,
+    progress_msg_len: usize = 0,
     elapsed_ms: u64 = 0,
     phase_started_ms: u64 = 0,
 
@@ -29,11 +32,33 @@ pub const Loader = struct {
         self.phase = phase;
         @memcpy(self.detail[0..n], detail[0..n]);
         self.detail_len = n;
+        self.progress_pct = null;
+        self.progress_msg_len = 0;
+        return true;
+    }
+
+    pub fn setProgress(self: *Loader, pct: ?u8, message: []const u8) bool {
+        const clamped: ?u8 = if (pct) |p| @min(@as(u8, 100), p) else null;
+        const n = @min(message.len, self.progress_msg.len);
+        if (self.progress_pct == clamped and std.mem.eql(u8, self.progress_msg[0..self.progress_msg_len], message[0..n])) {
+            return false;
+        }
+        self.progress_pct = clamped;
+        @memcpy(self.progress_msg[0..n], message[0..n]);
+        self.progress_msg_len = n;
         return true;
     }
 
     pub fn appendProgressRule(self: Loader, out: *std.ArrayList(u8), allocator: std.mem.Allocator, th: theme.Theme, width: usize) !void {
         if (width == 0) return;
+        const base = if (th.mode == .none) "-" else "─";
+        const active = if (th.mode == .none) "=" else "━";
+        if (self.progress_pct) |pct| {
+            const filled: usize = @min(width, (@as(usize, pct) * width + 50) / 100);
+            try appendRule(out, allocator, th, theme.Theme.tool_ok, active, filled);
+            try appendRule(out, allocator, th, theme.Theme.border, base, width - filled);
+            return;
+        }
         const span = @min(width, @max(1, width / 8));
         const travel = width - span;
         const step = ((self.elapsed_ms -| self.phase_started_ms) / frame_ms * 3) % @max(1, 2 * travel);
@@ -44,8 +69,6 @@ pub const Loader = struct {
             .tool => theme.Theme.tool_ok,
             .retrying, .compacting => theme.Theme.warn,
         };
-        const base = if (th.mode == .none) "-" else "─";
-        const active = if (th.mode == .none) "=" else "━";
         try appendRule(out, allocator, th, theme.Theme.border, base, start);
         try appendRule(out, allocator, th, role, active, span);
         try appendRule(out, allocator, th, theme.Theme.border, base, width - start - span);
@@ -78,7 +101,16 @@ pub const Loader = struct {
             .tool => {
                 try raw.appendSlice(allocator, "Running ");
                 if (self.detail_len > 0) _ = try terminal.appendClippedText(&raw, allocator, self.detail[0..self.detail_len], 24);
-                try raw.appendSlice(allocator, "...");
+                if (self.progress_pct != null or self.progress_msg_len > 0) {
+                    try raw.appendSlice(allocator, " ·");
+                    if (self.progress_pct) |pct| try raw.print(allocator, " {d}%", .{pct});
+                    if (self.progress_msg_len > 0) {
+                        try raw.append(allocator, ' ');
+                        _ = try terminal.appendClippedText(&raw, allocator, self.progress_msg[0..self.progress_msg_len], 24);
+                    }
+                } else {
+                    try raw.appendSlice(allocator, "...");
+                }
             },
             .retrying => {
                 try raw.appendSlice(allocator, "Retrying");
@@ -118,6 +150,8 @@ pub const FooterInfo = struct {
     queued_count: usize = 0,
     steering_count: usize = 0,
     bg_running_count: usize = 0,
+    mcp_count: usize = 0,
+    secure_mode: bool = false,
     expanded: bool = false,
 
     pub fn branch(self: *const FooterInfo) []const u8 {
@@ -272,6 +306,18 @@ pub const Footer = struct {
             try th.appendClose(&right, allocator);
             has_badge = true;
         }
+        if (info.secure_mode) {
+            if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
+            try th.paint(&right, allocator, theme.Theme.badge_secure, "secure");
+            has_badge = true;
+        }
+        if (info.mcp_count > 0) {
+            if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
+            try th.appendOpen(&right, allocator, theme.Theme.accent);
+            try right.print(allocator, "{d} mcp", .{info.mcp_count});
+            try th.appendClose(&right, allocator);
+            has_badge = true;
+        }
         if (info.expanded) {
             if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
             try th.paint(&right, allocator, theme.Theme.muted, "expanded");
@@ -392,6 +438,16 @@ test "Loader and Footer clip to width and format model, thinking, git branch, us
     try std.testing.expect(std.mem.indexOf(u8, l_line, "Running bash...") != null);
     try std.testing.expect(std.mem.indexOf(u8, l_line, "0.4s") != null);
     try std.testing.expect(terminal.visibleWidth(l_line) <= 40);
+
+    try std.testing.expect(loader.setProgress(50, "indexing"));
+    const p_line = try loader.renderLineAlloc(a, th, 60);
+    defer a.free(p_line);
+    try std.testing.expect(std.mem.indexOf(u8, p_line, "50%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p_line, "indexing") != null);
+    var p_rule: std.ArrayList(u8) = .empty;
+    defer p_rule.deinit(a);
+    try loader.appendProgressRule(&p_rule, a, theme.Theme.init(.none), 10);
+    try std.testing.expectEqualStrings("=====-----", p_rule.items);
 
     const lines = try Footer.renderLinesAlloc(a, th, .{
         .provider = "openai",

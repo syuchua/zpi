@@ -153,10 +153,21 @@ pub fn formatSpillLineAlloc(allocator: std.mem.Allocator, th: theme.Theme, path:
 }
 
 pub fn formatEndOkAlloc(allocator: std.mem.Allocator, th: theme.Theme) ![]u8 {
+    return formatEndOkWithDurationAlloc(allocator, th, 0);
+}
+
+pub fn formatEndOkWithDurationAlloc(allocator: std.mem.Allocator, th: theme.Theme, duration_ms: u64) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try th.paint(&out, allocator, theme.Theme.border, "╰─ ");
     try th.paint(&out, allocator, theme.Theme.tool_ok, "✓");
+    if (duration_ms >= 100) {
+        const tenths = duration_ms / 100;
+        try out.append(allocator, ' ');
+        try th.appendOpen(&out, allocator, theme.Theme.muted);
+        try out.print(allocator, "{d}.{d}s", .{ tenths / 10, tenths % 10 });
+        try th.appendClose(&out, allocator);
+    }
     try out.append(allocator, '\n');
     return try out.toOwnedSlice(allocator);
 }

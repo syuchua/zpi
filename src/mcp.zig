@@ -9,11 +9,36 @@ const web_fetch = @import("web_fetch");
 const build_version = @import("version");
 const sandbox_mod = @import("sandbox");
 
+const EmptyObject = struct {};
+
 const max_line = 1024 * 1024;
 const max_http_body = 4 * 1024 * 1024;
 const max_inbound_frames = 128;
 const max_depth = 64;
+pub const max_pages: usize = 32;
 const preferred_version = "2025-11-25";
+
+pub const ProgressEvent = struct {
+    token: []const u8,
+    progress: f64,
+    total: ?f64 = null,
+    message: ?[]const u8 = null,
+};
+
+pub const ProgressSink = struct {
+    context: *anyopaque,
+    emit: *const fn (*anyopaque, ProgressEvent) void,
+};
+
+pub const PagedReplies = struct {
+    allocator: std.mem.Allocator,
+    pages: []Reply,
+
+    pub fn deinit(self: PagedReplies) void {
+        for (self.pages) |page| page.deinit();
+        self.allocator.free(self.pages);
+    }
+};
 
 pub const TransportKind = enum {
     stdio,
@@ -259,8 +284,7 @@ const SseState = struct {
             }
             var vectors = [_][]u8{&chunk};
             const n = reader.readVec(&vectors) catch break;
-            if (n == 0) break;
-            parser.feed(chunk[0..n], sink) catch break;
+            if (n > 0) parser.feed(chunk[0..n], sink) catch break;
         }
         parser.finish() catch {};
     }
@@ -313,7 +337,11 @@ pub const Client = struct {
     next_id: u32 = 1,
     ready: bool = false,
     has_tools: bool = false,
+    has_resources: bool = false,
+    has_prompts: bool = false,
     cancel: ?model.Cancel = null,
+    active_progress_token: ?[]const u8 = null,
+    active_progress_sink: ?ProgressSink = null,
 
     /// Starts an MCP client using stdio, Streamable HTTP, or Legacy SSE transport.
     pub fn start(a: std.mem.Allocator, io: std.Io, config: Config) !Client {
@@ -465,6 +493,8 @@ pub const Client = struct {
         }
         self.ready = false;
         self.has_tools = false;
+        self.has_resources = false;
+        self.has_prompts = false;
     }
 
     pub fn initialize(self: *Client) !void {
@@ -474,7 +504,7 @@ pub const Client = struct {
             .jsonrpc = "2.0",
             .id = self.next_id,
             .method = "initialize",
-            .params = .{ .protocolVersion = preferred_version, .capabilities = .{}, .clientInfo = .{ .name = "zpi", .version = build_version.VERSION } },
+            .params = .{ .protocolVersion = preferred_version, .capabilities = EmptyObject{}, .clientInfo = .{ .name = "zpi", .version = build_version.VERSION } },
         })).?;
         self.next_id += 1;
         defer reply.deinit();
@@ -483,11 +513,18 @@ pub const Client = struct {
         if (version != .string) return error.InvalidMcpHandshake;
         if (!supportedVersion(version.string)) return error.UnsupportedMcpVersion;
         const server = get(result, "serverInfo");
-        if (get(server, "name") != .string or get(server, "version") != .string or get(result, "capabilities") != .object)
+        const caps = get(result, "capabilities");
+        if (get(server, "name") != .string or get(server, "version") != .string or caps != .object)
             return error.InvalidMcpHandshake;
-        const tools = get(get(result, "capabilities"), "tools");
+        const tools = get(caps, "tools");
         if (tools != .null and tools != .object) return error.InvalidMcpHandshake;
+        const resources = get(caps, "resources");
+        if (resources != .null and resources != .object) return error.InvalidMcpHandshake;
+        const prompts = get(caps, "prompts");
+        if (prompts != .null and prompts != .object) return error.InvalidMcpHandshake;
         self.has_tools = tools == .object;
+        self.has_resources = resources == .object;
+        self.has_prompts = prompts == .object;
         _ = try self.exchange(null, .{ .jsonrpc = "2.0", .method = "notifications/initialized" });
         self.ready = true;
     }
@@ -496,15 +533,154 @@ pub const Client = struct {
         return self.has_tools;
     }
 
+    pub fn supportsResources(self: *const Client) bool {
+        return self.has_resources;
+    }
+
+    pub fn supportsPrompts(self: *const Client) bool {
+        return self.has_prompts;
+    }
+
     pub fn listTools(self: *Client) !Reply {
+        return self.listToolsPage(null);
+    }
+
+    pub fn listToolsPage(self: *Client, cursor: ?[]const u8) !Reply {
         if (!self.has_tools) return error.McpToolsUnavailable;
-        return self.request("tools/list", .{});
+        if (cursor) |c| return self.request("tools/list", .{ .cursor = c });
+        return self.request("tools/list", EmptyObject{});
+    }
+
+    pub fn listToolsAll(self: *Client, allocator: std.mem.Allocator) !PagedReplies {
+        if (!self.has_tools) return error.McpToolsUnavailable;
+        return self.listPaginated(allocator, "tools/list");
+    }
+
+    pub fn listResources(self: *Client, cursor: ?[]const u8) !Reply {
+        if (!self.has_resources) return error.McpResourcesUnavailable;
+        if (cursor) |c| return self.request("resources/list", .{ .cursor = c });
+        return self.request("resources/list", EmptyObject{});
+    }
+
+    pub fn listResourcesAll(self: *Client, allocator: std.mem.Allocator) !PagedReplies {
+        if (!self.has_resources) return error.McpResourcesUnavailable;
+        return self.listPaginated(allocator, "resources/list");
+    }
+
+    pub fn listResourceTemplates(self: *Client, cursor: ?[]const u8) !Reply {
+        if (!self.has_resources) return error.McpResourcesUnavailable;
+        if (cursor) |c| return self.request("resources/templates/list", .{ .cursor = c });
+        return self.request("resources/templates/list", EmptyObject{});
+    }
+
+    pub fn listResourceTemplatesAll(self: *Client, allocator: std.mem.Allocator) !PagedReplies {
+        if (!self.has_resources) return error.McpResourcesUnavailable;
+        return self.listPaginated(allocator, "resources/templates/list");
+    }
+
+    pub fn readResource(self: *Client, uri: []const u8) !Reply {
+        if (!self.ready) return error.McpNotReady;
+        if (!self.has_resources) return error.McpResourcesUnavailable;
+        if (uri.len == 0 or uri.len > 4096 or std.mem.indexOfAny(u8, uri, "\x00\r\n") != null or !std.unicode.utf8ValidateSlice(uri)) {
+            return error.InvalidMcpResourceUri;
+        }
+        return self.request("resources/read", .{ .uri = uri });
+    }
+
+    pub fn listPrompts(self: *Client, cursor: ?[]const u8) !Reply {
+        if (!self.has_prompts) return error.McpPromptsUnavailable;
+        if (cursor) |c| return self.request("prompts/list", .{ .cursor = c });
+        return self.request("prompts/list", EmptyObject{});
+    }
+
+    pub fn listPromptsAll(self: *Client, allocator: std.mem.Allocator) !PagedReplies {
+        if (!self.has_prompts) return error.McpPromptsUnavailable;
+        return self.listPaginated(allocator, "prompts/list");
+    }
+
+    pub fn getPrompt(self: *Client, name: []const u8, arguments: ?std.json.Value) !Reply {
+        if (!self.ready) return error.McpNotReady;
+        if (!self.has_prompts) return error.McpPromptsUnavailable;
+        if (name.len == 0 or name.len > 128 or std.mem.indexOfAny(u8, name, "\x00\r\n") != null or !std.unicode.utf8ValidateSlice(name)) {
+            return error.InvalidMcpPromptArguments;
+        }
+        if (arguments) |args_val| {
+            if (args_val != .object) return error.InvalidMcpPromptArguments;
+            return self.request("prompts/get", .{ .name = name, .arguments = args_val });
+        }
+        return self.request("prompts/get", .{ .name = name });
+    }
+
+    fn listPaginated(self: *Client, allocator: std.mem.Allocator, method: []const u8) !PagedReplies {
+        if (!self.ready) return error.McpNotReady;
+        var pages: std.ArrayList(Reply) = .empty;
+        errdefer {
+            for (pages.items) |p| p.deinit();
+            pages.deinit(allocator);
+        }
+        var seen_cursors: std.ArrayList([]u8) = .empty;
+        defer {
+            for (seen_cursors.items) |c| allocator.free(c);
+            seen_cursors.deinit(allocator);
+        }
+
+        var next_cursor: ?[]u8 = null;
+        defer if (next_cursor) |c| allocator.free(c);
+
+        while (true) {
+            if (pages.items.len >= max_pages) return error.McpPaginationLimitExceeded;
+            const reply = if (next_cursor) |c|
+                try self.request(method, .{ .cursor = c })
+            else
+                try self.request(method, EmptyObject{});
+            try pages.append(allocator, reply);
+
+            const res = reply.result();
+            if (res != .object) break;
+            const cursor_val = res.object.get("nextCursor") orelse break;
+            if (cursor_val == .null) break;
+            if (cursor_val != .string) return error.InvalidMcpCursor;
+            if (cursor_val.string.len == 0) break;
+            if (cursor_val.string.len > 4096) return error.InvalidMcpCursor;
+
+            for (seen_cursors.items) |prev| {
+                if (std.mem.eql(u8, prev, cursor_val.string)) return error.InvalidMcpCursor;
+            }
+            const dup = try allocator.dupe(u8, cursor_val.string);
+            try seen_cursors.append(allocator, dup);
+            if (next_cursor) |old| allocator.free(old);
+            next_cursor = try allocator.dupe(u8, cursor_val.string);
+        }
+
+        return .{
+            .allocator = allocator,
+            .pages = try pages.toOwnedSlice(allocator),
+        };
     }
 
     pub fn callTool(self: *Client, name: []const u8, arguments: std.json.Value) !Reply {
+        return self.callToolWithProgress(name, arguments, null);
+    }
+
+    pub fn callToolWithProgress(self: *Client, name: []const u8, arguments: std.json.Value, progress_sink: ?ProgressSink) !Reply {
         if (!self.ready) return error.McpNotReady;
         if (!self.has_tools) return error.McpToolsUnavailable;
         if (!validToolName(name) or arguments != .object) return error.InvalidMcpToolArguments;
+        if (progress_sink) |sink| {
+            var tok_buf: [32]u8 = undefined;
+            const token = std.fmt.bufPrint(&tok_buf, "zpi-p-{d}", .{self.next_id}) catch unreachable;
+            self.active_progress_token = token;
+            self.active_progress_sink = sink;
+            defer {
+                self.active_progress_token = null;
+                self.active_progress_sink = null;
+            }
+            return self.request("tools/call", .{
+                .name = name,
+                .arguments = arguments,
+                ._meta = .{ .progressToken = token },
+            });
+        }
         return self.request("tools/call", .{ .name = name, .arguments = arguments });
     }
 
@@ -670,17 +846,18 @@ pub const Client = struct {
         var decompress: std.http.Decompress = undefined;
         var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
         const reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
+
+        const expected = id.?;
+
+        if (is_sse) {
+            return try self.readSseResponseStreaming(reader, expected);
+        }
+
         const body = reader.allocRemaining(self.allocator, .limited(max_http_body)) catch |err| switch (err) {
             error.StreamTooLong => return error.McpResponseTooLarge,
             else => return err,
         };
         defer self.allocator.free(body);
-
-        const expected = id.?;
-
-        if (is_sse) {
-            return try self.parseSseResponseBody(body, expected);
-        }
         return (try self.parseJsonRpcFrame(std.mem.trim(u8, body, " \t\r\n"), expected)) orelse error.InvalidMcpMessage;
     }
 
@@ -751,7 +928,7 @@ pub const Client = struct {
         return error.TooManyMcpFrames;
     }
 
-    fn parseSseResponseBody(self: *Client, body: []const u8, expected: u32) !Reply {
+    fn readSseResponseStreaming(self: *Client, reader: anytype, expected: u32) !Reply {
         const Collector = struct {
             client: *Client,
             expected: u32,
@@ -781,11 +958,61 @@ pub const Client = struct {
         var parser = sse.Decoder.init(self.allocator, max_line);
         defer parser.deinit();
         const sink: sse.Sink = .{ .context = &collector, .emit = Collector.emit };
-        try parser.feed(body, sink);
-        if (!std.mem.endsWith(u8, body, "\n\n")) try parser.feed("\n\n", sink);
-        try parser.finish();
+
+        var total_bytes: usize = 0;
+        var chunk: [4096]u8 = undefined;
+        while (collector.reply == null and collector.err == null) {
+            const buffered = reader.buffered();
+            if (buffered.len > 0) {
+                total_bytes += buffered.len;
+                if (total_bytes > max_http_body) return error.McpResponseTooLarge;
+                try parser.feed(buffered, sink);
+                reader.toss(buffered.len);
+                continue;
+            }
+            var vectors = [_][]u8{&chunk};
+            const n = reader.readVec(&vectors) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (n > 0) {
+                total_bytes += n;
+                if (total_bytes > max_http_body) return error.McpResponseTooLarge;
+                try parser.feed(chunk[0..n], sink);
+            }
+        }
+        if (collector.reply == null and collector.err == null) {
+            try parser.feed("\n\n", sink);
+            try parser.finish();
+        }
         if (collector.err) |e| return e;
         return collector.reply orelse error.InvalidMcpMessage;
+    }
+
+    fn dispatchProgressNotification(self: *Client, params_val: ?std.json.Value) void {
+        const sink = self.active_progress_sink orelse return;
+        const expected_token = self.active_progress_token orelse return;
+        const params = params_val orelse return;
+        if (params != .object) return;
+
+        const tok_val = params.object.get("progressToken") orelse return;
+        const tok_str: []const u8 = switch (tok_val) {
+            .string => |s| s,
+            .number_string => |s| s,
+            else => return,
+        };
+        if (!std.mem.eql(u8, tok_str, expected_token)) return;
+
+        const progress = jsonFloat(params.object.get("progress") orelse return) orelse return;
+        const total = if (params.object.get("total")) |tv| jsonFloat(tv) else null;
+        const message: ?[]const u8 = if (params.object.get("message")) |mv| (if (mv == .string) mv.string else null) else null;
+
+        sink.emit(sink.context, .{
+            .token = tok_str,
+            .progress = progress,
+            .total = total,
+            .message = message,
+        });
     }
 
     fn parseJsonRpcFrame(self: *Client, frame: []const u8, expected: u32) !?Reply {
@@ -807,6 +1034,9 @@ pub const Client = struct {
         if (root.object.get("method")) |method| {
             if (method != .string or method.string.len == 0 or result != null or remote_error != null) return error.InvalidMcpMessage;
             if (root.object.contains("id")) return error.UnsupportedMcpServerRequest;
+            if (std.mem.eql(u8, method.string, "notifications/progress")) {
+                self.dispatchProgressNotification(root.object.get("params"));
+            }
             parsed.deinit();
             return null;
         }
@@ -935,6 +1165,15 @@ pub fn validToolName(name: []const u8) bool {
 
 fn get(value: std.json.Value, key: []const u8) std.json.Value {
     return if (value == .object) value.object.get(key) orelse .null else .null;
+}
+
+fn jsonFloat(value: std.json.Value) ?f64 {
+    return switch (value) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
+        else => null,
+    };
 }
 
 fn supportedVersion(version: []const u8) bool {
@@ -1271,4 +1510,111 @@ test "MCP Legacy SSE receives endpoint event and exchanges JSON-RPC over SSE str
     const list_reply = try client.listTools();
     defer list_reply.deinit();
     try std.testing.expectEqual(@as(usize, 1), get(list_reply.result(), "tools").array.items.len);
+}
+
+test "MCP client supports pagination, resources, prompts, and live progress notifications" {
+    const script = std.fmt.comptimePrint(
+        \\IFS= read -r init
+        \\printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-11-25","serverInfo":{{"name":"full","version":"1"}},"capabilities":{{"tools":{{}},"resources":{{}},"prompts":{{}}}}}}}}'
+        \\IFS= read -r initialized
+        \\IFS= read -r req
+        \\case "$req" in *'"method":"tools/list"'*) ;; *) exit 21;; esac
+        \\printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"t1","inputSchema":{{"type":"object"}}}}],"nextCursor":"p2"}}}}'
+        \\IFS= read -r req
+        \\case "$req" in *'"cursor":"p2"'*) ;; *) exit 22;; esac
+        \\printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"tools":[{{"name":"t2","inputSchema":{{"type":"object"}}}}]}}}}'
+        \\IFS= read -r req
+        \\case "$req" in *'"method":"resources/list"'*) ;; *) exit 23;; esac
+        \\printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"resources":[{{"uri":"docs://readme","name":"README","mimeType":"text/markdown"}}]}}}}'
+        \\IFS= read -r req
+        \\case "$req" in *'"method":"resources/read"'*'"uri":"docs://readme"'*) ;; *) exit 24;; esac
+        \\printf '%s\n' '{{"jsonrpc":"2.0","id":5,"result":{{"contents":[{{"uri":"docs://readme","mimeType":"text/markdown","text":"# Hello MCP"}}]}}}}'
+        \\IFS= read -r req
+        \\case "$req" in *'"method":"prompts/list"'*) ;; *) exit 25;; esac
+        \\printf '%s\n' '{{"jsonrpc":"2.0","id":6,"result":{{"prompts":[{{"name":"summarize","description":"Summarize target","arguments":[{{"name":"topic","required":true}}]}}]}}}}'
+        \\IFS= read -r req
+        \\case "$req" in *'"method":"prompts/get"'*'"name":"summarize"'*) ;; *) exit 26;; esac
+        \\printf '%s\n' '{{"jsonrpc":"2.0","id":7,"result":{{"description":"Summarize","messages":[{{"role":"user","content":{{"type":"text","text":"Please summarize zig"}}}}]}}}}'
+        \\IFS= read -r req
+        \\case "$req" in *'"method":"tools/call"'*'"progressToken":"zpi-p-8"'*) ;; *) exit 27;; esac
+        \\printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"wrong-tok","progress":1,"total":10,"message":"ignored"}}}}'
+        \\printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"zpi-p-8","progress":50,"total":100,"message":"halfway"}}}}'
+        \\printf '%s\n' '{{"jsonrpc":"2.0","id":8,"result":{{"content":[{{"type":"text","text":"done-with-progress"}}]}}}}'
+    , .{});
+
+    var client = try fixture(script, 5000);
+    defer client.deinit();
+    try client.initialize();
+    try std.testing.expect(client.supportsTools());
+    try std.testing.expect(client.supportsResources());
+    try std.testing.expect(client.supportsPrompts());
+
+    // Paginated tools/list across 2 pages.
+    const paged_tools = try client.listToolsAll(std.testing.allocator);
+    defer paged_tools.deinit();
+    try std.testing.expectEqual(@as(usize, 2), paged_tools.pages.len);
+    try std.testing.expectEqualStrings("t1", get(get(paged_tools.pages[0].result(), "tools").array.items[0], "name").string);
+    try std.testing.expectEqualStrings("t2", get(get(paged_tools.pages[1].result(), "tools").array.items[0], "name").string);
+
+    // Resources list + read.
+    const res_pages = try client.listResourcesAll(std.testing.allocator);
+    defer res_pages.deinit();
+    try std.testing.expectEqual(@as(usize, 1), res_pages.pages.len);
+    const read_rep = try client.readResource("docs://readme");
+    defer read_rep.deinit();
+    try std.testing.expectEqualStrings("# Hello MCP", get(get(read_rep.result(), "contents").array.items[0], "text").string);
+
+    // Prompts list + get.
+    const prompt_pages = try client.listPromptsAll(std.testing.allocator);
+    defer prompt_pages.deinit();
+    try std.testing.expectEqual(@as(usize, 1), prompt_pages.pages.len);
+    var arg_obj: std.json.ObjectMap = .empty;
+    defer arg_obj.deinit(std.testing.allocator);
+    try arg_obj.put(std.testing.allocator, "topic", .{ .string = "zig" });
+    const prompt_rep = try client.getPrompt("summarize", .{ .object = arg_obj });
+    defer prompt_rep.deinit();
+    try std.testing.expectEqualStrings("Please summarize zig", get(get(get(prompt_rep.result(), "messages").array.items[0], "content"), "text").string);
+
+    // Tool call with progress notification filtering & delivery.
+    const ProgressRecorder = struct {
+        count: usize = 0,
+        last_progress: f64 = 0,
+        last_total: ?f64 = null,
+        saw_halfway: bool = false,
+        fn emit(ctx: *anyopaque, ev: ProgressEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            self.last_progress = ev.progress;
+            self.last_total = ev.total;
+            if (ev.message) |m| if (std.mem.eql(u8, m, "halfway")) {
+                self.saw_halfway = true;
+            };
+        }
+    };
+    var rec: ProgressRecorder = .{};
+    const call_rep = try client.callToolWithProgress("t1", .{ .object = .empty }, .{
+        .context = &rec,
+        .emit = ProgressRecorder.emit,
+    });
+    defer call_rep.deinit();
+    try std.testing.expectEqual(@as(usize, 1), rec.count);
+    try std.testing.expectEqual(@as(f64, 50), rec.last_progress);
+    try std.testing.expectEqual(@as(?f64, 100), rec.last_total);
+    try std.testing.expect(rec.saw_halfway);
+}
+
+test "MCP pagination rejects repeated cursor cycles" {
+    const script =
+        \\IFS= read -r init
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"loop","version":"1"},"capabilities":{"tools":{}}}}'
+        \\IFS= read -r initialized
+        \\IFS= read -r req
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[],"nextCursor":"same"}}'
+        \\IFS= read -r req
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[],"nextCursor":"same"}}'
+    ;
+    var client = try fixture(script, 5000);
+    defer client.deinit();
+    try client.initialize();
+    try std.testing.expectError(error.InvalidMcpCursor, client.listToolsAll(std.testing.allocator));
 }

@@ -274,6 +274,7 @@ pub const Harness = struct {
     discovered_skills: []Skill,
     skills_prompt: []const u8,
     discovered_templates: []const Template,
+    discovered_mcp_prompts: []const zpi.mcp_tools.DiscoveredPrompt = &.{},
     tool_set: zpi.tools.ToolSet,
     native_modules: []zpi.native_runtime.Module,
     native_loaded: usize,
@@ -666,6 +667,7 @@ pub const Harness = struct {
         } else null;
 
         const mcp_names = try a.alloc([]const u8, options.mcp_servers.len);
+        var mcp_prompts_list: std.ArrayList(zpi.mcp_tools.DiscoveredPrompt) = .empty;
         for (options.mcp_servers, mcp_names, self.mcp_clients) |server, *mname, *client| {
             mname.* = try a.dupe(u8, server.name);
             const server_auth = try self.authorizeTarget(.mcp_start, .mcp, .server, server.name, null);
@@ -741,12 +743,22 @@ pub const Harness = struct {
             };
             try self.auditOutcome(.allowed, server_auth);
             if (client.supportsTools()) {
-                const listing = try client.listTools();
-                defer listing.deinit();
-                registered_tools = try zpi.mcp_tools.combine(a, client, server.name, registered_tools, listing.result());
+                const paged = try client.listToolsAll(a);
+                defer paged.deinit();
+                registered_tools = try zpi.mcp_tools.combinePages(a, client, server.name, registered_tools, paged.pages);
+            }
+            if (client.supportsResources()) {
+                registered_tools = try zpi.mcp_tools.combineResources(a, client, server.name, registered_tools);
+            }
+            if (client.supportsPrompts()) {
+                if (client.listPromptsAll(a)) |prompt_pages| {
+                    defer prompt_pages.deinit();
+                    try zpi.mcp_tools.collectPrompts(a, client, server.name, prompt_pages.pages, &mcp_prompts_list);
+                } else |_| {}
             }
         }
         self.mcp_server_names = mcp_names;
+        self.discovered_mcp_prompts = try mcp_prompts_list.toOwnedSlice(a);
 
         if (self.discovered_skills.len > 0) {
             const skill_refs = try a.alloc(zpi.skill_tools.SkillRef, self.discovered_skills.len);
@@ -1017,6 +1029,9 @@ pub const Harness = struct {
         }
         for (self.discovered_templates) |tmpl| {
             try list.append(allocator, try std.fmt.allocPrint(allocator, "/{s}", .{tmpl.name}));
+        }
+        for (self.discovered_mcp_prompts) |p| {
+            try list.append(allocator, try std.fmt.allocPrint(allocator, "/{s}", .{p.command_name}));
         }
         return list.toOwnedSlice(allocator);
     }
@@ -1851,6 +1866,7 @@ pub const Harness = struct {
         }
         if (try skills.expandCommand(scratch, self.io, effective, self.discovered_skills)) |text| effective = text;
         if (try prompt_templates.expand(scratch, effective, self.discovered_templates)) |text| effective = text;
+        if (try zpi.mcp_tools.expandPromptCommand(scratch, effective, self.discovered_mcp_prompts)) |text| effective = text;
         return effective;
     }
 
@@ -1951,6 +1967,10 @@ pub const Harness = struct {
         const expanded_template = try prompt_templates.expand(self.gpa, effective, self.discovered_templates);
         defer if (expanded_template) |text| self.gpa.free(text);
         if (expanded_template) |text| effective = text;
+
+        const expanded_mcp = try zpi.mcp_tools.expandPromptCommand(self.gpa, effective, self.discovered_mcp_prompts);
+        defer if (expanded_mcp) |text| self.gpa.free(text);
+        if (expanded_mcp) |text| effective = text;
 
         return try allocator.dupe(u8, effective);
     }
