@@ -300,6 +300,7 @@ fn writeAssistantBridge(json: *std.json.Stringify) !void {
 }
 
 const PendingCall = struct {
+    wire_index: usize,
     id: std.ArrayList(u8) = .empty,
     name: std.ArrayList(u8) = .empty,
     arguments: std.ArrayList(u8) = .empty,
@@ -448,9 +449,17 @@ pub const Decoder = struct {
         if (value != .object) return error.InvalidResponse;
         const index_value = value.object.get("index") orelse return error.InvalidResponse;
         if (index_value != .integer or index_value.integer < 0 or index_value.integer >= 64) return error.InvalidToolIndex;
-        const index: usize = @intCast(index_value.integer);
-        while (self.calls.items.len <= index) try self.calls.append(self.allocator, .{});
-        const call = &self.calls.items[index];
+        const wire_index: usize = @intCast(index_value.integer);
+        const slot_index: usize = blk: {
+            for (self.calls.items, 0..) |existing, idx| {
+                if (existing.wire_index == wire_index) break :blk idx;
+            }
+            if (self.calls.items.len >= 64) return error.InvalidToolIndex;
+            const next_idx = self.calls.items.len;
+            try self.calls.append(self.allocator, .{ .wire_index = wire_index });
+            break :blk next_idx;
+        };
+        const call = &self.calls.items[slot_index];
         if (value.object.get("type")) |kind| {
             if (kind != .string or !std.mem.eql(u8, kind.string, "function")) return error.UnsupportedToolType;
         }
@@ -470,11 +479,11 @@ pub const Decoder = struct {
             }
         }
         if (!call.started and call.id.items.len > 0 and call.name.items.len > 0) {
-            try self.emit(.{ .tool_call_start = .{ .index = index, .id = call.id.items, .name = call.name.items } });
+            try self.emit(.{ .tool_call_start = .{ .index = slot_index, .id = call.id.items, .name = call.name.items } });
             call.started = true;
         }
         if (call.started and call.arguments.items.len > call.emitted_arguments) {
-            try self.emit(.{ .tool_call_delta = .{ .index = index, .arguments_fragment = call.arguments.items[call.emitted_arguments..] } });
+            try self.emit(.{ .tool_call_delta = .{ .index = slot_index, .arguments_fragment = call.arguments.items[call.emitted_arguments..] } });
             call.emitted_arguments = call.arguments.items.len;
         }
     }
