@@ -362,8 +362,8 @@ pub const Decoder = struct {
                 return;
             }
             if (self.calls.items.len > 0 and reason != .tool_use) return error.IncompleteToolResponse;
-            // Validate ALL calls before exposing any as executable. A malformed
-            // later call must not permit partial execution of the first call.
+            // Validate the whole batch before emitting completed calls. The
+            // agent rejects the batch if any completed call has invalid arguments.
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
             const allocator = arena.allocator();
@@ -371,9 +371,8 @@ pub const Decoder = struct {
             for (self.calls.items) |call| {
                 if (call.id.items.len == 0 or call.name.items.len == 0) return error.IncompleteToolCall;
                 for (complete.items) |prior| if (std.mem.eql(u8, prior.id, call.id.items)) return error.DuplicateToolCallId;
-                const parsed = std.json.parseFromSlice(std.json.Value, allocator, call.arguments.items, .{ .parse_numbers = false }) catch return error.InvalidToolArguments;
-                if (parsed.value != .object) return error.InvalidToolArguments;
-                try complete.append(allocator, .{ .id = call.id.items, .name = call.name.items, .arguments = parsed.value });
+                const pending: model.ToolCall = .{ .id = call.id.items, .name = call.name.items, .arguments = .null };
+                try complete.append(allocator, try pending.parseArguments(allocator, call.arguments.items));
             }
             if (reason == .tool_use and complete.items.len == 0) return error.IncompleteToolCall;
             for (complete.items, 0..) |call, index| try self.emit(.{ .tool_call_end = .{ .index = index, .call = call } });

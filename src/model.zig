@@ -6,10 +6,34 @@ const std = @import("std");
 pub const Role = enum { system, user, assistant, tool_result };
 pub const StopReason = enum { stop, tool_use, length, error_response, aborted, deferred };
 
+pub const ToolArgumentsError = enum { invalid_json_object };
+
 pub const ToolCall = struct {
     id: []const u8,
     name: []const u8,
     arguments: std.json.Value,
+    /// A rejected call keeps its identity and uses an empty object for history replay.
+    arguments_error: ?ToolArgumentsError = null,
+
+    pub fn withArguments(self: ToolCall, value: std.json.Value) ToolCall {
+        var call = self;
+        if (value == .object) {
+            call.arguments = value;
+        } else {
+            call.arguments = .{ .object = .empty };
+            call.arguments_error = .invalid_json_object;
+        }
+        return call;
+    }
+
+    /// Pass an arena allocator so the parsed value lives through event delivery.
+    pub fn parseArguments(self: ToolCall, arena: std.mem.Allocator, raw: []const u8) anyerror!ToolCall {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{ .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => .null,
+        };
+        return self.withArguments(value);
+    }
 };
 pub const Content = union(enum) {
     text: []const u8,

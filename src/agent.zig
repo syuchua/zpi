@@ -83,7 +83,7 @@ pub const Agent = struct {
     audit_tool_outcome: ?*const fn (?*anyopaque, Tool, ?security.Authorization, security.Outcome) anyerror!void = null,
     fail_stop_on_denial: bool = false,
     policy_root_override: ?[]const u8 = null,
-    max_turns: usize = 32,
+    max_turns: ?usize = null,
     running: bool = false,
     /// An interrupted tool batch requires reconciliation before another prompt.
     unresolved_tools: bool = false,
@@ -154,7 +154,7 @@ pub const Agent = struct {
         if (message.role != .user) return error.InvalidPromptRole;
         _ = try model.validateMessageImages(message);
         if (self.running) return error.AgentBusy;
-        if (self.max_turns == 0) return error.InvalidTurnLimit;
+        if (self.max_turns) |limit| if (limit == 0) return error.InvalidTurnLimit;
         if (self.commit_failed) return error.SessionCommitFailed;
         if (self.unresolved_tools) return error.UnresolvedToolCalls;
         self.running = true;
@@ -167,7 +167,8 @@ pub const Agent = struct {
         var overflow_recovered = false;
         var pending_steering: ?[]u8 = null;
         defer if (pending_steering) |s| self.allocator.free(s);
-        for (0..self.max_turns) |_| {
+        var turn: usize = 0;
+        while (self.max_turns == null or turn < self.max_turns.?) : (turn += 1) {
             if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
             if (pending_steering) |steering| {
                 defer {
@@ -229,6 +230,9 @@ pub const Agent = struct {
                 try sink.emit(sink.context, .settled);
                 return;
             }
+            const batch_has_invalid_arguments = for (collected.calls.items) |call| {
+                if (call.arguments_error != null) break true;
+            } else false;
             var steered = false;
             for (collected.calls.items) |call| {
                 if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
@@ -242,6 +246,11 @@ pub const Agent = struct {
                 const tool_started = model.Timing.start(self.timing, self.io);
                 const result: ToolResult = if (steered)
                     .{ .text = "Skipped due to queued user message.", .is_error = true }
+                else if (batch_has_invalid_arguments)
+                    .{ .text = if (call.arguments_error != null)
+                        "Tool call rejected: arguments must be a valid JSON object. No calls in this batch were executed. Re-issue the corrected tool calls."
+                    else
+                        "Tool call rejected because another call in this batch had invalid arguments. No calls in this batch were executed. Re-issue the corrected tool calls.", .is_error = true }
                 else
                     try self.executeTool(call, turn_alloc, sink);
                 model.Timing.finish(self.timing, self.io, tool_started, "tool_execute_only");
@@ -454,6 +463,7 @@ const Collector = struct {
                     .id = try self.allocator.dupe(u8, completed.call.id),
                     .name = try self.allocator.dupe(u8, completed.call.name),
                     .arguments = try cloneValue(self.allocator, completed.call.arguments, 0),
+                    .arguments_error = completed.call.arguments_error,
                 });
             },
             .done => |reason| self.reason = reason,
@@ -489,7 +499,7 @@ pub fn cloneMessage(allocator: std.mem.Allocator, message: model.Message) !model
         .text => |text| .{ .text = try allocator.dupe(u8, text) },
         .thinking => |thinking| .{ .thinking = .{ .text = try allocator.dupe(u8, thinking.text), .signature = if (thinking.signature) |s| try allocator.dupe(u8, s) else null } },
         .image => |image| .{ .image = .{ .bytes = try allocator.dupe(u8, image.bytes), .mime_type = try allocator.dupe(u8, image.mime_type) } },
-        .tool_call => |call| .{ .tool_call = .{ .id = try allocator.dupe(u8, call.id), .name = try allocator.dupe(u8, call.name), .arguments = try cloneValue(allocator, call.arguments, 0) } },
+        .tool_call => |call| .{ .tool_call = .{ .id = try allocator.dupe(u8, call.id), .name = try allocator.dupe(u8, call.name), .arguments = try cloneValue(allocator, call.arguments, 0), .arguments_error = call.arguments_error } },
     };
     return .{
         .role = message.role,

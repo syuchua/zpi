@@ -119,6 +119,7 @@ jobs:
           node --check scripts/ts-host.mjs
           node --check scripts/pi-sdk.mjs
           node --check scripts/test-pi-session-parity.mjs
+          node --check scripts/test-rpc-client.mjs
           node --check scripts/probe-ts-installed.mjs
           sh -n install.sh
           python3 -m py_compile scripts/test-install.py
@@ -135,6 +136,7 @@ jobs:
           export ZPI_TEST_NATIVE_PLUGINS="$PWD/zig-out/lib/libzpi-native-c-fixture.$extension:$PWD/zig-out/lib/libzpi-native-zig-fixture.$extension"
           python3 scripts/test-cli.py
           python3 scripts/test-rpc.py "$(pwd)/zig-out/bin/zpi"
+          node scripts/test-rpc-client.mjs "$(pwd)/zig-out/bin/zpi"
           python3 scripts/test-trusted-execution.py "$(pwd)/zig-out/bin/zpi"
           python3 scripts/test-usability-upgrades.py "$(pwd)/zig-out/bin/zpi"
           ZPI_BIN="$(pwd)/zig-out/bin/zpi" python3 scripts/test-connectivity-extensibility.py

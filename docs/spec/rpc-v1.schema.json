@@ -1,0 +1,392 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/syuchua/zpi/docs/spec/rpc-v1.schema.json",
+  "title": "Zpi JSONL RPC Protocol v1.1",
+  "description": "Schema for stdin requests, stdout responses, and asynchronous events emitted by `zpi --mode rpc`.",
+  "$defs": {
+    "ModelSummary": {
+      "type": "object",
+      "required": ["id", "provider", "api", "contextWindow"],
+      "properties": {
+        "id": { "type": "string" },
+        "provider": { "type": "string" },
+        "api": {
+          "type": "string",
+          "enum": ["openai-completions", "openai-responses", "anthropic-messages", "gemini-generate-content"]
+        },
+        "contextWindow": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ImageInput": {
+      "type": "object",
+      "required": ["mimeType", "data"],
+      "properties": {
+        "mimeType": {
+          "type": "string",
+          "enum": ["image/png", "image/jpeg", "image/gif", "image/webp"]
+        },
+        "data": { "type": "string", "minLength": 1 }
+      }
+    },
+    "Usage": {
+      "type": "object",
+      "required": ["inputTokens", "outputTokens", "totalTokens", "cacheReadTokens", "cacheWriteTokens"],
+      "properties": {
+        "inputTokens": { "type": "integer", "minimum": 0 },
+        "outputTokens": { "type": "integer", "minimum": 0 },
+        "totalTokens": { "type": "integer", "minimum": 0 },
+        "cacheReadTokens": { "type": "integer", "minimum": 0 },
+        "cacheWriteTokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ToolResult": {
+      "type": "object",
+      "required": ["text", "is_error"],
+      "properties": {
+        "text": { "type": "string" },
+        "is_error": { "type": "boolean" },
+        "details": {}
+      }
+    },
+    "Request": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "initialize" },
+            "client": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string" },
+                "version": { "type": "string" }
+              }
+            },
+            "capabilities": {
+              "type": "object",
+              "properties": {
+                "approval": { "type": "boolean" },
+                "turnEvents": { "type": "boolean" },
+                "errorCodes": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "get_state" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "abort" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "prompt" },
+            "message": { "type": "string" },
+            "images": {
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/ImageInput" }
+            },
+            "streamingBehavior": {
+              "type": "string",
+              "enum": ["reject", "steer"]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "message"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "steer" },
+            "message": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "requestId", "decision"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "approval_response" },
+            "requestId": { "type": "string", "minLength": 1 },
+            "decision": { "type": "string", "enum": ["allow_once", "allow_session", "deny"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "get_models" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "model"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "set_model" },
+            "provider": { "type": "string", "minLength": 1 },
+            "model": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "level"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "set_thinking_level" },
+            "level": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "new_session" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "path"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "resume_session" },
+            "path": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "list_sessions" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "get_messages" },
+            "includeSystem": { "type": "boolean" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "compact" },
+            "focus": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "get_tree" },
+            "before": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "targetId"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "switch_branch" },
+            "targetId": { "type": "string", "minLength": 1 },
+            "summarize": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "get_stats" }
+          }
+        }
+      ]
+    },
+    "Response": {
+      "type": "object",
+      "required": ["type", "command", "success"],
+      "properties": {
+        "type": { "const": "response" },
+        "id": { "type": "string" },
+        "command": { "type": "string" },
+        "success": { "type": "boolean" },
+        "data": {},
+        "error": { "type": "string" },
+        "error_code": { "type": "string" }
+      }
+    },
+    "Event": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "turnId"],
+          "properties": {
+            "type": { "const": "turn_start" },
+            "turnId": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "turnId", "aborted", "elapsedMs", "usage"],
+          "properties": {
+            "type": { "const": "turn_end" },
+            "turnId": { "type": "string" },
+            "aborted": { "type": "boolean" },
+            "elapsedMs": { "type": "integer", "minimum": 0 },
+            "stopReason": { "type": "string" },
+            "usage": { "$ref": "#/$defs/Usage" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "event"],
+          "properties": {
+            "type": { "const": "provider_event" },
+            "event": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "message"],
+          "properties": {
+            "type": { "const": "message_end" },
+            "message": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "name", "arguments"],
+          "properties": {
+            "type": { "const": "tool_execution_start" },
+            "id": { "type": "string" },
+            "name": { "type": "string" },
+            "arguments": {}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "name", "result"],
+          "properties": {
+            "type": { "const": "tool_execution_update" },
+            "id": { "type": "string" },
+            "name": { "type": "string" },
+            "result": { "$ref": "#/$defs/ToolResult" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "result"],
+          "properties": {
+            "type": { "const": "tool_execution_end" },
+            "id": { "type": "string" },
+            "result": { "$ref": "#/$defs/ToolResult" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "requestId", "capability", "source", "targetKind", "scopeOptions"],
+          "properties": {
+            "type": { "const": "approval_request" },
+            "requestId": { "type": "string" },
+            "capability": { "type": "string" },
+            "source": { "type": "string" },
+            "targetKind": { "type": "string" },
+            "target": { "type": "string" },
+            "scopeOptions": {
+              "type": "array",
+              "items": { "type": "string", "enum": ["allow_once", "allow_session", "deny"] }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "attempt", "max_attempts", "delay_ms", "error_code"],
+          "properties": {
+            "type": { "const": "auto_retry_start" },
+            "attempt": { "type": "integer", "minimum": 1 },
+            "max_attempts": { "type": "integer", "minimum": 1 },
+            "delay_ms": { "type": "integer", "minimum": 0 },
+            "error_code": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "success", "attempt"],
+          "properties": {
+            "type": { "const": "auto_retry_end" },
+            "success": { "type": "boolean" },
+            "attempt": { "type": "integer", "minimum": 1 },
+            "error_code": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "tokens_before", "automatic"],
+          "properties": {
+            "type": { "const": "compaction" },
+            "tokens_before": { "type": "integer", "minimum": 0 },
+            "first_kept_id": { "type": "string" },
+            "automatic": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "event"],
+          "properties": {
+            "type": { "const": "extension_event" },
+            "event": {}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "phase", "elapsed_ns"],
+          "properties": {
+            "type": { "const": "zpi_performance" },
+            "phase": { "type": "string" },
+            "elapsed_ns": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "error_code"],
+          "properties": {
+            "type": { "const": "error" },
+            "error_code": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "aborted"],
+          "properties": {
+            "type": { "const": "agent_settled" },
+            "aborted": { "type": "boolean" }
+          }
+        }
+      ]
+    }
+  }
+}

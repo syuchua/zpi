@@ -6,6 +6,7 @@ const a = std.testing.allocator;
 const Capture = struct {
     text: std.ArrayList(u8) = .empty,
     calls: usize = 0,
+    rejected_calls: usize = 0,
     starts: usize = 0,
     done: ?model.StopReason = null,
     usage: model.Usage = .{},
@@ -20,6 +21,7 @@ const Capture = struct {
             .tool_call_end => |t| {
                 try std.testing.expect(t.call.arguments == .object);
                 self.calls += 1;
+                if (t.call.arguments_error != null) self.rejected_calls += 1;
             },
             .done => |r| self.done = r,
             .usage => |u| self.usage = u,
@@ -65,7 +67,7 @@ test "Anthropic assembles calls only after all blocks validate and merges cache 
     try std.testing.expectEqual(model.StopReason.tool_use, capture.done.?);
     try std.testing.expectEqual(@as(u64, 12), capture.usage.total_tokens);
 }
-test "Anthropic malformed later tool and duplicate IDs expose no executable calls" {
+test "Anthropic marks malformed arguments and rejects duplicate IDs before emitting calls" {
     for ([_]bool{ false, true }) |duplicate| {
         var capture: Capture = .{};
         defer capture.deinit();
@@ -75,9 +77,16 @@ test "Anthropic malformed later tool and duplicate IDs expose no executable call
         try tool(&decoder, 0, "call_1", "{}");
         try tool(&decoder, 1, if (duplicate) "call_1" else "call_2", if (duplicate) "{}" else "{broken");
         try feed(&decoder, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}");
-        if (duplicate) try std.testing.expectError(error.DuplicateToolCallId, feed(&decoder, "{\"type\":\"message_stop\"}")) else try std.testing.expectError(error.InvalidToolArguments, feed(&decoder, "{\"type\":\"message_stop\"}"));
-        try std.testing.expectEqual(@as(usize, 0), capture.calls);
-        try std.testing.expect(capture.done == null);
+        if (duplicate) {
+            try std.testing.expectError(error.DuplicateToolCallId, feed(&decoder, "{\"type\":\"message_stop\"}"));
+            try std.testing.expectEqual(@as(usize, 0), capture.calls);
+            try std.testing.expect(capture.done == null);
+        } else {
+            try feed(&decoder, "{\"type\":\"message_stop\"}");
+            try std.testing.expectEqual(@as(usize, 2), capture.calls);
+            try std.testing.expectEqual(@as(usize, 1), capture.rejected_calls);
+            try std.testing.expectEqual(model.StopReason.tool_use, capture.done.?);
+        }
     }
 }
 test "Anthropic rejects unsupported thinking and closed block deltas" {
