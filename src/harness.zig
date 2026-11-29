@@ -695,12 +695,28 @@ pub const Harness = struct {
                     if (!net_auth.result.allowed()) return error.CapabilityDenied;
                     const auth_key = try std.fmt.allocPrint(a, "mcp:{s}", .{server.name});
                     var bearer: ?[]const u8 = null;
-                    if (oauth.resolveValidCredential(a, io, environ, auth_key, true) catch null) |resolved_auth| {
-                        bearer = resolved_auth.token;
-                    } else if (server.oauth) {
-                        try self.auditOutcome(.failed, net_auth);
-                        try self.auditOutcome(.failed, server_auth);
-                        return error.McpOAuthLoginRequired;
+                    if (oauth.resolveValidCredentialWithOptions(a, io, environ, auth_key, .{
+                        .allow_refresh = true,
+                        .allow_loopback = options.allow_loopback_web_fetch,
+                    })) |maybe_auth| {
+                        if (maybe_auth) |resolved_auth| {
+                            bearer = resolved_auth.token;
+                        } else if (server.oauth) {
+                            try self.auditOutcome(.failed, net_auth);
+                            try self.auditOutcome(.failed, server_auth);
+                            return error.McpOAuthLoginRequired;
+                        }
+                    } else |err| {
+                        if (err == error.McpSsrfBlocked) {
+                            try self.auditOutcome(.failed, net_auth);
+                            try self.auditOutcome(.failed, server_auth);
+                            return err;
+                        }
+                        if (server.oauth) {
+                            try self.auditOutcome(.failed, net_auth);
+                            try self.auditOutcome(.failed, server_auth);
+                            return error.McpOAuthLoginRequired;
+                        }
                     }
                     client.* = zpi.mcp.Client.start(gpa, io, .{
                         .transport = server.transport,

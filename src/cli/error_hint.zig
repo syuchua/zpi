@@ -89,7 +89,7 @@ const rules = [_]Rule{
     .{ .name = "OAuthTimedOut", .text = "OAuth authorization timed out; retry `zpi auth login <provider>`", .exit_code = 1 },
     .{ .name = "McpOAuthLoginRequired", .text = "remote MCP server requires OAuth; run `zpi mcp login <name>` first", .exit_code = 1 },
     .{ .name = "McpUnauthorized", .text = "remote MCP server returned 401 Unauthorized; check headers or run `zpi mcp login <name>`", .exit_code = 1 },
-    .{ .name = "McpSsrfBlocked", .text = "remote MCP URL targets a private/loopback address blocked by SSRF policy", .exit_code = 1 },
+    .{ .name = "McpSsrfBlocked", .text = "remote MCP or OAuth discovery/token URL targets a private/loopback address blocked by SSRF policy (pass --allow-loopback-web-fetch for local testing)", .exit_code = 1 },
     .{ .name = "InvalidSkillToolsFile", .text = "skill tools.json must be valid UTF-8 JSON with a bounded tools array and object schemas", .exit_code = 1 },
     .{ .name = "InvalidSkillToolExecutable", .text = "skill tool argv[0] must be a literal command or {{skill_dir}}/... path without traversal", .exit_code = 1 },
     .{ .name = "SkillToolNameCollision", .text = "a skill tool name collided with an existing tool", .exit_code = 1 },

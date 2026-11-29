@@ -20,6 +20,14 @@ const mcp_config = @import("mcp_config");
 const max_file_bytes: usize = 4 * 1024 * 1024;
 const max_secret_bytes: usize = 16 * 1024;
 
+fn hasHelpFlag(args: []const [:0]const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--")) return false;
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return true;
+    }
+    return false;
+}
+
 pub fn runAuth(
     io: std.Io,
     a: std.mem.Allocator,
@@ -29,6 +37,10 @@ pub fn runAuth(
     stdin_override: ?[]const u8,
     writer: *std.Io.Writer,
 ) !void {
+    if (hasHelpFlag(args)) {
+        try writer.writeAll(auth_help);
+        return;
+    }
     if (args.len == 0 or std.mem.eql(u8, args[0], "status")) {
         var models_file: ?[]const u8 = null;
         var i: usize = if (args.len > 0) 1 else 0;
@@ -39,25 +51,15 @@ pub fn runAuth(
                 models_file = args[i];
             } else if (std.mem.startsWith(u8, args[i], "--models-file=")) {
                 models_file = args[i]["--models-file=".len..];
-            } else if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) {
-                try writer.writeAll(auth_help);
-                return;
             } else return error.InvalidAuthArguments;
         }
         try authStatus(io, a, launch_cwd, env, models_file, writer);
         return;
     }
-    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
-        try writer.writeAll(auth_help);
-        return;
-    }
     if (std.mem.eql(u8, args[0], "login")) {
         if (args.len < 2) return error.InvalidAuthArguments;
-        if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
-            try writer.writeAll(auth_help);
-            return;
-        }
         const provider = args[1];
+        if (provider.len > 0 and provider[0] == '-') return error.InvalidAuthArguments;
         if (!validAuthProviderName(provider)) return error.InvalidProviderName;
 
         var opts: oauth.LoginOptions = .{
@@ -73,6 +75,8 @@ pub fn runAuth(
                 opts.no_browser = true;
             } else if (std.mem.eql(u8, arg, "--stdin")) {
                 opts.use_stdin = true;
+            } else if (std.mem.eql(u8, arg, "--allow-loopback-web-fetch")) {
+                opts.allow_loopback = true;
             } else if (std.mem.eql(u8, arg, "--code")) {
                 i += 1;
                 if (i >= args.len) return error.MissingValue;
@@ -113,6 +117,7 @@ pub fn runAuth(
     if (std.mem.eql(u8, args[0], "logout")) {
         if (args.len != 2) return error.InvalidAuthArguments;
         const provider = args[1];
+        if (provider.len > 0 and provider[0] == '-') return error.InvalidAuthArguments;
         if (!validAuthProviderName(provider)) return error.InvalidProviderName;
         const removed = try oauth.remove(a, io, env, provider);
         if (!removed) return error.ProviderNotConfigured;
@@ -123,6 +128,7 @@ pub fn runAuth(
     if (std.mem.eql(u8, args[0], "set")) {
         if (args.len < 2) return error.InvalidAuthArguments;
         const provider = args[1];
+        if (provider.len > 0 and provider[0] == '-') return error.InvalidAuthArguments;
         if (!validProviderName(provider)) return error.InvalidProviderName;
 
         var api_key_env: ?[]const u8 = null;
@@ -223,6 +229,7 @@ pub fn runAuth(
     if (std.mem.eql(u8, args[0], "remove")) {
         if (args.len < 2) return error.InvalidAuthArguments;
         const provider = args[1];
+        if (provider.len > 0 and provider[0] == '-') return error.InvalidAuthArguments;
         if (!validProviderName(provider)) return error.InvalidProviderName;
         var models_file: ?[]const u8 = null;
         var i: usize = 2;
@@ -258,6 +265,10 @@ pub fn runModels(
     args: []const [:0]const u8,
     writer: *std.Io.Writer,
 ) !void {
+    if (hasHelpFlag(args)) {
+        try writer.writeAll(models_help);
+        return;
+    }
     if (args.len == 0 or std.mem.eql(u8, args[0], "list")) {
         var models_file: ?[]const u8 = null;
         var provider_filter: ?[]const u8 = null;
@@ -275,9 +286,6 @@ pub fn runModels(
                 provider_filter = args[i];
             } else if (std.mem.startsWith(u8, args[i], "--provider=")) {
                 provider_filter = args[i]["--provider=".len..];
-            } else if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) {
-                try writer.writeAll(models_help);
-                return;
             } else return error.InvalidModelsArguments;
         }
 
@@ -305,10 +313,6 @@ pub fn runModels(
                 choice.source.label(),
             });
         }
-        return;
-    }
-    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
-        try writer.writeAll(models_help);
         return;
     }
     if (std.mem.eql(u8, args[0], "sync")) {
@@ -339,9 +343,6 @@ pub fn runModels(
                 models_file = args[i];
             } else if (std.mem.startsWith(u8, arg, "--models-file=")) {
                 models_file = arg["--models-file=".len..];
-            } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-                try writer.writeAll(models_help);
-                return;
             } else return error.InvalidModelsArguments;
         }
 
@@ -393,6 +394,10 @@ pub fn runMcp(
     args: []const [:0]const u8,
     writer: *std.Io.Writer,
 ) !void {
+    if (hasHelpFlag(args)) {
+        try writer.writeAll(mcp_help);
+        return;
+    }
     if (args.len == 0 or std.mem.eql(u8, args[0], "list")) {
         var project_cwd: []const u8 = launch_cwd;
         var trust_project = false;
@@ -410,9 +415,6 @@ pub fn runMcp(
                 project_cwd = args[i];
             } else if (std.mem.startsWith(u8, arg, "--cwd=")) {
                 project_cwd = arg["--cwd=".len..];
-            } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-                try writer.writeAll(mcp_help);
-                return;
             } else return error.InvalidMcpArguments;
         }
         const entries = try mcp_config.load(a, io, launch_cwd, project_cwd, env, trust_project, no_mcp_config);
@@ -450,13 +452,10 @@ pub fn runMcp(
         }
         return;
     }
-    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
-        try writer.writeAll(mcp_help);
-        return;
-    }
     if (std.mem.eql(u8, args[0], "add")) {
         if (args.len < 3) return error.InvalidMcpArguments;
         const name = args[1];
+        if (name.len > 0 and name[0] == '-') return error.InvalidMcpArguments;
         if (std.mem.eql(u8, args[2], "--")) {
             if (args.len < 4) return error.InvalidMcpArguments;
             var cmd_slices = try a.alloc([]const u8, args.len - 3);
@@ -524,11 +523,13 @@ pub fn runMcp(
     if (std.mem.eql(u8, args[0], "login")) {
         if (args.len < 2) return error.InvalidMcpArguments;
         const name = args[1];
+        if (name.len > 0 and name[0] == '-') return error.InvalidMcpArguments;
         if (!mcp_config.validateServerName(name)) return error.InvalidMcpServerName;
         var project_cwd: []const u8 = launch_cwd;
         var trust_project = false;
         var manual = false;
         var no_browser = false;
+        var allow_loopback = false;
         var code_override: ?[]const u8 = null;
         var client_id_override: ?[]const u8 = null;
         var scope_override: ?[]const u8 = null;
@@ -541,10 +542,14 @@ pub fn runMcp(
                 i += 1;
                 if (i >= args.len) return error.MissingValue;
                 project_cwd = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--cwd=")) {
+                project_cwd = arg["--cwd=".len..];
             } else if (std.mem.eql(u8, arg, "--manual")) {
                 manual = true;
             } else if (std.mem.eql(u8, arg, "--no-browser")) {
                 no_browser = true;
+            } else if (std.mem.eql(u8, arg, "--allow-loopback-web-fetch")) {
+                allow_loopback = true;
             } else if (std.mem.eql(u8, arg, "--code")) {
                 i += 1;
                 if (i >= args.len) return error.MissingValue;
@@ -585,12 +590,14 @@ pub fn runMcp(
             .client_id_override = client_id_override orelse entry.oauth_client_id,
             .scope_override = scope_override orelse entry.oauth_scope,
             .mcp_url = entry.url,
+            .allow_loopback = allow_loopback,
         }, writer);
         try writer.print("Authenticated MCP server '{s}' ({s}, mode 0600) in {s}\n", .{ entry.name, res.kind.label(), res.auth_path });
         return;
     }
     if (std.mem.eql(u8, args[0], "remove")) {
         if (args.len != 2) return error.InvalidMcpArguments;
+        if (args[1].len > 0 and args[1][0] == '-') return error.InvalidMcpArguments;
         const path = try mcp_config.removeServer(a, io, launch_cwd, env, args[1]);
         try writer.print("Removed MCP server '{s}' from {s}\n", .{ args[1], path });
         return;
@@ -925,7 +932,7 @@ fn apiLabel(api: config.Api) []const u8 {
 const auth_help =
     \\Usage:
     \\  zpi auth status [--models-file PATH]
-    \\  zpi auth login <provider> [--manual] [--no-browser] [--stdin] [--code CODE] [--client-id ID] [--scope SCOPE]
+    \\  zpi auth login <provider> [--manual] [--no-browser] [--stdin] [--code CODE] [--client-id ID] [--scope SCOPE] [--allow-loopback-web-fetch]
     \\  zpi auth logout <provider>
     \\  zpi auth set <provider> [--api-key-env ENV | --stdin] [--base-url URL] [--api API] [--models-file PATH]
     \\  zpi auth remove <provider> [--models-file PATH]
@@ -951,7 +958,7 @@ const mcp_help =
     \\  zpi mcp list [--cwd PATH] [--trust-project-mcp] [--no-mcp-config]
     \\  zpi mcp add <name> -- <command> [args...]
     \\  zpi mcp add <name> --url <url> [--transport http|sse] [--header K=V]... [--oauth] [--oauth-client-id ID] [--oauth-scope SCOPE]
-    \\  zpi mcp login <name> [--manual] [--no-browser] [--code CODE] [--client-id ID] [--scope SCOPE]
+    \\  zpi mcp login <name> [--manual] [--no-browser] [--code CODE] [--client-id ID] [--scope SCOPE] [--allow-loopback-web-fetch]
     \\  zpi mcp remove <name>
     \\
 ;
@@ -1038,4 +1045,38 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     out.clearRetainingCapacity();
     try runAuth(std.testing.io, a, ".", &env, &.{"status"}, null, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "openai           not set") != null);
+
+    // 8. --help / -h work on every subcommand (and do not hijack child args after `--`).
+    for ([_][]const [:0]const u8{
+        &.{ "login", "--help" },
+        &.{ "login", "remote", "-h" },
+        &.{ "add", "--help" },
+        &.{ "remove", "--help" },
+    }) |mcp_args| {
+        out.clearRetainingCapacity();
+        try runMcp(std.testing.io, a, ".", &env, mcp_args, &out.writer);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi mcp login") != null);
+    }
+    try std.testing.expectError(error.InvalidMcpArguments, runMcp(std.testing.io, a, ".", &env, &.{ "login", "--unknown" }, &out.writer));
+
+    out.clearRetainingCapacity();
+    try runMcp(std.testing.io, a, ".", &env, &.{ "add", "with_help", "--", "echo", "--help" }, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Added MCP server 'with_help'") != null);
+
+    for ([_][]const [:0]const u8{
+        &.{ "login", "--help" },
+        &.{ "login", "codex", "--help" },
+        &.{ "logout", "--help" },
+        &.{ "set", "--help" },
+        &.{ "remove", "--help" },
+    }) |auth_args| {
+        out.clearRetainingCapacity();
+        try runAuth(std.testing.io, a, ".", &env, auth_args, null, &out.writer);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi auth login") != null);
+    }
+    try std.testing.expectError(error.InvalidAuthArguments, runAuth(std.testing.io, a, ".", &env, &.{ "logout", "--unknown" }, null, &out.writer));
+
+    out.clearRetainingCapacity();
+    try runModels(std.testing.io, a, ".", &env, &.{ "set-default", "--help" }, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi models set-default") != null);
 }
