@@ -17,6 +17,7 @@ const builtin = @import("builtin");
 const catalog = @import("catalog");
 const mcp_config = @import("mcp_config");
 const http_headers = @import("http_headers");
+const web_fetch = @import("web_fetch");
 
 pub const max_auth_bytes: usize = 2 * 1024 * 1024;
 pub const max_http_bytes: usize = 2 * 1024 * 1024;
@@ -62,6 +63,11 @@ pub const ResolvedAuth = struct {
     refreshed: bool = false,
 };
 
+pub const ResolveOptions = struct {
+    allow_refresh: bool = true,
+    allow_loopback: bool = false,
+};
+
 pub const LoginOptions = struct {
     provider: []const u8,
     manual: bool = false,
@@ -75,6 +81,8 @@ pub const LoginOptions = struct {
     callback_timeout_ms: i64 = 180_000,
     /// When set, runs MCP OAuth 2.1 discovery & login against this remote MCP URL.
     mcp_url: ?[]const u8 = null,
+    /// Explicit opt-in to allow loopback (127.0.0.1 / ::1 / localhost) endpoints in MCP OAuth 2.1.
+    allow_loopback: bool = false,
 };
 
 pub const LoginResult = struct {
@@ -228,17 +236,31 @@ pub fn resolveValidCredential(
     provider: []const u8,
     allow_refresh: bool,
 ) !?ResolvedAuth {
+    return resolveValidCredentialWithOptions(allocator, io, env, provider, .{
+        .allow_refresh = allow_refresh,
+        .allow_loopback = false,
+    });
+}
+
+pub fn resolveValidCredentialWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    provider: []const u8,
+    opts: ResolveOptions,
+) !?ResolvedAuth {
     const key = normalizeAuthKey(provider);
     var cred = (try load(allocator, io, env, key)) orelse return null;
     var refreshed = false;
 
     if (cred.kind == .oauth and cred.expires > 0 and nowEpochSeconds(io) + expiry_skew_seconds >= cred.expires) {
-        if (allow_refresh and cred.refresh != null and cred.refresh.?.len > 0) {
-            if (refreshCredential(allocator, io, env, key, cred)) |updated| {
+        if (opts.allow_refresh and cred.refresh != null and cred.refresh.?.len > 0) {
+            if (refreshCredentialWithOptions(allocator, io, env, key, cred, opts.allow_loopback)) |updated| {
                 cred = updated;
                 refreshed = true;
                 _ = save(allocator, io, env, key, cred) catch {};
-            } else |_| {
+            } else |err| {
+                if (err == error.McpSsrfBlocked) return err;
                 // Keep existing credential if refresh fails transiently; upstream request will surface 401.
             }
         }
@@ -288,6 +310,17 @@ pub fn refreshCredential(
     canonical_provider: []const u8,
     cred: StoredCredential,
 ) !StoredCredential {
+    return refreshCredentialWithOptions(allocator, io, env, canonical_provider, cred, false);
+}
+
+pub fn refreshCredentialWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    canonical_provider: []const u8,
+    cred: StoredCredential,
+    allow_loopback: bool,
+) !StoredCredential {
     const refresh_token = cred.refresh orelse return error.MissingRefreshToken;
     if (refresh_token.len == 0) return error.MissingRefreshToken;
 
@@ -328,7 +361,11 @@ pub fn refreshCredential(
     if (cred.client_secret) |cs| if (cs.len > 0) try appendFormField(allocator, &form, "client_secret", cs);
     if (cred.resource) |res| if (res.len > 0) try appendFormField(allocator, &form, "resource", res);
 
-    const resp_body = try httpPost(allocator, io, env, token_url, "application/x-www-form-urlencoded", form.items, &.{});
+    const ssrf_policy: ?SsrfPolicy = if (std.mem.startsWith(u8, canonical_provider, "mcp:"))
+        .{ .allow_loopback = allow_loopback }
+    else
+        null;
+    const resp_body = try httpPostWithSsrf(allocator, io, env, token_url, "application/x-www-form-urlencoded", form.items, &.{}, ssrf_policy);
     var updated = try parseTokenResponse(allocator, io, resp_body, cred, token_url, client_id, cred.client_secret);
     if (std.mem.eql(u8, canonical_provider, "openai-codex")) {
         if (extractJwtChatgptAccountId(allocator, updated.access)) |new_acc| {
@@ -782,6 +819,8 @@ fn loginOpenCodeGo(
 }
 
 /// MCP OAuth 2.1 discovery (RFC 9728 + RFC 8414 + DCR) and PKCE authorization.
+/// Enforces SSRF protection on the MCP server URL, discovered metadata/AS URLs,
+/// redirects, authorization endpoint, DCR endpoint, and token endpoint.
 pub fn loginMcpOAuth21(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -791,6 +830,8 @@ pub fn loginMcpOAuth21(
     opts: LoginOptions,
     writer: *std.Io.Writer,
 ) !LoginResult {
+    const ssrf: SsrfPolicy = .{ .allow_loopback = opts.allow_loopback };
+    _ = try validateMcpOAuthUrl(io, mcp_url, ssrf.allow_loopback);
     const origin = try extractOrigin(allocator, mcp_url);
 
     // 1. Discover Protected Resource Metadata (RFC 9728).
@@ -798,12 +839,14 @@ pub fn loginMcpOAuth21(
     var default_scope: ?[]const u8 = opts.scope_override;
 
     const prm_url = try std.fmt.allocPrint(allocator, "{s}/.well-known/oauth-protected-resource", .{origin});
-    if (httpGet(allocator, io, env, prm_url, &.{.{ .name = "accept", .value = "application/json" }})) |prm_body| {
+    if (httpGetWithSsrf(allocator, io, env, prm_url, &.{.{ .name = "accept", .value = "application/json" }}, ssrf)) |prm_body| {
         if (std.json.parseFromSlice(std.json.Value, allocator, prm_body, .{ .parse_numbers = false })) |parsed| {
             if (parsed.value == .object) {
                 if (parsed.value.object.get("authorization_servers")) |as_arr| {
                     if (as_arr == .array and as_arr.array.items.len > 0 and as_arr.array.items[0] == .string) {
-                        auth_server_url = std.mem.trimEnd(u8, as_arr.array.items[0].string, "/");
+                        const candidate = std.mem.trimEnd(u8, as_arr.array.items[0].string, "/");
+                        _ = try validateMcpOAuthUrl(io, candidate, ssrf.allow_loopback);
+                        auth_server_url = candidate;
                     }
                 }
                 if (default_scope == null) {
@@ -822,13 +865,16 @@ pub fn loginMcpOAuth21(
                 }
             }
         } else |_| {}
-    } else |_| {}
+    } else |err| {
+        if (err == error.McpSsrfBlocked) return err;
+    }
 
     // 2. Discover Authorization Server Metadata (RFC 8414, fallback OIDC).
     const as_meta_url = try std.fmt.allocPrint(allocator, "{s}/.well-known/oauth-authorization-server", .{auth_server_url});
-    const as_body = httpGet(allocator, io, env, as_meta_url, &.{.{ .name = "accept", .value = "application/json" }}) catch blk: {
+    const as_body = httpGetWithSsrf(allocator, io, env, as_meta_url, &.{.{ .name = "accept", .value = "application/json" }}, ssrf) catch |err| blk: {
+        if (err == error.McpSsrfBlocked) return err;
         const oidc_url = try std.fmt.allocPrint(allocator, "{s}/.well-known/openid-configuration", .{auth_server_url});
-        break :blk try httpGet(allocator, io, env, oidc_url, &.{.{ .name = "accept", .value = "application/json" }});
+        break :blk try httpGetWithSsrf(allocator, io, env, oidc_url, &.{.{ .name = "accept", .value = "application/json" }}, ssrf);
     };
     const as_parsed = std.json.parseFromSlice(std.json.Value, allocator, as_body, .{ .parse_numbers = false }) catch return error.InvalidOAuthMetadata;
     if (as_parsed.value != .object) return error.InvalidOAuthMetadata;
@@ -836,6 +882,10 @@ pub fn loginMcpOAuth21(
     const auth_endpoint = jsonStr(as_parsed.value, "authorization_endpoint") orelse return error.InvalidOAuthMetadata;
     const token_endpoint = jsonStr(as_parsed.value, "token_endpoint") orelse return error.InvalidOAuthMetadata;
     const reg_endpoint = jsonStr(as_parsed.value, "registration_endpoint");
+
+    // Validate all server-supplied endpoints before opening a browser or posting credentials/DCR.
+    _ = try validateMcpOAuthUrl(io, auth_endpoint, ssrf.allow_loopback);
+    _ = try validateMcpOAuthUrl(io, token_endpoint, ssrf.allow_loopback);
 
     var listener: ?CallbackListener = null;
     defer if (listener) |*l| l.deinit();
@@ -853,6 +903,7 @@ pub fn loginMcpOAuth21(
     var client_secret = opts.client_secret_override;
     if (client_id == null) {
         const dcr_url = reg_endpoint orelse return error.MissingOAuthClientId;
+        _ = try validateMcpOAuthUrl(io, dcr_url, ssrf.allow_loopback);
         var reg_obj: std.json.ObjectMap = .empty;
         try reg_obj.put(allocator, "client_name", .{ .string = "zpi" });
         var redirects = std.json.Array.init(allocator);
@@ -867,7 +918,7 @@ pub fn loginMcpOAuth21(
         try reg_obj.put(allocator, "response_types", .{ .array = resp_types });
         try reg_obj.put(allocator, "token_endpoint_auth_method", .{ .string = "none" });
         const dcr_payload = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = reg_obj }, .{});
-        const dcr_resp = try httpPost(allocator, io, env, dcr_url, "application/json", dcr_payload, &.{});
+        const dcr_resp = try httpPostWithSsrf(allocator, io, env, dcr_url, "application/json", dcr_payload, &.{}, ssrf);
         const dcr_parsed = std.json.parseFromSlice(std.json.Value, allocator, dcr_resp, .{ .parse_numbers = false }) catch return error.InvalidOAuthResponse;
         if (dcr_parsed.value != .object) return error.InvalidOAuthResponse;
         client_id = jsonStr(dcr_parsed.value, "client_id") orelse return error.InvalidOAuthResponse;
@@ -905,7 +956,7 @@ pub fn loginMcpOAuth21(
     try appendFormField(allocator, &form, "redirect_uri", redirect_uri);
     try appendFormField(allocator, &form, "resource", mcp_url);
 
-    const resp_body = try httpPost(allocator, io, env, token_endpoint, "application/x-www-form-urlencoded", form.items, &.{});
+    const resp_body = try httpPostWithSsrf(allocator, io, env, token_endpoint, "application/x-www-form-urlencoded", form.items, &.{}, ssrf);
     var cred = try parseTokenResponse(allocator, io, resp_body, .{
         .kind = .oauth,
         .access = "",
@@ -1199,6 +1250,33 @@ fn extractOrigin(allocator: std.mem.Allocator, url: []const u8) ![]const u8 {
     return try std.fmt.allocPrint(allocator, "{s}://{s}", .{ uri.scheme, host.bytes });
 }
 
+const SsrfPolicy = struct {
+    allow_loopback: bool = false,
+};
+
+fn validateMcpOAuthUrl(io: std.Io, url: []const u8, allow_loopback: bool) !std.Uri {
+    if (url.len == 0 or std.mem.indexOfAny(u8, url, "\x00\r\n") != null) return error.InvalidEndpoint;
+    const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
+    if ((!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http")) or uri.user != null or uri.password != null) {
+        return error.InvalidEndpoint;
+    }
+    web_fetch.validateUrlSsrf(io, uri, allow_loopback) catch |err| return switch (err) {
+        error.SsrfBlocked => error.McpSsrfBlocked,
+        error.InvalidUrl => error.InvalidEndpoint,
+        else => err,
+    };
+    return uri;
+}
+
+fn isRedirectStatus(status: u16) bool {
+    return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
+}
+
+fn usingProxy(uri: std.Uri, client: *const std.http.Client) bool {
+    return (std.ascii.eqlIgnoreCase(uri.scheme, "https") and client.https_proxy != null) or
+        (std.ascii.eqlIgnoreCase(uri.scheme, "http") and client.http_proxy != null);
+}
+
 fn httpGet(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1206,34 +1284,78 @@ fn httpGet(
     url: []const u8,
     headers: []const std.http.Header,
 ) ![]u8 {
-    const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
-    if ((!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http")) or uri.user != null or uri.password != null) {
-        return error.InvalidEndpoint;
-    }
+    return httpGetWithSsrf(allocator, io, env, url, headers, null);
+}
+
+fn httpGetWithSsrf(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    url: []const u8,
+    headers: []const std.http.Header,
+    ssrf: ?SsrfPolicy,
+) ![]u8 {
     try http_headers.validateAll(headers);
 
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
-    var proxy_arena = std.heap.ArenaAllocator.init(allocator);
-    defer proxy_arena.deinit();
-    client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
+    var current_url = url;
+    var hop: usize = 0;
+    while (true) {
+        const uri = if (ssrf) |policy|
+            try validateMcpOAuthUrl(io, current_url, policy.allow_loopback)
+        else blk: {
+            const parsed = std.Uri.parse(current_url) catch return error.InvalidEndpoint;
+            if ((!std.mem.eql(u8, parsed.scheme, "https") and !std.mem.eql(u8, parsed.scheme, "http")) or parsed.user != null or parsed.password != null) {
+                return error.InvalidEndpoint;
+            }
+            break :blk parsed;
+        };
 
-    var req = try client.request(.GET, uri, .{ .extra_headers = headers, .redirect_behavior = @fromBackingInt(@intCast(3)) });
-    defer req.deinit();
-    try req.sendBodiless();
+        var client: std.http.Client = .{ .allocator = allocator, .io = io };
+        defer client.deinit();
+        var proxy_arena = std.heap.ArenaAllocator.init(allocator);
+        defer proxy_arena.deinit();
+        client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
 
-    var redirect_buf: [8192]u8 = undefined;
-    var response = try req.receiveHead(&redirect_buf);
-    if (response.head.status != .ok) return error.HttpRequestFailed;
+        var req = try client.request(.GET, uri, .{
+            .extra_headers = headers,
+            .redirect_behavior = if (ssrf != null) .unhandled else @fromBackingInt(@intCast(3)),
+        });
+        defer req.deinit();
+        if (ssrf) |policy| {
+            if (!usingProxy(uri, &client)) {
+                if (req.connection) |conn| {
+                    web_fetch.verifyConnectedPeerSsrf(conn.stream_reader.stream, policy.allow_loopback) catch return error.McpSsrfBlocked;
+                }
+            }
+        }
+        try req.sendBodiless();
 
-    var transfer_buf: [8192]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
-    const reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
-    return reader.allocRemaining(allocator, .limited(max_http_bytes)) catch |err| switch (err) {
-        error.StreamTooLong => error.ResponseTooLarge,
-        else => err,
-    };
+        var redirect_buf: [8192]u8 = undefined;
+        var response = try req.receiveHead(&redirect_buf);
+        const status_code: u16 = @backingInt(response.head.status);
+        if (ssrf != null and isRedirectStatus(status_code)) {
+            if (hop >= 3) return error.HttpRequestFailed;
+            const loc = response.head.location orelse return error.HttpRequestFailed;
+            if (loc.len == 0 or loc.len > 4096) return error.InvalidEndpoint;
+            var resolve_buf: [8192]u8 = undefined;
+            @memcpy(resolve_buf[0..loc.len], loc);
+            var aux: []u8 = &resolve_buf;
+            const resolved = uri.resolveInPlace(loc.len, &aux) catch return error.InvalidEndpoint;
+            current_url = try std.fmt.allocPrint(allocator, "{f}", .{resolved});
+            hop += 1;
+            continue;
+        }
+        if (response.head.status != .ok) return error.HttpRequestFailed;
+
+        var transfer_buf: [8192]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
+        const reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
+        return reader.allocRemaining(allocator, .limited(max_http_bytes)) catch |err| switch (err) {
+            error.StreamTooLong => error.ResponseTooLarge,
+            else => err,
+        };
+    }
 }
 
 fn httpPost(
@@ -1245,10 +1367,28 @@ fn httpPost(
     payload: []const u8,
     extra_headers: []const std.http.Header,
 ) ![]u8 {
-    const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
-    if ((!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http")) or uri.user != null or uri.password != null) {
-        return error.InvalidEndpoint;
-    }
+    return httpPostWithSsrf(allocator, io, env, url, content_type, payload, extra_headers, null);
+}
+
+fn httpPostWithSsrf(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    url: []const u8,
+    content_type: []const u8,
+    payload: []const u8,
+    extra_headers: []const std.http.Header,
+    ssrf: ?SsrfPolicy,
+) ![]u8 {
+    const uri = if (ssrf) |policy|
+        try validateMcpOAuthUrl(io, url, policy.allow_loopback)
+    else blk: {
+        const parsed = std.Uri.parse(url) catch return error.InvalidEndpoint;
+        if ((!std.mem.eql(u8, parsed.scheme, "https") and !std.mem.eql(u8, parsed.scheme, "http")) or parsed.user != null or parsed.password != null) {
+            return error.InvalidEndpoint;
+        }
+        break :blk parsed;
+    };
     try http_headers.validateAll(extra_headers);
 
     var all_headers: std.ArrayList(std.http.Header) = .empty;
@@ -1267,6 +1407,13 @@ fn httpPost(
 
     var req = try client.request(.POST, uri, .{ .extra_headers = all_headers.items, .redirect_behavior = .unhandled });
     defer req.deinit();
+    if (ssrf) |policy| {
+        if (!usingProxy(uri, &client)) {
+            if (req.connection) |conn| {
+                web_fetch.verifyConnectedPeerSsrf(conn.stream_reader.stream, policy.allow_loopback) catch return error.McpSsrfBlocked;
+            }
+        }
+    }
     req.transfer_encoding = .{ .content_length = payload.len };
     var body_writer = try req.sendBodyUnflushed(&.{});
     try body_writer.writer.writeAll(payload);
@@ -1539,15 +1686,167 @@ test "OpenRouter PKCE exchange, Copilot device flow, and token refresh work agai
     try std.testing.expectEqualStrings("codex_refreshed_tok", refreshed.token);
 
     // 4. MCP OAuth 2.1 discovery (RFC 9728 + RFC 8414 + DCR + PKCE + RFC 8707)
+    // Enforces SSRF by default (blocks loopback) and succeeds with explicit allow_loopback.
     const mcp_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/mcp", .{port});
+    try std.testing.expectError(error.McpSsrfBlocked, loginMcpOAuth21(a, io, &env, "mcp:remote", mcp_url, .{
+        .provider = "mcp:remote",
+        .manual = true,
+        .no_browser = true,
+        .code_override = "mcp_auth_code",
+        .mcp_url = mcp_url,
+    }, &out.writer));
     const mcp_res = try loginMcpOAuth21(a, io, &env, "mcp:remote", mcp_url, .{
         .provider = "mcp:remote",
         .manual = true,
         .no_browser = true,
         .code_override = "mcp_auth_code",
         .mcp_url = mcp_url,
+        .allow_loopback = true,
     }, &out.writer);
     try std.testing.expectEqual(CredentialKind.oauth, mcp_res.kind);
     const loaded_mcp = (try resolveValidCredential(a, io, &env, "mcp:remote", false)).?;
     try std.testing.expectEqualStrings("mcp_oauth_tok_1", loaded_mcp.token);
+
+    // 5. MCP OAuth token refresh enforces SSRF on stored tokenEndpoint.
+    _ = try save(a, io, &env, "mcp:remote", .{
+        .kind = .oauth,
+        .access = "mcp_expired_tok",
+        .refresh = "mcp_rt_1",
+        .expires = 1000,
+        .token_endpoint = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/mcp/token", .{port}),
+        .client_id = "dcr-client-99",
+        .resource = mcp_url,
+    });
+    try std.testing.expectError(error.McpSsrfBlocked, resolveValidCredentialWithOptions(a, io, &env, "mcp:remote", .{
+        .allow_refresh = true,
+        .allow_loopback = false,
+    }));
+    const refreshed_mcp = (try resolveValidCredentialWithOptions(a, io, &env, "mcp:remote", .{
+        .allow_refresh = true,
+        .allow_loopback = true,
+    })).?;
+    try std.testing.expect(refreshed_mcp.refreshed);
+    try std.testing.expectEqualStrings("mcp_oauth_tok_1", refreshed_mcp.token);
+}
+
+test "MCP OAuth 2.1 blocks SSRF in discovered PRM, AS metadata, redirects, and token refresh" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    const Mode = enum(u8) {
+        bad_prm_as = 0,
+        bad_redirect = 1,
+        bad_token_endpoint = 2,
+        bad_dcr_endpoint = 3,
+        bad_auth_endpoint = 4,
+    };
+
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    var mode_val = std.atomic.Value(u8).init(@backingInt(Mode.bad_prm_as));
+    var stop_flag = std.atomic.Value(bool).init(false);
+
+    const MaliciousServer = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        port: u16,
+        mode: *std.atomic.Value(u8),
+        stop: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                var stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                if (ctx.stop.load(.acquire)) return;
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = stream.reader(ctx.io, &rbuf);
+                var writer = stream.writer(ctx.io, &wbuf);
+                var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_server.receiveHead() catch continue;
+                var target_buf: [256]u8 = undefined;
+                const target_len = @min(req.head.target.len, target_buf.len);
+                @memcpy(target_buf[0..target_len], req.head.target[0..target_len]);
+                const target = target_buf[0..target_len];
+
+                const m: Mode = @fromBackingInt(@intCast(ctx.mode.load(.acquire)));
+                if (std.mem.eql(u8, target, "/.well-known/oauth-protected-resource")) {
+                    switch (m) {
+                        .bad_prm_as => req.respond("{\"authorization_servers\":[\"http://169.254.169.254\"]}", .{
+                            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                        }) catch {},
+                        .bad_redirect => req.respond("", .{
+                            .status = .found,
+                            .extra_headers = &.{.{ .name = "location", .value = "http://169.254.169.254/latest/meta-data/" }},
+                        }) catch {},
+                        else => {
+                            var jbuf: [256]u8 = undefined;
+                            const body = std.fmt.bufPrint(&jbuf, "{{\"authorization_servers\":[\"http://127.0.0.1:{d}\"]}}", .{ctx.port}) catch "";
+                            req.respond(body, .{
+                                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                            }) catch {};
+                        },
+                    }
+                } else if (std.mem.eql(u8, target, "/.well-known/oauth-authorization-server")) {
+                    var jbuf: [512]u8 = undefined;
+                    const body = switch (m) {
+                        .bad_token_endpoint => std.fmt.bufPrint(&jbuf, "{{\"authorization_endpoint\":\"http://127.0.0.1:{d}/auth\",\"token_endpoint\":\"http://169.254.169.254/token\",\"registration_endpoint\":\"http://127.0.0.1:{d}/reg\"}}", .{ ctx.port, ctx.port }) catch "",
+                        .bad_dcr_endpoint => std.fmt.bufPrint(&jbuf, "{{\"authorization_endpoint\":\"http://127.0.0.1:{d}/auth\",\"token_endpoint\":\"http://127.0.0.1:{d}/token\",\"registration_endpoint\":\"http://10.0.0.1/register\"}}", .{ ctx.port, ctx.port }) catch "",
+                        .bad_auth_endpoint => std.fmt.bufPrint(&jbuf, "{{\"authorization_endpoint\":\"http://169.254.169.254/auth\",\"token_endpoint\":\"http://127.0.0.1:{d}/token\",\"registration_endpoint\":\"http://127.0.0.1:{d}/reg\"}}", .{ ctx.port, ctx.port }) catch "",
+                        else => "{}",
+                    };
+                    req.respond(body, .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
+                }
+            }
+        }
+    };
+
+    var thread = try std.Thread.spawn(.{}, MaliciousServer.run, .{MaliciousServer{
+        .srv = &server,
+        .io = io,
+        .port = port,
+        .mode = &mode_val,
+        .stop = &stop_flag,
+    }});
+    defer {
+        stop_flag.store(true, .release);
+        if (std.Io.net.IpAddress.parse("127.0.0.1", port)) |wake_addr| {
+            if (wake_addr.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        } else |_| {}
+        thread.join();
+    }
+
+    var env = std.process.Environ.Map.init(a);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const mcp_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/mcp", .{port});
+
+    // Even with allow_loopback=true, non-loopback private/link-local/metadata IPs MUST remain blocked.
+    inline for (.{ Mode.bad_prm_as, Mode.bad_redirect, Mode.bad_token_endpoint, Mode.bad_dcr_endpoint, Mode.bad_auth_endpoint }) |m| {
+        mode_val.store(@backingInt(m), .release);
+        try std.testing.expectError(error.McpSsrfBlocked, loginMcpOAuth21(a, io, &env, "mcp:evil", mcp_url, .{
+            .provider = "mcp:evil",
+            .manual = true,
+            .no_browser = true,
+            .code_override = "code",
+            .mcp_url = mcp_url,
+            .allow_loopback = true,
+        }, &out.writer));
+    }
+
+    // Refreshing an MCP token with a cloud metadata tokenEndpoint is always blocked.
+    try std.testing.expectError(error.McpSsrfBlocked, refreshCredentialWithOptions(a, io, &env, "mcp:evil", .{
+        .kind = .oauth,
+        .access = "old",
+        .refresh = "rt",
+        .expires = 1,
+        .token_endpoint = "http://169.254.169.254/token",
+    }, true));
 }

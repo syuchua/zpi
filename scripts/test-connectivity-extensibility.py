@@ -571,9 +571,21 @@ def main() -> None:
             # ------------------------------------------------------------------
             # 3. Remote MCP Streamable HTTP + MCP OAuth 2.1 + Legacy SSE + Security
             # ------------------------------------------------------------------
+            r = run_zpi(["mcp", "login", "--help"], base_env, proj_dir)
+            assert r.returncode == 0 and "zpi mcp login" in r.stdout, (r.returncode, r.stdout, r.stderr)
+
             r = run_zpi(["mcp", "add", "remote_http", "--url", f"{base}/mcp", "--oauth"], base_env, proj_dir)
             assert r.returncode == 0, r.stderr
+
+            # MCP OAuth 2.1 discovery/token endpoints enforce SSRF (block loopback by default)
             r = run_zpi(["mcp", "login", "remote_http", "--manual", "--no-browser", "--code", "mcp_code_1"], base_env, proj_dir)
+            assert r.returncode != 0 and "McpSsrfBlocked" in r.stderr, (r.returncode, r.stdout, r.stderr)
+
+            r = run_zpi(
+                ["mcp", "login", "remote_http", "--allow-loopback-web-fetch", "--manual", "--no-browser", "--code", "mcp_code_1"],
+                base_env,
+                proj_dir,
+            )
             assert r.returncode == 0, r.stderr
             assert "mcp-bearer-secret-1" not in r.stdout
 

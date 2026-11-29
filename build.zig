@@ -254,7 +254,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/cli/oauth.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "catalog", .module = catalog }, .{ .name = "mcp_config", .module = mcp_config }, .{ .name = "http_headers", .module = http_headers } },
+        .imports = &.{ .{ .name = "catalog", .module = catalog }, .{ .name = "mcp_config", .module = mcp_config }, .{ .name = "http_headers", .module = http_headers }, .{ .name = "web_fetch", .module = web_fetch } },
     });
     const config = b.createModule(.{
         .root_source_file = b.path("src/cli/config.zig"),
