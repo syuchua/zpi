@@ -363,3 +363,40 @@ test "responses request encodes reasoning effort and summary when thinking_level
     try std.testing.expectEqualStrings("xhigh", reasoning.get("effort").?.string);
     try std.testing.expectEqualStrings("auto", reasoning.get("summary").?.string);
 }
+
+test "codex backend responses request lifts system messages to top-level instructions and omits max_output_tokens" {
+    const a = std.testing.allocator;
+    const msgs = [_]model.Message{
+        .{ .role = .system, .content = &.{.{ .text = "Be concise." }} },
+        .{ .role = .user, .content = &.{.{ .text = "Hello" }} },
+    };
+    const tool_schema = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\"}", .{});
+    defer tool_schema.deinit();
+    const tools = [_]model.ToolDefinition{
+        .{ .name = "read", .description = "Read file", .parameters = tool_schema.value },
+    };
+
+    const body = try openai_responses.encodeRequest(a, .{
+        .endpoint = "https://chatgpt.com/backend-api/codex/responses",
+        .model_id = "gpt-5.3-codex",
+        .api_key = "tok",
+        .thinking_level = .high,
+    }, &msgs, &tools);
+    defer a.free(body);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqual(false, root.get("store").?.bool);
+    try std.testing.expectEqual(true, root.get("stream").?.bool);
+    try std.testing.expectEqualStrings("Be concise.", root.get("instructions").?.string);
+    try std.testing.expect(root.get("max_output_tokens") == null);
+    try std.testing.expectEqualStrings("auto", root.get("tool_choice").?.string);
+    try std.testing.expectEqual(true, root.get("parallel_tool_calls").?.bool);
+    const input = root.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), input.len);
+    try std.testing.expectEqualStrings("user", input[0].object.get("role").?.string);
+    const include = root.get("include").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), include.len);
+    try std.testing.expectEqualStrings("reasoning.encrypted_content", include[0].string);
+}

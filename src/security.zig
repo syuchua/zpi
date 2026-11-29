@@ -55,7 +55,7 @@ pub const Capability = enum {
     }
 };
 
-pub const Source = enum { builtin_tool, mcp, typescript, native_plugin, rpc, provider, session, system };
+pub const Source = enum { builtin_tool, mcp, typescript, native_plugin, skill, rpc, provider, session, system };
 pub const TargetKind = enum { path, command, url, server, plugin, tool, request };
 pub const PolicySource = enum { compatibility, request, invocation, session, persistent, selection, validation, system, approval };
 

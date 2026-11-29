@@ -1,16 +1,18 @@
 //! Out-of-box CLI management subcommands:
-//! - `zpi auth status|set|remove`
-//! - `zpi models list|set-default`
-//! - `zpi mcp list|add|remove`
+//! - `zpi auth status|login|logout|set|remove`
+//! - `zpi models list|sync|set-default`
+//! - `zpi mcp list|add|login|remove`
 //!
 //! Security invariants:
-//! - Never prints credential values to stdout or stderr.
-//! - Prefers `$ENV_NAME` references or `--stdin` for credentials so secrets do
-//!   not appear in shell command-line history.
-//! - Writes `models.json`, `settings.json`, and `mcp.json` atomically with
-//!   `0600` owner-only permissions.
+//! - Never prints credential values, access tokens, or refresh tokens to stdout or stderr.
+//! - Prefers OAuth flows, `$ENV_NAME` references, or `--stdin` for credentials so secrets
+//!   do not appear in shell command-line history.
+//! - Writes `auth.json`, `models.json`, `models-cache.json`, `settings.json`, and `mcp.json`
+//!   atomically with `0600` owner-only permissions.
 const std = @import("std");
 const config = @import("config");
+const catalog = @import("catalog");
+const oauth = @import("oauth");
 const settings_mod = @import("settings");
 const models_json = @import("models_json");
 const mcp_config = @import("mcp_config");
@@ -47,6 +49,75 @@ pub fn runAuth(
     }
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
         try writer.writeAll(auth_help);
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "login")) {
+        if (args.len < 2) return error.InvalidAuthArguments;
+        if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
+            try writer.writeAll(auth_help);
+            return;
+        }
+        const provider = args[1];
+        if (!validAuthProviderName(provider)) return error.InvalidProviderName;
+
+        var opts: oauth.LoginOptions = .{
+            .provider = provider,
+            .stdin_override = stdin_override,
+        };
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--manual")) {
+                opts.manual = true;
+            } else if (std.mem.eql(u8, arg, "--no-browser")) {
+                opts.no_browser = true;
+            } else if (std.mem.eql(u8, arg, "--stdin")) {
+                opts.use_stdin = true;
+            } else if (std.mem.eql(u8, arg, "--code")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                opts.code_override = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--code=")) {
+                opts.code_override = arg["--code=".len..];
+            } else if (std.mem.eql(u8, arg, "--client-id")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                opts.client_id_override = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--client-id=")) {
+                opts.client_id_override = arg["--client-id=".len..];
+            } else if (std.mem.eql(u8, arg, "--client-secret")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                opts.client_secret_override = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--client-secret=")) {
+                opts.client_secret_override = arg["--client-secret=".len..];
+            } else if (std.mem.eql(u8, arg, "--scope")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                opts.scope_override = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--scope=")) {
+                opts.scope_override = arg["--scope=".len..];
+            } else if (std.mem.eql(u8, arg, "--url")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                opts.mcp_url = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--url=")) {
+                opts.mcp_url = arg["--url=".len..];
+            } else return error.InvalidAuthArguments;
+        }
+
+        const res = try oauth.login(a, io, env, opts, writer);
+        try writer.print("Logged in to '{s}' ({s}, mode 0600) in {s}\n", .{ res.provider, res.kind.label(), res.auth_path });
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "logout")) {
+        if (args.len != 2) return error.InvalidAuthArguments;
+        const provider = args[1];
+        if (!validAuthProviderName(provider)) return error.InvalidProviderName;
+        const removed = try oauth.remove(a, io, env, provider);
+        if (!removed) return error.ProviderNotConfigured;
+        const path = (try oauth.authFilePath(a, env)) orelse "auth.json";
+        try writer.print("Logged out of '{s}' in {s}\n", .{ oauth.normalizeAuthKey(provider), path });
         return;
     }
     if (std.mem.eql(u8, args[0], "set")) {
@@ -189,6 +260,7 @@ pub fn runModels(
 ) !void {
     if (args.len == 0 or std.mem.eql(u8, args[0], "list")) {
         var models_file: ?[]const u8 = null;
+        var provider_filter: ?[]const u8 = null;
         var i: usize = if (args.len > 0) 1 else 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--models-file")) {
@@ -197,6 +269,12 @@ pub fn runModels(
                 models_file = args[i];
             } else if (std.mem.startsWith(u8, args[i], "--models-file=")) {
                 models_file = args[i]["--models-file=".len..];
+            } else if (std.mem.eql(u8, args[i], "--provider") or std.mem.eql(u8, args[i], "-p")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                provider_filter = args[i];
+            } else if (std.mem.startsWith(u8, args[i], "--provider=")) {
+                provider_filter = args[i]["--provider=".len..];
             } else if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) {
                 try writer.writeAll(models_help);
                 return;
@@ -205,28 +283,84 @@ pub fn runModels(
 
         const user_settings = settings_mod.load(a, io, launch_cwd, env) catch settings_mod.Settings{};
         const def_prov = user_settings.default_provider orelse "openai";
-        const def_model = user_settings.default_model orelse if (std.mem.eql(u8, def_prov, "anthropic"))
-            "claude-sonnet-4-5"
-        else if (std.mem.eql(u8, def_prov, "gemini"))
-            "gemini-2.5-flash"
-        else
-            "gpt-4o-mini";
+        const def_model = user_settings.default_model orelse if (catalog.findProvider(def_prov)) |bp| bp.default_model else "gpt-4o-mini";
+        const canonical_filter = if (provider_filter) |f| catalog.normalizeProviderAlias(f) else null;
 
         const choices = try config.listModels(a, io, env, models_file);
         try writer.writeAll("Available models (* = default):\n");
         for (choices) |choice| {
+            if (canonical_filter) |f| {
+                if (!std.mem.eql(u8, choice.provider, f) and !std.mem.eql(u8, choice.provider, provider_filter.?)) continue;
+            }
             const is_default = std.mem.eql(u8, choice.provider, def_prov) and std.mem.eql(u8, choice.id, def_model);
-            try writer.print("  {s} {s}/{s}  ({s})\n", .{
+            const ctx_label = try formatContextLabel(a, choice.context_window);
+            const cost_label = try formatCostLabel(a, choice.provider, choice.cost);
+            try writer.print("  {s} {s}/{s}  ({s}, ctx={s}, {s}, {s})\n", .{
                 if (is_default) "*" else " ",
                 choice.provider,
                 choice.id,
                 apiLabel(choice.api),
+                ctx_label,
+                cost_label,
+                choice.source.label(),
             });
         }
         return;
     }
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
         try writer.writeAll(models_help);
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "sync")) {
+        var provider_filter: ?[]const u8 = null;
+        var include_models_dev = true;
+        var models_dev_url: []const u8 = env.get("ZPI_MODELS_DEV_URL") orelse catalog.default_models_dev_url;
+        var models_file: ?[]const u8 = null;
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--provider") or std.mem.eql(u8, arg, "-p")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                provider_filter = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--provider=")) {
+                provider_filter = arg["--provider=".len..];
+            } else if (std.mem.eql(u8, arg, "--no-models-dev")) {
+                include_models_dev = false;
+            } else if (std.mem.eql(u8, arg, "--models-dev-url")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                models_dev_url = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--models-dev-url=")) {
+                models_dev_url = arg["--models-dev-url=".len..];
+            } else if (std.mem.eql(u8, arg, "--models-file")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                models_file = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--models-file=")) {
+                models_file = arg["--models-file=".len..];
+            } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+                try writer.writeAll(models_help);
+                return;
+            } else return error.InvalidModelsArguments;
+        }
+
+        const targets = try collectSyncTargets(a, io, launch_cwd, env, models_file);
+        const report = try catalog.sync(a, io, env, .{
+            .provider_filter = provider_filter,
+            .include_models_dev = include_models_dev,
+            .models_dev_url = models_dev_url,
+            .targets = targets,
+        });
+        try writer.print("Synced model catalog to {s}\n", .{report.cache_path});
+        try writer.print("  Native /models:  {d} model(s) across {d} provider(s)\n", .{ report.native_models, report.native_providers });
+        if (include_models_dev) {
+            try writer.print("  models.dev:      {d} enriched, {d} added\n", .{ report.models_dev_enriched, report.models_dev_added });
+        }
+        try writer.print("  Total cached:    {d} model(s)\n", .{report.total_cached});
+        for (report.warnings) |w| {
+            try writer.print("  warning: {s}\n", .{w});
+        }
         return;
     }
     if (std.mem.eql(u8, args[0], "set-default")) {
@@ -283,17 +417,36 @@ pub fn runMcp(
         }
         const entries = try mcp_config.load(a, io, launch_cwd, project_cwd, env, trust_project, no_mcp_config);
         if (entries.len == 0) {
-            try writer.writeAll("No MCP servers configured. Add one with: zpi mcp add <name> -- <command> [args...]\n");
+            try writer.writeAll("No MCP servers configured. Add one with: zpi mcp add <name> -- <command> [args...] or zpi mcp add <name> --url <url>\n");
             return;
         }
         try writer.writeAll("Configured MCP servers:\n");
         for (entries) |entry| {
-            try writer.print("  {s}  [{s}]  command={s} ({d} arg(s))\n", .{
-                entry.name,
-                @tagName(entry.source),
-                std.fs.path.basename(entry.argv[0]),
-                entry.argv.len -| 1,
-            });
+            switch (entry.transport) {
+                .stdio => try writer.print("  {s}  [{s}]  stdio  command={s} ({d} arg(s))\n", .{
+                    entry.name,
+                    @tagName(entry.source),
+                    std.fs.path.basename(entry.argv[0]),
+                    entry.argv.len -| 1,
+                }),
+                .http, .sse => {
+                    const auth_key = try std.fmt.allocPrint(a, "mcp:{s}", .{entry.name});
+                    const has_oauth_tok = (oauth.load(a, io, env, auth_key) catch null) != null;
+                    const oauth_note: []const u8 = if (has_oauth_tok)
+                        "  oauth=logged-in"
+                    else if (entry.oauth)
+                        "  oauth=login-required"
+                    else
+                        "";
+                    try writer.print("  {s}  [{s}]  {s}  url={s}{s}\n", .{
+                        entry.name,
+                        @tagName(entry.source),
+                        entry.transport.label(),
+                        entry.url,
+                        oauth_note,
+                    });
+                },
+            }
         }
         return;
     }
@@ -302,13 +455,138 @@ pub fn runMcp(
         return;
     }
     if (std.mem.eql(u8, args[0], "add")) {
-        if (args.len < 4) return error.InvalidMcpArguments;
+        if (args.len < 3) return error.InvalidMcpArguments;
         const name = args[1];
-        if (!std.mem.eql(u8, args[2], "--")) return error.MissingMcpCommandSeparator;
-        var cmd_slices = try a.alloc([]const u8, args.len - 3);
-        for (args[3..], 0..) |arg, idx| cmd_slices[idx] = arg;
-        const path = try mcp_config.addServer(a, io, launch_cwd, env, name, cmd_slices);
-        try writer.print("Added MCP server '{s}' to {s}\n", .{ name, path });
+        if (std.mem.eql(u8, args[2], "--")) {
+            if (args.len < 4) return error.InvalidMcpArguments;
+            var cmd_slices = try a.alloc([]const u8, args.len - 3);
+            for (args[3..], 0..) |arg, idx| cmd_slices[idx] = arg;
+            const path = try mcp_config.addServer(a, io, launch_cwd, env, name, cmd_slices);
+            try writer.print("Added MCP server '{s}' (stdio) to {s}\n", .{ name, path });
+            return;
+        }
+
+        // Remote HTTP / SSE server: `zpi mcp add <name> --url <url> [--transport http|sse] [--header K=V]... [--oauth] ...`
+        var url: ?[]const u8 = null;
+        var transport: ?mcp_config.Transport = null;
+        var headers: std.ArrayList(mcp_config.Header) = .empty;
+        var oauth_enabled = false;
+        var oauth_client_id: ?[]const u8 = null;
+        var oauth_scope: ?[]const u8 = null;
+
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--url")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                url = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--url=")) {
+                url = arg["--url=".len..];
+            } else if (std.mem.eql(u8, arg, "--transport")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                transport = parseRemoteTransport(args[i]) orelse return error.InvalidMcpArguments;
+            } else if (std.mem.startsWith(u8, arg, "--transport=")) {
+                transport = parseRemoteTransport(arg["--transport=".len..]) orelse return error.InvalidMcpArguments;
+            } else if (std.mem.eql(u8, arg, "--header") or std.mem.eql(u8, arg, "-H")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                try headers.append(a, try parseHeaderPair(args[i]));
+            } else if (std.mem.startsWith(u8, arg, "--header=")) {
+                try headers.append(a, try parseHeaderPair(arg["--header=".len..]));
+            } else if (std.mem.eql(u8, arg, "--oauth")) {
+                oauth_enabled = true;
+            } else if (std.mem.eql(u8, arg, "--oauth-client-id")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                oauth_enabled = true;
+                oauth_client_id = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--oauth-client-id=")) {
+                oauth_enabled = true;
+                oauth_client_id = arg["--oauth-client-id=".len..];
+            } else if (std.mem.eql(u8, arg, "--oauth-scope")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                oauth_enabled = true;
+                oauth_scope = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--oauth-scope=")) {
+                oauth_enabled = true;
+                oauth_scope = arg["--oauth-scope=".len..];
+            } else return error.InvalidMcpArguments;
+        }
+        const resolved_url = url orelse return error.MissingMcpCommandSeparator;
+        const resolved_transport = transport orelse if (std.mem.endsWith(u8, resolved_url, "/sse")) mcp_config.Transport.sse else mcp_config.Transport.http;
+        const path = try mcp_config.addRemoteServer(a, io, launch_cwd, env, name, resolved_transport, resolved_url, headers.items, oauth_enabled, oauth_client_id, oauth_scope);
+        try writer.print("Added MCP server '{s}' ({s}) to {s}\n", .{ name, resolved_transport.label(), path });
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "login")) {
+        if (args.len < 2) return error.InvalidMcpArguments;
+        const name = args[1];
+        if (!mcp_config.validateServerName(name)) return error.InvalidMcpServerName;
+        var project_cwd: []const u8 = launch_cwd;
+        var trust_project = false;
+        var manual = false;
+        var no_browser = false;
+        var code_override: ?[]const u8 = null;
+        var client_id_override: ?[]const u8 = null;
+        var scope_override: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--trust-project-mcp")) {
+                trust_project = true;
+            } else if (std.mem.eql(u8, arg, "--cwd")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                project_cwd = args[i];
+            } else if (std.mem.eql(u8, arg, "--manual")) {
+                manual = true;
+            } else if (std.mem.eql(u8, arg, "--no-browser")) {
+                no_browser = true;
+            } else if (std.mem.eql(u8, arg, "--code")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                code_override = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--code=")) {
+                code_override = arg["--code=".len..];
+            } else if (std.mem.eql(u8, arg, "--client-id")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                client_id_override = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--client-id=")) {
+                client_id_override = arg["--client-id=".len..];
+            } else if (std.mem.eql(u8, arg, "--scope")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                scope_override = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--scope=")) {
+                scope_override = arg["--scope=".len..];
+            } else return error.InvalidMcpArguments;
+        }
+        const entries = try mcp_config.load(a, io, launch_cwd, project_cwd, env, trust_project, false);
+        var found: ?mcp_config.Entry = null;
+        for (entries) |e| {
+            if (mcp_config.sameNamespace(e.name, name)) {
+                found = e;
+                break;
+            }
+        }
+        const entry = found orelse return error.McpServerNotFound;
+        if (entry.transport == .stdio) return error.InvalidMcpArguments;
+
+        const auth_key = try std.fmt.allocPrint(a, "mcp:{s}", .{entry.name});
+        const res = try oauth.loginMcpOAuth21(a, io, env, auth_key, entry.url, .{
+            .provider = auth_key,
+            .manual = manual,
+            .no_browser = no_browser,
+            .code_override = code_override,
+            .client_id_override = client_id_override orelse entry.oauth_client_id,
+            .scope_override = scope_override orelse entry.oauth_scope,
+            .mcp_url = entry.url,
+        }, writer);
+        try writer.print("Authenticated MCP server '{s}' ({s}, mode 0600) in {s}\n", .{ entry.name, res.kind.label(), res.auth_path });
         return;
     }
     if (std.mem.eql(u8, args[0], "remove")) {
@@ -320,6 +598,112 @@ pub fn runMcp(
     return error.InvalidMcpArguments;
 }
 
+fn collectSyncTargets(
+    a: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    models_file_override: ?[]const u8,
+) ![]catalog.ProviderSyncTarget {
+    var targets: std.ArrayList(catalog.ProviderSyncTarget) = .empty;
+    const path = resolveModelsFilePath(a, launch_cwd, env, models_file_override) catch null;
+    const root: std.json.ObjectMap = if (path) |p| readJsonObjectOrEmpty(a, io, p) catch .empty else .empty;
+    const providers_obj: ?std.json.ObjectMap = if (root.get("providers")) |pv| (if (pv == .object) pv.object else null) else null;
+
+    for (catalog.builtin_providers) |bp| {
+        // Skip openai-codex native /models (Codex uses ChatGPT responses backend; enriched via models.dev / builtin).
+        if (std.mem.eql(u8, bp.id, "openai-codex")) continue;
+
+        var cred: []const u8 = "";
+        var is_oauth = false;
+        var base_url: []const u8 = if (bp.base_url_env) |be| (env.get(be) orelse bp.base_url) else bp.base_url;
+        var extra_headers: []const std.http.Header = &.{};
+
+        if (catalog.resolveEnvApiKey(bp, env)) |ek| {
+            cred = ek;
+            extra_headers = oauth.providerRuntimeHeaders(a, bp.id, .{ .access = ek }) catch &.{};
+        }
+        if (cred.len == 0) {
+            if (oauth.resolveValidCredential(a, io, env, bp.id, true) catch null) |resolved| {
+                cred = resolved.token;
+                is_oauth = resolved.is_oauth;
+                if (resolved.endpoint_override) |ep| base_url = ep;
+                extra_headers = resolved.extra_headers;
+            }
+        }
+        if (providers_obj) |po| {
+            if (po.get(bp.id)) |entry| {
+                if (entry == .object) {
+                    if (entry.object.get("baseUrl")) |bu| if (bu == .string and bu.string.len > 0) {
+                        base_url = bu.string;
+                    };
+                    if (entry.object.get("apiKey")) |ak| if (ak == .string and ak.string.len > 0) {
+                        if (std.mem.startsWith(u8, ak.string, "$") and validEnvName(ak.string[1..])) {
+                            if (env.get(ak.string[1..])) |v| if (v.len > 0) {
+                                cred = v;
+                            };
+                        } else {
+                            cred = ak.string;
+                        }
+                    };
+                }
+            }
+        }
+
+        // OpenRouter's /v1/models is public; other providers require credentials.
+        if (cred.len == 0 and !std.mem.eql(u8, bp.id, "openrouter")) continue;
+
+        const models_url = if (bp.models_url != null and std.mem.eql(u8, base_url, bp.base_url))
+            bp.models_url.?
+        else blk: {
+            const trimmed = std.mem.trimEnd(u8, base_url, "/");
+            if (std.mem.endsWith(u8, trimmed, "/models")) break :blk trimmed;
+            break :blk try std.fmt.allocPrint(a, "{s}/models", .{trimmed});
+        };
+
+        try targets.append(a, .{
+            .provider = bp.id,
+            .api = bp.api,
+            .models_url = models_url,
+            .credential = cred,
+            .is_oauth_bearer = is_oauth,
+            .extra_headers = extra_headers,
+            .subscription = bp.subscription,
+        });
+    }
+
+    // Also sync custom providers in models.json that have baseUrl + apiKey.
+    if (providers_obj) |po| {
+        var it = po.iterator();
+        while (it.next()) |kv| {
+            if (catalog.findProvider(kv.key_ptr.*) != null) continue;
+            if (kv.value_ptr.* != .object) continue;
+            const entry = kv.value_ptr.object;
+            const bu_val = entry.get("baseUrl") orelse continue;
+            if (bu_val != .string or bu_val.string.len == 0) continue;
+            var cred: []const u8 = "";
+            if (entry.get("apiKey")) |ak| if (ak == .string and ak.string.len > 0) {
+                if (std.mem.startsWith(u8, ak.string, "$") and validEnvName(ak.string[1..])) {
+                    cred = env.get(ak.string[1..]) orelse "";
+                } else {
+                    cred = ak.string;
+                }
+            };
+            const api_val = if (entry.get("api")) |av| (if (av == .string) (catalog.parseApiString(av.string) orelse .openai_completions) else .openai_completions) else .openai_completions;
+            const trimmed = std.mem.trimEnd(u8, bu_val.string, "/");
+            const models_url = try std.fmt.allocPrint(a, "{s}/models", .{trimmed});
+            try targets.append(a, .{
+                .provider = kv.key_ptr.*,
+                .api = api_val,
+                .models_url = models_url,
+                .credential = cred,
+            });
+        }
+    }
+
+    return targets.toOwnedSlice(a);
+}
+
 fn authStatus(
     io: std.Io,
     a: std.mem.Allocator,
@@ -329,47 +713,68 @@ fn authStatus(
     writer: *std.Io.Writer,
 ) !void {
     const path = resolveModelsFilePath(a, launch_cwd, env, models_file_override) catch null;
+    const auth_path = oauth.authFilePath(a, env) catch null;
     const root: std.json.ObjectMap = if (path) |p|
         readJsonObjectOrEmpty(a, io, p) catch .empty
     else
         .empty;
     const providers_obj: ?std.json.ObjectMap = if (root.get("providers")) |pv| (if (pv == .object) pv.object else null) else null;
+    const stored_auth = oauth.loadAll(a, io, env) catch &[_]oauth.NamedCredential{};
+    const now = oauth.nowEpochSeconds(io);
 
     const user_settings = settings_mod.load(a, io, launch_cwd, env) catch settings_mod.Settings{};
     const def_prov = user_settings.default_provider orelse "openai";
     try writer.print("Default provider: {s}\n", .{def_prov});
     if (path) |p| try writer.print("Models file:      {s}\n", .{p});
+    if (auth_path) |ap| try writer.print("Auth file:        {s}\n", .{ap});
     try writer.writeAll("\nProviders (presence only; secrets are never shown):\n");
 
-    const builtins = [_]struct { name: []const u8, env1: []const u8, env2: ?[]const u8 }{
-        .{ .name = "openai", .env1 = "OPENAI_API_KEY", .env2 = null },
-        .{ .name = "anthropic", .env1 = "ANTHROPIC_API_KEY", .env2 = null },
-        .{ .name = "gemini", .env1 = "GEMINI_API_KEY", .env2 = "GOOGLE_API_KEY" },
-    };
-    for (builtins) |b| {
-        const cfg_entry = if (providers_obj) |po| po.get(b.name) else null;
-        try writer.print("  {s:<12} ", .{b.name});
-        try writeProviderCredStatus(writer, env, cfg_entry, b.env1, b.env2);
+    for (catalog.builtin_providers) |bp| {
+        const cfg_entry = if (providers_obj) |po| po.get(bp.id) else null;
+        const oauth_entry = findNamedCred(stored_auth, bp.id);
+        try writer.print("  {s:<16} ", .{bp.id});
+        try writeProviderCredStatus(writer, env, cfg_entry, bp.env_keys, oauth_entry, now);
         try writer.writeByte('\n');
     }
     if (providers_obj) |po| {
         var it = po.iterator();
         while (it.next()) |kv| {
             const pname = kv.key_ptr.*;
-            if (std.mem.eql(u8, pname, "openai") or std.mem.eql(u8, pname, "anthropic") or std.mem.eql(u8, pname, "gemini")) continue;
-            try writer.print("  {s:<12} ", .{pname});
-            try writeProviderCredStatus(writer, env, kv.value_ptr.*, null, null);
+            if (catalog.findProvider(pname) != null) continue;
+            const oauth_entry = findNamedCred(stored_auth, pname);
+            try writer.print("  {s:<16} ", .{pname});
+            try writeProviderCredStatus(writer, env, kv.value_ptr.*, &.{}, oauth_entry, now);
             try writer.writeByte('\n');
         }
     }
+
+    var has_mcp_auth = false;
+    for (stored_auth) |sc| {
+        if (!std.mem.startsWith(u8, sc.provider, "mcp:")) continue;
+        if (!has_mcp_auth) {
+            try writer.writeAll("\nMCP OAuth tokens (redacted):\n");
+            has_mcp_auth = true;
+        }
+        try writer.print("  {s:<16} ", .{sc.provider});
+        try writeOAuthEntryStatus(writer, sc.cred, now);
+        try writer.writeByte('\n');
+    }
+}
+
+fn findNamedCred(list: []const oauth.NamedCredential, provider: []const u8) ?oauth.StoredCredential {
+    for (list) |item| {
+        if (std.mem.eql(u8, item.provider, provider)) return item.cred;
+    }
+    return null;
 }
 
 fn writeProviderCredStatus(
     writer: *std.Io.Writer,
     env: *const std.process.Environ.Map,
     cfg_entry: ?std.json.Value,
-    env1: ?[]const u8,
-    env2: ?[]const u8,
+    env_keys: []const []const u8,
+    oauth_entry: ?oauth.StoredCredential,
+    now: i64,
 ) !void {
     if (cfg_entry) |entry| {
         if (entry == .object) {
@@ -388,23 +793,71 @@ fn writeProviderCredStatus(
             }
         }
     }
-    if (env1) |e1| {
-        if (env.get(e1)) |v| {
+    for (env_keys) |env_name| {
+        if (env.get(env_name)) |v| {
             if (v.len > 0) {
-                try writer.print("set via env {s}", .{e1});
+                try writer.print("set via env {s}", .{env_name});
                 return;
             }
         }
     }
-    if (env2) |e2| {
-        if (env.get(e2)) |v| {
-            if (v.len > 0) {
-                try writer.print("set via env {s}", .{e2});
-                return;
-            }
-        }
+    if (oauth_entry) |cred| {
+        try writeOAuthEntryStatus(writer, cred, now);
+        return;
     }
     try writer.writeAll("not set");
+}
+
+fn writeOAuthEntryStatus(writer: *std.Io.Writer, cred: oauth.StoredCredential, now: i64) !void {
+    if (cred.kind == .api_key) {
+        try writer.writeAll("logged in via auth.json (api_key, redacted)");
+        return;
+    }
+    if (cred.expires > 0 and now >= cred.expires) {
+        if (cred.refresh != null) {
+            try writer.writeAll("logged in via auth.json (oauth, expired; auto-refreshable)");
+        } else {
+            try writer.writeAll("logged in via auth.json (oauth, expired; re-login needed)");
+        }
+    } else if (cred.expires > 0) {
+        const rem_mins = @divTrunc(cred.expires - now, 60);
+        try writer.print("logged in via auth.json (oauth, active, ~{d}m remaining{s})", .{
+            rem_mins,
+            if (cred.refresh != null) ", refreshable" else "",
+        });
+    } else {
+        try writer.writeAll("logged in via auth.json (oauth, active)");
+    }
+}
+
+fn formatContextLabel(a: std.mem.Allocator, ctx: u32) ![]const u8 {
+    if (ctx == 0) return "unknown";
+    if (ctx >= 1_000_000) return try std.fmt.allocPrint(a, "{d}M", .{ctx / 1_000_000});
+    if (ctx >= 1_000) return try std.fmt.allocPrint(a, "{d}k", .{ctx / 1_000});
+    return try std.fmt.allocPrint(a, "{d}", .{ctx});
+}
+
+fn formatCostLabel(a: std.mem.Allocator, provider: []const u8, maybe_cost: ?config.ModelCost) ![]const u8 {
+    if (catalog.findProvider(provider)) |bp| {
+        if (bp.subscription) return "subscription";
+    }
+    const c = maybe_cost orelse return "cost=n/a";
+    if (c.isZero()) return "free/sub";
+    return try std.fmt.allocPrint(a, "${d:.2}/${d:.2}", .{ c.input, c.output });
+}
+
+fn parseRemoteTransport(raw: []const u8) ?mcp_config.Transport {
+    if (std.mem.eql(u8, raw, "http") or std.mem.eql(u8, raw, "streamable-http")) return .http;
+    if (std.mem.eql(u8, raw, "sse")) return .sse;
+    return null;
+}
+
+fn parseHeaderPair(raw: []const u8) !mcp_config.Header {
+    const sep = std.mem.indexOfScalar(u8, raw, '=') orelse std.mem.indexOfScalar(u8, raw, ':') orelse return error.InvalidMcpArguments;
+    const name = std.mem.trim(u8, raw[0..sep], " \t");
+    const value = std.mem.trim(u8, raw[sep + 1 ..], " \t");
+    if (name.len == 0) return error.InvalidMcpArguments;
+    return .{ .name = name, .value = value };
 }
 
 fn resolveModelsFilePath(
@@ -442,6 +895,13 @@ fn validProviderName(name: []const u8) bool {
     return true;
 }
 
+fn validAuthProviderName(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "mcp:")) {
+        return mcp_config.validateServerName(name[4..]);
+    }
+    return validProviderName(name);
+}
+
 fn validEnvName(name: []const u8) bool {
     if (name.len == 0 or name.len > 128) return false;
     if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
@@ -459,28 +919,29 @@ fn validApiString(name: []const u8) bool {
 }
 
 fn apiLabel(api: config.Api) []const u8 {
-    return switch (api) {
-        .openai_completions => "openai-completions",
-        .openai_responses => "openai-responses",
-        .anthropic_messages => "anthropic-messages",
-        .gemini_generate_content => "gemini-generate-content",
-    };
+    return api.label();
 }
 
 const auth_help =
     \\Usage:
     \\  zpi auth status [--models-file PATH]
+    \\  zpi auth login <provider> [--manual] [--no-browser] [--stdin] [--code CODE] [--client-id ID] [--scope SCOPE]
+    \\  zpi auth logout <provider>
     \\  zpi auth set <provider> [--api-key-env ENV | --stdin] [--base-url URL] [--api API] [--models-file PATH]
     \\  zpi auth remove <provider> [--models-file PATH]
     \\
+    \\Supported login providers:
+    \\  openai-codex (codex), github-copilot (copilot), anthropic (claude),
+    \\  gemini (google-gemini-cli), openrouter, opencode-go (opencode), mcp:<name>
+    \\
     \\Credentials are stored with 0600 permissions and never printed to stdout/stderr.
-    \\Prefer --api-key-env NAME (stores $NAME reference) or pipe via --stdin.
     \\
 ;
 
 const models_help =
     \\Usage:
-    \\  zpi models list [--models-file PATH]
+    \\  zpi models list [--provider NAME] [--models-file PATH]
+    \\  zpi models sync [--provider NAME] [--no-models-dev] [--models-dev-url URL] [--models-file PATH]
     \\  zpi models set-default <provider>/<model>
     \\
 ;
@@ -489,6 +950,8 @@ const mcp_help =
     \\Usage:
     \\  zpi mcp list [--cwd PATH] [--trust-project-mcp] [--no-mcp-config]
     \\  zpi mcp add <name> -- <command> [args...]
+    \\  zpi mcp add <name> --url <url> [--transport http|sse] [--header K=V]... [--oauth] [--oauth-client-id ID] [--oauth-scope SCOPE]
+    \\  zpi mcp login <name> [--manual] [--no-browser] [--code CODE] [--client-id ID] [--scope SCOPE]
     \\  zpi mcp remove <name>
     \\
 ;
@@ -520,42 +983,59 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "sk-never-echo-me") == null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "Stored provider 'openai'") != null);
 
-    // 2. auth set custom provider via --api-key-env + --base-url + --api.
+    // 2. auth login opencode-go via --stdin stores in auth.json without echoing.
+    out.clearRetainingCapacity();
+    try runAuth(std.testing.io, a, ".", &env, &.{ "login", "opencode-go", "--stdin", "--no-browser" }, "ocg-secret-token\n", &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "ocg-secret-token") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Logged in to 'opencode-go'") != null);
+
+    // 3. auth set custom provider via --api-key-env + --base-url + --api.
     out.clearRetainingCapacity();
     try runAuth(std.testing.io, a, ".", &env, &.{ "set", "mygem", "--api-key-env", "GEMINI_API_KEY", "--base-url", "https://example.invalid/v1beta", "--api", "gemini-generate-content" }, null, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "$GEMINI_API_KEY") != null);
 
-    // 3. auth status reports presence only, never secret values.
+    // 4. auth status reports presence only, never secret values.
     out.clearRetainingCapacity();
     try runAuth(std.testing.io, a, ".", &env, &.{"status"}, null, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "sk-never-echo-me") == null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "super-secret-env-key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "ocg-secret-token") == null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "set via env GEMINI_API_KEY") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "$GEMINI_API_KEY: set") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "logged in via auth.json") != null);
 
-    // 4. models set-default + list marks gemini/gemini-2.5-flash as default.
+    // 5. models set-default + list shows rich built-in catalog metadata.
     out.clearRetainingCapacity();
     try runModels(std.testing.io, a, ".", &env, &.{ "set-default", "gemini/gemini-2.5-flash" }, &out.writer);
     out.clearRetainingCapacity();
     try runModels(std.testing.io, a, ".", &env, &.{"list"}, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "* gemini/gemini-2.5-flash") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "openai-codex/gpt-5.3-codex") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "github-copilot/gpt-4.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "openrouter/anthropic/claude-sonnet-4.5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "opencode-go/kimi-k2.7-code") != null);
 
-    // 5. mcp add / list / remove round-trip.
+    // 6. mcp add (stdio + remote HTTP) / list / remove round-trip.
     out.clearRetainingCapacity();
     try runMcp(std.testing.io, a, ".", &env, &.{ "add", "docs", "--", "npx", "-y", "docs-mcp" }, &out.writer);
     out.clearRetainingCapacity();
+    try runMcp(std.testing.io, a, ".", &env, &.{ "add", "remote", "--url", "https://mcp.example.com/mcp", "--oauth" }, &out.writer);
+    out.clearRetainingCapacity();
     try runMcp(std.testing.io, a, ".", &env, &.{"list"}, &out.writer);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "docs  [user]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "docs  [user]  stdio") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "remote  [user]  http  url=https://mcp.example.com/mcp  oauth=login-required") != null);
     out.clearRetainingCapacity();
     try runMcp(std.testing.io, a, ".", &env, &.{ "remove", "docs" }, &out.writer);
+    try runMcp(std.testing.io, a, ".", &env, &.{ "remove", "remote" }, &out.writer);
     out.clearRetainingCapacity();
     try runMcp(std.testing.io, a, ".", &env, &.{"list"}, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "No MCP servers configured") != null);
 
-    // 6. auth remove removes stored key.
+    // 7. auth logout + remove clean up cleanly.
     out.clearRetainingCapacity();
+    try runAuth(std.testing.io, a, ".", &env, &.{ "logout", "opencode-go" }, null, &out.writer);
     try runAuth(std.testing.io, a, ".", &env, &.{ "remove", "openai" }, null, &out.writer);
     out.clearRetainingCapacity();
     try runAuth(std.testing.io, a, ".", &env, &.{"status"}, null, &out.writer);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "openai       not set") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "openai           not set") != null);
 }

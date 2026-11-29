@@ -14,6 +14,7 @@ pub const Config = struct {
     endpoint: []const u8,
     model_id: []const u8,
     api_key: []const u8,
+    use_oauth_bearer: bool = false,
     headers: []const std.http.Header = &.{},
     max_tokens: u32 = 8192,
     context_window: u32 = 0,
@@ -96,8 +97,16 @@ pub const Client = struct {
         model.Timing.finish(self.timing, self.io, encoding_started, "request_encode");
         defer allocator.free(payload);
 
+        const is_oauth = self.config.use_oauth_bearer or std.mem.startsWith(u8, self.config.api_key, "ya29.");
         const accept_override = http_headers.get(self.config.headers, "accept");
         const key_override = http_headers.get(self.config.headers, "x-goog-api-key");
+        const auth_override = http_headers.get(self.config.headers, "authorization");
+        const bearer_auth: ?[]u8 = if (is_oauth and auth_override == null and self.config.api_key.len > 0)
+            try std.fmt.allocPrint(allocator, "Bearer {s}", .{self.config.api_key})
+        else
+            null;
+        defer if (bearer_auth) |v| allocator.free(v);
+
         const extra_headers = try allocator.alloc(std.http.Header, self.config.headers.len + 2);
         defer allocator.free(extra_headers);
         var header_count: usize = 0;
@@ -107,12 +116,14 @@ pub const Client = struct {
         if (key_override) |value| {
             extra_headers[header_count] = .{ .name = "x-goog-api-key", .value = value };
             header_count += 1;
-        } else if (self.config.api_key.len > 0) {
+        } else if (!is_oauth and self.config.api_key.len > 0) {
             extra_headers[header_count] = .{ .name = "x-goog-api-key", .value = self.config.api_key };
             header_count += 1;
         }
         for (self.config.headers) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "accept") or std.ascii.eqlIgnoreCase(header.name, "x-goog-api-key")) continue;
+            if (std.ascii.eqlIgnoreCase(header.name, "accept") or
+                std.ascii.eqlIgnoreCase(header.name, "x-goog-api-key") or
+                std.ascii.eqlIgnoreCase(header.name, "authorization")) continue;
             extra_headers[header_count] = header;
             header_count += 1;
         }
@@ -122,7 +133,7 @@ pub const Client = struct {
         const transport_started = model.Timing.start(self.timing, self.io);
         try http_transport.postSse(allocator, self.io, .{
             .uri = uri,
-            .authorization = null,
+            .authorization = auth_override orelse bearer_auth,
             .extra_headers = extra_headers[0..header_count],
             .payload = payload,
             .environ = self.environ,

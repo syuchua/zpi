@@ -7,7 +7,7 @@ const http_transport = @import("http_transport");
 const context_budget = @import("context_budget");
 
 pub const ProxyPolicy = http_transport.ProxyPolicy;
-pub const Config = struct { endpoint: []const u8, model_id: []const u8, api_key: []const u8, headers: []const std.http.Header = &.{}, max_tokens: u32 = 1024, context_window: u32 = 0, timeout_ms: i64 = 60000 };
+pub const Config = struct { endpoint: []const u8, model_id: []const u8, api_key: []const u8, use_oauth_bearer: bool = false, headers: []const std.http.Header = &.{}, max_tokens: u32 = 1024, context_window: u32 = 0, timeout_ms: i64 = 60000 };
 pub const Client = struct {
     io: std.Io,
     config: Config,
@@ -68,7 +68,7 @@ pub const Client = struct {
     fn request(self: *Client, allocator: std.mem.Allocator, messages: []const model.Message, tools: []const model.ToolDefinition, sink: model.EventSink, cancel_socket: *model.CancelSocket) anyerror!void {
         const uri = try std.Uri.parse(self.config.endpoint);
         if ((!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http")) or uri.user != null or uri.password != null) return error.InvalidEndpoint;
-        if (std.mem.startsWith(u8, self.config.api_key, "sk-ant-oat")) return error.OAuthUnsupported;
+        const is_oauth = self.config.use_oauth_bearer or std.mem.startsWith(u8, self.config.api_key, "sk-ant-oat");
         if (std.mem.indexOfAny(u8, self.config.api_key, "\r\n") != null) return error.InvalidCredential;
         try http_headers.validateAll(self.config.headers);
         const encoding_started = model.Timing.start(self.timing, self.io);
@@ -77,8 +77,24 @@ pub const Client = struct {
         defer allocator.free(payload);
         const accept_override = http_headers.get(self.config.headers, "accept");
         const api_key_override = http_headers.get(self.config.headers, "x-api-key");
+        const auth_override = http_headers.get(self.config.headers, "authorization");
         const version_override = http_headers.get(self.config.headers, "anthropic-version");
-        const extra_headers = try allocator.alloc(std.http.Header, self.config.headers.len + 3);
+        const beta_override = http_headers.get(self.config.headers, "anthropic-beta");
+        const bearer_auth: ?[]u8 = if (is_oauth and auth_override == null and self.config.api_key.len > 0)
+            try std.fmt.allocPrint(allocator, "Bearer {s}", .{self.config.api_key})
+        else
+            null;
+        defer if (bearer_auth) |v| allocator.free(v);
+        const merged_beta: ?[]u8 = if (is_oauth) blk: {
+            if (beta_override) |existing| {
+                if (std.mem.indexOf(u8, existing, "oauth-2025-04-20") != null) break :blk null;
+                break :blk try std.fmt.allocPrint(allocator, "{s},oauth-2025-04-20", .{existing});
+            }
+            break :blk try allocator.dupe(u8, "oauth-2025-04-20");
+        } else null;
+        defer if (merged_beta) |v| allocator.free(v);
+
+        const extra_headers = try allocator.alloc(std.http.Header, self.config.headers.len + 4);
         defer allocator.free(extra_headers);
         var header_count: usize = 0;
         if (accept_override) |value| {
@@ -89,18 +105,30 @@ pub const Client = struct {
         header_count += 1;
         if (api_key_override) |value| {
             extra_headers[header_count] = .{ .name = "x-api-key", .value = value };
-        } else {
+            header_count += 1;
+        } else if (!is_oauth) {
             extra_headers[header_count] = .{ .name = "x-api-key", .value = self.config.api_key };
+            header_count += 1;
         }
-        header_count += 1;
         if (version_override) |value| {
             extra_headers[header_count] = .{ .name = "anthropic-version", .value = value };
         } else {
             extra_headers[header_count] = .{ .name = "anthropic-version", .value = "2023-06-01" };
         }
         header_count += 1;
+        if (merged_beta) |beta| {
+            extra_headers[header_count] = .{ .name = "anthropic-beta", .value = beta };
+            header_count += 1;
+        } else if (beta_override) |beta| {
+            extra_headers[header_count] = .{ .name = "anthropic-beta", .value = beta };
+            header_count += 1;
+        }
         for (self.config.headers) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "accept") or std.ascii.eqlIgnoreCase(header.name, "x-api-key") or std.ascii.eqlIgnoreCase(header.name, "anthropic-version")) continue;
+            if (std.ascii.eqlIgnoreCase(header.name, "accept") or
+                std.ascii.eqlIgnoreCase(header.name, "x-api-key") or
+                std.ascii.eqlIgnoreCase(header.name, "authorization") or
+                std.ascii.eqlIgnoreCase(header.name, "anthropic-version") or
+                std.ascii.eqlIgnoreCase(header.name, "anthropic-beta")) continue;
             extra_headers[header_count] = header;
             header_count += 1;
         }
@@ -109,7 +137,7 @@ pub const Client = struct {
         const transport_started = model.Timing.start(self.timing, self.io);
         try http_transport.postSse(allocator, self.io, .{
             .uri = uri,
-            .authorization = null,
+            .authorization = auth_override orelse bearer_auth,
             .extra_headers = extra_headers[0..header_count],
             .payload = payload,
             .environ = self.environ,

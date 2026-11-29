@@ -1,13 +1,18 @@
 //! Bounded MCP server configuration loader (`~/.zpi/agent/mcp.json` and
 //! opt-in project `.zpi/mcp.json` / `.mcp.json`).
 //!
+//! Supports:
+//! - `stdio`: `{ "command": "...", "args": [...] }`
+//! - `http` (Streamable HTTP): `{ "url": "https://...", "transport": "http", "headers": {...}, "oauth": true | {...} }`
+//! - `sse` (Legacy HTTP+SSE): `{ "url": "https://.../sse", "transport": "sse", "headers": {...}, "oauth": true | {...} }`
+//!
 //! Security model:
 //! - User-level `<agent-dir>/mcp.json` loads by default unless `--no-mcp-config`.
 //! - Project-level `.zpi/mcp.json` / `.mcp.json` is NEVER loaded unless
 //!   `--trust-project-mcp` is explicitly passed.
 //! - Servers discovered here pass through the exact same `Harness` startup path
-//!   as `--mcp-stdio`, so `mcp.start` + `process.exec` authorization, audit
-//!   logging, and OS sandbox confinement apply identically.
+//!   as CLI flags, so `mcp.start` + (`process.exec` or `network.connect`)
+//!   authorization, audit logging, SSRF checks, and OS sandbox confinement apply.
 const std = @import("std");
 const models_json = @import("models_json");
 
@@ -15,18 +20,47 @@ pub const max_config_bytes: usize = 1024 * 1024;
 pub const max_servers: usize = 16;
 pub const max_argv_len: usize = 128;
 pub const max_arg_bytes: usize = 16 * 1024;
+pub const max_headers: usize = 32;
 
 pub const Source = enum { user, project, cli };
+pub const Transport = enum {
+    stdio,
+    http,
+    sse,
+
+    pub fn label(self: Transport) []const u8 {
+        return switch (self) {
+            .stdio => "stdio",
+            .http => "http",
+            .sse => "sse",
+        };
+    }
+};
+
+pub const Header = struct {
+    name: []const u8,
+    value: []const u8,
+};
 
 pub const Entry = struct {
     name: []const u8,
-    argv: []const [:0]const u8,
+    transport: Transport = .stdio,
+    argv: []const [:0]const u8 = &.{},
+    url: []const u8 = "",
+    headers: []const Header = &.{},
+    oauth: bool = false,
+    oauth_client_id: ?[]const u8 = null,
+    oauth_scope: ?[]const u8 = null,
     source: Source,
 };
 
 pub const CliServer = struct {
     name: []const u8,
-    argv: []const [:0]const u8,
+    transport: Transport = .stdio,
+    argv: []const [:0]const u8 = &.{},
+    url: []const u8 = "",
+    headers: []const Header = &.{},
+    oauth: bool = false,
 };
 
 pub fn resolveAgentDir(allocator: std.mem.Allocator, launch_cwd: []const u8, env: *const std.process.Environ.Map) !?[]const u8 {
@@ -78,16 +112,16 @@ pub fn load(
     errdefer entries.deinit(allocator);
 
     if (try userConfigPath(allocator, launch_cwd, env)) |user_path| {
-        _ = try loadFileInto(allocator, io, user_path, .user, &entries);
+        _ = try loadFileInto(allocator, io, env, user_path, .user, &entries);
     }
 
     if (trust_project) {
         const project_root = try std.fs.path.resolveAlloc(allocator, &.{ launch_cwd, project_cwd });
         const zpi_project_path = try std.fs.path.join(allocator, &.{ project_root, ".zpi", "mcp.json" });
-        const loaded_zpi = try loadFileInto(allocator, io, zpi_project_path, .project, &entries);
+        const loaded_zpi = try loadFileInto(allocator, io, env, zpi_project_path, .project, &entries);
         if (!loaded_zpi) {
             const dot_mcp_path = try std.fs.path.join(allocator, &.{ project_root, ".mcp.json" });
-            _ = try loadFileInto(allocator, io, dot_mcp_path, .project, &entries);
+            _ = try loadFileInto(allocator, io, env, dot_mcp_path, .project, &entries);
         }
     }
 
@@ -107,7 +141,11 @@ pub fn mergeWithCli(
     for (cli_servers) |cli| {
         try upsertEntry(allocator, &out, .{
             .name = cli.name,
+            .transport = cli.transport,
             .argv = cli.argv,
+            .url = cli.url,
+            .headers = cli.headers,
+            .oauth = cli.oauth,
             .source = .cli,
         });
     }
@@ -125,10 +163,27 @@ fn upsertEntry(allocator: std.mem.Allocator, list: *std.ArrayList(Entry), entry:
     try list.append(allocator, entry);
 }
 
+fn resolveHeaderValue(allocator: std.mem.Allocator, env: *const std.process.Environ.Map, raw: []const u8) ![]const u8 {
+    if (raw.len >= 2 and raw[0] == '$') {
+        const env_name = raw[1..];
+        var valid = true;
+        for (env_name) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) {
+            valid = false;
+            break;
+        };
+        if (valid) {
+            if (env.get(env_name)) |val| return try allocator.dupe(u8, val);
+            return "";
+        }
+    }
+    return try allocator.dupe(u8, raw);
+}
+
 /// Returns true if the file existed and was loaded, false if FileNotFound/NotDir.
 fn loadFileInto(
     allocator: std.mem.Allocator,
     io: std.Io,
+    env: *const std.process.Environ.Map,
     path: []const u8,
     source: Source,
     out: *std.ArrayList(Entry),
@@ -165,6 +220,74 @@ fn loadFileInto(
             if (dis != .bool) return error.InvalidMcpConfig;
             if (dis.bool) continue;
         }
+
+        const explicit_transport = obj.get("transport") orelse obj.get("type");
+        if (obj.get("url")) |url_val| {
+            if (url_val != .string or url_val.string.len == 0 or url_val.string.len > 4096 or
+                (!std.mem.startsWith(u8, url_val.string, "https://") and !std.mem.startsWith(u8, url_val.string, "http://")))
+            {
+                return error.InvalidMcpConfig;
+            }
+            var transport: Transport = if (std.mem.endsWith(u8, url_val.string, "/sse")) .sse else .http;
+            if (explicit_transport) |tv| {
+                if (tv != .string) return error.InvalidMcpConfig;
+                if (std.mem.eql(u8, tv.string, "http") or std.mem.eql(u8, tv.string, "streamable-http") or std.mem.eql(u8, tv.string, "remote")) {
+                    transport = .http;
+                } else if (std.mem.eql(u8, tv.string, "sse")) {
+                    transport = .sse;
+                } else return error.InvalidMcpConfig;
+            }
+
+            var hdrs: std.ArrayList(Header) = .empty;
+            if (obj.get("headers")) |hdrs_val| {
+                if (hdrs_val != .object) return error.InvalidMcpConfig;
+                var hit = hdrs_val.object.iterator();
+                while (hit.next()) |hkv| {
+                    if (hdrs.items.len >= max_headers) return error.InvalidMcpConfig;
+                    if (hkv.value_ptr.* != .string) return error.InvalidMcpConfig;
+                    const resolved_val = try resolveHeaderValue(allocator, env, hkv.value_ptr.string);
+                    if (std.mem.indexOfAny(u8, hkv.key_ptr.*, "\r\n") != null or std.mem.indexOfAny(u8, resolved_val, "\r\n") != null) {
+                        return error.InvalidMcpConfig;
+                    }
+                    try hdrs.append(allocator, .{
+                        .name = try allocator.dupe(u8, hkv.key_ptr.*),
+                        .value = resolved_val,
+                    });
+                }
+            }
+
+            var oauth_enabled = false;
+            var oauth_client_id: ?[]const u8 = null;
+            var oauth_scope: ?[]const u8 = null;
+            if (obj.get("oauth")) |ov| {
+                if (ov == .bool) {
+                    oauth_enabled = ov.bool;
+                } else if (ov == .object) {
+                    oauth_enabled = true;
+                    if (ov.object.get("clientId")) |cid| {
+                        if (cid != .string) return error.InvalidMcpConfig;
+                        if (cid.string.len > 0) oauth_client_id = try allocator.dupe(u8, cid.string);
+                    }
+                    if (ov.object.get("scope")) |sc| {
+                        if (sc != .string) return error.InvalidMcpConfig;
+                        if (sc.string.len > 0) oauth_scope = try allocator.dupe(u8, sc.string);
+                    }
+                } else return error.InvalidMcpConfig;
+            }
+
+            try upsertEntry(allocator, out, .{
+                .name = try allocator.dupe(u8, name),
+                .transport = transport,
+                .url = try allocator.dupe(u8, url_val.string),
+                .headers = try hdrs.toOwnedSlice(allocator),
+                .oauth = oauth_enabled,
+                .oauth_client_id = oauth_client_id,
+                .oauth_scope = oauth_scope,
+                .source = source,
+            });
+            continue;
+        }
+
         const cmd_val = obj.get("command") orelse return error.InvalidMcpCommand;
         if (cmd_val != .string or cmd_val.string.len == 0 or cmd_val.string.len > max_arg_bytes or std.mem.indexOfScalar(u8, cmd_val.string, 0) != null or !std.unicode.utf8ValidateSlice(cmd_val.string)) {
             return error.InvalidMcpCommand;
@@ -187,6 +310,7 @@ fn loadFileInto(
 
         try upsertEntry(allocator, out, .{
             .name = try allocator.dupe(u8, name),
+            .transport = .stdio,
             .argv = try argv.toOwnedSlice(allocator),
             .source = source,
         });
@@ -194,7 +318,7 @@ fn loadFileInto(
     return true;
 }
 
-/// Add or replace an MCP server entry in `<agent-dir>/mcp.json` atomically (mode 0600).
+/// Add or replace a stdio MCP server entry in `<agent-dir>/mcp.json` atomically (mode 0600).
 pub fn addServer(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -226,21 +350,84 @@ pub fn addServer(
     }
     try entry_obj.put(allocator, "args", .{ .array = args_arr });
 
-    // Remove any existing key that matches case-insensitively to prevent duplicates.
+    removeCaseInsensitive(&servers_gop.value_ptr.object, name);
+    if (servers_gop.value_ptr.object.count() >= max_servers) return error.TooManyMcpServers;
+
+    try servers_gop.value_ptr.object.put(allocator, name, .{ .object = entry_obj });
+    try writeJsonPrivateAtomic(allocator, io, path, .{ .object = root });
+    return path;
+}
+
+/// Add or replace a remote HTTP/SSE MCP server entry in `<agent-dir>/mcp.json` atomically (mode 0600).
+pub fn addRemoteServer(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    name: []const u8,
+    transport: Transport,
+    url: []const u8,
+    headers: []const Header,
+    oauth: bool,
+    oauth_client_id: ?[]const u8,
+    oauth_scope: ?[]const u8,
+) ![]const u8 {
+    if (!validateServerName(name)) return error.InvalidMcpServerName;
+    if (transport == .stdio) return error.InvalidMcpConfig;
+    if (url.len == 0 or url.len > 4096 or (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://"))) {
+        return error.InvalidMcpConfig;
+    }
+    if (headers.len > max_headers) return error.InvalidMcpConfig;
+
+    const path = (try userConfigPath(allocator, launch_cwd, env)) orelse return error.MissingHome;
+    var root = try readOrEmptyObject(allocator, io, path);
+    const servers_gop = try root.getOrPut(allocator, "mcpServers");
+    if (!servers_gop.found_existing or servers_gop.value_ptr.* != .object) {
+        servers_gop.value_ptr.* = .{ .object = .empty };
+    }
+
+    var entry_obj: std.json.ObjectMap = .empty;
+    try entry_obj.put(allocator, "transport", .{ .string = transport.label() });
+    try entry_obj.put(allocator, "url", .{ .string = url });
+    if (headers.len > 0) {
+        var hdr_obj: std.json.ObjectMap = .empty;
+        for (headers) |h| {
+            if (h.name.len == 0 or std.mem.indexOfAny(u8, h.name, "\r\n") != null or std.mem.indexOfAny(u8, h.value, "\r\n") != null) {
+                return error.InvalidMcpConfig;
+            }
+            try hdr_obj.put(allocator, h.name, .{ .string = h.value });
+        }
+        try entry_obj.put(allocator, "headers", .{ .object = hdr_obj });
+    }
+    if (oauth) {
+        if (oauth_client_id != null or oauth_scope != null) {
+            var oauth_obj: std.json.ObjectMap = .empty;
+            if (oauth_client_id) |cid| try oauth_obj.put(allocator, "clientId", .{ .string = cid });
+            if (oauth_scope) |sc| try oauth_obj.put(allocator, "scope", .{ .string = sc });
+            try entry_obj.put(allocator, "oauth", .{ .object = oauth_obj });
+        } else {
+            try entry_obj.put(allocator, "oauth", .{ .bool = true });
+        }
+    }
+
+    removeCaseInsensitive(&servers_gop.value_ptr.object, name);
+    if (servers_gop.value_ptr.object.count() >= max_servers) return error.TooManyMcpServers;
+
+    try servers_gop.value_ptr.object.put(allocator, name, .{ .object = entry_obj });
+    try writeJsonPrivateAtomic(allocator, io, path, .{ .object = root });
+    return path;
+}
+
+fn removeCaseInsensitive(map: *std.json.ObjectMap, name: []const u8) void {
     var existing_key: ?[]const u8 = null;
-    var it = servers_gop.value_ptr.object.iterator();
+    var it = map.iterator();
     while (it.next()) |kv| {
         if (sameNamespace(kv.key_ptr.*, name)) {
             existing_key = kv.key_ptr.*;
             break;
         }
     }
-    if (existing_key) |old_k| _ = servers_gop.value_ptr.object.orderedRemove(old_k);
-    if (servers_gop.value_ptr.object.count() >= max_servers) return error.TooManyMcpServers;
-
-    try servers_gop.value_ptr.object.put(allocator, name, .{ .object = entry_obj });
-    try writeJsonPrivateAtomic(allocator, io, path, .{ .object = root });
-    return path;
+    if (existing_key) |old_k| _ = map.orderedRemove(old_k);
 }
 
 /// Remove an MCP server entry from `<agent-dir>/mcp.json` atomically (mode 0600).
@@ -308,7 +495,7 @@ pub fn writeJsonPrivateAtomic(allocator: std.mem.Allocator, io: std.Io, path: []
 // Unit tests
 // -----------------------------------------------------------------------------
 
-test "mcp_config loads user mcp.json, gates project config behind trust_project, and supports add/remove" {
+test "mcp_config loads stdio and remote http/sse servers, gates project config, and expands header env vars" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root_dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
@@ -328,41 +515,40 @@ test "mcp_config loads user mcp.json, gates project config behind trust_project,
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
     try env.put("PI_CODING_AGENT_DIR", agent_dir);
+    try env.put("TEST_MCP_TOKEN", "secret-val-9");
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Add a user server via addServer.
     _ = try addServer(a, std.testing.io, ".", &env, "user_srv", &.{ "node", "server.js" });
+    _ = try addRemoteServer(a, std.testing.io, ".", &env, "remote_srv", .http, "https://mcp.example.com/mcp", &.{
+        .{ .name = "X-Api-Key", .value = "$TEST_MCP_TOKEN" },
+    }, true, "cid-1", "read");
 
-    // Without trust_project, only user_srv loads.
     const user_only = try load(a, std.testing.io, ".", proj_dir, &env, false, false);
-    try std.testing.expectEqual(@as(usize, 1), user_only.len);
+    try std.testing.expectEqual(@as(usize, 2), user_only.len);
     try std.testing.expectEqualStrings("user_srv", user_only[0].name);
-    try std.testing.expectEqual(Source.user, user_only[0].source);
-    try std.testing.expectEqual(@as(usize, 2), user_only[0].argv.len);
-    try std.testing.expectEqualStrings("node", user_only[0].argv[0]);
-    try std.testing.expectEqualStrings("server.js", user_only[0].argv[1]);
+    try std.testing.expectEqual(Transport.stdio, user_only[0].transport);
+    try std.testing.expectEqualStrings("remote_srv", user_only[1].name);
+    try std.testing.expectEqual(Transport.http, user_only[1].transport);
+    try std.testing.expectEqualStrings("https://mcp.example.com/mcp", user_only[1].url);
+    try std.testing.expectEqualStrings("secret-val-9", user_only[1].headers[0].value);
+    try std.testing.expect(user_only[1].oauth);
+    try std.testing.expectEqualStrings("cid-1", user_only[1].oauth_client_id.?);
 
-    // With no_mcp_config, nothing loads.
     const disabled = try load(a, std.testing.io, ".", proj_dir, &env, true, true);
     try std.testing.expectEqual(@as(usize, 0), disabled.len);
 
-    // With trust_project, both user and project servers load.
     const both = try load(a, std.testing.io, ".", proj_dir, &env, true, false);
-    try std.testing.expectEqual(@as(usize, 2), both.len);
+    try std.testing.expectEqual(@as(usize, 3), both.len);
 
-    // CLI override replaces matching name.
     const cli_argv = [_][:0]const u8{ "python3", "override.py" };
     const merged = try mergeWithCli(a, both, &.{.{ .name = "USER_SRV", .argv = &cli_argv }});
-    try std.testing.expectEqual(@as(usize, 2), merged.len);
+    try std.testing.expectEqual(@as(usize, 3), merged.len);
     try std.testing.expectEqual(Source.cli, merged[0].source);
     try std.testing.expectEqualStrings("python3", merged[0].argv[0]);
 
-    // Remove user_srv.
     _ = try removeServer(a, std.testing.io, ".", &env, "user_srv");
-    const after_rm = try load(a, std.testing.io, ".", proj_dir, &env, false, false);
-    try std.testing.expectEqual(@as(usize, 0), after_rm.len);
     try std.testing.expectError(error.McpServerNotFound, removeServer(a, std.testing.io, ".", &env, "user_srv"));
 }

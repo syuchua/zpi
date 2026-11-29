@@ -21,9 +21,9 @@ const help =
     \\       zpi [options] --image PATH    Analyze an image with a text prompt
     \\       zpi [options]                 Interactive full-screen terminal UI
     \\       zpi doctor                    Offline configuration and runtime checks
-    \\       zpi auth status|set|remove    Manage provider credentials (0600 models.json)
-    \\       zpi models list|set-default   List models or set default provider/model
-    \\       zpi mcp list|add|remove       Manage ~/.zpi/agent/mcp.json servers
+    \\       zpi auth status|login|logout|set|remove  Manage OAuth & API credentials (0600)
+    \\       zpi models list|sync|set-default         Browse/sync model catalog or set default
+    \\       zpi mcp list|add|login|remove            Manage stdio/HTTP/SSE MCP servers
     \\       zpi --import-pi-session SOURCE --session DESTINATION
     \\
     \\Examples:
@@ -62,6 +62,8 @@ const help =
     \\  -np, --no-prompt-templates Disable default template discovery
     \\  --trust-project-prompts Load templates from .zpi/prompts in the project
     \\  --mcp-stdio NAME -- COMMAND [ARG...] Start a trusted MCP stdio server (repeatable)
+    \\  --mcp-http NAME=URL    Connect to a remote Streamable HTTP MCP server (repeatable)
+    \\  --mcp-sse NAME=URL     Connect to a remote Legacy SSE MCP server (repeatable)
     \\  --trust-project-mcp    Load project MCP servers from .zpi/mcp.json or .mcp.json
     \\  --no-mcp-config        Ignore user and project mcp.json files
     \\  --no-session           Keep the conversation in memory
@@ -285,12 +287,36 @@ fn run(init: std.process.Init) !void {
     );
     const cli_mcp = try a.alloc(mcp_config.CliServer, options.mcp_servers.items.len);
     for (options.mcp_servers.items, cli_mcp) |server, *dst| {
-        dst.* = .{ .name = server.name, .argv = server.argv };
+        dst.* = .{
+            .name = server.name,
+            .transport = switch (server.transport) {
+                .stdio => .stdio,
+                .http => .http,
+                .sse => .sse,
+            },
+            .argv = server.argv,
+            .url = server.url,
+        };
     }
     const merged_mcp = try mcp_config.mergeWithCli(a, configured_mcp, cli_mcp);
     const mcp_servers = try a.alloc(harness.McpServer, merged_mcp.len);
     for (merged_mcp, mcp_servers) |server, *dst| {
-        dst.* = .{ .name = server.name, .argv = server.argv };
+        const hdrs = try a.alloc(std.http.Header, server.headers.len);
+        for (server.headers, hdrs) |h, *hdst| {
+            hdst.* = .{ .name = h.name, .value = h.value };
+        }
+        dst.* = .{
+            .name = server.name,
+            .transport = switch (server.transport) {
+                .stdio => .stdio,
+                .http => .http,
+                .sse => .sse,
+            },
+            .argv = server.argv,
+            .url = server.url,
+            .headers = hdrs,
+            .oauth = server.oauth,
+        };
     }
 
     var adapter = CliAdapter{
@@ -409,6 +435,9 @@ fn run(init: std.process.Init) !void {
                 .session_info = CliAdapter.sessionInfoErased,
                 .cost_info = CliAdapter.costInfoErased,
                 .context_info = CliAdapter.contextInfoErased,
+                .auth_info = CliAdapter.authInfoErased,
+                .auth_login = CliAdapter.authLoginErased,
+                .auth_logout = CliAdapter.authLogoutErased,
                 .copy_last_reply = CliAdapter.copyLastReplyErased,
                 .copy_selection = CliAdapter.copySelectionErased,
                 .render_initial_history = CliAdapter.renderInitialHistoryErased,
@@ -992,6 +1021,67 @@ const CliAdapter = struct {
             .{ b.user_tokens, b.user_messages, b.assistant_tokens, b.assistant_messages, b.tool_result_tokens, b.tool_result_messages, b.tool_definition_tokens, b.tool_count },
         );
         try self.historyText(buf.items, false);
+    }
+
+    fn authInfoErased(context: *anyopaque) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness.?;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+
+        var args_list: std.ArrayList([:0]const u8) = .empty;
+        try args_list.append(a, "status");
+        if (h.models_file) |mf| {
+            try args_list.append(a, "--models-file");
+            try args_list.append(a, try a.dupeSentinel(u8, mf, 0));
+        }
+
+        var out: std.Io.Writer.Allocating = .init(a);
+        try manage.runAuth(self.io, a, h.host_cwd, h.environ, args_list.items, null, &out.writer);
+        try self.historyText(out.written(), false);
+    }
+
+    fn authLoginErased(context: *anyopaque, raw_arg: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness.?;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+
+        var args_list: std.ArrayList([:0]const u8) = .empty;
+        try args_list.append(a, "login");
+        var it = std.mem.tokenizeAny(u8, raw_arg, " \t");
+        while (it.next()) |tok| {
+            try args_list.append(a, try a.dupeSentinel(u8, tok, 0));
+        }
+        if (args_list.items.len < 2) return error.InvalidAuthArguments;
+
+        var buf: [4096]u8 = undefined;
+        var stdout = std.Io.File.stdout().writerStreaming(self.io, &buf);
+        try manage.runAuth(self.io, a, h.host_cwd, h.environ, args_list.items, null, &stdout.interface);
+        try stdout.interface.flush();
+
+        h.reloadAuth() catch {};
+        const notice = try std.fmt.allocPrint(a, "Authenticated provider '{s}' (saved to auth.json, mode 0600).\n", .{args_list.items[1]});
+        try self.historyText(notice, false);
+    }
+
+    fn authLogoutErased(context: *anyopaque, raw_arg: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness.?;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+
+        const provider = std.mem.trim(u8, raw_arg, " \t");
+        if (provider.len == 0) return error.InvalidAuthArguments;
+        const prov_z = try a.dupeSentinel(u8, provider, 0);
+
+        var out: std.Io.Writer.Allocating = .init(a);
+        try manage.runAuth(self.io, a, h.host_cwd, h.environ, &.{ "logout", prov_z }, null, &out.writer);
+        h.reloadAuth() catch {};
+        try self.historyText(out.written(), false);
     }
 
     fn sessionSourceErased(context: *anyopaque) anyerror!?tui.SessionSource {

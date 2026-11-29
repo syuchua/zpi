@@ -1,17 +1,45 @@
-//! Experimental MCP stdio transport. One request at a time; no automatic retry.
+//! MCP client supporting stdio, Streamable HTTP (2025-03-26 / 2025-11-25),
+//! and Legacy HTTP+SSE (2024-11-05) transports.
+//! One in-flight request at a time; bounded framing; SSRF validation on remote URLs.
 const std = @import("std");
 const model = @import("model");
+const sse = @import("sse");
+const http_headers = @import("http_headers");
+const web_fetch = @import("web_fetch");
 const build_version = @import("version");
 const sandbox_mod = @import("sandbox");
 
 const max_line = 1024 * 1024;
+const max_http_body = 4 * 1024 * 1024;
 const max_inbound_frames = 128;
 const max_depth = 64;
 const preferred_version = "2025-11-25";
 
+pub const TransportKind = enum {
+    stdio,
+    http,
+    sse,
+
+    pub fn label(self: TransportKind) []const u8 {
+        return switch (self) {
+            .stdio => "stdio",
+            .http => "http",
+            .sse => "sse",
+        };
+    }
+};
+
 pub const Config = struct {
-    argv: []const []const u8,
-    cwd: []const u8,
+    transport: TransportKind = .stdio,
+    /// Used when `transport == .stdio`.
+    argv: []const []const u8 = &.{},
+    cwd: []const u8 = "",
+    /// Used when `transport == .http` or `.sse`.
+    url: []const u8 = "",
+    headers: []const std.http.Header = &.{},
+    bearer_token: ?[]const u8 = null,
+    environ: ?*const std.process.Environ.Map = null,
+    allow_loopback: bool = false,
     timeout_ms: u32 = 60_000,
     sandbox: sandbox_mod.Config = .{},
 };
@@ -28,10 +56,258 @@ pub const Reply = struct {
     }
 };
 
+const OwnedHeader = struct {
+    name: []u8,
+    value: []u8,
+};
+
+const HttpState = struct {
+    url: []u8,
+    headers: []OwnedHeader,
+    bearer_token: ?[]u8,
+    environ: ?*const std.process.Environ.Map,
+    allow_loopback: bool,
+    session_id: ?[]u8 = null,
+    connected: bool = true,
+
+    fn deinit(self: *HttpState, a: std.mem.Allocator) void {
+        a.free(self.url);
+        for (self.headers) |h| {
+            a.free(h.name);
+            a.free(h.value);
+        }
+        a.free(self.headers);
+        if (self.bearer_token) |t| a.free(t);
+        if (self.session_id) |sid| a.free(sid);
+        a.destroy(self);
+    }
+};
+
+const SseState = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    url: []u8,
+    headers: []OwnedHeader,
+    bearer_token: ?[]u8,
+    environ: ?*const std.process.Environ.Map,
+    allow_loopback: bool,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    endpoint_url: ?[]u8 = null,
+    messages: std.ArrayList([]u8) = .empty,
+    closed: bool = false,
+    failed: bool = false,
+    unauthorized: bool = false,
+    cancel_socket: model.CancelSocket = .{},
+    thread: ?std.Thread = null,
+
+    fn deinit(self: *SseState) void {
+        self.stop();
+        const a = self.allocator;
+        a.free(self.url);
+        for (self.headers) |h| {
+            a.free(h.name);
+            a.free(h.value);
+        }
+        a.free(self.headers);
+        if (self.bearer_token) |t| a.free(t);
+        if (self.endpoint_url) |ep| a.free(ep);
+        for (self.messages.items) |m| a.free(m);
+        self.messages.deinit(a);
+        a.destroy(self);
+    }
+
+    fn stop(self: *SseState) void {
+        self.mutex.lockUncancelable(self.io);
+        self.closed = true;
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+        self.cancel_socket.abort(self.io);
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+    }
+
+    fn isClosed(self: *SseState) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.closed or self.failed;
+    }
+
+    fn pushEvent(self: *SseState, event_name: []const u8, data: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+
+        if (std.mem.eql(u8, event_name, "endpoint")) {
+            const trimmed = std.mem.trim(u8, data, " \t\r\n");
+            if (trimmed.len > 0 and self.endpoint_url == null) {
+                if (resolveEndpointUrl(self.allocator, self.io, self.url, trimmed, self.allow_loopback)) |resolved| {
+                    self.endpoint_url = resolved;
+                    self.cond.broadcast(self.io);
+                } else |_| {
+                    self.failed = true;
+                    self.cond.broadcast(self.io);
+                }
+            }
+            return;
+        }
+
+        if (event_name.len == 0 or std.mem.eql(u8, event_name, "message")) {
+            const trimmed = std.mem.trim(u8, data, " \t\r\n");
+            if (trimmed.len == 0 or trimmed.len >= max_line) return;
+            if (self.messages.items.len >= max_inbound_frames) {
+                self.failed = true;
+                self.cond.broadcast(self.io);
+                return;
+            }
+            const copy = self.allocator.dupe(u8, trimmed) catch {
+                self.failed = true;
+                self.cond.broadcast(self.io);
+                return;
+            };
+            self.messages.append(self.allocator, copy) catch {
+                self.allocator.free(copy);
+                self.failed = true;
+                self.cond.broadcast(self.io);
+                return;
+            };
+            self.cond.broadcast(self.io);
+        }
+    }
+
+    fn sseCallback(ctx: *anyopaque, event: sse.Event) anyerror!void {
+        const self: *SseState = @ptrCast(@alignCast(ctx));
+        self.pushEvent(event.event, event.data);
+    }
+
+    fn readerThread(self: *SseState) void {
+        self.runReader() catch {};
+        self.mutex.lockUncancelable(self.io);
+        self.closed = true;
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn runReader(self: *SseState) !void {
+        const uri = std.Uri.parse(self.url) catch return error.InvalidMcpConfig;
+        var client: std.http.Client = .{ .allocator = self.allocator, .io = self.io };
+        defer client.deinit();
+        var proxy_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer proxy_arena.deinit();
+        if (self.environ) |env| client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
+
+        var hdrs: std.ArrayList(std.http.Header) = .empty;
+        defer hdrs.deinit(self.allocator);
+        try hdrs.append(self.allocator, .{ .name = "accept", .value = "text/event-stream" });
+        try hdrs.append(self.allocator, .{ .name = "cache-control", .value = "no-cache" });
+        var auth_buf: ?[]u8 = null;
+        defer if (auth_buf) |v| self.allocator.free(v);
+        var has_auth = false;
+        for (self.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) has_auth = true;
+            try hdrs.append(self.allocator, .{ .name = h.name, .value = h.value });
+        }
+        if (!has_auth) {
+            if (self.bearer_token) |tok| {
+                auth_buf = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{tok});
+                try hdrs.append(self.allocator, .{ .name = "authorization", .value = auth_buf.? });
+            }
+        }
+
+        var req = client.request(.GET, uri, .{ .extra_headers = hdrs.items, .redirect_behavior = .unhandled }) catch return;
+        defer req.deinit();
+        if (req.connection) |conn| self.cancel_socket.set(self.io, conn.stream_writer.stream);
+        defer self.cancel_socket.clear(self.io);
+        req.sendBodiless() catch return;
+
+        var redirect_buf: [4096]u8 = undefined;
+        var response = req.receiveHead(&redirect_buf) catch return;
+        if (response.head.status == .unauthorized) {
+            self.mutex.lockUncancelable(self.io);
+            self.unauthorized = true;
+            self.failed = true;
+            self.cond.broadcast(self.io);
+            self.mutex.unlock(self.io);
+            return;
+        }
+        if (response.head.status != .ok) {
+            self.mutex.lockUncancelable(self.io);
+            self.failed = true;
+            self.cond.broadcast(self.io);
+            self.mutex.unlock(self.io);
+            return;
+        }
+
+        var parser = sse.Decoder.init(self.allocator, max_line);
+        defer parser.deinit();
+        const sink: sse.Sink = .{ .context = self, .emit = sseCallback };
+
+        var transfer_buf: [8192]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
+        const reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
+
+        var chunk: [4096]u8 = undefined;
+        while (!self.isClosed()) {
+            const buffered = reader.buffered();
+            if (buffered.len > 0) {
+                parser.feed(buffered, sink) catch break;
+                reader.toss(buffered.len);
+                continue;
+            }
+            var vectors = [_][]u8{&chunk};
+            const n = reader.readVec(&vectors) catch break;
+            if (n == 0) break;
+            parser.feed(chunk[0..n], sink) catch break;
+        }
+        parser.finish() catch {};
+    }
+
+    fn waitForEndpoint(self: *SseState, timeout_ms: u32) ![]const u8 {
+        const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromMilliseconds(timeout_ms));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.endpoint_url == null and !self.closed and !self.failed) {
+            const now = std.Io.Clock.awake.now(self.io);
+            const rem_ns = deadline.nanoseconds - now.nanoseconds;
+            if (rem_ns <= 0) return error.McpTimeout;
+            const step_ms: i64 = @intCast(@min(@divTrunc(rem_ns, std.time.ns_per_ms) + 1, 50));
+            self.cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(step_ms), .clock = .awake } }) catch {};
+        }
+        if (self.unauthorized) return error.McpUnauthorized;
+        if (self.endpoint_url) |ep| return ep;
+        return error.McpDisconnected;
+    }
+
+    fn popMessage(self: *SseState, timeout_ms: u32, cancel: ?model.Cancel) ![]u8 {
+        const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromMilliseconds(timeout_ms));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.messages.items.len == 0 and !self.closed and !self.failed) {
+            if (cancel) |c| if (c.isCanceled()) return error.Canceled;
+            const now = std.Io.Clock.awake.now(self.io);
+            const rem_ns = deadline.nanoseconds - now.nanoseconds;
+            if (rem_ns <= 0) return error.McpTimeout;
+            const step_ms: i64 = @intCast(@min(@divTrunc(rem_ns, std.time.ns_per_ms) + 1, 50));
+            self.cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(step_ms), .clock = .awake } }) catch {};
+        }
+        if (self.messages.items.len > 0) {
+            return self.messages.orderedRemove(0);
+        }
+        if (self.unauthorized) return error.McpUnauthorized;
+        return error.McpDisconnected;
+    }
+};
+
 pub const Client = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    transport: TransportKind = .stdio,
     child: std.process.Child,
+    http_state: ?*HttpState = null,
+    sse_state: ?*SseState = null,
     timeout_ms: u32,
     pending: std.ArrayList(u8) = .empty,
     next_id: u32 = 1,
@@ -39,10 +315,18 @@ pub const Client = struct {
     has_tools: bool = false,
     cancel: ?model.Cancel = null,
 
-    /// An explicit command, with no intervening shell. This is not a sandbox.
+    /// Starts an MCP client using stdio, Streamable HTTP, or Legacy SSE transport.
     pub fn start(a: std.mem.Allocator, io: std.Io, config: Config) !Client {
+        if (config.timeout_ms == 0 or config.timeout_ms > 300_000) return error.InvalidMcpConfig;
+        return switch (config.transport) {
+            .stdio => startStdio(a, io, config),
+            .http => startHttp(a, io, config),
+            .sse => startSse(a, io, config),
+        };
+    }
+
+    fn startStdio(a: std.mem.Allocator, io: std.Io, config: Config) !Client {
         if (config.cwd.len > 4096 or config.argv.len == 0 or config.argv.len > 128 or config.argv[0].len == 0 or
-            config.timeout_ms == 0 or config.timeout_ms > 300_000 or
             !std.fs.path.isAbsolute(config.cwd) or std.mem.indexOfScalar(u8, config.cwd, 0) != null or
             !std.unicode.utf8ValidateSlice(config.cwd))
             return error.InvalidMcpConfig;
@@ -51,8 +335,6 @@ pub const Client = struct {
         }
         var extra_reads: [2][]const u8 = undefined;
         var extra_read_count: usize = 0;
-        // Allow reading an explicit script/executable argument directory if supplied as an absolute path
-        // (e.g. `python3 /path/to/mcp_server.py`), while never broadening to `$HOME` or `/`.
         for (config.argv[1..]) |arg| {
             if (extra_read_count >= extra_reads.len) break;
             if (std.fs.path.isAbsolute(arg)) {
@@ -73,18 +355,114 @@ pub const Client = struct {
             .stderr = .ignore,
             .extra_read_paths = extra_reads[0..extra_read_count],
         });
-        return .{ .allocator = a, .io = io, .child = child, .timeout_ms = config.timeout_ms };
+        return .{
+            .allocator = a,
+            .io = io,
+            .transport = .stdio,
+            .child = child,
+            .timeout_ms = config.timeout_ms,
+        };
+    }
+
+    fn startHttp(a: std.mem.Allocator, io: std.Io, config: Config) !Client {
+        try validateRemoteConfig(io, config);
+        const state = try a.create(HttpState);
+        errdefer a.destroy(state);
+        state.* = .{
+            .url = try a.dupe(u8, config.url),
+            .headers = try dupeHeaders(a, config.headers),
+            .bearer_token = if (config.bearer_token) |t| try a.dupe(u8, t) else null,
+            .environ = config.environ,
+            .allow_loopback = config.allow_loopback,
+        };
+        return .{
+            .allocator = a,
+            .io = io,
+            .transport = .http,
+            .child = emptyChild(),
+            .http_state = state,
+            .timeout_ms = config.timeout_ms,
+        };
+    }
+
+    fn startSse(a: std.mem.Allocator, io: std.Io, config: Config) !Client {
+        try validateRemoteConfig(io, config);
+        const state = try a.create(SseState);
+        const dup_url = a.dupe(u8, config.url) catch |err| {
+            a.destroy(state);
+            return err;
+        };
+        const dup_headers = dupeHeaders(a, config.headers) catch |err| {
+            a.free(dup_url);
+            a.destroy(state);
+            return err;
+        };
+        const dup_token = if (config.bearer_token) |t| a.dupe(u8, t) catch |err| {
+            for (dup_headers) |h| {
+                a.free(h.name);
+                a.free(h.value);
+            }
+            a.free(dup_headers);
+            a.free(dup_url);
+            a.destroy(state);
+            return err;
+        } else null;
+        state.* = .{
+            .allocator = a,
+            .io = io,
+            .url = dup_url,
+            .headers = dup_headers,
+            .bearer_token = dup_token,
+            .environ = config.environ,
+            .allow_loopback = config.allow_loopback,
+        };
+        errdefer state.deinit();
+        state.thread = try std.Thread.spawn(.{}, SseState.readerThread, .{state});
+        _ = try state.waitForEndpoint(config.timeout_ms);
+        return .{
+            .allocator = a,
+            .io = io,
+            .transport = .sse,
+            .child = emptyChild(),
+            .sse_state = state,
+            .timeout_ms = config.timeout_ms,
+        };
     }
 
     pub fn deinit(self: *Client) void {
         self.terminate();
+        if (self.http_state) |hs| {
+            hs.deinit(self.allocator);
+            self.http_state = null;
+        }
+        if (self.sse_state) |ss| {
+            ss.deinit();
+            self.sse_state = null;
+        }
         self.pending.deinit(self.allocator);
         self.* = undefined;
     }
 
     fn terminate(self: *Client) void {
-        if (self.child.id) |pid| std.posix.kill(-pid, .KILL) catch {};
-        self.child.kill(self.io);
+        switch (self.transport) {
+            .stdio => {
+                if (self.child.id) |pid| std.posix.kill(-pid, .KILL) catch {};
+                self.child.kill(self.io);
+            },
+            .http => {
+                if (self.http_state) |hs| {
+                    if (hs.connected) {
+                        if (hs.session_id) |sid| {
+                            self.sendHttpDeleteBestEffort(hs, sid);
+                        }
+                        hs.connected = false;
+                    }
+                }
+            },
+            .sse => {
+                if (self.sse_state) |ss| ss.stop();
+            },
+        }
         self.ready = false;
         self.has_tools = false;
     }
@@ -139,13 +517,25 @@ pub const Client = struct {
     }
 
     fn exchange(self: *Client, id: ?u32, payload: anytype) !?Reply {
-        if (self.child.id == null) return error.McpDisconnected;
         const encoded = try std.json.Stringify.valueAlloc(self.allocator, payload, .{});
         defer self.allocator.free(encoded);
         if (encoded.len >= max_line) return error.McpRequestTooLarge;
-        return self.exchangeTimed(id, encoded) catch |err| {
-            if (err != error.McpRemoteError) self.terminate();
-            return err;
+        return switch (self.transport) {
+            .stdio => blk: {
+                if (self.child.id == null) return error.McpDisconnected;
+                break :blk self.exchangeTimed(id, encoded) catch |err| {
+                    if (err != error.McpRemoteError) self.terminate();
+                    return err;
+                };
+            },
+            .http => self.exchangeHttpTimed(id, encoded) catch |err| {
+                if (err != error.McpRemoteError) self.terminate();
+                return err;
+            },
+            .sse => self.exchangeSse(id, encoded) catch |err| {
+                if (err != error.McpRemoteError) self.terminate();
+                return err;
+            },
         };
     }
 
@@ -176,50 +566,277 @@ pub const Client = struct {
         };
     }
 
+    fn exchangeHttpTimed(self: *Client, id: ?u32, encoded: []const u8) !?Reply {
+        if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
+        var cancel_socket: model.CancelSocket = .{};
+        const Completion = union(enum) { reply: anyerror!?Reply, timer: std.Io.Cancelable!void, cancel: std.Io.Cancelable!void };
+        var storage: [3]Completion = undefined;
+        var select = std.Io.Select(Completion).init(self.io, &storage);
+        defer while (select.cancel()) |item| switch (item) {
+            .reply => |result| if (result) |owned| {
+                if (owned) |reply| reply.deinit();
+            } else |_| {},
+            .timer, .cancel => {},
+        };
+        try select.concurrent(.timer, timer, .{ self.io, self.timeout_ms });
+        try select.concurrent(.reply, exchangeHttp, .{ self, id, encoded, &cancel_socket });
+        if (self.cancel) |cancel| try select.concurrent(.cancel, waitCancel, .{ cancel, self.io });
+        return switch (try select.await()) {
+            .reply => |reply| reply,
+            .timer => |finished| blk: {
+                cancel_socket.abort(self.io);
+                try finished;
+                break :blk error.McpTimeout;
+            },
+            .cancel => |finished| blk: {
+                cancel_socket.abort(self.io);
+                try finished;
+                break :blk error.Canceled;
+            },
+        };
+    }
+
+    fn exchangeHttp(self: *Client, id: ?u32, encoded: []const u8, cancel_socket: *model.CancelSocket) anyerror!?Reply {
+        const hs = self.http_state orelse return error.McpDisconnected;
+        if (!hs.connected) return error.McpDisconnected;
+
+        const uri = std.Uri.parse(hs.url) catch return error.InvalidMcpConfig;
+        var client: std.http.Client = .{ .allocator = self.allocator, .io = self.io };
+        defer client.deinit();
+        var proxy_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer proxy_arena.deinit();
+        if (hs.environ) |env| client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
+
+        var hdrs: std.ArrayList(std.http.Header) = .empty;
+        defer hdrs.deinit(self.allocator);
+        try hdrs.append(self.allocator, .{ .name = "content-type", .value = "application/json" });
+        try hdrs.append(self.allocator, .{ .name = "accept", .value = "application/json, text/event-stream" });
+        try hdrs.append(self.allocator, .{ .name = "mcp-protocol-version", .value = preferred_version });
+        if (hs.session_id) |sid| {
+            try hdrs.append(self.allocator, .{ .name = "mcp-session-id", .value = sid });
+        }
+
+        var auth_buf: ?[]u8 = null;
+        defer if (auth_buf) |v| self.allocator.free(v);
+        var has_auth = false;
+        for (hs.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) has_auth = true;
+            try hdrs.append(self.allocator, .{ .name = h.name, .value = h.value });
+        }
+        if (!has_auth) {
+            if (hs.bearer_token) |tok| {
+                auth_buf = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{tok});
+                try hdrs.append(self.allocator, .{ .name = "authorization", .value = auth_buf.? });
+            }
+        }
+
+        var req = try client.request(.POST, uri, .{ .extra_headers = hdrs.items, .redirect_behavior = .unhandled });
+        defer req.deinit();
+        if (req.connection) |conn| cancel_socket.set(self.io, conn.stream_writer.stream);
+        defer cancel_socket.clear(self.io);
+
+        req.transfer_encoding = .{ .content_length = encoded.len };
+        var body_writer = try req.sendBodyUnflushed(&.{});
+        try body_writer.writer.writeAll(encoded);
+        try body_writer.end();
+        try req.connection.?.flush();
+
+        var redirect_buf: [4096]u8 = undefined;
+        var response = try req.receiveHead(&redirect_buf);
+
+        // Capture Mcp-Session-Id response header if provided.
+        var header_it = response.head.iterateHeaders();
+        while (header_it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id") and h.value.len > 0 and h.value.len <= 512) {
+                if (hs.session_id) |old| self.allocator.free(old);
+                hs.session_id = try self.allocator.dupe(u8, h.value);
+                break;
+            }
+        }
+
+        if (response.head.status == .unauthorized) return error.McpUnauthorized;
+        const status_code = @backingInt(response.head.status);
+        if (status_code < 200 or status_code >= 300) return error.McpHttpError;
+
+        if (id == null) {
+            // Notifications may receive 202 Accepted or 204 No Content with empty body.
+            return null;
+        }
+
+        // Inspect response.head before readerDecompressing invalidates header slices.
+        const is_sse = std.ascii.findIgnoreCase(response.head.content_type orelse "", "text/event-stream") != null;
+
+        var transfer_buf: [8192]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
+        const reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
+        const body = reader.allocRemaining(self.allocator, .limited(max_http_body)) catch |err| switch (err) {
+            error.StreamTooLong => return error.McpResponseTooLarge,
+            else => return err,
+        };
+        defer self.allocator.free(body);
+
+        const expected = id.?;
+
+        if (is_sse) {
+            return try self.parseSseResponseBody(body, expected);
+        }
+        return (try self.parseJsonRpcFrame(std.mem.trim(u8, body, " \t\r\n"), expected)) orelse error.InvalidMcpMessage;
+    }
+
+    fn sendHttpDeleteBestEffort(self: *Client, hs: *HttpState, session_id: []const u8) void {
+        const uri = std.Uri.parse(hs.url) catch return;
+        var client: std.http.Client = .{ .allocator = self.allocator, .io = self.io };
+        defer client.deinit();
+        var hdrs: [2]std.http.Header = .{
+            .{ .name = "mcp-session-id", .value = session_id },
+            .{ .name = "mcp-protocol-version", .value = preferred_version },
+        };
+        var req = client.request(.DELETE, uri, .{ .extra_headers = &hdrs, .redirect_behavior = .unhandled }) catch return;
+        defer req.deinit();
+        req.sendBodiless() catch return;
+        var rbuf: [1024]u8 = undefined;
+        _ = req.receiveHead(&rbuf) catch {};
+    }
+
+    fn exchangeSse(self: *Client, id: ?u32, encoded: []const u8) !?Reply {
+        const ss = self.sse_state orelse return error.McpDisconnected;
+        if (ss.isClosed()) return error.McpDisconnected;
+        const endpoint = ss.endpoint_url orelse return error.McpDisconnected;
+
+        const uri = std.Uri.parse(endpoint) catch return error.InvalidMcpConfig;
+        var client: std.http.Client = .{ .allocator = self.allocator, .io = self.io };
+        defer client.deinit();
+        var proxy_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer proxy_arena.deinit();
+        if (ss.environ) |env| client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
+
+        var hdrs: std.ArrayList(std.http.Header) = .empty;
+        defer hdrs.deinit(self.allocator);
+        try hdrs.append(self.allocator, .{ .name = "content-type", .value = "application/json" });
+        var auth_buf: ?[]u8 = null;
+        defer if (auth_buf) |v| self.allocator.free(v);
+        var has_auth = false;
+        for (ss.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) has_auth = true;
+            try hdrs.append(self.allocator, .{ .name = h.name, .value = h.value });
+        }
+        if (!has_auth) {
+            if (ss.bearer_token) |tok| {
+                auth_buf = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{tok});
+                try hdrs.append(self.allocator, .{ .name = "authorization", .value = auth_buf.? });
+            }
+        }
+
+        var req = try client.request(.POST, uri, .{ .extra_headers = hdrs.items, .redirect_behavior = .unhandled });
+        defer req.deinit();
+        req.transfer_encoding = .{ .content_length = encoded.len };
+        var body_writer = try req.sendBodyUnflushed(&.{});
+        try body_writer.writer.writeAll(encoded);
+        try body_writer.end();
+        try req.connection.?.flush();
+
+        var redirect_buf: [4096]u8 = undefined;
+        const response = try req.receiveHead(&redirect_buf);
+        if (response.head.status == .unauthorized) return error.McpUnauthorized;
+        const code = @backingInt(response.head.status);
+        if (code < 200 or code >= 300) return error.McpHttpError;
+
+        const expected = id orelse return null;
+        for (0..max_inbound_frames) |_| {
+            const msg = try ss.popMessage(self.timeout_ms, self.cancel);
+            defer self.allocator.free(msg);
+            if (try self.parseJsonRpcFrame(msg, expected)) |reply| return reply;
+        }
+        return error.TooManyMcpFrames;
+    }
+
+    fn parseSseResponseBody(self: *Client, body: []const u8, expected: u32) !Reply {
+        const Collector = struct {
+            client: *Client,
+            expected: u32,
+            reply: ?Reply = null,
+            err: ?anyerror = null,
+            frames: usize = 0,
+
+            fn emit(ctx: *anyopaque, event: sse.Event) anyerror!void {
+                const c: *@This() = @ptrCast(@alignCast(ctx));
+                if (c.reply != null or c.err != null) return;
+                const trimmed = std.mem.trim(u8, event.data, " \t\r\n");
+                if (trimmed.len == 0) return;
+                c.frames += 1;
+                if (c.frames > max_inbound_frames) {
+                    c.err = error.TooManyMcpFrames;
+                    return;
+                }
+                if (c.client.parseJsonRpcFrame(trimmed, c.expected)) |maybe_reply| {
+                    if (maybe_reply) |rep| c.reply = rep;
+                } else |e| {
+                    c.err = e;
+                }
+            }
+        };
+
+        var collector: Collector = .{ .client = self, .expected = expected };
+        var parser = sse.Decoder.init(self.allocator, max_line);
+        defer parser.deinit();
+        const sink: sse.Sink = .{ .context = &collector, .emit = Collector.emit };
+        try parser.feed(body, sink);
+        if (!std.mem.endsWith(u8, body, "\n\n")) try parser.feed("\n\n", sink);
+        try parser.finish();
+        if (collector.err) |e| return e;
+        return collector.reply orelse error.InvalidMcpMessage;
+    }
+
+    fn parseJsonRpcFrame(self: *Client, frame: []const u8, expected: u32) !?Reply {
+        var id_buffer: [10]u8 = undefined;
+        const expected_id = std.fmt.bufPrint(&id_buffer, "{d}", .{expected}) catch unreachable;
+        try validateFrame(frame);
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, frame, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidMcpMessage,
+        };
+        errdefer parsed.deinit();
+        const root = parsed.value;
+        if (root != .object) return error.InvalidMcpMessage;
+        const rpc = get(root, "jsonrpc");
+        if (rpc != .string or !std.mem.eql(u8, rpc.string, "2.0")) return error.InvalidMcpMessage;
+        const request_id = get(root, "id");
+        const result = root.object.get("result");
+        const remote_error = root.object.get("error");
+        if (root.object.get("method")) |method| {
+            if (method != .string or method.string.len == 0 or result != null or remote_error != null) return error.InvalidMcpMessage;
+            if (root.object.contains("id")) return error.UnsupportedMcpServerRequest;
+            parsed.deinit();
+            return null;
+        }
+        if (request_id != .number_string or !std.mem.eql(u8, request_id.number_string, expected_id)) return error.UnexpectedMcpReplyId;
+        if ((result == null) == (remote_error == null)) return error.InvalidMcpMessage;
+        if (remote_error) |failure| {
+            if (failure != .object) return error.InvalidMcpMessage;
+            const code = get(failure, "code");
+            if (code != .number_string or get(failure, "message") != .string) return error.InvalidMcpMessage;
+            _ = std.fmt.parseInt(i32, code.number_string, 10) catch return error.InvalidMcpMessage;
+            return error.McpRemoteError;
+        }
+        return .{ .parsed = parsed };
+    }
+
     fn exchangeFrames(self: *Client, id: ?u32, encoded: []const u8) anyerror!?Reply {
         try self.child.stdin.?.writeStreamingAll(self.io, encoded);
         try self.child.stdin.?.writeStreamingAll(self.io, "\n");
         const expected = id orelse return null;
-        var id_buffer: [10]u8 = undefined;
-        const expected_id = std.fmt.bufPrint(&id_buffer, "{d}", .{expected}) catch unreachable;
         var aggregate: usize = 0;
         for (0..max_inbound_frames) |_| {
             const len = try self.frameLength();
             aggregate += len + 1;
             if (aggregate > 4 * max_line) return error.McpResponseTooLarge;
-            const frame = self.pending.items[0..len];
-            try validateFrame(frame);
-            const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, frame, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.InvalidMcpMessage,
-            };
-            errdefer parsed.deinit();
+            const frame = try self.allocator.dupe(u8, self.pending.items[0..len]);
+            defer self.allocator.free(frame);
             const tail = self.pending.items[len + 1 ..];
             std.mem.copyForwards(u8, self.pending.items[0..tail.len], tail);
             self.pending.items.len = tail.len;
-            const root = parsed.value;
-            if (root != .object) return error.InvalidMcpMessage;
-            const rpc = get(root, "jsonrpc");
-            if (rpc != .string or !std.mem.eql(u8, rpc.string, "2.0")) return error.InvalidMcpMessage;
-            const request_id = get(root, "id");
-            const result = root.object.get("result");
-            const remote_error = root.object.get("error");
-            if (root.object.get("method")) |method| {
-                if (method != .string or method.string.len == 0 or result != null or remote_error != null) return error.InvalidMcpMessage;
-                if (root.object.contains("id")) return error.UnsupportedMcpServerRequest;
-                parsed.deinit();
-                continue;
-            }
-            if (request_id != .number_string or !std.mem.eql(u8, request_id.number_string, expected_id)) return error.UnexpectedMcpReplyId;
-            if ((result == null) == (remote_error == null)) return error.InvalidMcpMessage;
-            if (remote_error) |failure| {
-                if (failure != .object) return error.InvalidMcpMessage;
-                const code = get(failure, "code");
-                if (code != .number_string or get(failure, "message") != .string) return error.InvalidMcpMessage;
-                _ = std.fmt.parseInt(i32, code.number_string, 10) catch return error.InvalidMcpMessage;
-                return error.McpRemoteError;
-            }
-            return .{ .parsed = parsed };
+            if (try self.parseJsonRpcFrame(frame, expected)) |reply| return reply;
         }
         return error.TooManyMcpFrames;
     }
@@ -242,6 +859,67 @@ pub const Client = struct {
         }
     }
 };
+
+fn emptyChild() std.process.Child {
+    return .{
+        .id = null,
+        .thread_handle = if (@import("builtin").target.os.tag == .windows) undefined else {},
+        .stdin = null,
+        .stdout = null,
+        .stderr = null,
+        .request_resource_usage_statistics = false,
+        .resource_usage_statistics = .{},
+    };
+}
+
+fn validateRemoteConfig(io: std.Io, config: Config) !void {
+    if (config.url.len == 0 or config.url.len > 4096) return error.InvalidMcpConfig;
+    const uri = std.Uri.parse(config.url) catch return error.InvalidMcpConfig;
+    web_fetch.validateUriBasics(uri) catch return error.InvalidMcpConfig;
+    web_fetch.validateUrlSsrf(io, uri, config.allow_loopback) catch return error.McpSsrfBlocked;
+    try http_headers.validateAll(config.headers);
+    if (config.bearer_token) |tok| {
+        if (std.mem.indexOfAny(u8, tok, "\r\n") != null) return error.InvalidMcpConfig;
+    }
+}
+
+fn resolveEndpointUrl(allocator: std.mem.Allocator, io: std.Io, base_url: []const u8, raw_endpoint: []const u8, allow_loopback: bool) ![]u8 {
+    if (std.mem.startsWith(u8, raw_endpoint, "http://") or std.mem.startsWith(u8, raw_endpoint, "https://")) {
+        const uri = std.Uri.parse(raw_endpoint) catch return error.InvalidMcpMessage;
+        web_fetch.validateUriBasics(uri) catch return error.InvalidMcpMessage;
+        web_fetch.validateUrlSsrf(io, uri, allow_loopback) catch return error.McpSsrfBlocked;
+        return try allocator.dupe(u8, raw_endpoint);
+    }
+    const base_uri = std.Uri.parse(base_url) catch return error.InvalidMcpConfig;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = std.Io.net.HostName.fromUri(base_uri, &host_buf) catch return error.InvalidMcpConfig;
+    const path = if (std.mem.startsWith(u8, raw_endpoint, "/")) raw_endpoint else try std.fmt.allocPrint(allocator, "/{s}", .{raw_endpoint});
+    defer if (!std.mem.startsWith(u8, raw_endpoint, "/")) allocator.free(path);
+    if (base_uri.port) |p| {
+        return try std.fmt.allocPrint(allocator, "{s}://{s}:{d}{s}", .{ base_uri.scheme, host.bytes, p, path });
+    }
+    return try std.fmt.allocPrint(allocator, "{s}://{s}{s}", .{ base_uri.scheme, host.bytes, path });
+}
+
+fn dupeHeaders(a: std.mem.Allocator, headers: []const std.http.Header) ![]OwnedHeader {
+    const out = try a.alloc(OwnedHeader, headers.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (out[0..initialized]) |h| {
+            a.free(h.name);
+            a.free(h.value);
+        }
+        a.free(out);
+    }
+    for (headers, out) |h, *dst| {
+        dst.* = .{
+            .name = try a.dupe(u8, h.name),
+            .value = try a.dupe(u8, h.value),
+        };
+        initialized += 1;
+    }
+    return out;
+}
 
 fn timer(io: std.Io, ms: u32) std.Io.Cancelable!void {
     try io.sleep(.fromMilliseconds(ms), .awake);
@@ -266,8 +944,6 @@ fn supportedVersion(version: []const u8) bool {
     return false;
 }
 
-// Bound parser nesting before constructing a dynamic value. The JSON parser
-// remains responsible for syntax, escape validity and duplicate keys.
 fn validateFrame(frame: []const u8) !void {
     if (!std.unicode.utf8ValidateSlice(frame)) return error.InvalidMcpMessage;
     var nesting: usize = 0;
@@ -380,4 +1056,219 @@ test "MCP deadline terminates and reaps a stalled server" {
     defer client.deinit();
     try std.testing.expectError(error.McpTimeout, client.initialize());
     try std.testing.expectEqual(null, client.child.id);
+}
+
+test "MCP Streamable HTTP handles JSON + SSE responses, session IDs, and SSRF guard" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+
+    // SSRF guard blocks loopback by default.
+    try std.testing.expectError(error.McpSsrfBlocked, Client.start(a, io, .{
+        .transport = .http,
+        .url = "http://127.0.0.1:9999/mcp",
+    }));
+
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const MockHttpMcp = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        fn run(ctx: @This()) void {
+            var served: usize = 0;
+            while (served < 5) : (served += 1) {
+                var stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = stream.reader(ctx.io, &rbuf);
+                var writer = stream.writer(ctx.io, &wbuf);
+                var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_server.receiveHead() catch return;
+                if (req.head.method == .DELETE) {
+                    req.respond("", .{ .status = .no_content }) catch {};
+                    continue;
+                }
+                var bbuf: [4096]u8 = undefined;
+                const br = req.readerExpectNone(&bbuf);
+                const body = br.allocRemaining(std.heap.page_allocator, .limited(16 * 1024)) catch "";
+                defer if (body.len > 0) std.heap.page_allocator.free(body);
+                if (std.mem.indexOf(u8, body, "\"initialize\"") != null) {
+                    req.respond(
+                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"serverInfo\":{\"name\":\"http-mcp\",\"version\":\"1\"},\"capabilities\":{\"tools\":{}}}}",
+                        .{ .extra_headers = &.{
+                            .{ .name = "content-type", .value = "application/json" },
+                            .{ .name = "mcp-session-id", .value = "sess-42" },
+                        } },
+                    ) catch {};
+                } else if (std.mem.indexOf(u8, body, "\"notifications/initialized\"") != null) {
+                    req.respond("", .{ .status = .accepted }) catch {};
+                } else if (std.mem.indexOf(u8, body, "\"tools/list\"") != null) {
+                    // Respond via SSE framing to exercise Streamable HTTP SSE path!
+                    req.respond(
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n",
+                        .{ .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }} },
+                    ) catch {};
+                } else if (std.mem.indexOf(u8, body, "\"tools/call\"") != null) {
+                    req.respond(
+                        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong-http\"}]}}",
+                        .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} },
+                    ) catch {};
+                }
+            }
+        }
+    };
+
+    var thread = try std.Thread.spawn(.{}, MockHttpMcp.run, .{MockHttpMcp{ .srv = &server, .io = io }});
+    defer thread.join();
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/mcp", .{port});
+    defer a.free(url);
+
+    var client = try Client.start(a, io, .{
+        .transport = .http,
+        .url = url,
+        .bearer_token = "tok-123",
+        .allow_loopback = true,
+        .timeout_ms = 5000,
+    });
+    defer client.deinit();
+
+    try client.initialize();
+    try std.testing.expect(client.supportsTools());
+    try std.testing.expectEqualStrings("sess-42", client.http_state.?.session_id.?);
+
+    const list_reply = try client.listTools();
+    defer list_reply.deinit();
+    try std.testing.expectEqual(@as(usize, 1), get(list_reply.result(), "tools").array.items.len);
+
+    var empty_obj: std.json.ObjectMap = .empty;
+    const call_reply = try client.callTool("ping", .{ .object = empty_obj });
+    defer call_reply.deinit();
+    const content = get(call_reply.result(), "content").array.items[0];
+    try std.testing.expectEqualStrings("pong-http", get(content, "text").string);
+    empty_obj.deinit(a);
+}
+
+test "MCP Legacy SSE receives endpoint event and exchanges JSON-RPC over SSE stream" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const SharedSse = struct {
+        io: std.Io,
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        pending: std.ArrayList([]u8) = .empty,
+        done: bool = false,
+
+        fn push(self: *@This(), msg: []const u8) void {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const copy = std.heap.page_allocator.dupe(u8, msg) catch return;
+            self.pending.append(std.heap.page_allocator, copy) catch return;
+            self.cond.broadcast(self.io);
+        }
+    };
+
+    var shared: SharedSse = .{ .io = io };
+
+    const SseServer = struct {
+        srv: *std.Io.net.Server,
+        shared: *SharedSse,
+
+        fn run(ctx: @This()) void {
+            // Connection 1: GET /sse (stays open and pushes events)
+            const sse_stream = ctx.srv.accept(ctx.shared.io) catch return;
+            const WriterThread = struct {
+                stream: std.Io.net.Stream,
+                shared: *SharedSse,
+                fn runWriter(wctx: @This()) void {
+                    defer wctx.stream.close(wctx.shared.io);
+                    var rbuf: [2048]u8 = undefined;
+                    var wbuf: [2048]u8 = undefined;
+                    var reader = wctx.stream.reader(wctx.shared.io, &rbuf);
+                    var writer = wctx.stream.writer(wctx.shared.io, &wbuf);
+                    var http_srv = std.http.Server.init(&reader.interface, &writer.interface);
+                    const req = http_srv.receiveHead() catch return;
+                    _ = req;
+                    const head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\nevent: endpoint\ndata: /messages\n\n";
+                    writer.interface.writeAll(head) catch return;
+                    writer.interface.flush() catch return;
+                    while (true) {
+                        wctx.shared.mutex.lockUncancelable(wctx.shared.io);
+                        while (wctx.shared.pending.items.len == 0 and !wctx.shared.done) {
+                            wctx.shared.cond.waitTimeout(wctx.shared.io, &wctx.shared.mutex, .{ .duration = .{ .raw = .fromMilliseconds(25), .clock = .awake } }) catch {};
+                        }
+                        if (wctx.shared.pending.items.len == 0 and wctx.shared.done) {
+                            wctx.shared.mutex.unlock(wctx.shared.io);
+                            break;
+                        }
+                        const msg = wctx.shared.pending.orderedRemove(0);
+                        wctx.shared.mutex.unlock(wctx.shared.io);
+                        defer std.heap.page_allocator.free(msg);
+                        writer.interface.writeAll(msg) catch break;
+                        writer.interface.flush() catch break;
+                    }
+                }
+            };
+            var sse_thread = std.Thread.spawn(.{}, WriterThread.runWriter, .{WriterThread{ .stream = sse_stream, .shared = ctx.shared }}) catch return;
+            defer {
+                ctx.shared.mutex.lockUncancelable(ctx.shared.io);
+                ctx.shared.done = true;
+                ctx.shared.cond.broadcast(ctx.shared.io);
+                ctx.shared.mutex.unlock(ctx.shared.io);
+                sse_thread.join();
+            }
+
+            // Connections 2..4: POST /messages (initialize, notifications/initialized, tools/list)
+            var count: usize = 0;
+            while (count < 3) : (count += 1) {
+                var post_stream = ctx.srv.accept(ctx.shared.io) catch return;
+                defer post_stream.close(ctx.shared.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = post_stream.reader(ctx.shared.io, &rbuf);
+                var writer = post_stream.writer(ctx.shared.io, &wbuf);
+                var http_srv = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_srv.receiveHead() catch return;
+                var bbuf: [4096]u8 = undefined;
+                const br = req.readerExpectNone(&bbuf);
+                const body = br.allocRemaining(std.heap.page_allocator, .limited(16 * 1024)) catch "";
+                defer if (body.len > 0) std.heap.page_allocator.free(body);
+                req.respond("", .{ .status = .accepted }) catch {};
+
+                if (std.mem.indexOf(u8, body, "\"initialize\"") != null) {
+                    ctx.shared.push("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"sse-mcp\",\"version\":\"1\"},\"capabilities\":{\"tools\":{}}}}\n\n");
+                } else if (std.mem.indexOf(u8, body, "\"tools/list\"") != null) {
+                    ctx.shared.push("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"hello\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n");
+                }
+            }
+        }
+    };
+
+    var thread = try std.Thread.spawn(.{}, SseServer.run, .{SseServer{ .srv = &server, .shared = &shared }});
+    defer thread.join();
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/sse", .{port});
+    defer a.free(url);
+
+    var client = try Client.start(a, io, .{
+        .transport = .sse,
+        .url = url,
+        .allow_loopback = true,
+        .timeout_ms = 5000,
+    });
+    defer client.deinit();
+
+    try client.initialize();
+    const list_reply = try client.listTools();
+    defer list_reply.deinit();
+    try std.testing.expectEqual(@as(usize, 1), get(list_reply.result(), "tools").array.items.len);
 }
