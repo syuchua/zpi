@@ -2404,9 +2404,9 @@ def check_tui_components(root, environment, server):
         # 2d. Automatic / and @ autocomplete popup below editor + Down/Esc/Tab interaction.
         slash_mark = len(transcript)
         os.write(master, b'/')
+        expect(b'/auth', slash_mark)
         expect(b'/context', slash_mark)
         expect(b'/cost', slash_mark)
-        expect(b'/help', slash_mark)
         down_mark = len(transcript)
         os.write(master, b'\x1b[B')
         expect(b'\xe2\x96\xb8 ', down_mark)  # ▸ highlight indicator
