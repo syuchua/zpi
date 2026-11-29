@@ -19,7 +19,7 @@ pub const Config = struct {
     context_window: u32 = 0,
     thinking_level: model.ThinkingLevel = .off,
     compat: Compat = .{},
-    timeout_ms: i64 = 60000,
+    timeout_ms: i64 = 120000,
 };
 
 pub const Compat = struct {

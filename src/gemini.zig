@@ -19,7 +19,7 @@ pub const Config = struct {
     max_tokens: u32 = 8192,
     context_window: u32 = 0,
     thinking_level: model.ThinkingLevel = .off,
-    timeout_ms: i64 = 60000,
+    timeout_ms: i64 = 120000,
 };
 
 pub const Client = struct {
