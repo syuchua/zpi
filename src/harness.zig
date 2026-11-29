@@ -91,6 +91,8 @@ pub const Options = struct {
     env_allow: []const []const u8 = &.{},
     subagent_isolation: SubagentIsolation = .shared,
     unattended: bool = false,
+    /// Upper bound on agent turns per prompt; null keeps the agent default (32).
+    max_turns: ?usize = null,
 };
 
 pub const Event = union(enum) {
@@ -301,6 +303,8 @@ pub const Harness = struct {
     sandbox: zpi.sandbox.Config = .{},
     subagent_isolation: SubagentIsolation = .shared,
     unattended: bool = false,
+    /// Overrides `agent.Agent.max_turns` on every (re)staged runtime; null keeps the default.
+    max_turns_override: ?usize = null,
     worktree_mutex: std.Io.Mutex = .init,
     approval: ?*const fn (?*anyopaque, zpi.security.Request) anyerror!zpi.security.ApprovalOutcome = null,
     approval_context: ?*anyopaque = null,
@@ -362,6 +366,7 @@ pub const Harness = struct {
             .sandbox = .{},
             .subagent_isolation = options.subagent_isolation,
             .unattended = options.unattended,
+            .max_turns_override = options.max_turns,
             .approval = null,
             .approval_context = null,
         };
@@ -834,6 +839,7 @@ pub const Harness = struct {
         self.runtime = agent.Agent.init(gpa, io, self.provider, self.enabled_tools, cwd);
         self.configureSecurity(&self.runtime);
         self.runtime.cancel = options.cancel_token;
+        if (self.max_turns_override) |limit| self.runtime.max_turns = limit;
         self.runtime.retry = self.settings.retry;
         self.runtime.compaction_hook = .{
             .context = self,
@@ -1127,6 +1133,7 @@ pub const Harness = struct {
         errdefer staged.deinit();
         self.configureSecurity(&staged);
         staged.cancel = self.runtime.cancel;
+        if (self.max_turns_override) |limit| staged.max_turns = limit;
         staged.retry = self.runtime.retry;
         staged.compaction_hook = self.runtime.compaction_hook;
         staged.steering_hook = self.runtime.steering_hook;
@@ -1187,6 +1194,7 @@ pub const Harness = struct {
         errdefer if (!installed) staged.deinit();
         self.configureSecurity(&staged);
         staged.cancel = self.runtime.cancel;
+        if (self.max_turns_override) |limit| staged.max_turns = limit;
         staged.retry = self.runtime.retry;
         staged.compaction_hook = self.runtime.compaction_hook;
         staged.steering_hook = self.runtime.steering_hook;
@@ -1296,6 +1304,7 @@ pub const Harness = struct {
         defer self.gpa.free(projected);
         var staged = agent.Agent.init(self.gpa, self.io, self.provider, self.enabled_tools, self.runtime.cwd);
         staged.timing = self.runtime.timing;
+        if (self.max_turns_override) |limit| staged.max_turns = limit;
         defer staged.deinit();
         try loadStoredMessages(&staged, projected);
         const Guard = struct {

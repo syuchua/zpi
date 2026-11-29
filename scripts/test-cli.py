@@ -1300,8 +1300,9 @@ def terminal_check(common, environment, session, tool_count):
         return transcript.find(marker, start)
 
     try:
-        banner = read_until(b'Ctrl-D exits')
-        ready = read_until(b'\x1b[?2004h', banner)
+        restored = read_until(b'resumed correctly')
+        ready = read_until(b'\x1b[?2004h', restored)
+        assert b'Ctrl-D exits' not in transcript[:ready], bytes(transcript[:ready])
         os.write(master, b'/help\n')
         read_until(b'Use --session PATH', ready)
         os.write(master, b'/hotkeys\n')
@@ -2726,12 +2727,11 @@ def check_resume_picker(root, environment):
         return transcript.find(marker, start)
 
     try:
-        expect(b'v' + installed_version())
-        expect(b'|__ / |  _ \\|_ _|')
-        expect(b'[Tools]')
         expect(b'first task alpha')
         expect(b'alpha answer')
-        expect(b'\x1b[?2004h')
+        ready = expect(b'\x1b[?2004h')
+        assert b'|__ / |  _ \\|_ _|' not in transcript[:ready], bytes(transcript[:ready])
+        assert b'[Tools]' not in transcript[:ready], bytes(transcript[:ready])
         s = len(transcript)
         os.write(master, b'/resume --list\n')
         expect(b'beta-session.jsonl', s)
@@ -3415,6 +3415,34 @@ def check_fullscreen_viewport(root, environment, server):
             'content': [{'text': width_text}],
         }},
     ]) + '\n')
+    # Fresh start (no restored history) renders the startup logo, skills, tools, and hints once.
+    fresh_master, fresh_slave = pty.openpty()
+    fcntl.ioctl(fresh_slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 70, 0, 0))
+    fresh_proc = subprocess.Popen(
+        [str(BINARY), '--no-proxy', '--no-session', '--provider', 'queue-fixture'],
+        cwd=root, env=env, stdin=fresh_slave, stdout=fresh_slave, stderr=fresh_slave,
+        close_fds=True, preexec_fn=lambda: (os.setsid(), fcntl.ioctl(fresh_slave, termios.TIOCSCTTY, 0)),
+    )
+    os.close(fresh_slave)
+    fresh_buf = bytearray()
+    try:
+        fresh_deadline = time.monotonic() + 10
+        while b'[Skills]' not in fresh_buf:
+            rem = fresh_deadline - time.monotonic()
+            assert rem > 0, ('fresh fullscreen startup timed out', bytes(fresh_buf[-2000:]))
+            if select.select([fresh_master], [], [], rem)[0]:
+                fresh_buf.extend(os.read(fresh_master, 16384))
+        assert b'____  ____  ___' in fresh_buf and b'fullscreen-fixture' in fresh_buf, fresh_buf
+        assert b'Ctrl-C interrupt' in fresh_buf and b'[Tools]' in fresh_buf, fresh_buf
+    finally:
+        os.write(fresh_master, b'/exit\r')
+        try:
+            fresh_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            fresh_proc.kill()
+            fresh_proc.wait()
+        os.close(fresh_master)
+
     args = [str(BINARY), '--no-proxy', '--provider', 'queue-fixture', '--session', str(initial_session)]
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 70, 0, 0))
@@ -3621,9 +3649,10 @@ def check_fullscreen_viewport(root, environment, server):
         paint_begin, paint_end = expect(sync_begin), expect(frame_end, expect(sync_begin))
         first_full_paint = bytes(transcript[paint_begin:paint_end])
         assert first_full_paint.startswith(sync_begin + b'\x1b[H'), first_full_paint
-        frame, pos = frame_with(b'[Skills]', 0, editor_row=36)
-        assert b'____  ____  ___' in frame and b'fullscreen-fixture' in frame, frame
-        assert b'Ctrl-C interrupt' in frame and b'[Tools]' in frame, frame
+        frame, pos = frame_with(b'initial assistant', 0, editor_row=36)
+        # Resuming a session does not reprint the startup logo/hints, and when
+        # the restored transcript fits on screen it does not pin a duplicate user header.
+        assert b'____  ____  ___' not in frame and b'[Skills]' not in frame, frame
         rows = frame.split(b'\n')
         assert '─'.encode() * 16 in rows[36], frame
         assert b'queue-fixture/queue-model' in rows[-2], frame
@@ -3631,9 +3660,8 @@ def check_fullscreen_viewport(root, environment, server):
         assert frame.count(b'(click to show more)') == 2, frame
         assert frame.count(b'Output') == 2, frame
         assert b'48;2;40;43;50' in frame, frame
-        assert b'> initial user' in rows[1], frame
-        for row in (rows[0], rows[2]):
-            assert b'48;2;25;43;61' in row and not re.sub(rb'\x1b\[[0-9;]*m', b'', row).strip(), frame
+        assert b'> initial user' in frame, frame
+        assert b'> initial user' not in rows[1], frame
         os.write(master, b'\x0f')
         frame, pos = frame_with(b'(click to collapse)', pos)
         assert b'(click to collapse)' in frame, frame
@@ -3641,7 +3669,7 @@ def check_fullscreen_viewport(root, environment, server):
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 58, 0, 0))
         os.write(master, b'/resume ' + os.fsencode(width_session) + b'\r')
         frame, pos = frame_with(b'(click to show more)', pos)
-        assert b'> width user' in frame.split(b'\n')[1], frame
+        assert b'> width user' in frame and b'> width user' not in frame.split(b'\n')[1], frame
         assert '─'.encode() * 16 in frame.split(b'\n')[-1], frame
         assert b'A' * 55 in frame and b'C' * 15 not in frame, frame
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 132, 0, 0))
@@ -3683,7 +3711,7 @@ def check_fullscreen_viewport(root, environment, server):
         assert frame.count(b'Input') == 2 and frame.count(b'Output') == 2, frame
         assert frame.count(b'(click to show more)') == 2, frame
         assert frame.count(b'first result marker') == frame.count(b'second result marker') == 2, frame
-        assert b'> restored user' in frame.split(b'\n')[1], frame
+        assert b'> restored user' in frame and b'> restored user' not in frame.split(b'\n')[1], frame
         assert b'first result marker' in frame and b'second result marker' in frame, frame
         assert b'click to show more' in frame, frame
         assert b'\x1b[?2004h\x1b[?1006h\x1b[?1002h' in transcript
@@ -3830,19 +3858,18 @@ def check_fullscreen_viewport(root, environment, server):
 
         os.write(master, b'fullscreen-slow\n')
         frame, pos = frame_with(b'older-23', pos)
-        assert b'> fullscreen-slow' in frame.split(b'\n')[1], frame
+        assert b'> fullscreen-slow' in frame, frame
         assert b'queue-fixture/queue-model' in frame, frame
         # Resize during streaming and wait for the editor cursor on row 8; the
         # height is checked through the frame cursor position, not PTY newlines.
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 10, 54, 0, 0))
         resized_live, pos = frame_with(b'older-23', pos, editor_row=8)
         assert b'queue-fixture/queue-model' in resized_live, resized_live
+        assert b'> fullscreen-slow' in resized_live.split(b'\n')[1], resized_live
         pinned_click = next(row for row, line in enumerate(resized_live.split(b'\n'), 1) if b'> fullscreen-slow' in line)
         os.write(master, f'\x1b[<0;5;{pinned_click}M'.encode())
         frame, pos = frame_with(b'Jump to latest', pos)
-        assert b'> fullscreen-slow' in frame.split(b'\n')[1], frame
-        assert b'fullscreen-slow' not in frame.split(b'\n')[0], frame
-        assert any(b'> fullscreen-slow' in row for row in frame.split(b'\n')[3:5]), frame
+        assert b'> fullscreen-slow' in frame, frame
         assert b'older-23' not in frame, frame
         button_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'Jump to latest' in line)
         os.write(master, f'\x1b[<0;5;{button_row}M'.encode())
@@ -3883,8 +3910,11 @@ def check_fullscreen_viewport(root, environment, server):
 
         # Idle navigation crosses two user-message boundaries. The entire padded
         # header remains clickable, including its top and bottom blank rows.
+        # Jumping directly to a user message brings it into the visible body,
+        # so the sticky header clears until the prompt scrolls off-screen again.
         os.write(master, b'\x1b[<0;5;1M')
-        frame, pos = frame_with(b'Jump to latest', pos, pinned=b'> fullscreen-slow')
+        frame, pos = frame_with(b'> fullscreen-slow', pos)
+        assert b'Jump to latest' in frame and b'> fullscreen-slow' not in frame.split(b'\n')[1], frame
         os.write(master, b'\x1b[<64;10;4M')
         frame, pos = frame_with(b'Jump to latest', pos, pinned=b'> fullscreen-read')
         assert b'fullscreen-slow' not in frame, frame
@@ -3892,8 +3922,8 @@ def check_fullscreen_viewport(root, environment, server):
             assert b'48;2;25;43;61' in row and not re.sub(rb'\x1b\[[0-9;]*m', b'', row).strip(), frame
         assert '↑'.encode() not in frame.split(b'\n')[1], frame
         os.write(master, b'\x1b[<0;5;3M')
-        frame, pos = frame_with(b'Jump to latest', pos, pinned=b'> fullscreen-read')
-        assert any(b'> fullscreen-read' in row for row in frame.split(b'\n')[3:5]), frame
+        frame, pos = frame_with(b'> fullscreen-read', pos)
+        assert b'Jump to latest' in frame and b'> fullscreen-read' not in frame.split(b'\n')[1], frame
         os.write(master, b'\x1b[<64;10;4M')
         frame, pos = frame_with(b'Jump to latest', pos, pinned=b'> restored user')
         button_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'Jump to latest' in line)
@@ -3953,16 +3983,18 @@ def check_fullscreen_viewport(root, environment, server):
 
         # User-prompt navigation marks every user message and walks both ways.
         os.write(master, b'\x10')
-        frame, pos = frame_with(b'Jump to latest', pos, pinned=b'> fullscreen-slow')
+        frame, pos = frame_with(b'> fullscreen-slow', pos)
+        assert b'Jump to latest' in frame and b'> fullscreen-slow' not in frame.split(b'\n')[1], frame
         os.write(master, b'\x10')
-        frame, pos = frame_with(b'Jump to latest', pos, pinned=b'> fullscreen-read')
-        assert b'fullscreen-new-output' not in frame, frame
+        frame, pos = frame_with(b'> fullscreen-read', pos)
+        assert b'Jump to latest' in frame and b'fullscreen-new-output' not in frame, frame
         os.write(master, b'\x10')
-        frame, pos = frame_with(b'Jump to latest', pos, pinned=b'> restored user')
-        assert b'fullscreen-read' not in search_text(frame), frame
+        frame, pos = frame_with(b'> restored user', pos)
+        assert b'Jump to latest' in frame and b'fullscreen-read' not in search_text(frame), frame
         # Forward navigation mirrors the backward walk and resumes following.
         os.write(master, b'\x0e')
-        frame, pos = frame_with(b'Jump to latest', pos, pinned=b'> fullscreen-read')
+        frame, pos = frame_with(b'> fullscreen-read', pos)
+        assert b'Jump to latest' in frame, frame
         os.write(master, b'\x0e')
         frame, pos = frame_with(b'fullscreen-new-output', pos, pinned=b'> fullscreen-slow')
         assert b'Jump to latest' not in frame, frame
@@ -4034,12 +4066,14 @@ def installed_version():
 
 
 def check_option_diagnostics(root, environment):
-    for args, expected in [
-        (['--bad-flag'], b'zpi: UnknownOption\n'),
-        (['--api-key'], b'zpi: MissingValue\n'),
+    for args, error, hint in [
+        (['--bad-flag'], b'UnknownOption', b'unrecognized option; run `zpi --help` for the complete flag list'),
+        (['--api-key'], b'MissingValue', b'an option is missing its value'),
     ]:
         result = run_cli([str(BINARY), *args], input=b'', capture_output=True, timeout=5)
-        assert result.returncode == 2 and result.stderr == expected and not result.stdout, result
+        assert result.returncode == 2 and not result.stdout, result
+        assert result.stderr.startswith(b'zpi: ' + error + b'\n'), result
+        assert b'zpi: hint: ' + hint in result.stderr, result
 
     policy = root / 'fixture-private-policy.json'
     policy.write_text('{"version":2,"grants":[]}')
@@ -4052,7 +4086,7 @@ def check_option_diagnostics(root, environment):
     ]:
         command = [str(BINARY), '--no-session', *args]
         plain = run_cli(command + ['-p', 'fixture-private-prompt'], env=environment, input=b'', capture_output=True, timeout=5)
-        assert plain.returncode == 1 and plain.stderr == b'zpi: ' + error + b'\n' and not plain.stdout, plain
+        assert plain.returncode == 1 and plain.stderr.startswith(b'zpi: ' + error + b'\n') and not plain.stdout, plain
         verbose = run_cli(command + ['--verbose', '-p', 'fixture-private-prompt'], env=environment, input=b'', capture_output=True, timeout=5)
         assert verbose.returncode == 1 and not verbose.stdout, verbose
         assert verbose.stderr.startswith(plain.stderr) and b'zpi: hint: ' + hint in verbose.stderr, verbose
@@ -4157,7 +4191,7 @@ def main():
                              '--no-tools', '--image', str(image_path), '-p', 'bad image']
             rejected = run_repo_cli(rejected_args,
                                     input='', text=True, capture_output=True, env=environment, timeout=10)
-            assert rejected.returncode == 1 and rejected.stderr == 'zpi: UnsupportedImageType\n', rejected
+            assert rejected.returncode == 1 and rejected.stderr.startswith('zpi: UnsupportedImageType\n'), rejected
             assert not rejected_image_session.exists()
             image_path.write_bytes(image_bytes)
 
@@ -4167,7 +4201,7 @@ def main():
                 rejected = run_repo_cli(credential_args + ['--api-key', invalid_key], input=b'',
                                           capture_output=True, env=environment, timeout=10)
                 assert rejected.returncode == 1
-                assert rejected.stderr == b'zpi: InvalidCredential\n' and rejected.stdout == b''
+                assert rejected.stderr.startswith(b'zpi: InvalidCredential\n') and rejected.stdout == b''
                 assert not credential_session.exists()
             failure_config = root / 'provider-errors.json'
             for api, route in [(api, route) for api in ('openai-completions', 'anthropic-messages')
@@ -4186,7 +4220,7 @@ def main():
                     '--no-tools', '--mode', 'json', 'Provider failure fixture',
                 ], input='', text=True, capture_output=True, env=environment, timeout=10)
                 assert failed_request.returncode == 1, failed_request
-                assert failed_request.stderr == 'zpi: HttpRequestFailed\n', failed_request
+                assert failed_request.stderr.startswith('zpi: HttpRequestFailed\n'), failed_request
                 events = [json.loads(line) for line in failed_request.stdout.splitlines()]
                 assert events[-1] == {'type': 'error', 'error_code': 'HttpRequestFailed'}, events
                 saved_history = failure_session.read_text()
@@ -4749,7 +4783,7 @@ for line in sys.stdin:
             os.mkfifo(session_pipe)
             result = run_cli(recent_args + ['--session', str(session_pipe), '-p', 'ignored'],
                                     input='', text=True, capture_output=True, env=recent_env, timeout=5)
-            assert result.returncode == 1 and result.stderr == 'zpi: SessionNotRegularFile\n', result
+            assert result.returncode == 1 and result.stderr.startswith('zpi: SessionNotRegularFile\n'), result
             assert result.stdout == '' and session_pipe.is_fifo()
             # Explicit session directories work without HOME and resolve from
             # launch cwd, independently of the tool working directory.

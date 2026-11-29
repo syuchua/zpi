@@ -89,12 +89,10 @@ const help =
     \\  --env-allow NAME           Forward an env var under strict isolation (repeatable)
     \\  --subagent-isolation MODE  Subagent workspace: shared (default), worktree, or auto
     \\  --unattended               Headless fail-stop mode requiring secure + policy + sandbox + audit
+    \\  --max-turns N              Max agent turns per prompt (default 32, 1..10000)
     \\  --enable-project-context   Load AGENTS.md/CLAUDE.md as inert data
     \\  --no-context-files         Disable project context loading
     \\  --verbose                  Static build details and hints for every error (stderr)
-    \\  doctor                 Report build mode, models, credentials, search, Node/SDK
-    \\  --enable-project-context Load AGENTS.md/CLAUDE.md from the project root as data
-    \\  --no-context-files     Disable project context files, overriding opt-in
     \\  -h, --help             Show help
     \\  -v, --version          Show version
     \\
@@ -383,6 +381,7 @@ fn run(init: std.process.Init) !void {
             .auto => .auto,
         },
         .unattended = options.unattended,
+        .max_turns = options.max_turns,
         .cancel_token = cancel_token,
     }, if (options.mode == .rpc) null else .{ .context = &adapter, .emit = CliAdapter.emit });
     defer {
