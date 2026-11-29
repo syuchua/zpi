@@ -334,6 +334,69 @@ test "duplicate terminal choices and usage trailers are accepted but new data is
     try std.testing.expectError(error.DataAfterFinish, invalid.feed("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"},\"finish_reason\":null}]}"));
 }
 
+test "decoder accepts sparse or 1-based tool_calls wire indices without creating phantom empty slots" {
+    const SparseCapture = struct {
+        text: std.ArrayList(u8) = .empty,
+        log: std.ArrayList(u8) = .empty,
+        calls: usize = 0,
+        finishes: usize = 0,
+        reason: ?model.StopReason = null,
+        fn sink(self: *@This()) model.EventSink {
+            return .{ .context = self, .emit = emit };
+        }
+        fn emit(context: *anyopaque, event: model.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const a = std.testing.allocator;
+            switch (event) {
+                .text_delta => |t| try self.text.appendSlice(a, t),
+                .tool_call_start => |s| try self.log.print(a, "start:{d}:{s}:{s}\n", .{ s.index, s.id, s.name }),
+                .tool_call_end => |e| {
+                    self.calls += 1;
+                    try self.log.print(a, "end:{d}:{s}:{s}\n", .{ e.index, e.call.id, e.call.name });
+                },
+                .done => |r| {
+                    self.finishes += 1;
+                    self.reason = r;
+                },
+                else => {},
+            }
+        }
+        fn deinit(self: *@This()) void {
+            self.text.deinit(std.testing.allocator);
+            self.log.deinit(std.testing.allocator);
+        }
+    };
+
+    var capture: SparseCapture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    // Simulate a Responses-to-Chat proxy where output_index 0 was text and tool calls start at index 1 and 3.
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Checking...\"},\"finish_reason\":null}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":null}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":3,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]},\"finish_reason\":null}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}");
+    try decoder.feed("[DONE]");
+    try std.testing.expectEqual(@as(usize, 2), capture.calls);
+    try std.testing.expectEqual(@as(usize, 1), capture.finishes);
+    try std.testing.expectEqual(model.StopReason.tool_use, capture.reason.?);
+    try std.testing.expectEqualStrings("Checking...", capture.text.items);
+    try std.testing.expect(std.mem.indexOf(u8, capture.log.items, "start:0:call_a:ls\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.log.items, "start:1:call_b:read\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.log.items, "end:0:call_a:ls\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.log.items, "end:1:call_b:read\n") != null);
+
+    // A genuinely incomplete fragment on a non-zero wire index still fails with IncompleteToolCall.
+    var bad_cap: SparseCapture = .{};
+    defer bad_cap.deinit();
+    var bad = openai.Decoder.init(std.testing.allocator, bad_cap.sink());
+    defer bad.deinit();
+    try bad.feed("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"function\":{\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}");
+    try bad.feed("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}");
+    try std.testing.expectError(error.IncompleteToolCall, bad.feed("[DONE]"));
+}
+
 const FakeServer = struct {
     io: std.Io,
     server: *std.Io.net.Server,
