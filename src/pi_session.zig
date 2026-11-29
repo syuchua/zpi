@@ -234,14 +234,25 @@ fn parse(a: Allocator, bytes: []const u8, record_limit: usize) !Transcript {
                     for (content.array.items) |block| {
                         const block_type = try string(try field(block, "type"));
                         if (equal(block_type, "text")) {
-                            if (block.object.contains("textSignature") or block.object.contains("encryptedContent")) return error.UnsupportedPiSessionContent;
+                            if (block.object.contains("encryptedContent")) return error.UnsupportedPiSessionContent;
+                            // Provider signatures (e.g. Gemini/OpenAI textSignature) are non-replayable
+                            // metadata; validate their type and drop them while keeping the readable text.
+                            if (block.object.get("textSignature")) |sig| if (sig != .string and sig != .null) return error.InvalidPiSessionRecord;
                             try parts.append(a, .{ .text = try string(try field(block, "text")) });
+                        } else if (equal(block_type, "thinking")) {
+                            // Reasoning blocks and provider signatures are not replayable across providers;
+                            // validate their shape and omit them so the imported transcript remains
+                            // portable across OpenAI, Anthropic, and Gemini.
+                            if (block.object.get("thinking")) |thinking| if (thinking != .string) return error.InvalidPiSessionRecord;
+                            if (block.object.get("thinkingSignature")) |sig| if (sig != .string and sig != .null) return error.InvalidPiSessionRecord;
+                            if (block.object.get("thoughtSignature")) |sig| if (sig != .string and sig != .null) return error.InvalidPiSessionRecord;
                         } else if (equal(block_type, "toolCall") and equal(stop_reason, "toolUse")) {
                             const id = try identifier(try field(block, "id"));
                             const name = try string(try field(block, "name"));
                             if (!validToolName(name) or !validToolName(id) or
-                                block.object.contains("thoughtSignature") or block.object.contains("namespace") or
+                                block.object.contains("namespace") or
                                 block.object.contains("argumentsError")) return error.UnsupportedPiSessionContent;
+                            if (block.object.get("thoughtSignature")) |sig| if (sig != .string and sig != .null) return error.InvalidPiSessionRecord;
                             if (calls.items.len == max_tool_calls) return error.TooManyPiToolCalls;
                             const arguments = try field(block, "arguments");
                             if (arguments != .object) return error.InvalidPiSessionRecord;
@@ -320,7 +331,8 @@ fn appendText(a: Allocator, parts: *std.ArrayList(model.Content), content: Value
         .string => |text| try parts.append(a, .{ .text = text }),
         .array => |blocks| for (blocks.items) |block| {
             if (!equal(try string(try field(block, "type")), "text")) return error.UnsupportedPiSessionContent;
-            if (block.object.contains("textSignature") or block.object.contains("encryptedContent")) return error.UnsupportedPiSessionContent;
+            if (block.object.contains("encryptedContent")) return error.UnsupportedPiSessionContent;
+            if (block.object.get("textSignature")) |sig| if (sig != .string and sig != .null) return error.InvalidPiSessionRecord;
             try parts.append(a, .{ .text = try string(try field(block, "text")) });
         },
         else => return error.InvalidPiSessionRecord,
@@ -438,4 +450,35 @@ test "pi v3 importer enforces strict JSON and record limits" {
     try std.testing.expectError(error.DuplicatePiSessionEntry, parse(arena.allocator(), header ++ user ++ user, session.max_record_bytes));
     const orphan = header ++ "{\"type\":\"label\",\"id\":\"l\",\"parentId\":\"missing\",\"timestamp\":\"2025-01-01T00:00:00.000Z\"}\n";
     try std.testing.expectError(error.UnknownPiSessionParent, parse(arena.allocator(), orphan, session.max_record_bytes));
+}
+
+test "pi v3 importer drops non-replayable signatures and thinking blocks while preserving content" {
+    const fixture =
+        "{\"type\":\"session\",\"version\":3,\"id\":\"signed\",\"cwd\":\"/workspace\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"timestamp\":\"2025-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"check\",\"textSignature\":\"sig-u\"}]}}\n" ++
+        "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"timestamp\":\"2025-01-01T00:00:01.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"let me inspect\",\"thinkingSignature\":\"sig-t\"},{\"type\":\"toolCall\",\"id\":\"call_1\",\"name\":\"read\",\"arguments\":{\"path\":\"x\"},\"thoughtSignature\":\"sig-c\"}],\"stopReason\":\"toolUse\"}}\n" ++
+        "{\"type\":\"message\",\"id\":\"r1\",\"parentId\":\"a1\",\"timestamp\":\"2025-01-01T00:00:02.000Z\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"call_1\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false}}\n" ++
+        "{\"type\":\"message\",\"id\":\"a2\",\"parentId\":\"r1\",\"timestamp\":\"2025-01-01T00:00:03.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"done\",\"thoughtSignature\":\"sig-t2\"},{\"type\":\"text\",\"text\":\"all good\",\"textSignature\":\"sig-a\"}],\"stopReason\":\"stop\"}}\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try parse(arena.allocator(), fixture, session.max_record_bytes);
+    try std.testing.expectEqual(@as(usize, 4), result.messages.len);
+    try std.testing.expectEqualStrings("check", result.messages[0].content[0].text);
+    try std.testing.expectEqual(@as(usize, 1), result.messages[1].content.len);
+    try std.testing.expectEqualStrings("call_1", result.messages[1].content[0].tool_call.id);
+    try std.testing.expectEqual(@as(usize, 1), result.messages[3].content.len);
+    try std.testing.expectEqualStrings("all good", result.messages[3].content[0].text);
+
+    // Encrypted content and thinking-only assistant responses remain rejected.
+    const encrypted =
+        "{\"type\":\"session\",\"version\":3,\"id\":\"enc\",\"cwd\":\"/workspace\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"timestamp\":\"2025-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n" ++
+        "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"timestamp\":\"2025-01-01T00:00:01.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"encryptedContent\":\"blob\"}],\"stopReason\":\"stop\"}}\n";
+    try std.testing.expectError(error.UnsupportedPiSessionContent, parse(arena.allocator(), encrypted, session.max_record_bytes));
+
+    const thinking_only =
+        "{\"type\":\"session\",\"version\":3,\"id\":\"th\",\"cwd\":\"/workspace\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"timestamp\":\"2025-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n" ++
+        "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"timestamp\":\"2025-01-01T00:00:01.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"silent\"}],\"stopReason\":\"stop\"}}\n";
+    try std.testing.expectError(error.UnsupportedPiAssistantContent, parse(arena.allocator(), thinking_only, session.max_record_bytes));
 }

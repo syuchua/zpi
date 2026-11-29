@@ -3834,12 +3834,13 @@ def check_fullscreen_viewport(root, environment, server):
             rows = len(re.findall(rb'\x1b\[\d+;1H', paint))
             assert rows < FULLSCREEN_ROWS, (rows, paint)
         # Intermediate streamed frames only touch the rows of the growing
-        # transcript, so they cost a fraction of a full repaint, and even the
-        # settled tail costs fewer bytes than repainting the whole screen.
+        # transcript (or the single spinner row on 80ms ticks), so every
+        # incremental frame costs a fraction of a full repaint regardless of
+        # how many wall-clock spinner ticks fire on a slower CI runner.
         sizes = [len(paint) for paint in steady_frames]
         partial = [size for size in sizes[:-1] if size < len(first_full_paint) // 4]
         assert len(partial) >= 2, (sizes, len(first_full_paint))
-        assert sum(partial) < len(first_full_paint), (partial, len(first_full_paint))
+        assert sum(partial) / len(partial) < len(first_full_paint) // 5, (partial, len(first_full_paint))
         assert frame.count(b'live read marker') == 2, frame
         assert b'(click to show more)' in frame, frame
         # The final text can be painted before the busy editor hands off to

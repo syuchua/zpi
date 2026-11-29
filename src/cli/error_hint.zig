@@ -127,7 +127,7 @@ const rules = [_]Rule{
     .{ .name = "SessionRecordTooLarge", .text = "a single session record exceeds the per-record limit; the transcript contains an oversized message", .exit_code = 1 },
     .{ .name = "TooManyPiToolCalls", .text = "a single assistant record has more tool calls than the import limit allows", .exit_code = 1 },
     .{ .name = "PiSessionNotRegularFile", .text = "--import-pi-session needs a regular file, not a directory, symlink or special file", .exit_code = 2 },
-    .{ .name = "UnsupportedPiSessionContent", .text = "the pi transcript contains signed or encrypted thinking content (e.g. Gemini thoughtSignature/textSignature) that cannot be imported", .exit_code = 1 },
+    .{ .name = "UnsupportedPiSessionContent", .text = "the pi transcript contains unsupported content (such as embedded images, encryptedContent, or malformed tool calls) that cannot be imported", .exit_code = 1 },
     .{ .name = "UnsupportedPiSessionVersion", .text = "only pi v3 session transcripts are supported for import", .exit_code = 1 },
 };
 

@@ -51,7 +51,7 @@ pub fn definition(a: std.mem.Allocator, context: *Context) !agent.Tool {
         .context = context,
         .definition = .{
             .name = "subagent",
-            .description = "Run a self-contained task, or up to 4 independent tasks concurrently, in native child agents. Children inherit current model and system instructions, start fresh conversations, and use eligible parent-enabled native tools. Optional isolation=\"worktree\" runs each child in an isolated detached git worktree and returns changedFiles/diff without modifying the parent working tree. Provide task or tasks. Returns bounded named results and live progress. timeoutSeconds applies to the whole batch. Child conversations are in memory.",
+            .description = "Run a self-contained task, or up to 4 independent tasks concurrently, in native child agents. Children inherit current model and system instructions, start fresh conversations, and use eligible parent-enabled native tools. By default (isolation=\"shared\") children share the parent working directory and process permissions; use isolation=\"worktree\" (or --subagent-isolation worktree) to isolate concurrent file edits in detached git worktrees and return changedFiles/diff without modifying the parent working tree. Provide task or tasks. Returns bounded named results and live progress. timeoutSeconds applies to the whole batch. Child conversations are in memory.",
             .parameters = parsed.value,
         },
         .execute = execute,
