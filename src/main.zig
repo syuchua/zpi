@@ -37,7 +37,7 @@ const help =
     \\  --tui-mode <mode>      Interactive TUI mode: fullscreen (default) or regular
     \\  --mode text            Text output; print when stdin/stdout is redirected
     \\  --mode json            Write Zpi JSONL events and exit
-    \\  --mode rpc             Serve experimental JSONL commands over stdin/stdout
+    \\  --mode rpc             Serve JSONL RPC v1.1 (schema-backed) over stdin/stdout
     \\  --provider ID          Provider from models.json, openai, anthropic, or gemini
     \\  --model ID             Exact ID or known PROVIDER/ID[:THINKING] (without --provider)
     \\  --thinking LEVEL       Reasoning level: off, minimal, low, medium, high, xhigh, max
@@ -89,7 +89,7 @@ const help =
     \\  --env-allow NAME           Forward an env var under strict isolation (repeatable)
     \\  --subagent-isolation MODE  Subagent workspace: shared (default), worktree, or auto
     \\  --unattended               Headless fail-stop mode requiring secure + policy + sandbox + audit
-    \\  --max-turns N              Max agent turns per prompt (default 32, 1..10000)
+    \\  --max-turns N              Limit agent turns per prompt (1..10000; default unlimited)
     \\  --enable-project-context   Load AGENTS.md/CLAUDE.md as inert data
     \\  --no-context-files         Disable project context loading
     \\  --verbose                  Static build details and hints for every error (stderr)
@@ -1340,6 +1340,17 @@ const CliAdapter = struct {
                             },
                             else => {},
                         };
+                        // Surface the edit tool's unified diff below the summary line.
+                        if (entry.message.details) |details| {
+                            if (details == .object) {
+                                if (details.object.get("diff")) |diff_val| {
+                                    if (diff_val == .string and diff_val.string.len > 0) {
+                                        if (result_text.items.len > 0) try result_text.append(self.allocator, '\n');
+                                        try result_text.appendSlice(self.allocator, diff_val.string);
+                                    }
+                                }
+                            }
+                        }
                         if (result_text.items.len > 0) {
                             if (self.fullscreen_view) |view| {
                                 const id = entry.message.tool_call_id orelse "";

@@ -515,10 +515,7 @@ pub const Decoder = struct {
                                 if (fc_val != .object) return error.InvalidToolCall;
                                 const name_val = fc_val.object.get("name") orelse return error.InvalidToolCall;
                                 if (name_val != .string or name_val.string.len == 0) return error.InvalidToolCall;
-                                const args_val: std.json.Value = if (fc_val.object.get("args")) |av| blk: {
-                                    if (av != .object) return error.InvalidToolArguments;
-                                    break :blk av;
-                                } else .{ .object = .empty };
+                                const args_val = fc_val.object.get("args") orelse std.json.Value{ .object = .empty };
 
                                 const idx = self.call_counter;
                                 self.call_counter += 1;
@@ -534,14 +531,8 @@ pub const Decoder = struct {
                                     .id = call_id,
                                     .name = name_val.string,
                                 } });
-                                try self.emit(.{ .tool_call_end = .{
-                                    .index = idx,
-                                    .call = .{
-                                        .id = call_id,
-                                        .name = name_val.string,
-                                        .arguments = args_val,
-                                    },
-                                } });
+                                const pending: model.ToolCall = .{ .id = call_id, .name = name_val.string, .arguments = .null };
+                                try self.emit(.{ .tool_call_end = .{ .index = idx, .call = pending.withArguments(args_val) } });
                             }
                         }
                     }
@@ -628,6 +619,7 @@ const Capture = struct {
     text: std.ArrayList(u8) = .empty,
     thinking: std.ArrayList(u8) = .empty,
     tool_calls: std.ArrayList(OwnedCall) = .empty,
+    rejected_calls: usize = 0,
     usage: ?model.Usage = null,
     done: ?model.StopReason = null,
 
@@ -655,6 +647,7 @@ const Capture = struct {
             .text_delta => |d| try self.text.appendSlice(self.allocator, d),
             .thinking_delta => |d| try self.thinking.appendSlice(self.allocator, d),
             .tool_call_end => |tc| {
+                if (tc.call.arguments_error != null) self.rejected_calls += 1;
                 const id = try self.allocator.dupe(u8, tc.call.id);
                 errdefer self.allocator.free(id);
                 const name = try self.allocator.dupe(u8, tc.call.name);
@@ -738,6 +731,20 @@ test "gemini Decoder parses text, thought, functionCall, cached usage, and finis
     try std.testing.expectEqual(@as(u64, 40), cap.usage.?.output_tokens);
     try std.testing.expectEqual(@as(u64, 140), cap.usage.?.total_tokens);
     try std.testing.expectEqual(@as(u64, 60), cap.usage.?.cache_read_tokens);
+}
+
+test "Gemini rejects non-object function arguments without losing the tool call identity" {
+    const a = std.testing.allocator;
+    var cap = Capture{ .allocator = a };
+    defer cap.deinit();
+    var dec = Decoder.init(a, cap.sink());
+    defer dec.deinit();
+    try dec.feed("{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"write\",\"args\":\"not-an-object\"}}]},\"finishReason\":\"STOP\"}]}");
+    try std.testing.expectEqual(@as(usize, 1), cap.tool_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cap.rejected_calls);
+    try std.testing.expectEqualStrings("write", cap.tool_calls.items[0].name);
+    try std.testing.expectEqualStrings("{}", cap.tool_calls.items[0].args_json);
+    try std.testing.expectEqual(model.StopReason.tool_use, cap.done.?);
 }
 
 test "gemini Client streams SSE over loopback HTTP and sends x-goog-api-key header" {

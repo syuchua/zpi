@@ -93,6 +93,39 @@ class Handler(BaseHTTPRequestHandler):
         try:
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             assert request['stream'] is True
+            if self.path == '/invalid-args/chat/completions':
+                messages = request['messages']
+                user = next(m['content'] for m in messages if m['role'] == 'user')
+                results = [m for m in messages if m['role'] == 'tool']
+                if not results:
+                    response = {'choices': [{'index': 0, 'delta': {'tool_calls': [
+                        {'index': 0, 'id': 'valid-batch-call', 'type': 'function',
+                         'function': {'name': 'write', 'arguments': json.dumps({'path': 'should-not-exist.txt', 'content': 'no'})}},
+                        {'index': 1, 'id': 'malformed-batch-call', 'type': 'function',
+                         'function': {'name': 'write', 'arguments': '{"path":'}},
+                    ]}, 'finish_reason': 'tool_calls'}]}
+                elif len(results) == 2 and results[-1]['tool_call_id'] == 'malformed-batch-call':
+                    assert results[0]['tool_call_id'] == 'valid-batch-call', results
+                    assert all('No calls in this batch were executed' in r['content'] for r in results), results
+                    assert 'valid JSON object' in results[-1]['content'], results
+                    rejected = next(m['tool_calls'] for m in messages if m.get('tool_calls'))
+                    assert rejected[1]['function']['arguments'] == '{}', rejected
+                    response = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                        'index': 0, 'id': 'repaired-call', 'type': 'function',
+                        'function': {'name': 'write', 'arguments': json.dumps({'path': 'repaired.txt', 'content': 'repaired'})},
+                    }]}, 'finish_reason': 'tool_calls'}]}
+                elif len(results) == 3 and results[-1]['tool_call_id'] == 'repaired-call':
+                    assert results[-1]['content'].startswith('Wrote '), results[-1]
+                    response = self.text('recovered from malformed arguments')
+                else:
+                    raise AssertionError(('unexpected malformed-arguments transcript', user, messages))
+                data = ('data: ' + json.dumps(response) + '\n\ndata: [DONE]\n\n').encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if self.path == '/image-fixture/v1/chat/completions':
                 messages = request['messages']
                 image_parts = [part for message in messages if message['role'] == 'user'
@@ -4121,6 +4154,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix='zpi-cli-') as directory:
             root = Path(directory).resolve()
+            server.fixture_root = root
             session = root / 'conversation.jsonl'
             config = root / 'models.json'
             config.write_text(json.dumps({'providers': {'fixture': {
@@ -4160,6 +4194,22 @@ def main():
                 print('RPC integration passed')
                 return
             check_option_diagnostics(root, environment)
+            repaired_session = root / 'repaired.jsonl'
+            args = common[:-1] + [str(repaired_session), '--endpoint',
+                                 f'http://127.0.0.1:{server.server_port}/invalid-args', '--tools', 'write']
+            repaired = run_repo_cli(args + ['--mode', 'json', 'repair malformed arguments'],
+                                    input='', text=True, capture_output=True, env=environment, timeout=20)
+            assert repaired.returncode == 0, (repaired.stderr, server.failures)
+            events = [json.loads(line) for line in repaired.stdout.splitlines()]
+            assert events[-1]['type'] == 'agent_settled' and not any(e['type'] == 'error' for e in events), events
+            entries = [json.loads(line) for line in repaired_session.read_text().splitlines()]
+            messages = [entry['message'] for entry in entries if entry['type'] == 'message']
+            results = [m for m in messages if m['role'] == 'tool_result']
+            assert [(r['tool_call_id'], r['is_error']) for r in results] == [
+                ('valid-batch-call', True), ('malformed-batch-call', True), ('repaired-call', False)], results
+            assert messages[-1]['content'] == [{'text': 'recovered from malformed arguments'}], messages[-1]
+            assert not (root / 'should-not-exist.txt').exists()
+            assert (root / 'repaired.txt').read_text() == 'repaired'
             check_subagent(root, environment, server)
             check_pi_import(root, common[:-4], environment, server)
             image_provider_config = root / 'image-models.json'

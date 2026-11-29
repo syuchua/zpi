@@ -97,6 +97,61 @@ const AuthorizationCapture = struct {
     }
 };
 
+test "malformed tool arguments are returned to the model without running the tool" {
+    const Repair = struct {
+        turn: usize = 0,
+        calls: usize = 0,
+        fn run(context: *anyopaque, allocator: std.mem.Allocator, messages: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.turn += 1;
+            if (self.turn == 1) {
+                const good_args = try std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
+                defer good_args.deinit();
+                const rejected = std.json.Value{ .null = {} };
+                const bad_call = (model.ToolCall{ .id = "bad-call", .name = "write", .arguments = rejected }).withArguments(rejected);
+                try sink.emit(sink.context, .start);
+                try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "good-call", .name = "write", .arguments = good_args.value } } });
+                try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 1, .call = bad_call } });
+                try sink.emit(sink.context, .{ .done = .tool_use });
+                return;
+            }
+            try std.testing.expectEqual(@as(usize, 4), messages.len);
+            try std.testing.expect(messages[1].content[1].tool_call.arguments_error.? == .invalid_json_object);
+            try std.testing.expect(messages[2].is_error);
+            try std.testing.expectEqualStrings("good-call", messages[2].tool_call_id.?);
+            try std.testing.expect(std.mem.indexOf(u8, messages[2].content[0].text, "No calls in this batch were executed") != null);
+            try std.testing.expect(messages[3].is_error);
+            try std.testing.expectEqualStrings("bad-call", messages[3].tool_call_id.?);
+            try std.testing.expect(std.mem.indexOf(u8, messages[3].content[0].text, "valid JSON object") != null);
+            try sink.emit(sink.context, .start);
+            try sink.emit(sink.context, .{ .text_delta = "recovered" });
+            try sink.emit(sink.context, .{ .done = .stop });
+        }
+    };
+    const Handler = struct {
+        fn run(context: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            const calls: *usize = @ptrCast(@alignCast(context.?));
+            calls.* += 1;
+            return .{ .text = "must not run" };
+        }
+    };
+    var provider_state = Repair{};
+    var executed: usize = 0;
+    const tools = [_]agent.Tool{.{
+        .definition = .{ .name = "write", .description = "write", .parameters = .null },
+        .context = &executed,
+        .execute = Handler.run,
+    }};
+    var runtime = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &provider_state, .run_fn = Repair.run }, &tools, "/tmp");
+    defer runtime.deinit();
+    var events: Events = .{};
+    try runtime.prompt("write", .{ .context = &events, .emit = Events.emit });
+    try std.testing.expectEqual(@as(usize, 2), provider_state.turn);
+    try std.testing.expectEqual(@as(usize, 0), executed);
+    try std.testing.expectEqual(@as(usize, 2), events.tool_ends);
+    try std.testing.expectEqualStrings("recovered", runtime.messages.items[runtime.messages.items.len - 1].content[0].text);
+}
+
 test "secure policy denies a tool before its handler runs" {
     const OneCall = struct {
         calls: usize = 0,
@@ -313,6 +368,48 @@ test "agent turn limit stops a provider that keeps asking for tools" {
     try std.testing.expectEqual(@as(usize, 1), events.tool_ends);
     try std.testing.expectEqual(@as(usize, 0), events.settled);
     try std.testing.expect(!runtime.unresolved_tools);
+}
+
+test "agent turn count is unlimited by default" {
+    const many_turn_limit = 129;
+    const ManyTurns = struct {
+        calls: usize = 0,
+        fn run(context: *anyopaque, _: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            try sink.emit(sink.context, .start);
+            if (self.calls == many_turn_limit) {
+                try sink.emit(sink.context, .{ .text_delta = "finished" });
+                try sink.emit(sink.context, .{ .done = .stop });
+                return;
+            }
+            self.calls += 1;
+            try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "many-turn-call", .name = "noop", .arguments = .{ .object = .empty } } } });
+            try sink.emit(sink.context, .{ .done = .tool_use });
+        }
+    };
+    const Noop = struct {
+        fn execute(context: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            const count: *usize = @ptrCast(@alignCast(context.?));
+            count.* += 1;
+            return .{ .text = "ok" };
+        }
+    };
+    var provider_state = ManyTurns{};
+    var executed: usize = 0;
+    const tools = [_]agent.Tool{.{
+        .definition = .{ .name = "noop", .description = "fixture", .parameters = .null },
+        .context = &executed,
+        .execute = Noop.execute,
+    }};
+    var runtime = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &provider_state, .run_fn = ManyTurns.run }, &tools, "/tmp");
+    defer runtime.deinit();
+    var events: Events = .{};
+    try std.testing.expect(runtime.max_turns == null);
+    try runtime.prompt("run many turns", .{ .context = &events, .emit = Events.emit });
+    try std.testing.expectEqual(@as(usize, 129), provider_state.calls);
+    try std.testing.expectEqual(@as(usize, 129), events.tool_ends);
+    try std.testing.expectEqual(@as(usize, 129), executed);
+    try std.testing.expectEqual(@as(usize, 1), events.settled);
 }
 
 test "agent rejects a zero turn limit before calling the provider" {

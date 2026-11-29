@@ -578,9 +578,8 @@ pub const Decoder = struct {
             for (self.calls.items) |call| {
                 if (!call.finished or call.combined_id.items.len == 0 or call.name.items.len == 0) return error.IncompleteToolCall;
                 for (complete.items) |prior| if (std.mem.eql(u8, prior.id, call.combined_id.items)) return error.DuplicateToolCallId;
-                const parsed_args = std.json.parseFromSlice(std.json.Value, scratch, call.arguments.items, .{ .parse_numbers = false }) catch return error.InvalidToolArguments;
-                if (parsed_args.value != .object) return error.InvalidToolArguments;
-                try complete.append(scratch, .{ .id = call.combined_id.items, .name = call.name.items, .arguments = parsed_args.value });
+                const pending: model.ToolCall = .{ .id = call.combined_id.items, .name = call.name.items, .arguments = .null };
+                try complete.append(scratch, try pending.parseArguments(scratch, call.arguments.items));
             }
             if (complete.items.len > 0 and reason == .stop) reason = .tool_use;
             for (complete.items, 0..) |call, i| {

@@ -30,6 +30,7 @@ pub const Settings = struct {
     compaction: zpi.compaction.Settings = .{},
     compaction_overrides: []const ModelCompactionEntry = &.{},
     retry: zpi.agent.RetryPolicy = .{},
+    max_turns: ?usize = null,
     session_dir: ?[]const u8 = null,
     hide_thinking_block: bool = false,
     tool_outputs_expanded: bool = false,
@@ -151,6 +152,15 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
         }
         out.default_tools = list;
     }
+    if (obj.get("maxTurns")) |v| {
+        if (v == .null) {
+            out.max_turns = null;
+        } else {
+            const limit = try parseNonNegativeInt(v);
+            if (limit == 0 or limit > 10_000) return error.InvalidSettings;
+            out.max_turns = @intCast(limit);
+        }
+    }
     if (obj.get("sessionDir")) |v| {
         if (v != .string or v.string.len == 0) return error.InvalidSettings;
         out.session_dir = v.string;
@@ -241,6 +251,7 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
         \\  "defaultThinkingLevel": "medium",
         \\  "modelThinkingLevels": { "openai/gpt-5": "high" },
         \\  "defaultTools": ["-bash", "+grep"],
+        \\  "maxTurns": 80,
         \\  "sessionDir": "~/custom-sessions",
         \\  "hideThinkingBlock": true,
         \\  "toolOutputsExpanded": true,
@@ -274,6 +285,15 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
     try std.testing.expectEqual(zpi.model.ThinkingLevel.medium, (try s.thinkingFor(arena.allocator(), "anthropic", "claude-sonnet-4-5")).?);
     try std.testing.expectEqual(@as(usize, 2), s.default_tools.?.len);
     try std.testing.expectEqualStrings("-bash", s.default_tools.?[0]);
+    try std.testing.expectEqual(@as(?usize, 80), s.max_turns);
+    var default_dir = std.testing.tmpDir(.{});
+    defer default_dir.cleanup();
+    try default_dir.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = "{}" });
+    const default_path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &default_dir.sub_path, "settings.json" });
+    defer std.testing.allocator.free(default_path);
+    try env.put("PI_CODING_AGENT_DIR", default_path[0 .. default_path.len - "settings.json".len]);
+    const defaults = try load(arena.allocator(), std.testing.io, ".", &env);
+    try std.testing.expect(defaults.max_turns == null);
     try std.testing.expectEqualStrings("~/custom-sessions", s.session_dir.?);
     try std.testing.expect(s.hide_thinking_block);
     try std.testing.expect(s.tool_outputs_expanded);

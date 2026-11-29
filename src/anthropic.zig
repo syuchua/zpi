@@ -439,7 +439,6 @@ pub const Decoder = struct {
                 const raw_name = try str(try field(block, "name"));
                 if (!validId(raw_id) or raw_name.len == 0) return error.InvalidToolCall;
                 const input = try field(block, "input");
-                if (input != .object) return error.InvalidToolArguments;
                 const owned = blk: {
                     const id = try self.allocator.dupe(u8, raw_id);
                     errdefer self.allocator.free(id);
@@ -495,9 +494,8 @@ pub const Decoder = struct {
                         if (!self.ended_blocks[block_index]) return error.UnclosedBlock;
                         for (calls.items) |prior| if (std.mem.eql(u8, prior.id, tool.id)) return error.DuplicateToolCallId;
                         const arguments = if (tool.args.items.len > 0) tool.args.items else tool.initial;
-                        const parsed_args = std.json.parseFromSlice(std.json.Value, a, arguments, .{ .parse_numbers = false }) catch return error.InvalidToolArguments;
-                        if (parsed_args.value != .object) return error.InvalidToolArguments;
-                        try calls.append(a, .{ .id = tool.id, .name = tool.name, .arguments = parsed_args.value });
+                        const pending: model.ToolCall = .{ .id = tool.id, .name = tool.name, .arguments = .null };
+                        try calls.append(a, try pending.parseArguments(a, arguments));
                     },
                     .text => if (!self.ended_blocks[block_index]) return error.UnclosedBlock,
                 };

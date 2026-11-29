@@ -13,6 +13,7 @@ const Capture = struct {
     tool_starts: usize = 0,
     finishes: usize = 0,
     reason: ?model.StopReason = null,
+    rejected: bool = false,
     usage: ?model.Usage = null,
     arg_n: i64 = -1,
 
@@ -36,6 +37,8 @@ const Capture = struct {
             .tool_call_delta => |d| try self.fragments.appendSlice(std.testing.allocator, d.arguments_fragment),
             .tool_call_end => |tc| {
                 self.calls += 1;
+                self.rejected = tc.call.arguments_error != null;
+                if (self.rejected) return;
                 if (tc.call.arguments.object.get("n")) |n| {
                     self.arg_n = switch (n) {
                         .integer => n.integer,
@@ -204,8 +207,10 @@ test "responses decoder rejects unfinished or malformed tool calls and maps inco
         var decoder = openai_responses.Decoder.init(std.testing.allocator, capture.sink());
         defer decoder.deinit();
         try decoder.feed("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{bad\"}}");
-        try std.testing.expectError(error.InvalidToolArguments, decoder.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}"));
-        try std.testing.expectEqual(@as(usize, 0), capture.calls);
+        try decoder.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}");
+        try std.testing.expectEqual(@as(usize, 1), capture.calls);
+        try std.testing.expect(capture.rejected);
+        try std.testing.expectEqual(model.StopReason.tool_use, capture.reason.?);
     }
     {
         var capture: Capture = .{};

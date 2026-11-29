@@ -91,7 +91,7 @@ pub const Options = struct {
     env_allow: []const []const u8 = &.{},
     subagent_isolation: SubagentIsolation = .shared,
     unattended: bool = false,
-    /// Upper bound on agent turns per prompt; null keeps the agent default (32).
+    /// Upper bound on agent turns per prompt; CLI overrides settings and agent defaults.
     max_turns: ?usize = null,
 };
 
@@ -443,6 +443,7 @@ pub const Harness = struct {
         }
 
         self.settings = try settings_mod.load(a, io, host_cwd, environ);
+        if (options.max_turns == null) self.max_turns_override = self.settings.max_turns;
         self.models_file = if (options.models_file) |p| try a.dupe(u8, p) else null;
         self.endpoint_override = if (options.endpoint) |p| try a.dupe(u8, p) else null;
         self.api_key_override = if (options.api_key) |p| try a.dupe(u8, p) else null;
@@ -1682,6 +1683,36 @@ pub const Harness = struct {
         self.security_policy.active_scopes.session = false;
     }
 
+    /// Dynamically grant a capability for the current session (expires on
+    /// `newSession` or `resumeSession`). Explicit deny rules still take
+    /// precedence during evaluation.
+    pub fn addSessionGrant(self: *Harness, capability: zpi.security.Capability) !void {
+        self.authorization_mutex.lockUncancelable(self.io);
+        defer self.authorization_mutex.unlock(self.io);
+        const a = self.arena.allocator();
+        const keep_existing_session = self.security_policy.active_scopes.session;
+        var kept: usize = 0;
+        for (self.grants) |grant| {
+            if (!keep_existing_session and grant.scope == .session) continue;
+            kept += 1;
+        }
+        const next_grants = try a.alloc(zpi.security.Grant, kept + 1);
+        const next_consumed = try a.alloc(bool, kept + 1);
+        var idx: usize = 0;
+        for (self.grants, self.request_grants) |grant, consumed| {
+            if (!keep_existing_session and grant.scope == .session) continue;
+            next_grants[idx] = grant;
+            next_consumed[idx] = consumed;
+            idx += 1;
+        }
+        next_grants[idx] = .{ .capability = capability, .scope = .session, .effect = .allow };
+        next_consumed[idx] = false;
+        self.grants = next_grants;
+        self.request_grants = next_consumed;
+        self.security_policy.grants = next_grants;
+        self.security_policy.active_scopes.session = true;
+    }
+
     fn auditToolOutcomeErased(context: ?*anyopaque, tool: agent.Tool, authorization: ?zpi.security.Authorization, outcome: zpi.security.Outcome) anyerror!void {
         const self: *Harness = @ptrCast(@alignCast(context.?));
         _ = tool.capability orelse return error.UnclassifiedTool;
@@ -1823,8 +1854,15 @@ pub const Harness = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         const effective = try self.preparePrompt(a, prompt, "interactive") orelse return .{ .handled = true };
+        return self.submitPreparedWithImages(effective, images);
+    }
+
+    pub fn submitPreparedWithImages(self: *Harness, effective: []const u8, images: []const zpi.model.Image) !SubmitResult {
         if (images.len == 0) return self.submitPrepared(effective);
         if (images.len > zpi.model.Image.max_message_images) return error.TooManyImages;
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
         const parts = try a.alloc(zpi.model.Content, images.len + @intFromBool(effective.len > 0));
         if (effective.len > 0) parts[0] = .{ .text = effective };
         for (parts[parts.len - images.len ..], images) |*part, image| part.* = .{ .image = image };
@@ -2589,4 +2627,18 @@ test "phase 1: target rules, one-time interactive approvals/denials, and headles
     try std.testing.expect(std.mem.indexOf(u8, audit_bytes, "evil.test") == null);
     try std.testing.expect(std.mem.indexOf(u8, audit_bytes, "echo once") == null);
     try std.testing.expect(std.mem.indexOf(u8, audit_bytes, ws_file) == null);
+
+    // Dynamic session grant activates for the current session and expires on newSession().
+    h.approval = null;
+    try h.addSessionGrant(.clipboard_write);
+    const dynamic_allowed = try h.authorizeClipboard();
+    try std.testing.expect(dynamic_allowed.result.allowed());
+    try std.testing.expectEqual(zpi.security.PolicySource.session, dynamic_allowed.result.policy_source);
+    h.expireSessionGrants();
+    const dynamic_expired = try h.authorizeClipboard();
+    try std.testing.expect(!dynamic_expired.result.allowed());
+    // Adding a new session grant after expiry does not resurrect previously expired grants.
+    try h.addSessionGrant(.filesystem_read);
+    try std.testing.expect((try h.authorize(.filesystem_read, .builtin_tool, .path, null)).result.allowed());
+    try std.testing.expect(!(try h.authorizeClipboard()).result.allowed());
 }

@@ -10,6 +10,7 @@ const Capture = struct {
     fragments: std.ArrayList(u8) = .empty,
     finishes: usize = 0,
     reason: ?model.StopReason = null,
+    rejected: bool = false,
     arg: i64 = -1,
     tool_name: [32]u8 = undefined,
     tool_name_len: usize = 0,
@@ -24,6 +25,8 @@ const Capture = struct {
             .text_delta => |text| try self.text.appendSlice(std.testing.allocator, text),
             .tool_call_end => |call| {
                 self.calls += 1;
+                self.rejected = call.call.arguments_error != null;
+                if (self.rejected) return;
                 if (call.call.name.len > self.tool_name.len) return error.NameTooLong;
                 @memcpy(self.tool_name[0..call.call.name.len], call.call.name);
                 self.tool_name_len = call.call.name.len;
@@ -75,16 +78,18 @@ test "stream decoder assembles tool arguments and preserves terminal ordering" {
     try std.testing.expectError(error.StreamAlreadyDone, decoder.feed("[DONE]"));
 }
 
-test "incomplete or malformed tool calls never become executable" {
+test "malformed tool-call arguments are marked for rejection, never decoded as empty objects" {
     var capture: Capture = .{};
     defer capture.deinit();
     var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
     defer decoder.deinit();
     try decoder.feed(first);
     try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}");
-    try std.testing.expectError(error.InvalidToolArguments, decoder.feed("[DONE]"));
-    try std.testing.expectEqual(@as(usize, 0), capture.calls);
-    try std.testing.expectEqual(@as(usize, 0), capture.finishes);
+    try decoder.feed("[DONE]");
+    try std.testing.expectEqual(@as(usize, 1), capture.calls);
+    try std.testing.expectEqual(@as(usize, 1), capture.finishes);
+    try std.testing.expectEqual(model.StopReason.tool_use, capture.reason.?);
+    try std.testing.expect(capture.rejected);
 }
 
 test "request serializes image input as OpenAI data URL and rejects invalid bytes" {
@@ -301,9 +306,10 @@ test "finish reason may be inferred only when explicitly configured" {
     incomplete.supports_finish_reason = false;
     defer incomplete.deinit();
     try incomplete.feed(first);
-    try std.testing.expectError(error.InvalidToolArguments, incomplete.feed("[DONE]"));
-    try std.testing.expectEqual(@as(usize, 0), incomplete_capture.calls);
-    try std.testing.expectEqual(@as(usize, 0), incomplete_capture.finishes);
+    try incomplete.feed("[DONE]");
+    try std.testing.expectEqual(@as(usize, 1), incomplete_capture.calls);
+    try std.testing.expect(incomplete_capture.rejected);
+    try std.testing.expectEqual(@as(usize, 1), incomplete_capture.finishes);
 
     var filtered_capture: Capture = .{};
     defer filtered_capture.deinit();

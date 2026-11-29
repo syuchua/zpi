@@ -19,7 +19,54 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        prompt = request["messages"][-1]["content"]
+        messages = request["messages"]
+        last = messages[-1]
+        prompt = last["content"]
+        self.server.requests.append(request)
+
+        def send_sse(chunks):
+            body = b"".join(
+                (f"data: {json.dumps(chunk)}\n\n").encode() for chunk in chunks
+            ) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        # Compaction summarization call.
+        if messages and messages[0].get("role") == "system" and isinstance(prompt, str) and "summarize" in prompt.lower():
+            send_sse([{"choices": [{"index": 0, "delta": {"content": "Compacted conversation summary"}, "finish_reason": "stop"}]}])
+            return
+
+        # Tool-call follow-up turn.
+        if last.get("role") == "tool":
+            steered = [m["content"] for m in messages if m.get("role") == "user" and isinstance(m.get("content"), str) and "steer-note" in m["content"]]
+            reply = f"steered:{steered[-1]}" if steered else f"after-tool:{last['content'][:40]}"
+            send_sse([
+                {"choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": "stop"}]},
+                {"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 6, "total_tokens": 26}},
+            ])
+            return
+
+        # Steered follow-up user message appended after tool_result.
+        if isinstance(prompt, str) and "steer-note" in prompt:
+            send_sse([{"choices": [{"index": 0, "delta": {"content": f"steered:{prompt}"}, "finish_reason": "stop"}]}])
+            return
+
+        # Multimodal image prompt.
+        if isinstance(prompt, list):
+            has_img = any(
+                isinstance(part, dict)
+                and part.get("type") == "image_url"
+                and str(part.get("image_url", {}).get("url", "")).startswith("data:image/png;base64,")
+                for part in prompt
+            )
+            assert has_img, prompt
+            self.server.saw_image = True
+            send_sse([{"choices": [{"index": 0, "delta": {"content": "image ok"}, "finish_reason": "stop"}]}])
+            return
+
         self.server.prompts.append(prompt)
         if prompt == "fail":
             body = b'{"error":"provider-secret-should-not-be-logged"}'
@@ -37,18 +84,65 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.flush()
             self.server.abort_release.wait(10)
             return
+        if prompt == "v11-turn":
+            send_sse([
+                {"choices": [{"index": 0, "delta": {"content": "v11 turn ok"}, "finish_reason": "stop"}]},
+                {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}},
+            ])
+            return
+        if prompt.startswith("v11-echo:"):
+            send_sse([{"choices": [{"index": 0, "delta": {"content": "echo:" + prompt[9:]}, "finish_reason": "stop"}]}])
+            return
+        if prompt.startswith("v11-write:"):
+            target_file = prompt.split(":", 1)[1]
+            send_sse([{
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": f"call_{target_file.replace('.', '_')}",
+                            "type": "function",
+                            "function": {
+                                "name": "write",
+                                "arguments": json.dumps({"path": target_file, "content": "written-via-rpc"}),
+                            },
+                        }]
+                    },
+                    "finish_reason": "tool_calls",
+                }]
+            }])
+            return
+        if prompt == "v11-steer-start":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"working"}}]}\n\n')
+            self.wfile.flush()
+            self.server.steer_gate.wait(10)
+            tool_chunk = {
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_read_seed",
+                            "type": "function",
+                            "function": {"name": "read", "arguments": json.dumps({"path": "seed.txt"})},
+                        }]
+                    },
+                    "finish_reason": "tool_calls",
+                }]
+            }
+            self.wfile.write((f"data: {json.dumps(tool_chunk)}\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
         if prompt not in ("hello", "after-abort\u2028text\u2029"):
             self.send_error(400)
             return
         content = "hello from rpc" if prompt == "hello" else "reused after abort"
-        body = ("data: " + json.dumps({"choices": [{"index": 0,
-                "delta": {"content": content}, "finish_reason": "stop"}]}) + "\n\n").encode()
-        body += b"data: [DONE]\n\n"
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        send_sse([{"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": "stop"}]}])
 
 
 def read_record(process, pending, timeout=10):
@@ -344,7 +438,301 @@ def check_persistent_policy(command, env, root, server):
     assert server.prompts[before:] == ["hello", "hello"], server.prompts[before:]
 
 
+def check_schema_file():
+    schema_path = Path(__file__).resolve().parent.parent / "docs" / "spec" / "rpc-v1.schema.json"
+    schema = json.loads(schema_path.read_text())
+    assert schema["$schema"].startswith("https://json-schema.org/"), schema
+    defs = schema["$defs"]
+    req_cmds = {item["properties"]["type"]["const"] for item in defs["Request"]["oneOf"]}
+    expected_cmds = {
+        "initialize", "get_state", "prompt", "abort", "steer",
+        "get_models", "set_model", "set_thinking_level",
+        "new_session", "resume_session", "list_sessions", "get_messages",
+        "compact", "get_tree", "switch_branch", "get_stats",
+        "approval_response",
+    }
+    assert req_cmds == expected_cmds, (req_cmds, expected_cmds)
+    event_types = {item["properties"]["type"]["const"] for item in defs["Event"]["oneOf"]}
+    for required in ("turn_start", "turn_end", "approval_request", "tool_execution_start", "agent_settled"):
+        assert required in event_types, (required, event_types)
+
+
+def check_v11_protocol_and_session_controls(binary, env, root, server):
+    session_dir = root / "v11-sessions"
+    session_dir.mkdir()
+    session_a = session_dir / "session-a.jsonl"
+    models_file = root / "v11-models.json"
+    models_file.write_text(json.dumps({
+        "providers": {
+            "local-rpc": {
+                "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+                "apiKey": "fixture",
+                "api": "openai-completions",
+                "models": [
+                    {"id": "model-a", "contextWindow": 8192},
+                    {"id": "model-b", "contextWindow": 16384},
+                ],
+            }
+        }
+    }))
+    (root / "seed.txt").write_text("seed-data\n")
+    cmd = [
+        str(binary), "--mode", "rpc", "--no-proxy", "--cwd", str(root),
+        "--models-file", str(models_file),
+        "--provider", "local-rpc", "--model", "model-a",
+        "--tools", "read,write",
+        "--session-dir", str(session_dir),
+        "--session", str(session_a),
+    ]
+    with subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env, bufsize=0) as process:
+        pending = bytearray()
+        try:
+            # Phase A: initialize handshake + capability negotiation.
+            send(process, {
+                "id": "init", "type": "initialize",
+                "client": {"name": "test-rpc-py", "version": "1.0"},
+                "capabilities": {"approval": False, "turnEvents": True, "errorCodes": True},
+            })
+            init_resp = read_record(process, pending)
+            assert init_resp["id"] == "init" and init_resp["success"], init_resp
+            data = init_resp["data"]
+            assert data["protocolVersion"] == "1.1", data
+            assert "switch_branch" in data["commands"] and "approval_response" in data["commands"], data
+            assert data["capabilities"]["turnEvents"] is True and data["capabilities"]["errorCodes"] is True
+            assert data["capabilities"]["images"] is True and data["capabilities"]["steering"] is True
+
+            # Machine-readable error_code on failures once negotiated.
+            send(process, {"id": "badcmd", "type": "does_not_exist"})
+            bad = read_record(process, pending)
+            assert bad["success"] is False and bad["error_code"] == "UnsupportedCommand", bad
+
+            # Phase B: get_models, set_model, set_thinking_level, live get_state.
+            send(process, {"id": "gm", "type": "get_models"})
+            gm = read_record(process, pending)
+            assert gm["success"] and gm["data"]["active"]["id"] == "model-a", gm
+            assert any(m["id"] == "model-b" for m in gm["data"]["models"]), gm
+
+            send(process, {"id": "sm", "type": "set_model", "provider": "local-rpc", "model": "model-b"})
+            sm = read_record(process, pending)
+            assert sm["success"] and sm["data"]["model"]["id"] == "model-b", sm
+
+            send(process, {"id": "st", "type": "set_thinking_level", "level": "high"})
+            st = read_record(process, pending)
+            assert st["success"] and st["data"]["thinkingLevel"] == "high", st
+
+            send(process, {"id": "state", "type": "get_state"})
+            st_resp = read_record(process, pending)
+            assert st_resp["data"]["model"]["id"] == "model-b", st_resp
+            assert st_resp["data"]["thinkingLevel"] == "high", st_resp
+            assert st_resp["data"]["protocolVersion"] == "1.1", st_resp
+            assert set(st_resp["data"]["tools"]) == {"read", "write"}, st_resp
+
+            # Phase A turn_start / turn_end + usage telemetry.
+            send(process, {"id": "t1", "type": "prompt", "message": "v11-turn"})
+            acc = read_record(process, pending)
+            assert acc["success"] and acc["data"]["disposition"] == "started" and acc["data"]["turnId"] == "turn-1", acc
+            ts = read_record(process, pending)
+            assert ts == {"type": "turn_start", "turnId": "turn-1"}, ts
+            te = until(process, pending, lambda r: r["type"] == "turn_end")
+            assert te["turnId"] == "turn-1" and te["aborted"] is False and te["stopReason"] == "stop", te
+            assert te["usage"]["totalTokens"] == 17 and te["usage"]["inputTokens"] == 12, te
+            assert read_record(process, pending) == {"type": "agent_settled", "aborted": False}
+
+            # Phase B: multimodal PNG image prompt + invalid image rejection.
+            send(process, {"id": "badimg", "type": "prompt", "message": "img", "images": [{"mimeType": "image/jpeg", "data": "iVBORw0KGgo="}]})
+            badimg = read_record(process, pending)
+            assert badimg["success"] is False and badimg["error_code"] == "ImageMimeMismatch", badimg
+
+            server.saw_image = False
+            send(process, {"id": "img", "type": "prompt", "message": "inspect", "images": [{"mimeType": "image/png", "data": "iVBORw0KGgo="}]})
+            assert read_record(process, pending)["success"]
+            until(process, pending, lambda r: r["type"] == "agent_settled")
+            assert server.saw_image is True
+
+            # Phase B: steering mid-turn + tool_execution_start arguments.
+            server.steer_gate.clear()
+            send(process, {"id": "st-turn", "type": "prompt", "message": "v11-steer-start"})
+            assert read_record(process, pending)["success"]
+            until(process, pending, lambda r: r.get("event") == {"text_delta": "working"})
+            send(process, {"id": "steer1", "type": "prompt", "message": "steer-note-42", "streamingBehavior": "steer"})
+            steer_resp = read_record(process, pending)
+            assert steer_resp["success"] and steer_resp["data"]["disposition"] == "steered", steer_resp
+            assert steer_resp["data"]["pendingMessageCount"] == 1, steer_resp
+            server.steer_gate.set()
+            tool_start = until(process, pending, lambda r: r["type"] == "tool_execution_start")
+            assert tool_start["name"] == "read" and tool_start["arguments"] == {"path": "seed.txt"}, tool_start
+            until(process, pending, lambda r: r.get("event") == {"text_delta": "steered:steer-note-42"})
+            until(process, pending, lambda r: r["type"] == "agent_settled")
+
+            # Phase B: get_messages, get_stats, get_tree, switch_branch, compact, new_session, list_sessions, resume_session.
+            send(process, {"id": "msgs", "type": "get_messages", "limit": 10})
+            msgs = read_record(process, pending)
+            assert msgs["success"] and msgs["data"]["total"] >= 4 and len(msgs["data"]["messages"]) >= 4, msgs
+
+            send(process, {"id": "stats", "type": "get_stats"})
+            stats = read_record(process, pending)
+            assert stats["success"] and stats["data"]["toolCalls"] >= 1 and stats["data"]["activeLeaf"], stats
+
+            send(process, {"id": "tree", "type": "get_tree"})
+            tree = read_record(process, pending)
+            assert tree["success"] and len(tree["data"]["entries"]) >= 4, tree
+            first_user_id = next(e["id"] for e in tree["data"]["entries"] if e["label"] == "user")
+            send(process, {"id": "br", "type": "switch_branch", "targetId": first_user_id})
+            br = read_record(process, pending)
+            assert br["success"] and br["data"]["status"] == "branched" and br["data"]["activeLeaf"] == first_user_id, br
+
+            send(process, {"id": "bturn", "type": "prompt", "message": "v11-echo:on-branch"})
+            assert read_record(process, pending)["success"]
+            until(process, pending, lambda r: r.get("event") == {"text_delta": "echo:on-branch"})
+            until(process, pending, lambda r: r["type"] == "agent_settled")
+
+            send(process, {"id": "cmp", "type": "compact", "focus": "keep summary concise"})
+            cmp_resp = until(process, pending, lambda r: r.get("type") == "response" and r.get("id") == "cmp")
+            assert cmp_resp["success"] and isinstance(cmp_resp["data"]["compacted"], bool), cmp_resp
+
+            send(process, {"id": "ns", "type": "new_session"})
+            ns = read_record(process, pending)
+            assert ns["success"] and ns["data"]["sessionFile"] != str(session_a), ns
+
+            send(process, {"id": "ls", "type": "list_sessions"})
+            ls_resp = read_record(process, pending)
+            assert ls_resp["success"] and any(s["path"] == str(session_a) for s in ls_resp["data"]["sessions"]), ls_resp
+
+            send(process, {"id": "res", "type": "resume_session", "path": str(session_a)})
+            res = read_record(process, pending)
+            assert res["success"] and res["data"]["sessionFile"] == str(session_a), res
+
+            process.stdin.close()
+            assert process.wait(timeout=10) == 0
+            assert not pending and not process.stdout.read() and not process.stderr.read()
+        finally:
+            server.steer_gate.set()
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def check_v11_security_approval_roundtrip(binary, env, root, server):
+    audit = root / "v11-approval-audit.jsonl"
+    cmd = [
+        str(binary), "--mode", "rpc", "--no-session", "--no-proxy", "--cwd", str(root),
+        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+        "--api-key", "fixture", "--provider", "openai", "--model", "fixture-model",
+        "--tools", "write",
+        "--security=secure", "--audit-log", str(audit),
+        "--allow-capability=rpc.control",
+    ]
+    with subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env, bufsize=0) as process:
+        pending = bytearray()
+        try:
+            send(process, {
+                "id": "init", "type": "initialize",
+                "capabilities": {"approval": True, "turnEvents": True, "errorCodes": True},
+            })
+            init_resp = read_record(process, pending)
+            assert init_resp["success"] and init_resp["data"]["capabilities"]["approval"] is True, init_resp
+
+            # 1) Interactive deny: file must NOT be written.
+            send(process, {"id": "p-deny", "type": "prompt", "message": "v11-write:denied.txt"})
+            assert read_record(process, pending)["success"]
+            apr = until(process, pending, lambda r: r["type"] == "approval_request")
+            assert apr["capability"] == "filesystem.write" and apr["targetKind"] == "path", apr
+            assert apr["scopeOptions"] == ["allow_once", "allow_session", "deny"], apr
+            send(process, {"id": "r-deny", "type": "approval_response", "requestId": apr["requestId"], "decision": "deny"})
+            ack = until(process, pending, lambda r: r.get("type") == "response" and r.get("id") == "r-deny")
+            assert ack["success"] and ack["data"]["decision"] == "deny", ack
+            until(process, pending, lambda r: r["type"] == "agent_settled")
+            assert not (root / "denied.txt").exists()
+
+            # 2) Interactive allow_once: file written, next write MUST prompt again.
+            send(process, {"id": "p-once-1", "type": "prompt", "message": "v11-write:once1.txt"})
+            assert read_record(process, pending)["success"]
+            apr1 = until(process, pending, lambda r: r["type"] == "approval_request")
+            send(process, {"id": "r-once-1", "type": "approval_response", "requestId": apr1["requestId"], "decision": "allow_once"})
+            until(process, pending, lambda r: r["type"] == "agent_settled")
+            assert (root / "once1.txt").read_text() == "written-via-rpc"
+
+            # 3) Interactive allow_session: file written AND next write succeeds WITHOUT prompting.
+            send(process, {"id": "p-sess-1", "type": "prompt", "message": "v11-write:sess1.txt"})
+            assert read_record(process, pending)["success"]
+            apr2 = until(process, pending, lambda r: r["type"] == "approval_request")
+            send(process, {"id": "r-sess-1", "type": "approval_response", "requestId": apr2["requestId"], "decision": "allow_session"})
+            until(process, pending, lambda r: r["type"] == "agent_settled")
+            assert (root / "sess1.txt").read_text() == "written-via-rpc"
+
+            send(process, {"id": "p-sess-2", "type": "prompt", "message": "v11-write:sess2.txt"})
+            assert read_record(process, pending)["success"]
+            saw_approval = False
+            while True:
+                rec = read_record(process, pending)
+                if rec["type"] == "approval_request":
+                    saw_approval = True
+                if rec["type"] == "agent_settled":
+                    break
+            assert not saw_approval, "allow_session should avoid re-prompting in same session"
+            assert (root / "sess2.txt").read_text() == "written-via-rpc"
+
+            # 4) new_session expires session grant; next write prompts again and abort cancels cleanly.
+            send(process, {"id": "ns-exp", "type": "new_session"})
+            assert read_record(process, pending)["success"]
+            send(process, {"id": "p-abort", "type": "prompt", "message": "v11-write:aborted.txt"})
+            assert read_record(process, pending)["success"]
+            apr3 = until(process, pending, lambda r: r["type"] == "approval_request")
+            assert apr3["capability"] == "filesystem.write"
+            send(process, {"id": "ab", "type": "abort"})
+            err_rec = until(process, pending, lambda r: r["type"] == "error")
+            assert err_rec == {"type": "error", "error_code": "Canceled"}, err_rec
+            te_abort = read_record(process, pending)
+            assert te_abort["type"] == "turn_end" and te_abort["aborted"] is True, te_abort
+            settled_abort = read_record(process, pending)
+            assert settled_abort == {"type": "agent_settled", "aborted": True}, settled_abort
+            ab_resp = read_record(process, pending)
+            assert ab_resp == {"type": "response", "id": "ab", "command": "abort", "success": True}, ab_resp
+            assert not (root / "aborted.txt").exists()
+
+            process.stdin.close()
+            assert process.wait(timeout=10) == 0
+            assert not pending and not process.stdout.read() and not process.stderr.read()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+    audit_raw = audit.read_bytes()
+    assert b"denied.txt" not in audit_raw and b"once1.txt" not in audit_raw and b"sess1.txt" not in audit_raw
+    events = [json.loads(line) for line in audit_raw.splitlines()]
+    reasons = {(e["capability"], e["policySource"], e["reason"]) for e in events if e["event"] == "authorization"}
+    assert ("filesystem.write", "approval", "interactive-denial") in reasons, reasons
+    assert ("filesystem.write", "approval", "interactive-approval") in reasons, reasons
+    assert ("filesystem.write", "session", "explicit-grant") in reasons, reasons
+
+    # 5) --unattended must force capabilities.approval = False even when requested.
+    policy = root / "unattended-policy.json"
+    policy.write_text(json.dumps({"version": 1, "grants": [{"capability": "rpc.control", "effect": "allow"}]}))
+    policy.chmod(0o600)
+    unattended_audit = root / "unattended-rpc-audit.jsonl"
+    unattended_cmd = [
+        str(binary), "--mode", "rpc", "--no-session", "--no-proxy", "--cwd", str(root),
+        "--endpoint", f"http://127.0.0.1:{server.server_port}/v1",
+        "--api-key", "fixture", "--provider", "openai", "--model", "fixture-model",
+        "--tools", "write",
+        "--unattended", "--security=secure", "--security-policy", str(policy),
+        "--sandbox=workspace-write", "--env-isolation=strict", "--audit-log", str(unattended_audit),
+    ]
+    init_frame = json.dumps({
+        "id": "u-init", "type": "initialize", "capabilities": {"approval": True}
+    }).encode() + b"\n"
+    res = subprocess.run(unattended_cmd, input=init_frame, capture_output=True, cwd=root, env=env, timeout=10)
+    if b"SandboxUnavailable" not in res.stderr:
+        assert res.returncode == 0 and not res.stderr, res
+        reply = json.loads(res.stdout.splitlines()[0])
+        assert reply["success"] and reply["data"]["capabilities"]["approval"] is False and reply["data"]["capabilities"]["unattended"] is True, reply
+
+
 def main():
+    check_schema_file()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
@@ -353,7 +741,10 @@ def main():
         root = Path(directory).resolve()
         server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         server.abort_release = threading.Event()
+        server.steer_gate = threading.Event()
         server.prompts = []
+        server.requests = []
+        server.saw_image = False
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         session = root / "rpc.jsonl"
@@ -436,8 +827,11 @@ def main():
             check_mcp_denial(command[:-2], env, root)
             check_component_denials(Path(command[0]), env, root, server)
             check_persistent_policy(no_session, env, root, server)
+            check_v11_protocol_and_session_controls(binary, env, root, server)
+            check_v11_security_approval_roundtrip(binary, env, root, server)
         finally:
             server.abort_release.set()
+            server.steer_gate.set()
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
@@ -447,7 +841,7 @@ def main():
             process.stderr.close()
             server.shutdown()
             thread.join()
-    print("Zpi RPC v1 fixture passed: framing, state, streaming, abort, EOF, grant lifetimes and audit")
+    print("Zpi RPC v1.1 fixture passed: v1.0 compat, initialize, live state, session controls, steering, images, approval roundtrip, and schema")
 
 
 if __name__ == "__main__":
