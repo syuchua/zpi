@@ -55,6 +55,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     try nodeReport(io, a, writer, options, &warnings);
     const sandbox_status = if (zpi.sandbox.detectBackend(io, .auto)) |backend| @tagName(backend) else |_| "unavailable";
     try writer.print("  sandbox:  {s} (opt-in via --sandbox or --security secure)\n", .{sandbox_status});
+    try subagentReport(io, a, writer, options);
     try writer.writeAll("  policy:   project files are untrusted data; nothing in them is executed or trusted\n");
     if (warnings == 0) {
         try writer.writeAll("\nno warnings; start with `zpi` in a terminal or `zpi -p \"hello\"`\n");
@@ -317,6 +318,34 @@ fn parsePackageVersion(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     if (text.len == 0 or text.len > 32) return error.InvalidSdkManifest;
     for (text) |c| if (!std.ascii.isDigit(c) and c != '.' and c != '-' and c != '+') return error.InvalidSdkManifest;
     return text;
+}
+
+fn subagentReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const settings = settings_mod.load(arena.allocator(), io, options.host_cwd, options.environ) catch settings_mod.Settings{};
+    const enabled = subagentInDefaultTools(settings.default_tools);
+    if (enabled) {
+        try writer.writeAll("  subagent: enabled via settings defaultTools (supports --subagent-isolation shared|worktree|auto)\n");
+    } else {
+        try writer.writeAll("  subagent: opt-in (enable with --tools +subagent; supports --subagent-isolation shared|worktree|auto)\n");
+    }
+}
+
+fn subagentInDefaultTools(default_tools: ?[]const []const u8) bool {
+    const list = default_tools orelse return false;
+    for (list) |name| {
+        if (std.mem.eql(u8, name, "subagent") or std.mem.eql(u8, name, "+subagent") or std.mem.eql(u8, name, "*")) return true;
+    }
+    return false;
+}
+
+test "subagent default tools detection handles opt-in and configured lists" {
+    try std.testing.expect(!subagentInDefaultTools(null));
+    try std.testing.expect(!subagentInDefaultTools(&.{ "read", "bash" }));
+    try std.testing.expect(subagentInDefaultTools(&.{ "read", "subagent" }));
+    try std.testing.expect(subagentInDefaultTools(&.{"+subagent"}));
+    try std.testing.expect(subagentInDefaultTools(&.{"*"}));
 }
 
 test "package version metadata accepts pinned pi-ai manifests only" {

@@ -69,7 +69,7 @@ const help =
     \\  --no-session           Keep the conversation in memory
     \\  --no-tools, -nt        Disable all tools by default
     \\  --no-builtin-tools, -nbt Disable built-ins by default; keep plugins
-    \\  -t, --tools LIST       Select names/patterns (*) or exact +name,-name changes
+    \\  -t, --tools LIST       Select names/patterns (*) or exact +name,-name changes (e.g. +subagent)
     \\  -xt, --exclude-tools LIST Exclude names/patterns (*) after selection
     \\  -e, --extension PATH   Explicit trusted pi extension (repeatable)
     \\  --pi-sdk DIRECTORY     User-installed pi SDK (1.5.2 or 1.6.0) for extensions

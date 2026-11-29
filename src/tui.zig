@@ -741,6 +741,13 @@ const History = struct {
     }
 };
 
+fn containsToolName(items: []const []const u8, target: []const u8) bool {
+    for (items) |item| {
+        if (std.mem.eql(u8, item, target)) return true;
+    }
+    return false;
+}
+
 fn writeStartupSection(
     out: *std.ArrayList(u8),
     a: std.mem.Allocator,
@@ -831,6 +838,18 @@ fn renderStartupBanner(io: std.Io, output: std.Io.File, submit: Submit, th: them
     lines += try writeStartupSection(&out, a, th, "Extensions", submit.startup_info.extensions, max_cols);
     lines += try writeStartupSection(&out, a, th, "MCP", submit.startup_info.mcp_servers, max_cols);
     lines += try writeStartupSection(&out, a, th, "Tools", submit.startup_info.tools, max_cols);
+    if (submit.startup_info.tools.len > 0 and !containsToolName(submit.startup_info.tools, "subagent")) {
+        const wrapped_sub = try terminal.wrapAnsiAlloc(a, "  subagent: opt-in via --tools +subagent", max_cols);
+        defer a.free(wrapped_sub);
+        var sub_it = std.mem.splitScalar(u8, wrapped_sub, '\n');
+        while (sub_it.next()) |sline| {
+            try th.paint(&out, a, theme.Theme.muted, sline);
+            try out.append(a, '\n');
+            lines += 1;
+        }
+        try out.append(a, '\n');
+        lines += 1;
+    }
 
     if (view) |conversation| {
         try conversation.appendText(out.items);
