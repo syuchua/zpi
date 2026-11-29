@@ -2621,7 +2621,7 @@ def check_settings_and_model_switch(root, environment, server):
         mark = p
         os.write(master, b'/model\n')
         read_until(b'Type to filter', mark)
-        os.write(master, b'gpt5')
+        os.write(master, b'resp/gpt5')
         filter_pos = read_until(b'settings-resp/gpt-5', mark)
         os.write(master, b'\x1b')
         time.sleep(0.08)
@@ -2632,7 +2632,7 @@ def check_settings_and_model_switch(root, environment, server):
         mark = p
         os.write(master, b'/model\n')
         read_until(b'Type to filter', mark)
-        os.write(master, b'gpt5\r')
+        os.write(master, b'resp/gpt5\r')
         switched_pos = read_until(b'[model: settings-resp/gpt-5 (openai_responses), thinking: medium]', mark)
         assert b'\r\x1b[J' in transcript[mark:switched_pos], bytes(transcript[mark:switched_pos])
         p = read_prompt(switched_pos)
