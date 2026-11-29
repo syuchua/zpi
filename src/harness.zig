@@ -97,6 +97,7 @@ pub const Options = struct {
 
 pub const Event = union(enum) {
     agent: agent.Event,
+    turn_started,
     extension_event: std.json.Value,
     turn_error: anyerror,
     compaction_empty,
@@ -1092,16 +1093,14 @@ pub const Harness = struct {
         return self.thinking_level;
     }
 
+    pub fn sessionDirectory(self: *const Harness, allocator: std.mem.Allocator) ![]u8 {
+        const env_dir = self.environ.get("PI_CODING_AGENT_SESSION_DIR");
+        const fallback = if (env_dir != null and env_dir.?.len > 0) env_dir else self.settings.session_dir;
+        return recent_session.resolveDirectory(allocator, self.host_cwd, self.home, self.session_dir_override, fallback);
+    }
+
     pub fn listSessions(self: *const Harness, allocator: std.mem.Allocator) ![]recent_session.SessionCandidate {
-        const env_session_dir = self.environ.get("PI_CODING_AGENT_SESSION_DIR");
-        const fallback_session_dir = if (env_session_dir != null and env_session_dir.?.len > 0) env_session_dir else self.settings.session_dir;
-        const directory = recent_session.resolveDirectory(
-            allocator,
-            self.host_cwd,
-            self.home,
-            self.session_dir_override,
-            fallback_session_dir,
-        ) catch |err| switch (err) {
+        const directory = self.sessionDirectory(allocator) catch |err| switch (err) {
             error.MissingHome => return try allocator.alloc(recent_session.SessionCandidate, 0),
             else => return err,
         };
@@ -1119,9 +1118,7 @@ pub const Harness = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         var next = if (self.session_enabled) blk: {
-            const env_dir = self.environ.get("PI_CODING_AGENT_SESSION_DIR");
-            const fallback = if (env_dir != null and env_dir.?.len > 0) env_dir else self.settings.session_dir;
-            const directory = try recent_session.resolveDirectory(a, self.host_cwd, self.home, self.session_dir_override, fallback);
+            const directory = try self.sessionDirectory(a);
             var random: [16]u8 = undefined;
             self.io.random(&random);
             const name = try std.fmt.allocPrint(a, "{x}.jsonl", .{&random});
@@ -1159,6 +1156,10 @@ pub const Harness = struct {
     }
 
     pub fn resumeSession(self: *Harness, path_input: []const u8) !StatusSummary {
+        return self.resumeSessionForWorkspace(path_input, null);
+    }
+
+    pub fn resumeSessionForWorkspace(self: *Harness, path_input: []const u8, cwd: ?[]const u8) !StatusSummary {
         if (self.runtime.running) return error.AgentBusy;
         if (path_input.len == 0 or std.mem.indexOfScalar(u8, path_input, 0) != null or !std.unicode.utf8ValidateSlice(path_input)) {
             return error.InvalidSessionPath;
@@ -1183,7 +1184,7 @@ pub const Harness = struct {
             }
         }
 
-        var next_store = try zpi.session.Store.open(self.gpa, self.io, resolved);
+        var next_store = try zpi.session.Store.openForWorkspace(self.gpa, self.io, resolved, cwd);
         var installed = false;
         errdefer if (!installed) next_store.deinit();
 
@@ -1874,6 +1875,7 @@ pub const Harness = struct {
     }
 
     fn submitPreparedMessage(self: *Harness, message: zpi.model.Message) !SubmitResult {
+        try self.emitEvent(.turn_started);
         const preparation_started = zpi.model.Timing.start(self.runtime.timing, self.io);
         self.runtime.promptMessage(message, .{ .context = self, .emit = agentEmitErased }) catch |err| {
             try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });

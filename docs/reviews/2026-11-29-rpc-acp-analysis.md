@@ -94,18 +94,23 @@ This means ACP integration is **~1 small module + an event translator**, not a r
 - RPC ↔ custom process: **ready today.**
 - RPC → ACP: **feasible now with a thin bridge; not a flag.** Recommended as the next integration milestone because it unlocks Zed/Neovim/any-ACP editor with little new protocol surface.
 
+## ACP adapter status (implemented)
+
+`zpi --mode acp` ships an ACP v1 frontend (`src/acp.zig`, `scripts/test-acp.py`):
+
+- Implemented: `initialize` (protocolVersion 1 negotiation and truthful capability advertisement), `session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/update` for `agent_message_chunk`, `agent_thought_chunk`, `tool_call` and `tool_call_update`, and `session/request_permission` reverse calls in secure mode mapped to Zpi capability approvals (`allow_once`/`allow_always`/reject).
+- Persistent ACP session IDs are stable Zpi session-file paths. `session/load` validates the session directory and requested workspace, restores the transcript across ACP process restarts, and replays text and tool updates. `loadSession` is not advertised with `--no-session`.
+- Deliberately not advertised: client `fs/*` and `terminal/*` capabilities, images, MCP server overrides in `session/new`, and plans/modes. Zpi keeps filesystem and tool ownership; unknown sessions and workspace mismatches are rejected.
+- Verified by a black-box fixture covering handshake, text/tool streaming, prompt reuse, ACP process restart, cross-process `session/load`, replayed history and error paths. The fixture is wired into CI.
+- Zed 1.30.2 was exercised with a local `agent_servers.zpi` configuration after removing `--no-session`; a saved thread whose old session ID was process-local (`zpi-1`) remains incompatible and must be replaced with a new thread. New persistent threads use the stable path ID.
+
 ## Herdr support
 
-Herdr 0.9.5 does not currently list `zpi` as a recognized agent kind or integration. The local Herdr configuration validates with `herdr config check`, and the current `agent list` is empty; no local settings or integrations were changed during this review. The installed Herdr API schema exposes two relevant controls:
+Herdr 0.9.5's built-in `agent start` kinds do not include Zpi, but its `pane.report_agent` API accepts a string agent name. A direct local probe with `agent="zpi"` made the active Zpi pane appear in `herdr agent list`; no Herdr kind registration or extension was required.
 
-- `pane.report_agent`: report `agent="zpi"`, `state` (`idle|working|blocked|unknown`), sequence, message, and current session ID/path.
-- `pane.report_agent_session`: report session start/change separately, with optional resume argv.
+The interactive Zpi CLI now reports `agent="zpi"`, `idle`/`working`, the current session path, and resume argv over the inherited Herdr Unix socket when `HERDR_ENV=1`. It releases its reported agent entry on normal TUI exit. These reports are best-effort and are isolated from non-Herdr runs. `--no-session` reports no resumable path.
 
-**Recommended integration: a small first-party Herdr extension/provider alongside Zpi's RPC client, not a Zpi-specific terminal scraper and not an ACP adapter.** It can spawn `zpi --mode rpc`, negotiate v1.1, consume `turn_start`/`turn_end`/`approval_request`/`agent_settled`, and send the two Herdr reporting requests over the inherited Herdr socket. Suggested mapping: `turn_start` → `working`; `approval_request` → `blocked`; `turn_end`/`agent_settled` → `idle`; `new_session`/`resume_session` events or state changes → `report_agent_session`. Include `agent_session_path` from `get_state.sessionFile` and a safe resume argv (`zpi`, then explicit session args). This gives accurate lifecycle detection without parsing the TUI and leaves the existing zpi TUI untouched.
-
-The integration still needs lifecycle semantics to be agreed with Herdr: whether an approval should be `blocked` or `working` with a pending-approval message, how idle is reported during process startup/shutdown, how session ID/path updates are ordered relative to `report_agent`, and what Herdr integration version/schema is the minimum supported. Herdr integration code belongs in the Herdr project or its documented extension location; this repository should only add the RPC client/provider glue or docs after that contract is agreed. Do not write the user's Herdr config or install the integration without a separate request.
-
-Using ACP as a compatibility layer for Herdr is not recommended: ACP is oriented around IDE/client session updates and permission callbacks, while Herdr already has explicit agent-state and session-reporting RPC methods. A direct Zpi RPC → Herdr state adapter is smaller and preserves richer Zpi events.
+The ACP subprocess itself is not represented as a second Herdr agent: its lifecycle belongs to the Zed thread, while the interactive CLI reports the pane it actually occupies. The live Herdr session was left running during validation.
 
 ## Other optimization opportunities (beyond RPC)
 

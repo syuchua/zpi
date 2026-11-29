@@ -1049,6 +1049,7 @@ const Server = struct {
         self.mutex.lockUncancelable(self.h.io);
         defer self.mutex.unlock(self.h.io);
         switch (event) {
+            .turn_started => {},
             .performance => |measurement| try self.writeLocked(.{ .type = "zpi_performance", .phase = measurement.phase, .elapsed_ns = measurement.elapsed_ns }),
             .extension_event => |ext| try self.writeLocked(.{ .type = "extension_event", .event = ext }),
             .agent => |ev| switch (ev) {

@@ -126,7 +126,7 @@ pub const Store = struct {
         try store.ensureMaterialized();
         return store;
     }
-    fn ensureMaterialized(self: *Store) !void {
+    pub fn ensureMaterialized(self: *Store) !void {
         if (!self.pending_create) return;
         const path = self.file_path orelse return;
         if (std.fs.path.dirname(path)) |parent| if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(self.io, parent);
@@ -150,6 +150,10 @@ pub const Store = struct {
         self.pending_create = false;
     }
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Store {
+        return openForWorkspace(allocator, io, path, null);
+    }
+
+    pub fn openForWorkspace(allocator: std.mem.Allocator, io: std.Io, path: []const u8, cwd: ?[]const u8) !Store {
         var store = memory(allocator, io);
         errdefer store.deinit();
         // Do not follow a session symlink or block while opening a FIFO swapped
@@ -172,6 +176,12 @@ pub const Store = struct {
         defer allocator.free(bytes);
         if (try file.readPositionalAll(io, bytes, 0) != len) return error.SessionChanged;
         try store.parse(bytes);
+        if (cwd) |expected| {
+            if (!std.fs.path.isAbsolute(store.cwd)) return error.SessionCwdMismatch;
+            const normalized = try std.fs.path.resolveAlloc(allocator, &.{store.cwd});
+            defer allocator.free(normalized);
+            if (!std.mem.eql(u8, expected, normalized)) return error.SessionCwdMismatch;
+        }
         // A newline is the commit marker. Remove a torn final record before
         // appending; completed malformed records fail instead of being skipped.
         if (store.write_offset < len) try file.setLength(io, store.write_offset);
