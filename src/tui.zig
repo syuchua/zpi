@@ -89,6 +89,89 @@ test {
     _ = components.text_selection;
 }
 
+fn fullscreenChromeLayout(
+    rows: usize,
+    width: usize,
+    header_rows: usize,
+    dialog_len: usize,
+    footer_len: usize,
+    popup_len: usize,
+    queued_len: usize,
+    has_search: bool,
+    show_jump_latest: bool,
+) struct {
+    search_rows: usize,
+    jump_latest_rows: usize,
+    chrome_rows: usize,
+    loader_rows: usize,
+    rule_rows: usize,
+    popup_rows: usize,
+    queued_rows: usize,
+    body_rows: usize,
+} {
+    // Reserve the editor and a transcript row before budgeting optional chrome.
+    const chrome_budget = rows -| (header_rows + 2);
+    // Search and Jump to latest share a row below the transcript.
+    const search_rows: usize = @intFromBool(has_search and chrome_budget > 0 and width > 0 and dialog_len == 0);
+    const jump_latest_rows: usize = @intFromBool(search_rows == 0 and show_jump_latest and chrome_budget > 0 and popup_len == 0 and width > 0 and dialog_len == 0);
+    const reserved_below_body = jump_latest_rows + search_rows;
+    const chrome_available = chrome_budget - reserved_below_body;
+    // Keep room for the transcript and scrolling controls on short terminals.
+    const footer_limit: usize = if (rows < 12) 2 else 4;
+    const chrome_rows = @min(footer_len, @min(chrome_available, footer_limit));
+    const loader_rows: usize = @intFromBool(rows >= 5 and chrome_available > chrome_rows);
+    const extra_rows = chrome_available - chrome_rows - loader_rows;
+    const rule_rows: usize = @intFromBool(rows >= 12 and width >= 4 and extra_rows > 0);
+    const popup_budget = extra_rows - rule_rows;
+    const popup_rows = @min(popup_len, popup_budget / 2);
+    const queued_rows = @min(@min(queued_len, 4), popup_budget - popup_rows);
+    const body_rows = rows -| (1 + header_rows + chrome_rows + loader_rows + popup_rows + queued_rows + rule_rows + reserved_below_body);
+    return .{
+        .search_rows = search_rows,
+        .jump_latest_rows = jump_latest_rows,
+        .chrome_rows = chrome_rows,
+        .loader_rows = loader_rows,
+        .rule_rows = rule_rows,
+        .popup_rows = popup_rows,
+        .queued_rows = queued_rows,
+        .body_rows = body_rows,
+    };
+}
+
+/// Returns the oldest absolute line ID whose complete wrapped text fits within
+/// `body_rows` ending at `view.pageEnd()`, or null when the body is empty.
+fn topVisibleLineId(a: std.mem.Allocator, view: *const ConversationView, width: usize, body_rows: usize) !?usize {
+    var used_rows: usize = 0;
+    var top_id: ?usize = null;
+    var id = view.pageEnd();
+    var pending = view.isFollowing() and view.pending.items.len > 0;
+    while (used_rows < body_rows and (pending or id > view.first_id)) {
+        const line_id = if (pending) null else blk: {
+            id -= 1;
+            break :blk id;
+        };
+        pending = false;
+        const text = if (line_id) |line| view.lineAt(line) orelse continue else view.pending.items;
+        const row_limit = if (line_id) |line| view.toolBodyRowLimit(line) else null;
+        const wrap_width = if (row_limit != null) ConversationView.toolBodyWidth(width) else @max(1, width);
+        const wrapped_full = try terminal.wrapAnsiAlloc(a, text, wrap_width);
+        defer a.free(wrapped_full);
+        var wrapped: []const u8 = wrapped_full;
+        if (row_limit) |limit| {
+            if (limit != std.math.maxInt(usize)) {
+                var prefix = std.mem.splitScalar(u8, wrapped, '\n');
+                for (0..limit) |_| _ = prefix.next();
+                if (prefix.index) |next| wrapped = wrapped[0 .. next - 1];
+            }
+        }
+        const wrapped_rows = 1 + std.mem.count(u8, wrapped, "\n");
+        if (used_rows + wrapped_rows > body_rows) break;
+        used_rows += wrapped_rows;
+        if (line_id) |lid| top_id = lid;
+    }
+    return top_id;
+}
+
 fn renderFullscreenConversation(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -111,36 +194,41 @@ fn renderFullscreenConversation(
     const size = terminalSize(output);
     const rows = @max(1, @as(usize, size.row));
     const width = @as(usize, size.col) -| 1;
-    const pinned_user = view.pinnedUserForPage();
-    const header_rows: usize = if (rows >= 6 and pinned_user != null) 3 else @intFromBool(rows >= 3);
-    // Reserve the editor and a transcript row before budgeting optional chrome.
-    const chrome_budget = rows -| (header_rows + 2);
-    // Search and Jump to latest share a row below the transcript.
-    const search_rows: usize = @intFromBool(search_line != null and chrome_budget > 0 and width > 0 and dialog.len == 0);
-    const jump_latest_rows: usize = @intFromBool(search_rows == 0 and !view.isFollowing() and chrome_budget > 0 and popup.len == 0 and width > 0 and dialog.len == 0);
     if (size.row != view.frame_size.row or size.col != view.frame_size.col) view.clearCopiedNotice();
     if (view.copy_notice_until_ms != null) _ = view.expireCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds());
-    const reserved_below_body = jump_latest_rows + search_rows;
-    const chrome_available = chrome_budget - reserved_below_body;
-    // Keep room for the transcript and scrolling controls on short terminals.
-    const footer_limit: usize = if (rows < 12) 2 else 4;
-    const chrome_rows = @min(footer.len, @min(chrome_available, footer_limit));
-    const loader_rows: usize = @intFromBool(rows >= 5 and chrome_available > chrome_rows);
-    const extra_rows = chrome_available - chrome_rows - loader_rows;
-    const rule_rows: usize = @intFromBool(rows >= 12 and width >= 4 and extra_rows > 0);
+    try view.layoutTools(width);
+
+    const base_header_rows: usize = @intFromBool(rows >= 3);
+    const base_layout = fullscreenChromeLayout(rows, width, base_header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing());
+    // Only pin the active user prompt when it has scrolled above the visible viewport.
+    const pinned_user: ?ConversationView.PinnedUser = if (dialog.len == 0) blk: {
+        const candidate = view.pinnedUserForPage() orelse break :blk null;
+        const top_id = (try topVisibleLineId(a, view, width, base_layout.body_rows)) orelse break :blk null;
+        break :blk if (candidate.row < top_id) candidate else null;
+    } else null;
+    const header_rows: usize = if (rows >= 6 and pinned_user != null) 3 else base_header_rows;
+    const layout = if (header_rows == base_header_rows)
+        base_layout
+    else
+        fullscreenChromeLayout(rows, width, header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing());
+
+    const search_rows = layout.search_rows;
+    const jump_latest_rows = layout.jump_latest_rows;
+    const chrome_rows = layout.chrome_rows;
+    const loader_rows = layout.loader_rows;
+    const rule_rows = layout.rule_rows;
+    const popup_rows = layout.popup_rows;
+    const queued_rows = layout.queued_rows;
+    const body_rows = layout.body_rows;
     const notice_label = "Copied";
     const show_notice = view.copy_notice_until_ms != null and width >= notice_label.len and dialog.len == 0;
     const notice_on_footer = show_notice and chrome_rows >= 3;
     const notice_on_rule = show_notice and !notice_on_footer and rule_rows > 0;
-    const popup_budget = extra_rows - rule_rows;
-    const popup_rows = @min(popup.len, popup_budget / 2);
-    const queued_rows = @min(@min(queued.len, 4), popup_budget - popup_rows);
-    const body_rows = rows -| (1 + header_rows + chrome_rows + loader_rows + popup_rows + queued_rows + rule_rows + reserved_below_body);
+
     view.body_height = @max(1, body_rows);
     view.pinned_hit_row = if (pinned_user) |user| user.row else null;
     view.pinned_header_rows = if (dialog.len == 0 and width > 0 and pinned_user != null) header_rows else 0;
     view.jump_latest_row = if (dialog.len == 0 and jump_latest_rows > 0 and width > 0) header_rows + body_rows + 1 else 0;
-    try view.layoutTools(width);
     // Popup rows sit above the editor and its optional separator. Mouse rows are 1-based.
     view.popup_row = rows - chrome_rows - popup_rows - rule_rows;
     view.popup_rows = popup_rows;
@@ -812,16 +900,12 @@ pub fn run(io: std.Io, options: Submit) !void {
     // write below goes through `tc` so it invalidates the retained frame first.
     const tc = ScreenIo{ .io = io, .file = output, .painter = if (submit.fullscreen) &painter else null };
     var header_lines: usize = 0;
-    if (!submit.quiet_startup and !submit.fullscreen) {
-        header_lines = try renderStartupBanner(io, output, submit, th, null);
-    }
     const had_initial_history = if (submit.fullscreen) blk: {
         if (submit.render_fullscreen_history) |render_history| break :blk try render_history(submit.context, &fullscreen_view);
         break :blk false;
     } else if (submit.render_initial_history) |render_init| try render_init(submit.context) else false;
-    if (submit.fullscreen and !submit.quiet_startup) {
-        // Include startup information in the first viewport even when restored history fills it.
-        _ = try renderStartupBanner(io, output, submit, th, &fullscreen_view);
+    if (!submit.quiet_startup and !had_initial_history) {
+        header_lines = try renderStartupBanner(io, output, submit, th, if (submit.fullscreen) &fullscreen_view else null);
     }
     if (!submit.fullscreen and !had_initial_history and !submit.quiet_startup and th.mode != .none) {
         const sz = terminalSize(output);
@@ -4013,4 +4097,26 @@ test "renderLiveOverlayFrame clips queued previews and tracks multiline draft cu
     defer a.free(plain.bytes);
     try std.testing.expectEqualStrings("Working...\r\n> ", plain.bytes);
     try std.testing.expectEqual(@as(usize, 1), plain.cursor_row);
+}
+
+test "topVisibleLineId hides pinned user prompt when transcript fits within viewport" {
+    const a = std.testing.allocator;
+    var view = ConversationView.init(a);
+    defer view.deinit();
+
+    try view.appendUserMessage("short prompt", "pad\n> short prompt\npad\n", 1);
+    try view.appendText("assistant line 1\nassistant line 2\n");
+    try view.layoutTools(60);
+
+    const candidate = view.pinnedUserForPage().?;
+    try std.testing.expectEqualStrings("short prompt", candidate.text);
+
+    // Fits comfortably in 20 rows: candidate is already visible (not strictly above top_id).
+    const top_large = (try topVisibleLineId(a, &view, 60, 20)).?;
+    try std.testing.expect(candidate.row >= top_large);
+
+    // Push enough output so candidate scrolls off a 4-row body: candidate is now strictly above top_id.
+    try view.appendText("line 3\nline 4\nline 5\nline 6\nline 7\n");
+    const top_small = (try topVisibleLineId(a, &view, 60, 4)).?;
+    try std.testing.expect(candidate.row < top_small);
 }

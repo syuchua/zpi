@@ -40,7 +40,7 @@ pub const ConversationView = struct {
     const max_tool_lines = 512;
     const FoldRow = enum { always, output_title, body, hint, expanded_limit };
 
-    const PinnedUser = struct {
+    pub const PinnedUser = struct {
         text: []u8,
         row: usize,
     };

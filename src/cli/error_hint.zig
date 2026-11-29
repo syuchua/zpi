@@ -22,9 +22,9 @@ pub fn hintFor(name: []const u8) ?Hint {
 /// credential, URL, project content, or child/provider output is echoed.
 pub fn report(stderr: *std.Io.Writer, err: anyerror, verbose: bool) !void {
     try stderr.print("zpi: {s}\n", .{@errorName(err)});
+    if (hintFor(@errorName(err))) |hint| try stderr.print("zpi: hint: {s}\n", .{hint.text});
     if (verbose) {
         try stderr.print("zpi: version {s}, optimize mode {s}\n", .{ @import("zpi").VERSION, @tagName(@import("builtin").mode) });
-        if (hintFor(@errorName(err))) |hint| try stderr.print("zpi: hint: {s}\n", .{hint.text});
         try stderr.writeAll("zpi: diagnostics omit conversation, configuration, URLs and command output\n");
     }
 }
@@ -61,6 +61,8 @@ const rules = [_]Rule{
     .{ .name = "InvalidEnvIsolation", .text = "use --env-isolation inherit|strict", .exit_code = 2 },
     .{ .name = "InvalidEnvAllowlist", .text = "pass a valid environment variable name without = or NUL bytes", .exit_code = 2 },
     .{ .name = "InvalidSubagentIsolation", .text = "use --subagent-isolation shared|worktree|auto", .exit_code = 2 },
+    .{ .name = "InvalidMaxTurns", .text = "use --max-turns N with an integer between 1 and 10000", .exit_code = 2 },
+    .{ .name = "TurnLimitExceeded", .text = "the agent ran out of turns; raise --max-turns N for long multi-step tasks or narrow the request", .exit_code = 1 },
     .{ .name = "SandboxUnavailable", .text = "no supported OS sandbox backend is available on this host; run without --sandbox or install bwrap on older Linux kernels", .exit_code = 1 },
     .{ .name = "SandboxBackendUnsupported", .text = "the requested sandbox backend is not supported on this OS", .exit_code = 2 },
     .{ .name = "PathOutsideWorkspace", .text = "canonical path escapes the confined workspace", .exit_code = 1 },
@@ -120,6 +122,13 @@ const rules = [_]Rule{
     .{ .name = "InvalidExtensionHandshake", .text = "the extension host reported an unsupported SDK or protocol; check `zpi doctor`", .exit_code = 1 },
     .{ .name = "ExtensionHostFailed", .text = "the extension host failed; check Node availability and --pi-sdk (host output is never printed)", .exit_code = 1 },
     .{ .name = "InvalidExtensionConfig", .text = "extension paths must be absolute and the host script must be installed beside the binary", .exit_code = 2 },
+    .{ .name = "PiSessionTooLarge", .text = "pi sessions are limited to 32 MiB on import; split or trim the transcript before converting", .exit_code = 1 },
+    .{ .name = "TooManyPiSessionEntries", .text = "pi sessions are limited to 100000 entries on import", .exit_code = 1 },
+    .{ .name = "SessionRecordTooLarge", .text = "a single session record exceeds the per-record limit; the transcript contains an oversized message", .exit_code = 1 },
+    .{ .name = "TooManyPiToolCalls", .text = "a single assistant record has more tool calls than the import limit allows", .exit_code = 1 },
+    .{ .name = "PiSessionNotRegularFile", .text = "--import-pi-session needs a regular file, not a directory, symlink or special file", .exit_code = 2 },
+    .{ .name = "UnsupportedPiSessionContent", .text = "the pi transcript contains signed or encrypted thinking content (e.g. Gemini thoughtSignature/textSignature) that cannot be imported", .exit_code = 1 },
+    .{ .name = "UnsupportedPiSessionVersion", .text = "only pi v3 session transcripts are supported for import", .exit_code = 1 },
 };
 
 test "diagnostics keep the error-name line and add static detail only when verbose" {
@@ -127,6 +136,12 @@ test "diagnostics keep the error-name line and add static detail only when verbo
     defer out.deinit();
     try report(&out.writer, error.SomeUnlistedError, false);
     try std.testing.expectEqualStrings("zpi: SomeUnlistedError\n", out.written());
+    // Listed errors show their hint by default; only the build-metadata block is verbose-gated.
+    out.clearRetainingCapacity();
+    try report(&out.writer, error.FileNotFound, false);
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "zpi: FileNotFound\n"));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi: hint: a referenced file is missing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "optimize mode") == null);
     out.clearRetainingCapacity();
     try report(&out.writer, error.FileNotFound, true);
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "zpi: FileNotFound\n"));

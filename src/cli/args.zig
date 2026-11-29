@@ -65,6 +65,7 @@ pub const Options = struct {
     env_allow: std.ArrayList([]const u8) = .empty,
     subagent_isolation: SubagentIsolation = .shared,
     unattended: bool = false,
+    max_turns: ?usize = null,
     context_files: bool = false,
     no_context_files: bool = false,
     doctor_subcommand: bool = false,
@@ -281,6 +282,14 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         }
         if (!positional_only and std.mem.eql(u8, arg, "--unattended")) {
             result.unattended = true;
+            continue;
+        }
+        if (!positional_only and (std.mem.eql(u8, arg, "--max-turns") or std.mem.startsWith(u8, arg, "--max-turns="))) {
+            const prefix = "--max-turns=";
+            const value = if (std.mem.eql(u8, arg, "--max-turns")) try takeValue(args, &i) else arg[prefix.len..];
+            const limit = std.fmt.parseInt(usize, value, 10) catch return error.InvalidMaxTurns;
+            if (limit == 0 or limit > 10_000) return error.InvalidMaxTurns;
+            result.max_turns = limit;
             continue;
         }
         if (!positional_only and std.mem.eql(u8, arg, "--enable-project-context")) {
@@ -683,4 +692,20 @@ test "CLI parses modes, overrides, positionals and conflicts" {
     defer thinking_opts.prompt.deinit(std.testing.allocator);
     try std.testing.expectEqual(zpi.model.ThinkingLevel.high, thinking_opts.thinking.?);
     try std.testing.expectError(error.InvalidThinkingLevel, parse(std.testing.allocator, &.{ "--thinking=bogus", "hi" }, false, false));
+}
+
+test "CLI parses --max-turns and rejects out-of-range or non-numeric values" {
+    var bounded = try parse(std.testing.allocator, &.{ "--max-turns", "60", "-p", "hi" }, false, false);
+    defer bounded.prompt.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?usize, 60), bounded.max_turns);
+    var inline_turns = try parse(std.testing.allocator, &.{ "--max-turns=1", "-p", "hi" }, false, false);
+    defer inline_turns.prompt.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?usize, 1), inline_turns.max_turns);
+    var default_turns = try parse(std.testing.allocator, &.{ "-p", "hi" }, false, false);
+    defer default_turns.prompt.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?usize, null), default_turns.max_turns);
+    try std.testing.expectError(error.InvalidMaxTurns, parse(std.testing.allocator, &.{ "--max-turns", "0", "hi" }, false, false));
+    try std.testing.expectError(error.InvalidMaxTurns, parse(std.testing.allocator, &.{ "--max-turns", "10001", "hi" }, false, false));
+    try std.testing.expectError(error.InvalidMaxTurns, parse(std.testing.allocator, &.{ "--max-turns", "abc", "hi" }, false, false));
+    try std.testing.expectError(error.MissingValue, parse(std.testing.allocator, &.{"--max-turns"}, false, false));
 }
