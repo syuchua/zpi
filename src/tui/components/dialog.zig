@@ -34,6 +34,7 @@ pub const hotkeys_lines = [_][]const u8{
     "Alt+Up      Edit queued follow-up messages",
     "Esc         Clear draft / dismiss overlay / open search when empty",
     "/model      Fuzzy model picker (/model [ref] | --list)",
+    "/login      OAuth/provider login  ·  /logout  Remove  ·  /auth  Status",
     "/thinking   Set thinking level (/thinking [level])",
     "/tree       Branch picker (/ filter, p prefill, s summary, Enter)",
     "/compact    Summarize older context (/compact [focus])",
