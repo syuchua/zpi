@@ -5,6 +5,7 @@ const harness = @import("harness");
 const args_module = @import("cli/args.zig");
 const initial_prompt = @import("cli/initial_prompt.zig");
 const rpc = @import("rpc.zig");
+const acp = @import("acp");
 const pi_session = @import("pi_session");
 const doctor = @import("doctor");
 const mcp_config = @import("mcp_config");
@@ -38,6 +39,7 @@ const help =
     \\  --mode text            Text output; print when stdin/stdout is redirected
     \\  --mode json            Write Zpi JSONL events and exit
     \\  --mode rpc             Serve JSONL RPC v1.1 (schema-backed) over stdin/stdout
+    \\  --mode acp             Serve Agent Client Protocol v1 over stdin/stdout
     \\  --provider ID          Provider from models.json, openai, anthropic, or gemini
     \\  --model ID             Exact ID or known PROVIDER/ID[:THINKING] (without --provider)
     \\  --thinking LEVEL       Reasoning level: off, minimal, low, medium, high, xhigh, max
@@ -234,7 +236,7 @@ fn run(init: std.process.Init) !void {
     if (options.unattended and options.mode == .interactive) return error.UnattendedRequiresHeadlessMode;
     if (options.mode == .interactive and !build_options.enable_tui) return error.TuiDisabled;
 
-    const piped_input = if (input_tty or options.mode == .rpc) "" else blk: {
+    const piped_input = if (input_tty or options.mode == .rpc or options.mode == .acp) "" else blk: {
         var input_buffer: [8192]u8 = undefined;
         var stdin_reader = std.Io.File.stdin().readerStreaming(init.io, &input_buffer);
         const piped = stdin_reader.interface.allocRemaining(a, .limited(1024 * 1024 + 1)) catch |err| switch (err) {
@@ -246,13 +248,13 @@ fn run(init: std.process.Init) !void {
         break :blk std.mem.trim(u8, piped, " \t\r\n");
     };
     const host_cwd = try std.process.currentPathAlloc(init.io, a);
-    const prompt = if (options.mode == .rpc) "" else try initial_prompt.build(a, init.io, host_cwd, init.environ_map.get("HOME"), piped_input, options.include_files.items, options.prompt.items);
+    const prompt = if (options.mode == .rpc or options.mode == .acp) "" else try initial_prompt.build(a, init.io, host_cwd, init.environ_map.get("HOME"), piped_input, options.include_files.items, options.prompt.items);
     var image_input = std.heap.ArenaAllocator.init(init.gpa);
     defer image_input.deinit();
     const images = try initial_prompt.buildImages(image_input.allocator(), init.io, host_cwd, init.environ_map.get("HOME"), options.image_files.items);
-    if (prompt.len == 0 and images.len == 0 and options.mode != .interactive and options.mode != .rpc) return error.EmptyPrompt;
+    if (prompt.len == 0 and images.len == 0 and options.mode != .interactive and options.mode != .rpc and options.mode != .acp) return error.EmptyPrompt;
 
-    var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc) try zpi.model.Interrupt.init() else null;
+    var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp) try zpi.model.Interrupt.init() else null;
     var old_sigint: ?std.posix.Sigaction = null;
     defer {
         if (old_sigint) |*old| {
@@ -383,7 +385,7 @@ fn run(init: std.process.Init) !void {
         .unattended = options.unattended,
         .max_turns = options.max_turns,
         .cancel_token = cancel_token,
-    }, if (options.mode == .rpc) null else .{ .context = &adapter, .emit = CliAdapter.emit });
+    }, if (options.mode == .rpc or options.mode == .acp) null else .{ .context = &adapter, .emit = CliAdapter.emit });
     defer {
         const retained = h.retained_native_warning;
         h.deinit();
@@ -392,11 +394,12 @@ fn run(init: std.process.Init) !void {
         }
     }
     try loadProjectContext(init, a, host_cwd, h, options);
-    if (options.mode != .rpc) try warnUnmatchedTools(init.io, a, h, options.tools);
+    if (options.mode != .rpc and options.mode != .acp) try warnUnmatchedTools(init.io, a, h, options.tools);
     if (options.mode == .rpc) {
         const timings_enabled = std.mem.eql(u8, init.environ_map.get("ZPI_RPC_TIMINGS") orelse "", "1");
         return rpc.run(h, &interrupt.?, timings_enabled);
     }
+    if (options.mode == .acp) return acp.run(h, &interrupt.?);
     adapter.harness = h;
     if (comptime build_options.enable_tui) {
         const out_color = std.Io.File.stdout().supportsAnsiEscapeCodes(init.io) catch false;
@@ -427,6 +430,7 @@ fn run(init: std.process.Init) !void {
                 h.approval = CliAdapter.approveOnceErased;
                 h.approval_context = &adapter;
             }
+            try adapter.reportHerdrState("idle");
             try tui.run(init.io, .{
                 .context = &adapter,
                 .run = CliAdapter.submitErased,
@@ -446,6 +450,7 @@ fn run(init: std.process.Init) !void {
                 .cancel = cancel_token,
                 .reset_cancel = CliAdapter.resetCancelErased,
                 .trigger_cancel = CliAdapter.triggerCancelErased,
+
                 .set_live_writer = CliAdapter.setLiveWriterErased,
                 .allocator = init.gpa,
                 .fullscreen = options.fullscreen and !std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb"),
@@ -482,6 +487,7 @@ fn run(init: std.process.Init) !void {
                     .tools = startup_res.tools,
                 },
             });
+            try adapter.releaseHerdrAgent();
         } else {
             return error.TuiDisabled;
         }
@@ -501,6 +507,7 @@ const CliAdapter = struct {
     tui_theme: if (build_options.enable_tui) tui.theme.Theme else void = if (build_options.enable_tui) .{} else {},
     in_thinking: bool = false,
     turn_user_committed: bool = false,
+    herdr_seq: std.atomic.Value(u64) = .init(0),
     live_thinking_bytes: usize = 0,
     live_thinking_truncated: bool = false,
     live_tool_lines: usize = 0,
@@ -702,6 +709,70 @@ const CliAdapter = struct {
 
     fn submit(self: *CliAdapter, prompt: []const u8) !void {
         return self.submitWithImages(prompt, &.{});
+    }
+
+    fn reportHerdrState(self: *CliAdapter, state: []const u8) !void {
+        if (self.mode != .interactive) return;
+        const h = self.harness orelse return;
+        const pane_id = h.environ.get("HERDR_PANE_ID") orelse return;
+        if (!std.mem.eql(u8, h.environ.get("HERDR_ENV") orelse "", "1")) return;
+        const socket_path = h.environ.get("HERDR_SOCKET_PATH") orelse return;
+        if (pane_id.len == 0 or socket_path.len == 0) return;
+
+        const session_path = h.store.file_path;
+        const session_id = if (session_path) |path|
+            std.fs.path.basename(path)
+        else
+            "zpi-memory";
+        var request_arena = std.heap.ArenaAllocator.init(h.gpa);
+        defer request_arena.deinit();
+        var request: std.Io.Writer.Allocating = .init(request_arena.allocator());
+        try std.json.Stringify.value(.{
+            .id = "zpi:lifecycle",
+            .method = "pane.report_agent",
+            .params = .{
+                .pane_id = pane_id,
+                .source = "zpi:cli",
+                .agent = "zpi",
+                .state = state,
+                .seq = self.herdr_seq.fetchAdd(1, .monotonic) + 1,
+                .agent_session_path = session_path,
+                .agent_session_id = if (session_path == null) session_id else null,
+                .resume_argv = if (h.session_enabled and session_path != null) &.{ "zpi", "--session", session_path.? } else null,
+            },
+        }, .{}, &request.writer);
+        try request.writer.writeByte('\n');
+        const address = std.Io.net.UnixAddress.init(socket_path) catch return;
+        var stream = address.connect(self.io) catch return;
+        defer stream.close(self.io);
+        var output_buffer: [4096]u8 = undefined;
+        var writer = stream.writer(self.io, &output_buffer);
+        try writer.interface.writeAll(request.written());
+        try writer.interface.flush();
+    }
+
+    fn releaseHerdrAgent(self: *CliAdapter) !void {
+        if (self.mode != .interactive) return;
+        const h = self.harness orelse return;
+        const pane_id = h.environ.get("HERDR_PANE_ID") orelse return;
+        if (!std.mem.eql(u8, h.environ.get("HERDR_ENV") orelse "", "1")) return;
+        const socket_path = h.environ.get("HERDR_SOCKET_PATH") orelse return;
+        var scratch = std.heap.ArenaAllocator.init(h.gpa);
+        defer scratch.deinit();
+        var request: std.Io.Writer.Allocating = .init(scratch.allocator());
+        try std.json.Stringify.value(.{
+            .id = "zpi:release",
+            .method = "pane.release_agent",
+            .params = .{ .pane_id = pane_id, .source = "zpi:cli", .agent = "zpi", .seq = self.herdr_seq.fetchAdd(1, .monotonic) + 1 },
+        }, .{}, &request.writer);
+        try request.writer.writeByte('\n');
+        const address = std.Io.net.UnixAddress.init(socket_path) catch return;
+        var stream = address.connect(self.io) catch return;
+        defer stream.close(self.io);
+        var buffer: [1024]u8 = undefined;
+        var writer = stream.writer(self.io, &buffer);
+        try writer.interface.writeAll(request.written());
+        try writer.interface.flush();
     }
 
     fn submitWithImages(self: *CliAdapter, prompt: []const u8, images: []const zpi.model.Image) !void {
@@ -1465,6 +1536,12 @@ const CliAdapter = struct {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         switch (event) {
             .performance => {},
+            .turn_started => {
+                self.reportHerdrState("working") catch {};
+                if (comptime build_options.enable_tui) if (self.live_writer) |writer| {
+                    if (writer.set_phase) |set_phase| set_phase(writer.context, .streaming, "");
+                };
+            },
             .turn_error => |err| {
                 if (self.mode == .interactive) self.outSegment("\n", "", "") catch {};
                 if (self.mode == .json) try self.json(.{ .type = "error", .error_code = @errorName(err) });
@@ -1799,8 +1876,9 @@ const CliAdapter = struct {
                     }
                     self.refreshCachedStats();
                 },
-                .settled => if (self.mode == .json) {
-                    try self.json(.{ .type = "agent_settled" });
+                .settled => {
+                    if (self.mode == .json) try self.json(.{ .type = "agent_settled" });
+                    if (self.mode == .interactive) self.reportHerdrState("idle") catch {};
                 },
             },
         }

@@ -76,6 +76,8 @@ In the default full-screen interface, use `Ctrl-F` or `/search` to search visibl
 
 `--mode rpc` serves schema-backed JSONL RPC v1.1 over stdin/stdout. It supports capability negotiation, prompts with images and steering, approvals, model/session/tree controls, compaction, stats, and structured asynchronous events, with v1.0 wire compatibility when `initialize` is skipped. RPC works with `-Dtui=none`. See the [Zpi JSONL RPC v1 contract](docs/spec/zpi-rpc-v1.md) and the checked-in schema/reference client.
 
+`--mode acp` serves the Agent Client Protocol (ACP) v1 over stdin/stdout for editors such as Zed. It implements `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, streaming `session/update` text/thought/tool-call events, and `session/request_permission` in secure mode. Persistent session IDs are stable Zpi session-file paths and load replays the active history after an ACP process restart. Zpi keeps filesystem and tool ownership; client filesystem/terminal capabilities, images, and MCP server overrides are not advertised. `--no-session` disables ACP session loading.
+
 ## Native Subagents
 
 Enable `subagent` with `--tools +subagent`. The tool accepts a self-contained `task`, or a `tasks` array with up to four named tasks to run concurrently. Children use the current model, system instructions and eligible parent-enabled native tools. Each child starts with a fresh in-memory conversation and its own model client and tool state. Children share the working directory and filesystem permissions with the parent.

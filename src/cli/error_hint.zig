@@ -32,8 +32,9 @@ pub fn report(stderr: *std.Io.Writer, err: anyerror, verbose: bool) !void {
 const rules = [_]Rule{
     .{ .name = "UnknownOption", .text = "unrecognized option; run `zpi --help` for the complete flag list", .exit_code = 2 },
     .{ .name = "MissingValue", .text = "an option is missing its value; run `zpi --help` for accepted forms", .exit_code = 2 },
-    .{ .name = "InvalidMode", .text = "use --mode text|json|print|rpc", .exit_code = 2 },
-    .{ .name = "ConflictingMode", .text = "choose one output mode: -p or --mode text|json|rpc", .exit_code = 2 },
+    .{ .name = "AcpPromptArguments", .text = "--mode acp serves ACP over stdin/stdout and takes no prompt, @file or --image arguments", .exit_code = 2 },
+    .{ .name = "InvalidMode", .text = "use --mode text|json|print|rpc|acp", .exit_code = 2 },
+    .{ .name = "ConflictingMode", .text = "choose one output mode: -p or --mode text|json|rpc|acp", .exit_code = 2 },
     .{ .name = "EmptyPrompt", .text = "pass a prompt, pipe text on stdin, or run without arguments in a terminal for the TUI", .exit_code = 2 },
     .{ .name = "ConflictingSessionOptions", .text = "--continue, --session and --no-session cannot be combined", .exit_code = 2 },
     .{ .name = "TuiDisabled", .text = "this binary was built with -Dtui=none; use -p, --mode json or --mode rpc", .exit_code = 2 },
@@ -147,7 +148,7 @@ test "diagnostics keep the error-name line and add static detail only when verbo
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "zpi: FileNotFound\n"));
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi: hint: a referenced file is missing") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "optimize mode") != null);
-    try std.testing.expectEqualStrings("use --mode text|json|print|rpc", hintFor("InvalidMode").?.text);
+    try std.testing.expectEqualStrings("use --mode text|json|print|rpc|acp", hintFor("InvalidMode").?.text);
     try std.testing.expectEqual(@as(u8, 2), hintFor("UnknownOption").?.exit_code);
     try std.testing.expectEqual(@as(u8, 1), hintFor("HttpRequestFailed").?.exit_code);
     inline for (.{

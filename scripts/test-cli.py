@@ -2245,7 +2245,7 @@ def check_queued_followup_editing(root, environment, server):
         os.write(master, b'steer redirect\x13')
         expect(b'steered ok', start)
         expect(prompt_ready, start)
-        assert not (root / 'steer-skipped.txt').exists(), 'second tool call was not skipped by steering'
+        assert not (root / 'steer-skipped.txt').exists(), 'Ctrl+S steering did not skip remaining tool calls'
 
         os.write(master, b'/exit\n')
         while True:
@@ -4103,6 +4103,7 @@ def check_option_diagnostics(root, environment):
     for args, error, hint in [
         (['--bad-flag'], b'UnknownOption', b'unrecognized option; run `zpi --help` for the complete flag list'),
         (['--api-key'], b'MissingValue', b'an option is missing its value'),
+        (['--mode', 'acp', 'prompt-text'], b'AcpPromptArguments', b'--mode acp serves ACP over stdin/stdout'),
     ]:
         result = run_cli([str(BINARY), *args], input=b'', capture_output=True, timeout=5)
         assert result.returncode == 2 and not result.stdout, result
@@ -4173,7 +4174,7 @@ def main():
                       '--provider', 'fixture', '--cwd', directory, '--session', str(session)]
             environment = {k: v for k, v in os.environ.items()
                            if k not in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_MODEL', 'ZPI_MODELS_FILE',
-                                        'PI_CODING_AGENT_SESSION_DIR', 'PI_CODING_AGENT_DIR')}
+                                        'PI_CODING_AGENT_SESSION_DIR', 'PI_CODING_AGENT_DIR') and not k.startswith('HERDR_')}
             environment['HOME'] = str(root)
             environment['ZPI_TEST_HEADER_TOKEN'] = 'header-secret'
             environment['ZPI_TEST_KEY_PART'] = 'key'

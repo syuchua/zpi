@@ -2,7 +2,7 @@ const std = @import("std");
 const zpi = @import("zpi");
 const tool_selection = @import("tool_selection");
 
-pub const OutputMode = enum { auto, interactive, print, json, rpc };
+pub const OutputMode = enum { auto, interactive, print, json, rpc, acp };
 pub const Mode = enum { tui, print, json };
 pub const McpServer = struct {
     name: []const u8,
@@ -389,7 +389,7 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         }
         if (!positional_only and (std.mem.eql(u8, arg, "--mode") or std.mem.startsWith(u8, arg, "--mode="))) {
             const value = if (std.mem.eql(u8, arg, "--mode")) try takeValue(args, &i) else arg[7..];
-            const mode: OutputMode = if (std.mem.eql(u8, value, "text")) .auto else if (std.mem.eql(u8, value, "json")) .json else if (std.mem.eql(u8, value, "print")) .print else if (std.mem.eql(u8, value, "rpc")) .rpc else return error.InvalidMode;
+            const mode: OutputMode = if (std.mem.eql(u8, value, "text")) .auto else if (std.mem.eql(u8, value, "json")) .json else if (std.mem.eql(u8, value, "print")) .print else if (std.mem.eql(u8, value, "rpc")) .rpc else if (std.mem.eql(u8, value, "acp")) .acp else return error.InvalidMode;
             if (selected_mode) |prior| {
                 if (prior == .print and mode == .auto) continue;
                 if (prior != mode and !(prior == .auto and mode == .print)) return error.ConflictingMode;
@@ -465,9 +465,10 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
     try tool_selection.validate(.{ .tools = result.tools, .no_tools = result.no_tools, .no_builtin_tools = result.no_builtin_tools });
     if (result.image_files.items.len > zpi.model.Image.max_message_images) return error.TooManyImages;
     if (result.mode == .rpc and (result.prompt.items.len != 0 or result.include_files.items.len != 0 or result.image_files.items.len != 0)) return error.RpcPromptArguments;
+    if (result.mode == .acp and (result.prompt.items.len != 0 or result.include_files.items.len != 0 or result.image_files.items.len != 0)) return error.AcpPromptArguments;
     // Redirected stdin may supply the entire prompt. Validate emptiness after
     // reading it, before configuration, sessions, or executable resources load.
-    if (result.prompt.items.len == 0 and result.include_files.items.len == 0 and result.image_files.items.len == 0 and result.mode != .interactive and result.mode != .rpc and stdin_is_tty) return error.EmptyPrompt;
+    if (result.prompt.items.len == 0 and result.include_files.items.len == 0 and result.image_files.items.len == 0 and result.mode != .interactive and result.mode != .rpc and result.mode != .acp and stdin_is_tty) return error.EmptyPrompt;
     return result;
 }
 const ValueOption = enum {

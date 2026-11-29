@@ -319,6 +319,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "session", .module = session } },
     });
+    const acp = b.createModule(.{
+        .root_source_file = b.path("src/acp.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "harness", .module = harness } },
+    });
+    const acp_tests = b.addTest(.{ .name = "acp-tests", .root_module = acp });
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -335,6 +342,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "manage", .module = manage },
             .{ .name = "context_files", .module = context_files },
             .{ .name = "error_hint", .module = error_hint },
+            .{ .name = "acp", .module = acp },
         } else &.{
             .{ .name = "zpi", .module = core },
             .{ .name = "harness", .module = harness },
@@ -346,6 +354,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "manage", .module = manage },
             .{ .name = "context_files", .module = context_files },
             .{ .name = "error_hint", .module = error_hint },
+            .{ .name = "acp", .module = acp },
         },
     });
     exe_module.addOptions("build_options", build_options);
@@ -612,6 +621,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(doctor_tests).step);
     test_step.dependOn(&b.addRunArtifact(context_files_tests).step);
     test_step.dependOn(&b.addRunArtifact(error_hint_tests).step);
+    test_step.dependOn(&b.addRunArtifact(acp_tests).step);
     test_step.dependOn(&b.addRunArtifact(audit_tests).step);
     if (tui_mode == .native) test_step.dependOn(&b.addRunArtifact(tui_tests).step);
     test_step.dependOn(&b.addRunArtifact(clipboard_tests).step);
