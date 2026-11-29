@@ -99,6 +99,7 @@ fn fullscreenChromeLayout(
     queued_len: usize,
     has_search: bool,
     show_jump_latest: bool,
+    prompt_rows: usize,
 ) struct {
     search_rows: usize,
     jump_latest_rows: usize,
@@ -107,10 +108,13 @@ fn fullscreenChromeLayout(
     rule_rows: usize,
     popup_rows: usize,
     queued_rows: usize,
+    input_rows: usize,
     body_rows: usize,
 } {
-    // Reserve the editor and a transcript row before budgeting optional chrome.
-    const chrome_budget = rows -| (header_rows + 2);
+    // Reserve the editor's measured height and one transcript row before budgeting optional chrome.
+    const available_editor_rows = rows -| (header_rows + 1);
+    const input_rows = @min(prompt_rows, available_editor_rows);
+    const chrome_budget = available_editor_rows - input_rows;
     // Search and Jump to latest share a row below the transcript.
     const search_rows: usize = @intFromBool(has_search and chrome_budget > 0 and width > 0 and dialog_len == 0);
     const jump_latest_rows: usize = @intFromBool(search_rows == 0 and show_jump_latest and chrome_budget > 0 and popup_len == 0 and width > 0 and dialog_len == 0);
@@ -125,7 +129,7 @@ fn fullscreenChromeLayout(
     const popup_budget = extra_rows - rule_rows;
     const popup_rows = @min(popup_len, popup_budget / 2);
     const queued_rows = @min(@min(queued_len, 4), popup_budget - popup_rows);
-    const body_rows = rows -| (1 + header_rows + chrome_rows + loader_rows + popup_rows + queued_rows + rule_rows + reserved_below_body);
+    const body_rows = rows -| (header_rows + input_rows + chrome_rows + loader_rows + popup_rows + queued_rows + rule_rows + reserved_below_body);
     return .{
         .search_rows = search_rows,
         .jump_latest_rows = jump_latest_rows,
@@ -134,6 +138,7 @@ fn fullscreenChromeLayout(
         .rule_rows = rule_rows,
         .popup_rows = popup_rows,
         .queued_rows = queued_rows,
+        .input_rows = input_rows,
         .body_rows = body_rows,
     };
 }
@@ -197,9 +202,10 @@ fn renderFullscreenConversation(
     if (size.row != view.frame_size.row or size.col != view.frame_size.col) view.clearCopiedNotice();
     if (view.copy_notice_until_ms != null) _ = view.expireCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds());
     try view.layoutTools(width);
+    const prompt_rows = computeLayout(editor.buf.items, editor.cursor, width, 2).end_row + 1;
 
     const base_header_rows: usize = @intFromBool(rows >= 3);
-    const base_layout = fullscreenChromeLayout(rows, width, base_header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing());
+    const base_layout = fullscreenChromeLayout(rows, width, base_header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing(), prompt_rows);
     // Only pin the active user prompt when it has scrolled above the visible viewport.
     const pinned_user: ?ConversationView.PinnedUser = if (dialog.len == 0) blk: {
         const candidate = view.pinnedUserForPage() orelse break :blk null;
@@ -210,7 +216,7 @@ fn renderFullscreenConversation(
     const layout = if (header_rows == base_header_rows)
         base_layout
     else
-        fullscreenChromeLayout(rows, width, header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing());
+        fullscreenChromeLayout(rows, width, header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing(), prompt_rows);
 
     const search_rows = layout.search_rows;
     const jump_latest_rows = layout.jump_latest_rows;
@@ -220,10 +226,13 @@ fn renderFullscreenConversation(
     const popup_rows = layout.popup_rows;
     const queued_rows = layout.queued_rows;
     const body_rows = layout.body_rows;
+    const input_rows = layout.input_rows;
     const notice_label = "Copied";
+    const prefix_width: usize = if (width >= 3) 2 else 0;
     const show_notice = view.copy_notice_until_ms != null and width >= notice_label.len and dialog.len == 0;
     const notice_on_footer = show_notice and chrome_rows >= 3;
     const notice_on_rule = show_notice and !notice_on_footer and rule_rows > 0;
+    const notice_on_editor = show_notice and !notice_on_footer and !notice_on_rule and prompt_rows == 1 and width >= prefix_width + notice_label.len + 2;
 
     view.body_height = @max(1, body_rows);
     view.pinned_hit_row = if (pinned_user) |user| user.row else null;
@@ -361,32 +370,60 @@ fn renderFullscreenConversation(
     const editor_row = rows_out.items.len;
 
     const text = editor.buf.items;
-    const line_start = if (std.mem.lastIndexOfScalar(u8, text[0..editor.cursor], '\n')) |nl| nl + 1 else 0;
-    const line_end = std.mem.indexOfScalarPos(u8, text, editor.cursor, '\n') orelse text.len;
-    const prefix_width: usize = if (width >= 3) 2 else 0;
-    // Short screens can lack both rules. Leave enough room for the prompt,
-    // the cursor, and the notice on the existing editor row.
-    const notice_on_editor = show_notice and !notice_on_footer and !notice_on_rule and width >= prefix_width + notice_label.len + 2;
-    const editor_width = if (notice_on_editor) width - notice_label.len - 1 else width;
-    const cursor_budget = editor_width - prefix_width;
-    var start = editor.cursor;
-    var cursor_width: usize = 0;
-    while (start > line_start) {
-        var previous = start - 1;
-        while (previous > line_start and text[previous] & 0xc0 == 0x80) previous -= 1;
-        const char_width = terminal.visibleWidth(text[previous..start]);
-        if (cursor_width + char_width > cursor_budget) break;
-        start = previous;
-        cursor_width += char_width;
+    const editor_content_width = @max(1, width -| prefix_width);
+    var cursor_row: usize = 0;
+    var cursor_col: usize = prefix_width;
+    var row_offset: usize = 0;
+    var line_start: usize = 0;
+    while (line_start <= text.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
+        const line = text[line_start..line_end];
+        const is_first = line_start == 0;
+        const is_cursor_line = editor.cursor >= line_start and editor.cursor <= line_end;
+        const logical_cursor = if (is_cursor_line) editor.cursor - line_start else 0;
+        const line_cursor = terminal.computeLayout(line, logical_cursor, width, if (is_first) prefix_width else 2);
+        if (is_cursor_line) {
+            cursor_row = row_offset + line_cursor.cursor_row;
+            cursor_col = line_cursor.cursor_col;
+        }
+
+        var current_row: std.ArrayList(u8) = .empty;
+        defer current_row.deinit(a);
+        if (is_first and prefix_width > 0) {
+            if (isBangMode(text)) {
+                try th.paint(&current_row, a, theme.Theme.tool_ok, "! ");
+            } else try th.paint(&current_row, a, theme.Theme.accent, "> ");
+        } else if (!is_first) {
+            try current_row.appendSlice(a, "  ");
+        }
+        const active_prompt_width = if (is_first) prefix_width else 2;
+        var segment_start = line_start;
+        while (segment_start < line_end or (segment_start == line_end and line_start == text.len)) {
+            const available_width = @max(1, editor_content_width);
+            const remaining = text[segment_start..line_end];
+            const take = terminal.advanceByColumns(remaining, available_width);
+            const segment_end = if (take == 0 and remaining.len > 0) segment_start + (std.unicode.utf8ByteSequenceLength(text[segment_start]) catch 1) else segment_start + take;
+            _ = try terminal.appendClippedText(&current_row, a, text[segment_start..@min(segment_end, line_end)], available_width);
+            if (editor.cursor >= segment_start and editor.cursor <= segment_end and is_cursor_line) {
+                cursor_row = row_offset;
+                cursor_col = active_prompt_width + terminal.visibleWidth(text[segment_start..editor.cursor]);
+            }
+            const row = if (is_first and row_offset == 0 and notice_on_editor)
+                try copiedNoticeRow(a, th, current_row.items, width, notice_label)
+            else
+                current_row.items;
+            try appendFullscreenRow(&rows_out, a, row, width);
+            current_row.clearRetainingCapacity();
+            row_offset += 1;
+            if (segment_end >= line_end) break;
+            segment_start = segment_end;
+            try current_row.appendSlice(a, "  ");
+        }
+        if (row_offset >= input_rows or line_end == text.len) break;
+        line_start = line_end + 1;
     }
-    var editor_line: std.ArrayList(u8) = .empty;
-    if (prefix_width > 0) {
-        if (isBangMode(text)) {
-            try th.paint(&editor_line, a, theme.Theme.tool_ok, "! ");
-        } else try th.paint(&editor_line, a, theme.Theme.accent, "> ");
-    }
-    _ = try terminal.appendClippedText(&editor_line, a, text[start..line_end], cursor_budget);
-    try rows_out.append(a, if (notice_on_editor) try copiedNoticeRow(a, th, editor_line.items, width, notice_label) else editor_line.items);
+    while (row_offset < input_rows) : (row_offset += 1) try rows_out.append(a, "");
+    cursor_row = @min(cursor_row, input_rows -| 1);
     if (footer.len > 0) {
         const indices: []const usize = switch (chrome_rows) {
             4 => &.{ 0, 1, 2, 3 },
@@ -404,7 +441,7 @@ fn renderFullscreenConversation(
     // Diff against the retained frame so steady streaming only repaints edited
     // rows; the cursor is left on the editor row.
     try view.hit_rows.ensureTotalCapacity(view.allocator, hit_rows.len);
-    try painter.render(io, output, rows_out.items, .{ .row = editor_row, .col = prefix_width + cursor_width }, size.col);
+    try painter.render(io, output, rows_out.items, .{ .row = editor_row + cursor_row, .col = cursor_col }, size.col);
     view.hit_rows.clearRetainingCapacity();
     view.hit_rows.appendSliceAssumeCapacity(hit_rows);
     view.frame_size = size;
