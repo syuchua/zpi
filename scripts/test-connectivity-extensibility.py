@@ -239,7 +239,7 @@ def start_mock_server(state: MockBackendState) -> tuple[ThreadingHTTPServer, int
                             "result": {
                                 "protocolVersion": "2025-11-25",
                                 "serverInfo": {"name": "mock-http-mcp", "version": "1.0"},
-                                "capabilities": {"tools": {}},
+                                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                             },
                         },
                         extra_headers={"Mcp-Session-Id": "http-sess-77"},
@@ -249,21 +249,135 @@ def start_mock_server(state: MockBackendState) -> tuple[ThreadingHTTPServer, int
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                 elif method == "tools/list":
-                    self._send_sse(
-                        [
-                            'event: message\ndata: {"jsonrpc":"2.0","id":'
-                            + str(rid)
-                            + ',"result":{"tools":[{"name":"ping","description":"Ping remote HTTP MCP","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}]}}\n\n'
-                        ]
-                    )
+                    cursor = rpc.get("params", {}).get("cursor")
+                    if not cursor:
+                        self._send_sse(
+                            [
+                                'event: message\ndata: {"jsonrpc":"2.0","id":'
+                                + str(rid)
+                                + ',"result":{"tools":[{"name":"ping","description":"Ping remote HTTP MCP","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}],"nextCursor":"page2"}}\n\n'
+                            ]
+                        )
+                    else:
+                        self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {
+                                    "tools": [
+                                        {
+                                            "name": "page2_echo",
+                                            "description": "Second-page MCP tool",
+                                            "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}},
+                                        }
+                                    ]
+                                },
+                            },
+                        )
                 elif method == "tools/call":
-                    msg = rpc.get("params", {}).get("arguments", {}).get("msg", "")
+                    params = rpc.get("params", {})
+                    tname = params.get("name", "")
+                    msg = params.get("arguments", {}).get("msg", "")
+                    prog_tok = params.get("_meta", {}).get("progressToken")
+                    if prog_tok:
+                        self._send_sse(
+                            [
+                                "event: message\ndata: "
+                                + json.dumps(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "method": "notifications/progress",
+                                        "params": {
+                                            "progressToken": prog_tok,
+                                            "progress": 50,
+                                            "total": 100,
+                                            "message": "indexing",
+                                        },
+                                    }
+                                )
+                                + "\n\n",
+                                "event: message\ndata: "
+                                + json.dumps(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": rid,
+                                        "result": {"content": [{"type": "text", "text": f"http-mcp-{tname}:{msg}"}]},
+                                    }
+                                )
+                                + "\n\n",
+                            ]
+                        )
+                    else:
+                        self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "result": {"content": [{"type": "text", "text": f"http-mcp-{tname}:{msg}"}]},
+                            },
+                        )
+                elif method == "resources/list":
                     self._send_json(
                         200,
                         {
                             "jsonrpc": "2.0",
                             "id": rid,
-                            "result": {"content": [{"type": "text", "text": f"http-mcp-pong:{msg}"}]},
+                            "result": {
+                                "resources": [
+                                    {
+                                        "uri": "docs://guide",
+                                        "name": "Guide",
+                                        "mimeType": "text/markdown",
+                                        "description": "MCP guide doc",
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                elif method == "resources/templates/list":
+                    self._send_json(200, {"jsonrpc": "2.0", "id": rid, "result": {"resourceTemplates": []}})
+                elif method == "resources/read":
+                    uri = rpc.get("params", {}).get("uri", "")
+                    self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "contents": [{"uri": uri, "mimeType": "text/markdown", "text": f"resource-body:{uri}"}]
+                            },
+                        },
+                    )
+                elif method == "prompts/list":
+                    self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "prompts": [
+                                    {
+                                        "name": "summarize",
+                                        "description": "Summarize a topic",
+                                        "arguments": [{"name": "topic", "required": True}],
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                elif method == "prompts/get":
+                    topic = rpc.get("params", {}).get("arguments", {}).get("topic", "none")
+                    self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "messages": [
+                                    {"role": "user", "content": {"type": "text", "text": f"EXPANDED_MCP_PROMPT:{topic}"}}
+                                ]
+                            },
                         },
                     )
                 return
@@ -616,17 +730,56 @@ def main() -> None:
             assert r.returncode != 0 and "CapabilityDenied" in r.stderr, (r.returncode, r.stderr)
             assert '"network.connect"' in audit_file.read_text()
 
-            # Happy path: Streamable HTTP MCP with OAuth 2.1 + SSE response + Mcp-Session-Id
+            # Happy path: Streamable HTTP MCP with OAuth 2.1 + paginated tools + live SSE progress + Mcp-Session-Id
             state.llm_turn = 0
-            state.llm_tool_to_call = ("mcp__remote_http__ping", {"msg": "hello-http"})
+            state.llm_tool_to_call = ("mcp__remote_http__page2_echo", {"msg": "hello-page2"})
             r = run_zpi(
-                ["-p", "--no-session", "--allow-loopback-web-fetch", "--model", "opencode-go/kimi-k2.7-code", "ping it"],
+                [
+                    "--mode",
+                    "json",
+                    "--no-session",
+                    "--allow-loopback-web-fetch",
+                    "--model",
+                    "opencode-go/kimi-k2.7-code",
+                    "ping page2",
+                ],
                 base_env,
                 proj_dir,
             )
-            assert r.returncode == 0 and "tool-result=http-mcp-pong:hello-http" in r.stdout, (r.stdout, r.stderr)
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            assert "http-mcp-page2_echo:hello-page2" in r.stdout, r.stdout
+            assert '"tool_execution_update"' in r.stdout and "[progress 50%] indexing" in r.stdout, r.stdout
             mcp_calls = [x for x in state.recorded_requests if x["path"] == "/mcp" and '"tools/call"' in x["body"]]
             assert mcp_calls and mcp_calls[-1]["headers"].get("mcp-session-id") == "http-sess-77"
+
+            # MCP Resources: read_resource tool registered automatically when server advertises resources
+            state.llm_turn = 0
+            state.llm_tool_to_call = ("mcp__remote_http__read_resource", {"uri": "docs://guide"})
+            r = run_zpi(
+                ["-p", "--no-session", "--allow-loopback-web-fetch", "--model", "opencode-go/kimi-k2.7-code", "read guide"],
+                base_env,
+                proj_dir,
+            )
+            assert r.returncode == 0 and "tool-result=resource-body:docs://guide" in r.stdout, (r.stdout, r.stderr)
+
+            # MCP Prompts: `/mcp:remote_http:summarize topic=zig` expands via prompts/get before sending to LLM
+            state.llm_turn = 0
+            state.llm_tool_to_call = None
+            r = run_zpi(
+                [
+                    "-p",
+                    "--no-session",
+                    "--allow-loopback-web-fetch",
+                    "--model",
+                    "opencode-go/kimi-k2.7-code",
+                    "/mcp:remote_http:summarize topic=zig",
+                ],
+                base_env,
+                proj_dir,
+            )
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            last_llm = [x for x in state.recorded_requests if x["path"].endswith("/chat/completions")][-1]
+            assert "EXPANDED_MCP_PROMPT:zig" in last_llm["body"], last_llm["body"]
 
             # Remove remote_http so next test exercises Legacy SSE cleanly via --mcp-sse
             r = run_zpi(["mcp", "remove", "remote_http"], base_env, proj_dir)

@@ -497,6 +497,7 @@ pub const LiveWriter = struct {
     write_segment: *const fn (*anyopaque, []const u8, []const u8, []const u8) anyerror!void,
     write_markdown: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     set_phase: ?*const fn (*anyopaque, components.chrome.Phase, []const u8) void = null,
+    set_progress: ?*const fn (*anyopaque, ?u8, []const u8) void = null,
     write_tool_text: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
     write_tool_body: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
     approve_once: ?*const fn (*anyopaque, agent.security.Request, ?agent.model.Cancel) anyerror!agent.security.ApprovalOutcome = null,
@@ -2930,6 +2931,7 @@ const LiveScreen = struct {
             .write_segment = writeSegmentErased,
             .write_markdown = writeMarkdownErased,
             .set_phase = setPhaseErased,
+            .set_progress = setProgressErased,
             .write_tool_text = if (self.conversation_view != null) writeToolTextErased else null,
             .write_tool_body = if (self.conversation_view != null) writeToolBodyErased else null,
             .approve_once = approveOnceErased,
@@ -2984,6 +2986,13 @@ const LiveScreen = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.loader.setPhase(phase, detail, self.elapsedMs())) self.notifyLocked();
+    }
+
+    fn setProgressErased(context: *anyopaque, pct: ?u8, message: []const u8) void {
+        const self: *LiveScreen = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.loader.setProgress(pct, message)) self.notifyLocked();
     }
 
     fn handleScrollKey(self: *LiveScreen, final: u8, params: []const u8, submit: Submit) !bool {
