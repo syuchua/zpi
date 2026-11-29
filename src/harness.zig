@@ -4,6 +4,7 @@
 const std = @import("std");
 const zpi = @import("zpi");
 const config = @import("config");
+const oauth = @import("oauth");
 const settings_mod = @import("settings");
 const tool_selection = @import("tool_selection");
 const system_prompt = @import("cli/system_prompt.zig");
@@ -34,7 +35,11 @@ pub fn diagnosticModel(a: std.mem.Allocator, io: std.Io, environ: *const std.pro
 
 pub const McpServer = struct {
     name: []const u8,
-    argv: []const [:0]const u8,
+    transport: zpi.mcp.TransportKind = .stdio,
+    argv: []const [:0]const u8 = &.{},
+    url: []const u8 = "",
+    headers: []const std.http.Header = &.{},
+    oauth: bool = false,
 };
 
 pub const SubagentIsolation = enum { shared, worktree, auto };
@@ -482,6 +487,7 @@ pub const Harness = struct {
                 .max_tokens = self.selection.max_tokens,
                 .context_window = self.selection.context_window,
                 .thinking_level = self.thinking_level,
+                .codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex"),
             },
             .environ = environ,
             .proxy_policy = resp_proxy,
@@ -493,6 +499,7 @@ pub const Harness = struct {
                 .endpoint = self.selection.endpoint,
                 .model_id = self.selection.model,
                 .api_key = self.selection.api_key,
+                .use_oauth_bearer = self.selection.use_oauth_bearer,
                 .headers = self.selection.headers,
                 .max_tokens = self.selection.max_tokens,
                 .context_window = self.selection.context_window,
@@ -507,6 +514,7 @@ pub const Harness = struct {
                 .endpoint = self.selection.endpoint,
                 .model_id = self.selection.model,
                 .api_key = self.selection.api_key,
+                .use_oauth_bearer = self.selection.use_oauth_bearer,
                 .headers = self.selection.headers,
                 .max_tokens = self.selection.max_tokens,
                 .context_window = self.selection.context_window,
@@ -662,18 +670,55 @@ pub const Harness = struct {
             mname.* = try a.dupe(u8, server.name);
             const server_auth = try self.authorizeTarget(.mcp_start, .mcp, .server, server.name, null);
             if (!server_auth.result.allowed()) return error.CapabilityDenied;
-            const process_auth = try self.authorizeTarget(.process_exec, .mcp, .command, server.argv[0], server_auth.event_id);
-            if (!process_auth.result.allowed()) return error.CapabilityDenied;
-            const command = try a.alloc([]const u8, server.argv.len);
-            for (server.argv, command) |arg, *value| value.* = arg;
-            client.* = zpi.mcp.Client.start(gpa, io, .{ .argv = command, .cwd = cwd, .sandbox = self.sandbox }) catch |err| {
-                try self.auditOutcome(.failed, process_auth);
-                try self.auditOutcome(.failed, server_auth);
-                return err;
-            };
-            client.cancel = options.cancel_token;
-            self.mcp_started += 1;
-            try self.auditOutcome(.allowed, process_auth);
+            switch (server.transport) {
+                .stdio => {
+                    const process_auth = try self.authorizeTarget(.process_exec, .mcp, .command, server.argv[0], server_auth.event_id);
+                    if (!process_auth.result.allowed()) return error.CapabilityDenied;
+                    const command = try a.alloc([]const u8, server.argv.len);
+                    for (server.argv, command) |arg, *value| value.* = arg;
+                    client.* = zpi.mcp.Client.start(gpa, io, .{
+                        .transport = .stdio,
+                        .argv = command,
+                        .cwd = cwd,
+                        .sandbox = self.sandbox,
+                    }) catch |err| {
+                        try self.auditOutcome(.failed, process_auth);
+                        try self.auditOutcome(.failed, server_auth);
+                        return err;
+                    };
+                    client.cancel = options.cancel_token;
+                    self.mcp_started += 1;
+                    try self.auditOutcome(.allowed, process_auth);
+                },
+                .http, .sse => {
+                    const net_auth = try self.authorizeTarget(.network_connect, .mcp, .url, server.url, server_auth.event_id);
+                    if (!net_auth.result.allowed()) return error.CapabilityDenied;
+                    const auth_key = try std.fmt.allocPrint(a, "mcp:{s}", .{server.name});
+                    var bearer: ?[]const u8 = null;
+                    if (oauth.resolveValidCredential(a, io, environ, auth_key, true) catch null) |resolved_auth| {
+                        bearer = resolved_auth.token;
+                    } else if (server.oauth) {
+                        try self.auditOutcome(.failed, net_auth);
+                        try self.auditOutcome(.failed, server_auth);
+                        return error.McpOAuthLoginRequired;
+                    }
+                    client.* = zpi.mcp.Client.start(gpa, io, .{
+                        .transport = server.transport,
+                        .url = server.url,
+                        .headers = server.headers,
+                        .bearer_token = bearer,
+                        .environ = environ,
+                        .allow_loopback = options.allow_loopback_web_fetch,
+                    }) catch |err| {
+                        try self.auditOutcome(.failed, net_auth);
+                        try self.auditOutcome(.failed, server_auth);
+                        return err;
+                    };
+                    client.cancel = options.cancel_token;
+                    self.mcp_started += 1;
+                    try self.auditOutcome(.allowed, net_auth);
+                },
+            }
             client.initialize() catch |err| {
                 try self.auditOutcome(.unknown, server_auth);
                 return err;
@@ -686,6 +731,14 @@ pub const Harness = struct {
             }
         }
         self.mcp_server_names = mcp_names;
+
+        if (self.discovered_skills.len > 0) {
+            const skill_refs = try a.alloc(zpi.skill_tools.SkillRef, self.discovered_skills.len);
+            for (self.discovered_skills, skill_refs) |sk, *dst| {
+                dst.* = .{ .name = sk.name, .base_dir = sk.base_dir };
+            }
+            registered_tools = try zpi.skill_tools.combine(a, io, skill_refs, self.sandbox, registered_tools);
+        }
 
         errdefer if (self.extension_host) |*host| {
             host.shutdown() catch {};
@@ -1292,6 +1345,63 @@ pub const Harness = struct {
         };
     }
 
+    pub fn reloadAuth(self: *Harness) !void {
+        const a = self.arena.allocator();
+        const refreshed = try config.load(a, self.io, self.environ, .{
+            .provider = self.selection.provider,
+            .model = self.selection.model,
+            .endpoint = self.endpoint_override,
+            .api_key = self.api_key_override,
+            .models_file = self.models_file,
+        });
+        self.selection = refreshed;
+        self.applySelectionToClients();
+    }
+
+    fn applySelectionToClients(self: *Harness) void {
+        self.openai_client.config.endpoint = self.selection.endpoint;
+        self.openai_client.config.model_id = self.selection.model;
+        self.openai_client.config.api_key = self.selection.api_key;
+        self.openai_client.config.headers = self.selection.headers;
+        self.openai_client.config.max_tokens = self.selection.max_tokens;
+        self.openai_client.config.context_window = self.selection.context_window;
+        self.openai_client.config.compat = self.selection.openai_compat;
+
+        self.responses_client.config.endpoint = self.selection.endpoint;
+        self.responses_client.config.model_id = self.selection.model;
+        self.responses_client.config.api_key = self.selection.api_key;
+        self.responses_client.config.headers = self.selection.headers;
+        self.responses_client.config.max_tokens = self.selection.max_tokens;
+        self.responses_client.config.context_window = self.selection.context_window;
+        self.responses_client.config.thinking_level = self.thinking_level;
+        self.responses_client.config.codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex");
+
+        self.anthropic_client.config.endpoint = self.selection.endpoint;
+        self.anthropic_client.config.model_id = self.selection.model;
+        self.anthropic_client.config.api_key = self.selection.api_key;
+        self.anthropic_client.config.use_oauth_bearer = self.selection.use_oauth_bearer;
+        self.anthropic_client.config.headers = self.selection.headers;
+        self.anthropic_client.config.max_tokens = self.selection.max_tokens;
+        self.anthropic_client.config.context_window = self.selection.context_window;
+
+        self.gemini_client.config.endpoint = self.selection.endpoint;
+        self.gemini_client.config.model_id = self.selection.model;
+        self.gemini_client.config.api_key = self.selection.api_key;
+        self.gemini_client.config.use_oauth_bearer = self.selection.use_oauth_bearer;
+        self.gemini_client.config.headers = self.selection.headers;
+        self.gemini_client.config.max_tokens = self.selection.max_tokens;
+        self.gemini_client.config.context_window = self.selection.context_window;
+        self.gemini_client.config.thinking_level = self.thinking_level;
+
+        self.provider = switch (self.selection.api) {
+            .openai_completions => self.openai_client.provider(),
+            .openai_responses => self.responses_client.provider(),
+            .anthropic_messages => self.anthropic_client.provider(),
+            .gemini_generate_content => self.gemini_client.provider(),
+        };
+        self.runtime.provider = self.provider;
+    }
+
     pub fn modelCost(self: *const Harness) ?ModelCost {
         return self.selection.cost;
     }
@@ -1745,10 +1855,12 @@ pub const Harness = struct {
         self.responses_client.config.max_tokens = self.selection.max_tokens;
         self.responses_client.config.context_window = self.selection.context_window;
         self.responses_client.config.thinking_level = self.thinking_level;
+        self.responses_client.config.codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex");
 
         self.anthropic_client.config.endpoint = self.selection.endpoint;
         self.anthropic_client.config.model_id = self.selection.model;
         self.anthropic_client.config.api_key = self.selection.api_key;
+        self.anthropic_client.config.use_oauth_bearer = self.selection.use_oauth_bearer;
         self.anthropic_client.config.headers = self.selection.headers;
         self.anthropic_client.config.max_tokens = self.selection.max_tokens;
         self.anthropic_client.config.context_window = self.selection.context_window;
@@ -1756,6 +1868,7 @@ pub const Harness = struct {
         self.gemini_client.config.endpoint = self.selection.endpoint;
         self.gemini_client.config.model_id = self.selection.model;
         self.gemini_client.config.api_key = self.selection.api_key;
+        self.gemini_client.config.use_oauth_bearer = self.selection.use_oauth_bearer;
         self.gemini_client.config.headers = self.selection.headers;
         self.gemini_client.config.max_tokens = self.selection.max_tokens;
         self.gemini_client.config.context_window = self.selection.context_window;

@@ -579,6 +579,9 @@ pub const Submit = struct {
     session_info: ?*const fn (*anyopaque) anyerror!void = null,
     cost_info: ?*const fn (*anyopaque) anyerror!void = null,
     context_info: ?*const fn (*anyopaque) anyerror!void = null,
+    auth_info: ?*const fn (*anyopaque) anyerror!void = null,
+    auth_login: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    auth_logout: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     copy_last_reply: ?*const fn (*anyopaque) anyerror!void = null,
     copy_selection: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     render_initial_history: ?*const fn (*anyopaque) anyerror!bool = null,
@@ -994,7 +997,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 try tc.eraseSubmittedPromptLine();
                 pending_dialog = .hotkeys;
             } else {
-                try tc.write("Keyboard shortcuts\nEnter     Submit prompt (or queue follow-up while busy)\nCtrl-C    Cancel current turn or clear prompt\nCtrl-D    Exit on empty line / delete char\nUp/Down   Navigate history or lines\nLeft/Right Move cursor (Ctrl-A/E home/end)\nCtrl-W/U/K Delete word / to start / to end\nTab       Complete /command or @path\nAlt+Enter Insert newline (or trailing \\)\nAlt+Up    Edit queued follow-up messages\nCtrl-F    Search transcript (/search, or Esc on an empty prompt)\nCtrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\nEsc       Clear draft while busy / cancel selector / open search when empty\n/model    Fuzzy model picker (or /model [provider/id] | --list)\n/thinking Show or set thinking level (/thinking [off|minimal|low|medium|high|xhigh|max])\n/tree     Branch picker (/ filter, p prefill user msg, s summarize, Enter switch)\n/new      Start a fresh session\n/compact  Summarize older context (/compact [focus])\n/exit     Exit (/quit)\n/help     Show help\n/search   Search the fullscreen transcript (Ctrl-F)\n/session  Show current session summary\n/hotkeys  Show shortcuts\n");
+                try tc.write("Keyboard shortcuts\nEnter     Submit prompt (or queue follow-up while busy)\nCtrl-C    Cancel current turn or clear prompt\nCtrl-D    Exit on empty line / delete char\nUp/Down   Navigate history or lines\nLeft/Right Move cursor (Ctrl-A/E home/end)\nCtrl-W/U/K Delete word / to start / to end\nTab       Complete /command or @path\nAlt+Enter Insert newline (or trailing \\)\nAlt+Up    Edit queued follow-up messages\nCtrl-F    Search transcript (/search, or Esc on an empty prompt)\nCtrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\nEsc       Clear draft while busy / cancel selector / open search when empty\n/model    Fuzzy model picker (or /model [provider/id] | --list)\n/login    Interactive OAuth/provider login (/login [provider])\n/logout   Remove stored OAuth login (/logout [provider])\n/auth     Show provider credential & OAuth status\n/thinking Show or set thinking level (/thinking [off|minimal|low|medium|high|xhigh|max])\n/tree     Branch picker (/ filter, p prefill user msg, s summarize, Enter switch)\n/new      Start a fresh session\n/compact  Summarize older context (/compact [focus])\n/exit     Exit (/quit)\n/help     Show help\n/search   Search the fullscreen transcript (Ctrl-F)\n/session  Show current session summary\n/hotkeys  Show shortcuts\n");
             }
             continue;
         }
@@ -1142,6 +1145,105 @@ pub fn run(io: std.Io, options: Submit) !void {
             }
             continue;
         }
+        if (std.mem.eql(u8, text, "/auth") or std.mem.eql(u8, text, "/auth status")) {
+            if (submit.auth_info) |show| {
+                tc.invalidate();
+                show(submit.context) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else {
+                try tc.writeStderr("zpi: /auth unavailable\n");
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/login") or std.mem.startsWith(u8, text, "/login ")) {
+            const raw_arg = if (text.len > "/login".len) std.mem.trim(u8, text["/login".len..], " \t") else "";
+            if (submit.auth_login) |run_login| {
+                var picked_buf: ?[]u8 = null;
+                defer if (picked_buf) |b| submit.allocator.free(b);
+                const arg = if (raw_arg.len == 0 and color) blk: {
+                    tc.invalidate();
+                    try tc.eraseSubmittedPromptLine();
+                    const picked = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Login Provider", th) catch |err| switch (err) {
+                        error.Canceled => {
+                            queue.start = queue.end;
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    if (queue.eof) return;
+                    const chosen = picked orelse continue;
+                    picked_buf = try submit.allocator.dupe(u8, chosen);
+                    break :blk picked_buf.?;
+                } else raw_arg;
+                if (arg.len == 0) {
+                    try tc.write("Usage: /login <provider> [--manual] [--no-browser] [--code CODE]\n");
+                    continue;
+                }
+                tc.invalidate();
+                const was_alt = alternate_screen;
+                if (was_alt) {
+                    try output.writeStreamingAll(io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
+                    alternate_screen = false;
+                }
+                run_login(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    if (was_alt) {
+                        if (submit.conversation_view) |view| {
+                            view.appendText(line) catch {};
+                        }
+                    } else {
+                        try tc.writeStderr(line);
+                    }
+                };
+                if (was_alt) {
+                    try output.writeStreamingAll(io, "\x1b[?1049h");
+                    alternate_screen = true;
+                    tc.invalidate();
+                }
+            } else {
+                try tc.writeStderr("zpi: /login unavailable\n");
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/logout") or std.mem.startsWith(u8, text, "/logout ")) {
+            const raw_arg = if (text.len > "/logout".len) std.mem.trim(u8, text["/logout".len..], " \t") else "";
+            if (submit.auth_logout) |run_logout| {
+                var picked_buf: ?[]u8 = null;
+                defer if (picked_buf) |b| submit.allocator.free(b);
+                const arg = if (raw_arg.len == 0 and color) blk: {
+                    tc.invalidate();
+                    try tc.eraseSubmittedPromptLine();
+                    const picked = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Logout Provider", th) catch |err| switch (err) {
+                        error.Canceled => {
+                            queue.start = queue.end;
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    if (queue.eof) return;
+                    const chosen = picked orelse continue;
+                    picked_buf = try submit.allocator.dupe(u8, chosen);
+                    break :blk picked_buf.?;
+                } else raw_arg;
+                if (arg.len == 0) {
+                    try tc.write("Usage: /logout <provider>\n");
+                    continue;
+                }
+                tc.invalidate();
+                run_logout(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else {
+                try tc.writeStderr("zpi: /logout unavailable\n");
+            }
+            continue;
+        }
         if (std.mem.eql(u8, text, "/jobs") or std.mem.startsWith(u8, text, "/jobs ")) {
             const arg = if (text.len > "/jobs".len) std.mem.trim(u8, text["/jobs".len..], " \t") else "";
             if (submit.jobs_info) |show_jobs| {
@@ -1265,6 +1367,59 @@ fn selectTree(
             .branch_to_parent = chosen.item.parent_id != null,
         },
     };
+}
+
+const auth_provider_choices = [_]struct { id: []const u8, summary: []const u8 }{
+    .{ .id = "openai-codex", .summary = "ChatGPT Plus/Pro OAuth PKCE" },
+    .{ .id = "github-copilot", .summary = "GitHub Device Flow (RFC 8628)" },
+    .{ .id = "openrouter", .summary = "OpenRouter official PKCE" },
+    .{ .id = "opencode-go", .summary = "OpenCode Go subscription token" },
+    .{ .id = "anthropic", .summary = "Anthropic OAuth PKCE (paste code)" },
+    .{ .id = "gemini", .summary = "Google Cloud OAuth PKCE" },
+};
+
+fn selectAuthProvider(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    input_fd: std.posix.fd_t,
+    output: std.Io.File,
+    queue: *InputQueue,
+    cancel: ?agent.model.Cancel,
+    title: []const u8,
+    th: theme.Theme,
+) !?[]const u8 {
+    const Adapter = struct {
+        fn item(_: *const anyopaque, idx: usize) components.select_list.Item {
+            const entry = auth_provider_choices[idx];
+            return .{
+                .id = entry.id,
+                .role = entry.summary,
+                .search_text = entry.id,
+            };
+        }
+    };
+    const dummy: u8 = 0;
+    const picked = try components.select_list.run(
+        allocator,
+        io,
+        input_fd,
+        output,
+        queue,
+        cancel,
+        .{ .context = &dummy, .len = auth_provider_choices.len, .active = 0, .item = Adapter.item },
+        .{
+            .title = title,
+            .title_hint = "  type to filter",
+            .mode = .direct_filter,
+            .footer_full = "Type to filter  Up/Down move  Enter select  Esc cancel",
+            .footer_medium = "Filter Up/Down Enter Esc",
+            .footer_narrow = "Up/Down Enter Esc",
+            .max_visible = 8,
+        },
+        th,
+    );
+    const chosen = picked orelse return null;
+    return chosen.item.id;
 }
 
 fn selectModel(
@@ -1668,7 +1823,7 @@ const EditorState = struct {
     }
 };
 
-const builtin_commands = [_][]const u8{ "/help", "/hotkeys", "/search", "/copy", "/session", "/cost", "/context", "/new", "/resume", "/tree", "/model", "/thinking", "/compact", "/exit", "/quit" };
+const builtin_commands = [_][]const u8{ "/help", "/hotkeys", "/search", "/copy", "/session", "/cost", "/context", "/new", "/resume", "/tree", "/model", "/login", "/logout", "/auth", "/thinking", "/compact", "/exit", "/quit" };
 
 fn handleTab(editor: *EditorState, io: std.Io, submit: Submit, cols: usize, color: bool, allow_list: bool) !bool {
     // Identify token immediately before cursor (bounded by whitespace).

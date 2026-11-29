@@ -181,13 +181,26 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/mcp.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "version", .module = version }, .{ .name = "sandbox", .module = sandbox } },
+        .imports = &.{
+            .{ .name = "model", .module = model },
+            .{ .name = "sse", .module = sse },
+            .{ .name = "http_headers", .module = http_headers },
+            .{ .name = "web_fetch", .module = web_fetch },
+            .{ .name = "version", .module = version },
+            .{ .name = "sandbox", .module = sandbox },
+        },
     });
     const mcp_tools = b.addModule("mcp_tools", .{
         .root_source_file = b.path("src/mcp_tools.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "mcp", .module = mcp } },
+    });
+    const skill_tools = b.addModule("skill_tools", .{
+        .root_source_file = b.path("src/skill_tools.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "model", .module = model }, .{ .name = "sandbox", .module = sandbox } },
     });
     const core = b.addModule("zpi", .{
         .root_source_file = b.path("src/root.zig"),
@@ -212,6 +225,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "replacements", .module = replacements },
             .{ .name = "mcp", .module = mcp },
             .{ .name = "mcp_tools", .module = mcp_tools },
+            .{ .name = "skill_tools", .module = skill_tools },
             .{ .name = "context_budget", .module = context_budget },
             .{ .name = "compaction", .module = compaction },
             .{ .name = "security", .module = security },
@@ -224,11 +238,35 @@ pub fn build(b: *std.Build) void {
     const prompt_templates = b.createModule(.{ .root_source_file = b.path("src/cli/prompt_templates.zig"), .target = target, .optimize = optimize });
     const tool_selection = b.createModule(.{ .root_source_file = b.path("src/cli/tool_selection.zig"), .target = target, .optimize = optimize });
     const models_json = b.createModule(.{ .root_source_file = b.path("src/cli/models_json.zig"), .target = target, .optimize = optimize });
+    const mcp_config = b.createModule(.{
+        .root_source_file = b.path("src/cli/mcp_config.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "models_json", .module = models_json }},
+    });
+    const catalog = b.createModule(.{
+        .root_source_file = b.path("src/cli/catalog.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "http_headers", .module = http_headers }, .{ .name = "models_json", .module = models_json }, .{ .name = "mcp_config", .module = mcp_config } },
+    });
+    const oauth = b.createModule(.{
+        .root_source_file = b.path("src/cli/oauth.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "catalog", .module = catalog }, .{ .name = "mcp_config", .module = mcp_config }, .{ .name = "http_headers", .module = http_headers } },
+    });
     const config = b.createModule(.{
         .root_source_file = b.path("src/cli/config.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "http_headers", .module = http_headers }, .{ .name = "models_json", .module = models_json } },
+        .imports = &.{
+            .{ .name = "zpi", .module = core },
+            .{ .name = "http_headers", .module = http_headers },
+            .{ .name = "models_json", .module = models_json },
+            .{ .name = "catalog", .module = catalog },
+            .{ .name = "oauth", .module = oauth },
+        },
     });
     const settings = b.createModule(.{
         .root_source_file = b.path("src/cli/settings.zig"),
@@ -237,18 +275,14 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "models_json", .module = models_json } },
     });
     const context_files = b.createModule(.{ .root_source_file = b.path("src/cli/context_files.zig"), .target = target, .optimize = optimize });
-    const mcp_config = b.createModule(.{
-        .root_source_file = b.path("src/cli/mcp_config.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "models_json", .module = models_json }},
-    });
     const manage = b.createModule(.{
         .root_source_file = b.path("src/cli/manage.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "config", .module = config },
+            .{ .name = "catalog", .module = catalog },
+            .{ .name = "oauth", .module = oauth },
             .{ .name = "settings", .module = settings },
             .{ .name = "models_json", .module = models_json },
             .{ .name = "mcp_config", .module = mcp_config },
@@ -266,6 +300,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "prompt_templates", .module = prompt_templates },
             .{ .name = "tool_selection", .module = tool_selection },
             .{ .name = "config", .module = config },
+            .{ .name = "oauth", .module = oauth },
             .{ .name = "settings", .module = settings },
             .{ .name = "models_json", .module = models_json },
             .{ .name = "context_files", .module = context_files },
@@ -452,6 +487,18 @@ pub fn build(b: *std.Build) void {
         .name = "mcp-config-tests",
         .root_module = mcp_config,
     });
+    const catalog_tests = b.addTest(.{
+        .name = "catalog-tests",
+        .root_module = catalog,
+    });
+    const oauth_tests = b.addTest(.{
+        .name = "oauth-tests",
+        .root_module = oauth,
+    });
+    const skill_tools_tests = b.addTest(.{
+        .name = "skill-tools-tests",
+        .root_module = skill_tools,
+    });
     const manage_tests = b.addTest(.{
         .name = "manage-tests",
         .root_module = manage,
@@ -583,6 +630,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(openai_responses_tests).step);
     test_step.dependOn(&b.addRunArtifact(gemini_tests).step);
     test_step.dependOn(&b.addRunArtifact(mcp_config_tests).step);
+    test_step.dependOn(&b.addRunArtifact(catalog_tests).step);
+    test_step.dependOn(&b.addRunArtifact(oauth_tests).step);
+    test_step.dependOn(&b.addRunArtifact(skill_tools_tests).step);
     test_step.dependOn(&b.addRunArtifact(manage_tests).step);
     test_step.dependOn(&b.addRunArtifact(agent_tests).step);
     test_step.dependOn(&b.addRunArtifact(tool_tests).step);
@@ -629,6 +679,9 @@ pub fn build(b: *std.Build) void {
     test_binaries.dependOn(&b.addInstallArtifact(openai_responses_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(gemini_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(mcp_config_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(catalog_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(oauth_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(skill_tools_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(manage_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(agent_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(tool_tests, .{}).step);

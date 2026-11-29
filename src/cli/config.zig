@@ -3,25 +3,13 @@
 const std = @import("std");
 const http_headers = @import("http_headers");
 const models_json = @import("models_json");
+const catalog = @import("catalog");
+const oauth = @import("oauth");
 
-pub const Api = enum { openai_completions, openai_responses, anthropic_messages, gemini_generate_content };
+pub const Api = catalog.Api;
 const zpi = @import("zpi");
 const OpenAiCompat = zpi.openai.Compat;
-pub const ModelCost = struct {
-    /// USD per 1,000,000 tokens (matches pi models.json `cost` object).
-    input: f64 = 0,
-    output: f64 = 0,
-    cache_read: f64 = 0,
-    cache_write: f64 = 0,
-
-    pub fn estimateUsd(self: ModelCost, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64) f64 {
-        const m: f64 = 1_000_000.0;
-        return (@as(f64, @floatFromInt(input_tokens)) / m) * self.input +
-            (@as(f64, @floatFromInt(output_tokens)) / m) * self.output +
-            (@as(f64, @floatFromInt(cache_read_tokens)) / m) * self.cache_read +
-            (@as(f64, @floatFromInt(cache_write_tokens)) / m) * self.cache_write;
-    }
-};
+pub const ModelCost = catalog.ModelCost;
 
 pub const Selection = struct {
     api: Api = .openai_completions,
@@ -29,6 +17,7 @@ pub const Selection = struct {
     model: []const u8 = "gpt-4o-mini",
     endpoint: []const u8 = "https://api.openai.com/v1/chat/completions",
     api_key: []const u8 = "",
+    use_oauth_bearer: bool = false,
     headers: []const std.http.Header = &.{},
     max_tokens: u32 = 16384,
     context_window: u32 = 0,
@@ -49,6 +38,9 @@ pub const ModelChoice = struct {
     provider: []const u8,
     id: []const u8,
     api: Api,
+    context_window: u32 = 0,
+    cost: ?ModelCost = null,
+    source: catalog.EntrySource = .builtin,
 };
 
 /// Where the effective models configuration came from. Labels are fixed text;
@@ -116,7 +108,12 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
         }
     }
 
-    if (overrides.provider == null) {
+    // Only split `provider/model` when the caller did not already supply a
+    // provider (either via `--provider` or as a `defaultProvider` paired with
+    // `defaultModel` in settings.json). Otherwise a literal model ID with a
+    // slash (e.g. `anthropic/claude-sonnet-4.5` under `openrouter` or a custom
+    // proxy in models.json) would be misparsed as a different provider.
+    if (overrides.provider == null and (overrides.model != null or overrides.default_provider == null)) {
         if (model_override) |reference| {
             if (try splitKnownProvider(providers, reference)) |route| {
                 provider = route.provider;
@@ -124,30 +121,73 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
             }
         }
     }
-    const is_openai = std.mem.eql(u8, provider, "openai");
-    const is_anthropic = std.mem.eql(u8, provider, "anthropic");
-    const is_gemini = std.mem.eql(u8, provider, "gemini");
+    // Normalize built-in provider aliases only if models.json doesn't declare the raw name literally.
+    const has_literal_provider = if (providers) |configured| configured.object.contains(provider) else false;
+    if (!has_literal_provider) {
+        provider = catalog.normalizeProviderAlias(provider);
+    }
+
+    const builtin_prov = catalog.findProvider(provider);
+    const default_model_from_env = if (builtin_prov) |bp| (if (bp.model_env) |me| env.get(me) else null) else null;
+    const default_base_from_env = if (builtin_prov) |bp| (if (bp.base_url_env) |be| env.get(be) else null) else null;
+    const default_env_key = if (builtin_prov) |bp| catalog.resolveEnvApiKey(bp, env) else null;
+
     var result: Selection = .{
-        .api = if (is_anthropic) .anthropic_messages else if (is_gemini) .gemini_generate_content else .openai_completions,
+        .api = if (builtin_prov) |bp| bp.api else .openai_completions,
         .provider = provider,
-        .model = model_override orelse (if (is_openai) env.get("OPENAI_MODEL") else if (is_anthropic) env.get("ANTHROPIC_MODEL") else if (is_gemini) env.get("GEMINI_MODEL") else null) orelse (if (is_anthropic) "claude-sonnet-4-5" else if (is_gemini) "gemini-2.5-flash" else "gpt-4o-mini"),
-        .endpoint = if (is_anthropic)
-            env.get("ANTHROPIC_BASE_URL") orelse "https://api.anthropic.com/v1"
-        else if (is_gemini)
-            env.get("GEMINI_BASE_URL") orelse "https://generativelanguage.googleapis.com/v1beta"
-        else
-            (if (is_openai) env.get("OPENAI_BASE_URL") else null) orelse "https://api.openai.com/v1",
-        .api_key = (if (is_openai) env.get("OPENAI_API_KEY") else if (is_anthropic) env.get("ANTHROPIC_API_KEY") else if (is_gemini) (env.get("GEMINI_API_KEY") orelse env.get("GOOGLE_API_KEY")) else null) orelse "",
+        .model = model_override orelse default_model_from_env orelse (if (builtin_prov) |bp| bp.default_model else "gpt-4o-mini"),
+        .endpoint = default_base_from_env orelse (if (builtin_prov) |bp| bp.base_url else "https://api.openai.com/v1"),
+        .api_key = default_env_key orelse "",
         .thinking_suffix = thinking_suffix,
     };
-    var found_provider = is_openai or is_anthropic or is_gemini;
+
+    // Layer 1: Compiled-in curated Model Catalog metadata (contextWindow, maxTokens, cost, api).
+    if (catalog.findBuiltinModel(provider, result.model)) |bm| {
+        result.api = bm.api;
+        result.context_window = bm.context_window;
+        result.max_tokens = bm.max_tokens;
+        result.cost = bm.cost;
+    }
+
+    // Layer 2: Cached dynamic catalog (~/.zpi/agent/models-cache.json, non-blocking).
+    const cached_models = catalog.loadCache(allocator, io, env);
+    for (cached_models) |cm| {
+        if (std.mem.eql(u8, cm.provider, provider) and std.mem.eql(u8, cm.id, result.model)) {
+            result.api = cm.api;
+            if (cm.context_window > 0) result.context_window = cm.context_window;
+            if (cm.max_tokens > 0) result.max_tokens = cm.max_tokens;
+            if (cm.cost) |c| result.cost = c;
+            break;
+        }
+    }
+
+    // Resolve OAuth / auth.json credentials when no explicit CLI key or env key overrides.
+    var auth_headers: []const std.http.Header = &.{};
+    if (overrides.api_key == null and result.api_key.len == 0) {
+        if (oauth.resolveValidCredential(allocator, io, env, provider, true) catch null) |resolved_auth| {
+            result.api_key = resolved_auth.token;
+            result.use_oauth_bearer = resolved_auth.is_oauth;
+            if (resolved_auth.endpoint_override) |ep| {
+                if (default_base_from_env == null) result.endpoint = ep;
+            }
+            auth_headers = resolved_auth.extra_headers;
+        }
+    } else if (builtin_prov != null) {
+        // Even with env tokens (e.g. GITHUB_COPILOT_TOKEN), attach required provider headers.
+        auth_headers = oauth.providerRuntimeHeaders(allocator, provider, .{ .access = result.api_key }) catch &.{};
+    }
+
+    var found_provider = builtin_prov != null;
     if (providers) |configured| {
         if (configured.object.get(provider)) |entry| {
             if (entry != .object) return error.InvalidModelsConfig;
             found_provider = true;
             if (entry.object.get("api")) |api| result.api = try parseApi(try str(api));
             if (entry.object.get("baseUrl")) |base| result.endpoint = try str(base);
-            if (entry.object.get("apiKey")) |key| result.api_key = try resolveKey(allocator, env, try str(key));
+            if (entry.object.get("apiKey")) |key| {
+                result.api_key = try resolveKey(allocator, env, try str(key));
+                result.use_oauth_bearer = std.mem.startsWith(u8, result.api_key, "sk-ant-oat") or std.mem.startsWith(u8, result.api_key, "ya29.");
+            }
             const provider_headers = entry.object.get("headers");
             const provider_compat = entry.object.get("compat");
             var model_headers: ?std.json.Value = null;
@@ -160,7 +200,7 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                 if (model_override == null and models.array.items.len > 0) result.model = try str(try field(models.array.items[0], "id"));
                 for (models.array.items) |model| {
                     if (!std.mem.eql(u8, try str(try field(model, "id")), result.model)) continue;
-                    model_context_window = 128000;
+                    model_context_window = if (result.context_window > 0) result.context_window else 128000;
                     if (model.object.get("api")) |api| result.api = try parseApi(try str(api));
                     if (model.object.get("baseUrl")) |base| result.endpoint = try str(base);
                     model_headers = model.object.get("headers");
@@ -188,18 +228,23 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
             }
             const provider_headers_resolved = try resolveHeaders(allocator, env, provider_headers, null, null);
             const model_headers_resolved = try resolveHeaders(allocator, env, null, override_headers, model_headers);
-            result.headers = try http_headers.merge(allocator, provider_headers_resolved, model_headers_resolved);
+            const configured_headers = try http_headers.merge(allocator, provider_headers_resolved, model_headers_resolved);
+            result.headers = if (auth_headers.len > 0) try http_headers.merge(allocator, auth_headers, configured_headers) else configured_headers;
             result.max_tokens = override_max_tokens orelse model_max_tokens orelse result.max_tokens;
             result.context_window = override_context_window orelse model_context_window orelse result.context_window;
-            result.cost = override_cost orelse model_cost;
+            result.cost = override_cost orelse model_cost orelse result.cost;
             if (result.api == .openai_completions) {
                 try applyCompat(&result.openai_compat, provider_compat);
                 try applyCompat(&result.openai_compat, model_compat);
                 try applyCompat(&result.openai_compat, override_compat);
             }
-            if (!is_openai and !is_anthropic and !is_gemini and entry.object.get("baseUrl") == null and overrides.endpoint == null)
+            if (builtin_prov == null and entry.object.get("baseUrl") == null and overrides.endpoint == null)
                 return error.MissingProviderEndpoint;
+        } else if (auth_headers.len > 0) {
+            result.headers = auth_headers;
         }
+    } else if (auth_headers.len > 0) {
+        result.headers = auth_headers;
     }
     if (!found_provider and overrides.endpoint == null) return error.ProviderNotConfigured;
     if (overrides.endpoint) |endpoint| result.endpoint = endpoint;
@@ -281,26 +326,72 @@ fn loadProvidersObject(allocator: std.mem.Allocator, io: std.Io, env: *const std
 pub fn listModels(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, models_file_override: ?[]const u8) ![]ModelChoice {
     const providers = try loadProvidersObject(allocator, io, env, models_file_override);
     var choices: std.ArrayList(ModelChoice) = .empty;
-    try choices.append(allocator, .{ .provider = "openai", .id = "gpt-4o-mini", .api = .openai_completions });
-    try choices.append(allocator, .{ .provider = "anthropic", .id = "claude-sonnet-4-5", .api = .anthropic_messages });
-    try choices.append(allocator, .{ .provider = "gemini", .id = "gemini-2.5-flash", .api = .gemini_generate_content });
+
+    // Layer 3 first: user-configured models.json entries appear at the top of pickers.
     if (providers) |configured| {
         var it = configured.object.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.* != .object) continue;
             const prov_name = entry.key_ptr.*;
-            const prov_api = if (entry.value_ptr.object.get("api")) |api| (parseApi(str(api) catch continue) catch continue) else Api.openai_completions;
+            const prov_api = if (entry.value_ptr.object.get("api")) |api| (parseApi(str(api) catch continue) catch continue) else if (catalog.findProvider(prov_name)) |bp| bp.api else Api.openai_completions;
             const models = entry.value_ptr.object.get("models") orelse continue;
             if (models != .array) continue;
             for (models.array.items) |m| {
+                if (m != .object) continue;
                 const id_val = m.object.get("id") orelse continue;
                 if (id_val != .string or id_val.string.len == 0) continue;
                 const m_api = if (m.object.get("api")) |api| (parseApi(str(api) catch continue) catch continue) else prov_api;
-                try choices.append(allocator, .{ .provider = prov_name, .id = id_val.string, .api = m_api });
+                const m_ctx: u32 = if (m.object.get("contextWindow")) |cw| (contextWindowLimit(cw) catch 0) else 0;
+                const m_cost: ?ModelCost = if (m.object.get("cost")) |cv| (parseCost(cv) catch null) else null;
+                try appendOrBackfillChoice(allocator, &choices, .{
+                    .provider = prov_name,
+                    .id = id_val.string,
+                    .api = m_api,
+                    .context_window = m_ctx,
+                    .cost = m_cost,
+                    .source = .custom,
+                });
             }
         }
     }
+
+    // Layer 2: Cached online sync catalog (~/.zpi/agent/models-cache.json).
+    const cached = catalog.loadCache(allocator, io, env);
+    for (cached) |cm| {
+        try appendOrBackfillChoice(allocator, &choices, .{
+            .provider = cm.provider,
+            .id = cm.id,
+            .api = cm.api,
+            .context_window = cm.context_window,
+            .cost = cm.cost,
+            .source = .cache,
+        });
+    }
+
+    // Layer 1: Built-in curated catalog.
+    for (catalog.builtin_models) |bm| {
+        try appendOrBackfillChoice(allocator, &choices, .{
+            .provider = bm.provider,
+            .id = bm.id,
+            .api = bm.api,
+            .context_window = bm.context_window,
+            .cost = bm.cost,
+            .source = .builtin,
+        });
+    }
+
     return choices.toOwnedSlice(allocator);
+}
+
+fn appendOrBackfillChoice(allocator: std.mem.Allocator, list: *std.ArrayList(ModelChoice), choice: ModelChoice) !void {
+    for (list.items) |*existing| {
+        if (std.mem.eql(u8, existing.provider, choice.provider) and std.mem.eql(u8, existing.id, choice.id)) {
+            if (existing.context_window == 0 and choice.context_window > 0) existing.context_window = choice.context_window;
+            if (existing.cost == null and choice.cost != null) existing.cost = choice.cost;
+            return;
+        }
+    }
+    try list.append(allocator, choice);
 }
 
 const ThinkingSuffixSplit = struct { base: []const u8, level: zpi.model.ThinkingLevel };
@@ -374,8 +465,17 @@ fn modelsFilePath(allocator: std.mem.Allocator, env: *const std.process.Environ.
 
 fn splitKnownProvider(providers: ?std.json.Value, reference: []const u8) !?ModelRoute {
     var best: ?ModelRoute = null;
-    for ([_][]const u8{ "openai", "anthropic", "gemini" }) |known| {
-        if (providerPrefix(reference, known)) |model| best = .{ .provider = known, .model = model };
+    for (catalog.builtin_providers) |bp| {
+        if (providerPrefix(reference, bp.id)) |model| {
+            if (best == null or bp.id.len >= best.?.provider.len)
+                best = .{ .provider = bp.id, .model = model };
+        }
+    }
+    for ([_][]const u8{ "claude", "codex", "copilot", "opencode", "google", "google-gemini-cli" }) |alias| {
+        if (providerPrefix(reference, alias)) |model| {
+            if (best == null or alias.len >= best.?.provider.len)
+                best = .{ .provider = catalog.normalizeProviderAlias(alias), .model = model };
+        }
     }
     if (providers) |configured| {
         var iterator = configured.object.iterator();
@@ -405,8 +505,16 @@ fn splitKnownProvider(providers: ?std.json.Value, reference: []const u8) !?Model
             }
         }
         // The same literal ID can be present under another configured
-        // provider. Reject rather than silently choosing the prefix route.
+        // provider. When the prefix match came from a configured provider,
+        // reject rather than silently choosing one. When the prefix match came
+        // only from an unconfigured built-in catalog provider/alias and a
+        // single configured provider literally owns that exact ID (e.g. a
+        // gateway/aggregator in models.json owning `google/gemini-2.5-pro` or
+        // `deepseek/deepseek-r1`), prefer the user's configured literal entry.
         if (best) |route| {
+            const route_is_configured = configured.object.contains(route.provider);
+            var literal_owner: ?[]const u8 = null;
+            var literal_owners: usize = 0;
             var other_providers = configured.object.iterator();
             while (other_providers.next()) |provider_entry| {
                 if (std.mem.eql(u8, provider_entry.key_ptr.*, route.provider)) continue;
@@ -414,8 +522,18 @@ fn splitKnownProvider(providers: ?std.json.Value, reference: []const u8) !?Model
                 const models = provider_entry.value_ptr.object.get("models") orelse continue;
                 if (models != .array) return error.InvalidModelsConfig;
                 for (models.array.items) |model| {
-                    if (std.mem.eql(u8, try str(try field(model, "id")), reference)) return error.AmbiguousModelReference;
+                    if (std.mem.eql(u8, try str(try field(model, "id")), reference)) {
+                        if (route_is_configured) return error.AmbiguousModelReference;
+                        literal_owner = provider_entry.key_ptr.*;
+                        literal_owners += 1;
+                        break;
+                    }
                 }
+            }
+            if (!route_is_configured and literal_owners == 1) {
+                best = .{ .provider = literal_owner.?, .model = reference };
+            } else if (literal_owners > 1) {
+                return error.AmbiguousModelReference;
             }
         }
     }
@@ -1130,4 +1248,66 @@ test "gemini built-in provider resolves env keys and streamGenerateContent endpo
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
         slash.endpoint,
     );
+}
+
+test "defaultProvider paired with slash-containing defaultModel and gateway literal IDs avoid false ambiguity" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{
+        \\  "providers": {
+        \\    "gateway": {
+        \\      "baseUrl": "http://127.0.0.1/v1",
+        \\      "apiKey": "gw-key",
+        \\      "models": [
+        \\        {"id": "google/gemini-2.5-pro"},
+        \\        {"id": "deepseek/deepseek-r1"},
+        \\        {"id": "anthropic/claude-sonnet-4-5"}
+        \\      ]
+        \\    }
+        \\  }
+        \\}
+    });
+    const path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "models.json" });
+    defer std.testing.allocator.free(path);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Paired defaultProvider + slash-containing defaultModel (as stored in settings.json).
+    const paired = try load(a, std.testing.io, &env, .{
+        .default_provider = "gateway",
+        .default_model = "anthropic/claude-sonnet-4-5",
+        .models_file = path,
+    });
+    try std.testing.expectEqualStrings("gateway", paired.provider);
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4-5", paired.model);
+    try std.testing.expectEqualStrings("http://127.0.0.1/v1/chat/completions", paired.endpoint);
+
+    // Unconfigured built-in catalog prefix does not block a unique configured gateway model ID.
+    const unique_literal = try load(a, std.testing.io, &env, .{
+        .model = "google/gemini-2.5-pro",
+        .models_file = path,
+    });
+    try std.testing.expectEqualStrings("gateway", unique_literal.provider);
+    try std.testing.expectEqualStrings("google/gemini-2.5-pro", unique_literal.model);
+
+    // Two configured providers owning the same literal ID remain genuinely ambiguous.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dup.json", .data =
+        \\{
+        \\  "providers": {
+        \\    "gw1": {"baseUrl": "http://127.0.0.1/v1", "models": [{"id": "deepseek/deepseek-r1"}]},
+        \\    "gw2": {"baseUrl": "http://127.0.0.1/v1", "models": [{"id": "deepseek/deepseek-r1"}]}
+        \\  }
+        \\}
+    });
+    const dup_path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "dup.json" });
+    defer std.testing.allocator.free(dup_path);
+    try std.testing.expectError(error.AmbiguousModelReference, load(a, std.testing.io, &env, .{
+        .model = "deepseek/deepseek-r1",
+        .models_file = dup_path,
+    }));
 }

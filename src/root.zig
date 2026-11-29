@@ -17,6 +17,7 @@ pub const bg_tasks = @import("bg_tasks");
 pub const session = @import("session");
 pub const mcp = @import("mcp");
 pub const mcp_tools = @import("mcp_tools");
+pub const skill_tools = @import("skill_tools");
 pub const context_budget = @import("context_budget");
 pub const compaction = @import("compaction");
 pub const security = @import("security");

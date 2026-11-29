@@ -18,6 +18,10 @@ pub const Config = struct {
     /// Zero disables approximate context-window clipping.
     context_window: u32 = 0,
     thinking_level: model.ThinkingLevel = .off,
+    /// Enables ChatGPT Codex backend payload shape (top-level `instructions`,
+    /// no `system` item in `input`, omits `max_output_tokens`). Also auto-enabled
+    /// when `endpoint` contains `/codex/responses`.
+    codex_backend: bool = false,
     timeout_ms: i64 = 60000,
 };
 
@@ -132,6 +136,7 @@ pub const Client = struct {
 pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []const model.Message, tools: []const model.ToolDefinition) ![]u8 {
     const projected = try model.projectSystemPrompt(allocator, messages);
     defer allocator.free(projected);
+    const is_codex = config.codex_backend or std.mem.indexOf(u8, config.endpoint, "/codex/responses") != null;
     try model.validateRequestImages(projected);
     var out = std.Io.Writer.Allocating.init(allocator);
     defer out.deinit();
@@ -143,9 +148,28 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
     try json.write(true);
     try json.objectField("store");
     try json.write(false);
-    try json.objectField("max_output_tokens");
-    const clamped = try context_budget.clampMaxTokens(allocator, projected, tools, config.context_window, config.max_tokens);
-    try json.write(@max(min_output_tokens, clamped));
+    if (is_codex) {
+        var instructions = std.ArrayList(u8).empty;
+        defer instructions.deinit(allocator);
+        for (projected) |message| {
+            if (message.role != .system) continue;
+            for (message.content) |part| switch (part) {
+                .text => |value| {
+                    if (value.len == 0) continue;
+                    if (instructions.items.len > 0) try instructions.appendSlice(allocator, "\n\n");
+                    try instructions.appendSlice(allocator, value);
+                },
+                .tool_call => return error.InvalidToolCallRole,
+                .image, .thinking => return error.UnsupportedContent,
+            };
+        }
+        try json.objectField("instructions");
+        try json.write(if (instructions.items.len > 0) instructions.items else "You are a helpful coding assistant.");
+    } else {
+        try json.objectField("max_output_tokens");
+        const clamped = try context_budget.clampMaxTokens(allocator, projected, tools, config.context_window, config.max_tokens);
+        try json.write(@max(min_output_tokens, clamped));
+    }
     if (config.thinking_level != .off) {
         const effort = switch (config.thinking_level) {
             .off => unreachable,
@@ -162,6 +186,12 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
         try json.objectField("summary");
         try json.write("auto");
         try json.endObject();
+        if (is_codex) {
+            try json.objectField("include");
+            try json.beginArray();
+            try json.write("reasoning.encrypted_content");
+            try json.endArray();
+        }
     }
     try json.objectField("input");
     try json.beginArray();
@@ -170,6 +200,7 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
     for (projected) |message| {
         switch (message.role) {
             .system => {
+                if (is_codex) continue;
                 var text = std.ArrayList(u8).empty;
                 defer text.deinit(allocator);
                 for (message.content) |part| switch (part) {
@@ -324,6 +355,12 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
             try json.endObject();
         }
         try json.endArray();
+        if (is_codex) {
+            try json.objectField("tool_choice");
+            try json.write("auto");
+            try json.objectField("parallel_tool_calls");
+            try json.write(true);
+        }
     }
     try json.endObject();
     return out.toOwnedSlice();

@@ -4,7 +4,12 @@ const tool_selection = @import("tool_selection");
 
 pub const OutputMode = enum { auto, interactive, print, json, rpc };
 pub const Mode = enum { tui, print, json };
-pub const McpServer = struct { name: []const u8, argv: []const [:0]const u8 };
+pub const McpServer = struct {
+    name: []const u8,
+    transport: zpi.mcp.TransportKind = .stdio,
+    argv: []const [:0]const u8 = &.{},
+    url: []const u8 = "",
+};
 
 pub const SubagentIsolation = enum { shared, worktree, auto };
 pub const Subcommand = enum { auth, models, mcp };
@@ -127,9 +132,35 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
             const command = args[start..end];
             if (command.len == 0 or command.len > 128 or command[0].len == 0) return error.InvalidMcpCommand;
             for (command) |value| if (value.len > 16 * 1024 or std.mem.indexOfScalar(u8, value, 0) != null or !std.unicode.utf8ValidateSlice(value)) return error.InvalidMcpCommand;
-            try result.mcp_servers.append(allocator, .{ .name = name, .argv = command });
+            try result.mcp_servers.append(allocator, .{ .name = name, .transport = .stdio, .argv = command });
             if (end == args.len) break;
             i = end - 1;
+            continue;
+        }
+        if (!positional_only and (std.mem.eql(u8, arg, "--mcp-http") or std.mem.startsWith(u8, arg, "--mcp-http=") or
+            std.mem.eql(u8, arg, "--mcp-sse") or std.mem.startsWith(u8, arg, "--mcp-sse=")))
+        {
+            const is_sse = std.mem.startsWith(u8, arg, "--mcp-sse");
+            const prefix = if (is_sse) "--mcp-sse=" else "--mcp-http=";
+            const spec = if (std.mem.eql(u8, arg, "--mcp-http") or std.mem.eql(u8, arg, "--mcp-sse"))
+                try takeValue(args, &i)
+            else
+                arg[prefix.len..];
+            const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.InvalidMcpConfig;
+            const name = spec[0..eq];
+            const url = spec[eq + 1 ..];
+            if (name.len == 0 or name.len > 64) return error.InvalidMcpServerName;
+            for (name) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return error.InvalidMcpServerName;
+            if (url.len == 0 or url.len > 4096 or (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://"))) {
+                return error.InvalidMcpConfig;
+            }
+            if (result.mcp_servers.items.len >= 16) return error.TooManyMcpServers;
+            for (result.mcp_servers.items) |prior| if (sameMcpNamespace(prior.name, name)) return error.DuplicateMcpServerName;
+            try result.mcp_servers.append(allocator, .{
+                .name = name,
+                .transport = if (is_sse) .sse else .http,
+                .url = url,
+            });
             continue;
         }
         if (!positional_only and std.mem.eql(u8, arg, "--")) {
