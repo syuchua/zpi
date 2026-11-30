@@ -110,7 +110,7 @@ def main():
             "api": "openai-completions",
             "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
             "apiKey": "fixture",
-            "models": [{"id": "acp-model", "maxTokens": 512}],
+            "models": [{"id": "acp-model", "maxTokens": 512}, {"id": "acp-model-2", "maxTokens": 512}],
         }}}))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -133,6 +133,21 @@ def main():
             new = acp.call("session/new", {"cwd": str(root), "mcpServers": [{"name": "zed-mcp", "command": "/bin/true", "args": [], "env": []}]})
             session_id = new["result"]["sessionId"]
             assert Path(session_id).is_absolute() and session_id.endswith(".jsonl"), new
+            config = new["result"]["configOptions"]
+            assert len(config) == 1 and config[0]["id"] == "model", config
+            assert config[0]["category"] == "model" and config[0]["type"] == "select", config
+            assert config[0]["currentValue"] == "acp/acp-model", config
+            option_values = {option["value"] for option in config[0]["options"]}
+            assert {"acp/acp-model", "acp/acp-model-2"} <= option_values, config
+
+            changed = acp.call("session/set_config_option", {
+                "sessionId": session_id, "configId": "model", "value": "acp/acp-model-2",
+            })
+            assert changed["result"]["configOptions"][0]["currentValue"] == "acp/acp-model-2", changed
+            rejected_model = acp.call("session/set_config_option", {
+                "sessionId": session_id, "configId": "model", "value": "acp/not-configured",
+            })
+            assert "error" in rejected_model, rejected_model
 
             rid = acp.next_id
             acp.next_id += 1
@@ -179,16 +194,20 @@ def main():
             init = acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
             assert init["result"]["agentCapabilities"]["loadSession"] is True, init
 
-            # session/load restores the persistent transcript across processes.
+            # session/load restores the persistent transcript. Session config is
+            # process-scoped, so a restarted agent reports its own startup model.
+
             load_id = acp.next_id
             acp.next_id += 1
             acp.send({"jsonrpc": "2.0", "id": load_id, "method": "session/load",
                       "params": {"sessionId": session_id, "cwd": str(root), "mcpServers": []}})
             replayed = []
+            loaded = None
             while True:
                 message = acp.read_message()
                 if message.get("id") == load_id:
                     assert "result" in message, message
+                    loaded = message["result"]
                     break
                 assert message.get("method") == "session/update", message
                 update = message["params"]["update"]
@@ -201,6 +220,7 @@ def main():
                 elif update["sessionUpdate"] == "tool_call_update":
                     assert update["toolCallId"] == "acp-read-1" and update["status"] == "completed", update
             assert any("read note.txt" in text for text in replayed), replayed
+            assert loaded["configOptions"][0]["currentValue"] == "acp/acp-model", loaded
             unknown_load = acp.call("session/load", {"sessionId": str(root / "missing.jsonl"), "cwd": str(root), "mcpServers": []})
             assert "error" in unknown_load, unknown_load
 
@@ -217,7 +237,7 @@ def main():
                 acp.process.wait(timeout=5)
             server.shutdown()
             thread.join()
-    print("Zpi ACP v1 fixture passed: initialize, session/new, prompt streaming, tool call updates, and error paths")
+    print("Zpi ACP v1 fixture passed: initialize, session/new, model config options, prompt streaming, tool call updates, and error paths")
 
 
 if __name__ == "__main__":

@@ -89,6 +89,7 @@ const Server = struct {
         if (!self.initialized) return if (id == .null) {} else self.rpcError(id, -32002, "Initialize must be called first");
         if (std.mem.eql(u8, method, "session/new")) return self.newSession(id, params.object);
         if (std.mem.eql(u8, method, "session/load")) return self.loadSession(id, params.object);
+        if (std.mem.eql(u8, method, "session/set_config_option")) return self.setConfigOption(id, params.object);
         if (std.mem.eql(u8, method, "session/prompt")) return self.prompt(id, params.object);
         if (std.mem.eql(u8, method, "session/cancel")) return self.cancel(params.object);
         if (std.mem.eql(u8, method, "session/request_permission")) return self.permissionResponse(id, params.object);
@@ -121,6 +122,86 @@ const Server = struct {
         self.mutex.lockUncancelable(self.h.io);
         defer self.mutex.unlock(self.h.io);
         return self.busy;
+    }
+
+    const ConfigSelectOption = struct {
+        value: []const u8,
+        name: []const u8,
+    };
+
+    const ConfigOption = struct {
+        id: []const u8,
+        name: []const u8,
+        category: []const u8,
+        type: []const u8,
+        currentValue: []const u8,
+        options: []const ConfigSelectOption,
+    };
+
+    fn configOptions(self: *Server, allocator: std.mem.Allocator) ![]ConfigOption {
+        const result = try self.h.switchModel("");
+        var model_list = switch (result) {
+            .listed => |list| list,
+            .switched => unreachable,
+        };
+        defer model_list.deinit();
+
+        const options = try allocator.alloc(ConfigSelectOption, model_list.choices.len);
+        var current_value: []const u8 = "";
+        for (model_list.choices, options) |choice, *option| {
+            const value = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ choice.provider, choice.id });
+            const name = try std.fmt.allocPrint(allocator, "{s} / {s}", .{ choice.provider, choice.id });
+            option.* = .{ .value = value, .name = name };
+            if (std.mem.eql(u8, choice.provider, model_list.active_provider) and
+                std.mem.eql(u8, choice.id, model_list.active_model))
+            {
+                current_value = value;
+            }
+        }
+        if (current_value.len == 0) {
+            current_value = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_list.active_provider, model_list.active_model });
+        }
+        const config_options = try allocator.alloc(ConfigOption, 1);
+        config_options[0] = .{
+            .id = "model",
+            .name = "Model",
+            .category = "model",
+            .type = "select",
+            .currentValue = current_value,
+            .options = options,
+        };
+        return config_options;
+    }
+
+    fn setConfigOption(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
+        const session = params.get("sessionId") orelse return self.rpcError(id, -32602, "Missing sessionId");
+        if (session != .string or self.session_id == null or !std.mem.eql(u8, session.string, self.session_id.?))
+            return self.rpcError(id, -32602, "Unknown sessionId");
+        if (self.isBusy()) return self.rpcError(id, -32000, "Cannot change the model while a prompt is in progress");
+        const config_id = params.get("configId") orelse return self.rpcError(id, -32602, "Missing configId");
+        if (config_id != .string or !std.mem.eql(u8, config_id.string, "model"))
+            return self.rpcError(id, -32602, "Unknown config option");
+        const value = params.get("value") orelse return self.rpcError(id, -32602, "Missing value");
+        if (value != .string or value.string.len == 0) return self.rpcError(id, -32602, "Model value must be a nonempty string");
+        var arena = std.heap.ArenaAllocator.init(self.h.gpa);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const before = self.configOptions(allocator) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        var valid = false;
+        for (before[0].options) |option| {
+            if (std.mem.eql(u8, option.value, value.string)) {
+                valid = true;
+                break;
+            }
+        }
+        if (!valid) return self.rpcError(id, -32602, "Model value is not an available option");
+        const switched = self.h.switchModel(value.string) catch |err| return self.rpcError(id, -32602, @errorName(err));
+        switch (switched) {
+            .switched => {},
+            .listed => unreachable,
+        }
+        const options = self.configOptions(allocator) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        return self.response(id, .{ .configOptions = options });
     }
 
     fn newSession(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
@@ -160,7 +241,10 @@ const Server = struct {
         };
         if (self.session_id) |old| self.h.gpa.free(old);
         self.session_id = next_id;
-        return self.response(id, .{ .sessionId = self.session_id.? });
+        var arena = std.heap.ArenaAllocator.init(self.h.gpa);
+        defer arena.deinit();
+        const options = self.configOptions(arena.allocator()) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        return self.response(id, .{ .sessionId = self.session_id.?, .configOptions = options });
     }
 
     /// `session/load` restores a previous Zpi session and replays its transcript
@@ -244,7 +328,10 @@ const Server = struct {
                 .system => {},
             }
         }
-        return self.response(id, .{});
+        var arena = std.heap.ArenaAllocator.init(self.h.gpa);
+        defer arena.deinit();
+        const options = self.configOptions(arena.allocator()) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        return self.response(id, .{ .configOptions = options });
     }
 
     fn prompt(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
