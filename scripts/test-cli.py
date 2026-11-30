@@ -2244,6 +2244,8 @@ def check_queued_followup_editing(root, environment, server):
         os.write(master, b'steer-batch\n')
         expect(b'steer-step1', start)
         os.write(master, b'steer redirect\x13')
+        expect(b'Steer queued', start)
+        expect(b'1 steer', start)
         expect(b'steered ok', start)
         expect(prompt_ready, start)
         assert not (root / 'steer-skipped.txt').exists(), 'Ctrl+S steering did not skip remaining tool calls'
@@ -3449,6 +3451,59 @@ def check_fullscreen_viewport(root, environment, server):
             'content': [{'text': width_text}],
         }},
     ]) + '\n')
+    diff_session = root / 'fullscreen-diff-session.jsonl'
+    diff_records = [
+        {'type': 'session', 'cwd': str(root)},
+        {'type': 'message', 'id': '1', 'parent_id': None, 'message': {
+            'role': 'user', 'content': [{'text': 'change beta'}],
+        }},
+        {'type': 'message', 'id': '2', 'parent_id': '1', 'message': {
+            'role': 'assistant', 'content': [{'tool_call': {
+                'id': 'edit-diff', 'name': 'edit', 'arguments': {'path': 'preview.txt', 'oldText': 'beta', 'newText': 'BETA'},
+            }}],
+        }},
+        {'type': 'message', 'id': '3', 'parent_id': '2', 'message': {
+            'role': 'tool_result', 'tool_call_id': 'edit-diff', 'tool_name': 'edit',
+            'content': [{'text': 'Edited 1 block(s) in preview.txt'}],
+            'details': {'diff': '@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma'},
+        }},
+        {'type': 'message', 'id': '4', 'parent_id': '3', 'message': {
+            'role': 'assistant', 'content': [{'text': 'diff replay complete'}],
+        }},
+    ]
+    diff_session.write_text(''.join(json.dumps(record) + '\n' for record in diff_records))
+    diff_master, diff_slave = pty.openpty()
+    fcntl.ioctl(diff_slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 70, 0, 0))
+    diff_before = termios.tcgetattr(diff_slave)
+    diff_process = subprocess.Popen(
+        [str(BINARY), '--no-proxy', '--provider', 'queue-fixture', '--session', str(diff_session)],
+        cwd=root, env=env, stdin=diff_slave, stdout=diff_slave, stderr=diff_slave,
+        close_fds=True, preexec_fn=lambda: (os.setsid(), fcntl.ioctl(diff_slave, termios.TIOCSCTTY, 0)),
+    )
+    os.close(diff_slave)
+    diff_transcript = bytearray()
+    try:
+        diff_deadline = time.monotonic() + 10
+        while b'diff replay complete' not in diff_transcript:
+            remaining = diff_deadline - time.monotonic()
+            assert remaining > 0, ('fullscreen diff replay timed out', bytes(diff_transcript[-2000:]))
+            if select.select([diff_master], [], [], remaining)[0]:
+                diff_transcript.extend(os.read(diff_master, 16384))
+        assert b'+BETA' in diff_transcript and b'-beta' in diff_transcript, diff_transcript
+        assert b'38;2;152;195;121m+BETA' in diff_transcript, diff_transcript
+        assert b'38;2;224;108;117m-beta' in diff_transcript, diff_transcript
+        os.write(diff_master, b'/exit\r')
+        assert wait_for_pty_exit(diff_process, diff_master, diff_transcript) == 0, diff_transcript
+        diff_after = termios.tcgetattr(diff_master)
+        diff_after[3] &= ~getattr(termios, 'PENDIN', 0)
+        diff_before[3] &= ~getattr(termios, 'PENDIN', 0)
+        assert diff_after == diff_before
+    finally:
+        if diff_process.poll() is None:
+            diff_process.kill()
+            diff_process.wait(timeout=5)
+        os.close(diff_master)
+
     # Fresh start (no restored history) renders the startup logo, skills, tools, and hints once.
     fresh_master, fresh_slave = pty.openpty()
     fcntl.ioctl(fresh_slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 70, 0, 0))

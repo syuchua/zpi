@@ -471,6 +471,9 @@ fn run(init: std.process.Init) !void {
                 .run_user_shell = CliAdapter.runUserShellErased,
                 .record_user_shell = CliAdapter.recordUserShellResultErased,
                 .push_steering = CliAdapter.pushSteeringErased,
+                .write_notice = CliAdapter.writeNoticeErased,
+                .turn_active = CliAdapter.turnActiveErased,
+                .set_turn_active = CliAdapter.setTurnActiveErased,
                 .drain_steering = CliAdapter.drainSteeringErased,
                 .bg_wake = h.bgWakeCancel(),
                 .reset_bg_wake = CliAdapter.resetBgWakeErased,
@@ -514,6 +517,7 @@ const CliAdapter = struct {
     live_tool_truncated: bool = false,
     tool_started_ms: i64 = 0,
     expanded_details: bool = false,
+    active_turn: bool = false,
     has_live_usage: bool = false,
     status_mutex: std.Io.Mutex = .init,
     cached_tokens: u64 = 0,
@@ -563,6 +567,14 @@ const CliAdapter = struct {
     fn triggerCancelErased(context: *anyopaque) void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (self.interrupt) |int| int.trigger();
+    }
+
+    fn writeNoticeErased(context: *anyopaque, text: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        if (comptime build_options.enable_tui) {
+            const writer = self.live_writer orelse return;
+            if (writer.write_notice) |write| try write(writer.context, text);
+        }
     }
 
     fn setLiveWriterErased(context: *anyopaque, writer: if (build_options.enable_tui) ?tui.LiveWriter else ?void) void {
@@ -653,6 +665,20 @@ const CliAdapter = struct {
     fn pushSteeringErased(context: *anyopaque, text: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (self.harness) |h| try h.pushSteering(text);
+    }
+
+    fn turnActiveErased(context: *anyopaque) bool {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        self.status_mutex.lockUncancelable(self.io);
+        defer self.status_mutex.unlock(self.io);
+        return self.active_turn;
+    }
+
+    fn setTurnActiveErased(context: *anyopaque, active: bool) void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        self.status_mutex.lockUncancelable(self.io);
+        self.active_turn = active;
+        self.status_mutex.unlock(self.io);
     }
 
     fn drainSteeringErased(context: *anyopaque, allocator: std.mem.Allocator) anyerror![][]u8 {
@@ -1411,20 +1437,16 @@ const CliAdapter = struct {
                             },
                             else => {},
                         };
-                        // Surface the edit tool's unified diff below the summary line.
-                        if (entry.message.details) |details| {
-                            if (details == .object) {
-                                if (details.object.get("diff")) |diff_val| {
-                                    if (diff_val == .string and diff_val.string.len > 0) {
-                                        if (result_text.items.len > 0) try result_text.append(self.allocator, '\n');
-                                        try result_text.appendSlice(self.allocator, diff_val.string);
-                                    }
-                                }
-                            }
-                        }
+                        const diff: ?[]const u8 = if (entry.message.details) |details|
+                            if (details == .object) if (details.object.get("diff")) |value|
+                                if (value == .string and value.string.len > 0) value.string else null
+                            else
+                                null else null
+                        else
+                            null;
+                        const id = entry.message.tool_call_id orelse "";
                         if (result_text.items.len > 0) {
                             if (self.fullscreen_view) |view| {
-                                const id = entry.message.tool_call_id orelse "";
                                 try view.appendToolBody(result_text.items, id);
                             } else {
                                 const body = try tui.components.tool_card.formatBodyPreviewAlloc(
@@ -1443,6 +1465,11 @@ const CliAdapter = struct {
                                 }
                             }
                         }
+                        if (diff) |text| {
+                            if (self.fullscreen_view) |view| {
+                                try view.appendToolDiff(text, id);
+                            } else try self.writeDiffPreview(text, id);
+                        }
                         if (entry.message.is_error) {
                             var first_text: []const u8 = "";
                             for (entry.message.content) |part| switch (part) {
@@ -1455,14 +1482,12 @@ const CliAdapter = struct {
                             const err_line = try tui.components.tool_card.formatEndErrorAlloc(self.allocator, self.tui_theme, first_text);
                             defer self.allocator.free(err_line);
                             if (self.fullscreen_view) |view| {
-                                const id = entry.message.tool_call_id orelse "";
                                 try view.appendToolText(std.mem.trim(u8, err_line, "\r\n"), id);
                             } else try output.text(err_line, true);
                         } else {
                             const ok_line = try tui.components.tool_card.formatEndOkAlloc(self.allocator, self.tui_theme);
                             defer self.allocator.free(ok_line);
                             if (self.fullscreen_view) |view| {
-                                const id = entry.message.tool_call_id orelse "";
                                 try view.appendToolText(std.mem.trim(u8, ok_line, "\r\n"), id);
                             } else try output.text(ok_line, true);
                         }
@@ -1537,6 +1562,9 @@ const CliAdapter = struct {
         switch (event) {
             .performance => {},
             .turn_started => {
+                self.status_mutex.lockUncancelable(self.io);
+                self.active_turn = true;
+                self.status_mutex.unlock(self.io);
                 self.reportHerdrState("working") catch {};
                 if (comptime build_options.enable_tui) if (self.live_writer) |writer| {
                     if (writer.set_phase) |set_phase| set_phase(writer.context, .streaming, "");
@@ -1790,7 +1818,9 @@ const CliAdapter = struct {
                                         if (std.mem.eql(u8, ended.call.name, "edit")) {
                                             if (details_val.object.get("diff")) |diff_val| {
                                                 if (diff_val == .string and diff_val.string.len > 0) {
-                                                    try self.writeDiffPreview(diff_val.string, ended.call.id);
+                                                    if (self.fullscreen_view) |view| {
+                                                        try view.appendToolDiff(diff_val.string, ended.call.id);
+                                                    } else try self.writeDiffPreview(diff_val.string, ended.call.id);
                                                 }
                                             }
                                         } else if (std.mem.eql(u8, ended.call.name, "bash")) {
@@ -1820,7 +1850,9 @@ const CliAdapter = struct {
                                     if (std.mem.eql(u8, ended.call.name, "edit")) {
                                         if (details_val.object.get("diff")) |diff_val| {
                                             if (diff_val == .string and diff_val.string.len > 0) {
-                                                try self.writeDiffPreview(diff_val.string, ended.call.id);
+                                                if (self.fullscreen_view) |view| {
+                                                    try view.appendToolDiff(diff_val.string, ended.call.id);
+                                                } else try self.writeDiffPreview(diff_val.string, ended.call.id);
                                             }
                                         }
                                     } else if (std.mem.eql(u8, ended.call.name, "bash")) {
@@ -1877,6 +1909,9 @@ const CliAdapter = struct {
                     self.refreshCachedStats();
                 },
                 .settled => {
+                    self.status_mutex.lockUncancelable(self.io);
+                    self.active_turn = false;
+                    self.status_mutex.unlock(self.io);
                     if (self.mode == .json) try self.json(.{ .type = "agent_settled" });
                     if (self.mode == .interactive) self.reportHerdrState("idle") catch {};
                 },
