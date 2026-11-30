@@ -713,12 +713,32 @@ fn boolOpt(args: std.json.Value, key: []const u8, fallback: bool) !bool {
 
 fn positiveInt(args: std.json.Value, key: []const u8, fallback: usize, max_val: usize) !usize {
     const v = args.object.get(key) orelse return fallback;
-    const n = switch (v) {
+    const n: i64 = switch (v) {
         .integer => v.integer,
+        .number_string => |text| std.fmt.parseInt(i64, text, 10) catch return error.ExpectedPositiveInteger,
         else => return error.ExpectedPositiveInteger,
     };
     if (n <= 0 or n > max_val) return error.OutOfRange;
     return @intCast(n);
+}
+
+test "background tool integer arguments preserve type and bounds" {
+    const a = std.testing.allocator;
+    const good = try std.json.parseFromSlice(std.json.Value, a, "{\"n\":7200}", .{ .parse_numbers = false });
+    defer good.deinit();
+    try std.testing.expectEqual(@as(usize, 7200), try positiveInt(good.value, "n", default_timeout_seconds, max_timeout_seconds));
+
+    const integer_string = try std.json.parseFromSlice(std.json.Value, a, "{\"n\":\"7200\"}", .{ .parse_numbers = false });
+    defer integer_string.deinit();
+    try std.testing.expectError(error.ExpectedPositiveInteger, positiveInt(integer_string.value, "n", default_timeout_seconds, max_timeout_seconds));
+
+    const decimal = try std.json.parseFromSlice(std.json.Value, a, "{\"n\":1.5}", .{ .parse_numbers = false });
+    defer decimal.deinit();
+    try std.testing.expectError(error.ExpectedPositiveInteger, positiveInt(decimal.value, "n", default_timeout_seconds, max_timeout_seconds));
+
+    const too_large = try std.json.parseFromSlice(std.json.Value, a, "{\"n\":86401}", .{ .parse_numbers = false });
+    defer too_large.deinit();
+    try std.testing.expectError(error.OutOfRange, positiveInt(too_large.value, "n", default_timeout_seconds, max_timeout_seconds));
 }
 
 fn sanitizeUtf8Lossy(a: std.mem.Allocator, raw: []const u8) ![]u8 {
@@ -768,9 +788,12 @@ test "bg_run, bg_status, bg_logs, bg_kill persist .pi/tasks files and fire wake 
     defer arena.deinit();
     const ctx = agent.ToolContext{ .allocator = arena.allocator(), .io = io, .cwd = work_dir };
 
-    // 1. Start fast task and wait for wake interrupt + notification.
-    const run_args = try std.json.parseFromSlice(std.json.Value, arena.allocator(), "{\"name\":\"quick echo\",\"command\":\"printf 'hello-bg-1\\nhello-bg-2\\n'\"}", .{});
-    const run_res = try executeBgRun(mgr, ctx, run_args.value);
+    // Exercise the same lossless argument parsing used for provider tool calls.
+    const run_call: model.ToolCall = .{ .id = "run", .name = "bg_run", .arguments = .{ .object = .empty } };
+    const run_args = try run_call.parseArguments(arena.allocator(),
+        \\{"name":"quick echo","command":"printf 'hello-bg-1\\nhello-bg-2\\n'","timeoutSeconds":7200}
+    );
+    const run_res = try executeBgRun(mgr, ctx, run_args.arguments);
     const tid = run_res.details.?.object.get("taskId").?.string;
     const out_path = run_res.details.?.object.get("outputPath").?.string;
     try std.testing.expect(std.mem.indexOf(u8, out_path, ".pi/tasks/") != null);
@@ -786,7 +809,7 @@ test "bg_run, bg_status, bg_logs, bg_kill persist .pi/tasks files and fire wake 
     try std.testing.expect(std.mem.indexOf(u8, notes[0].text, "<background-task-notification>") != null);
     try std.testing.expect(std.mem.indexOf(u8, notes[0].text, "quick echo") != null);
 
-    const logs_args = try std.json.parseFromSlice(std.json.Value, arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{{\"taskId\":\"{s}\",\"tail\":true,\"maxBytes\":512}}", .{tid}), .{});
+    const logs_args = try std.json.parseFromSlice(std.json.Value, arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{{\"taskId\":\"{s}\",\"tail\":true,\"maxBytes\":512}}", .{tid}), .{ .parse_numbers = false });
     const logs_res = try executeBgLogs(mgr, ctx, logs_args.value);
     try std.testing.expect(std.mem.indexOf(u8, logs_res.text, "hello-bg-1") != null);
 

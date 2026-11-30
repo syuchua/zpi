@@ -674,6 +674,7 @@ class Handler(BaseHTTPRequestHandler):
                             'function': {'name': 'bg_run', 'arguments': json.dumps({
                                 'name': 'echo job',
                                 'command': "sleep 0.25 && printf 'bg-done-marker\\n'",
+                                'timeoutSeconds': 5,
                             })},
                         }]}, 'finish_reason': 'tool_calls'}]}
                     else:
@@ -694,6 +695,7 @@ class Handler(BaseHTTPRequestHandler):
                             'function': {'name': 'bg_run', 'arguments': json.dumps({
                                 'name': 'sleep job',
                                 'command': 'sleep 30',
+                                'timeoutSeconds': 30,
                                 'notifyOnCompletion': False,
                                 'triggerOnCompletion': False,
                             })},
