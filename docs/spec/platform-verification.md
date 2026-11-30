@@ -422,6 +422,14 @@ Subagent fixtures cover single-child file writes, parallel overlap, parent-enabl
 | `src/rpc.zig` | `4bf1f7d708e139f10a47b12d2e2b3962caea1c40ae016a4b716d1e11f9e267eb` |
 | `src/subagent.zig` | `b736df5797dc7e869f8bf25c8806567a23da46ab303e21ea7fe2c6b8bcee3ff4` |
 
+## Tool-argument schema validation and native callback-error matrix
+
+Zpi 0.2.2 added a bounded JSON Schema validator (`src/schema.zig`, SHA-256 `3e1f49407c030ac5869df8f46ef2ed7d2f41d23a658ddb7a8aed343363689729`) that gates every tool dispatch, plus a nine-library native callback-error matrix (`scripts/fixtures/native-callback-error-plugin.c`, SHA-256 `6f6ba7cf58ac0be88a051d80807a8a8978d5cca338d2b5aa7987c31ed27f1803`; `src/native_callback_error_tests.zig`, SHA-256 `84e4b6ea2608e72cf4ccd3055885abb7e2ac1d415cb99aaa865d4ea479805146`). Both were exercised on macOS arm64 and in an aarch64 Alpine Linux guest built natively with Zig 0.17.0 via `scripts/test-linux-native.sh`.
+
+macOS arm64: `zig build test` completed **134/134 build steps**. The CLI integration fixture (SHA-256 `013720d3564c1434b901f4952e3b97b0f6320ffc57f188d453590cc4af669345`) passed with two native plugin workflows enabled, covering built-in, MCP and native-plugin schema rejection; the ACP v1 fixture also passed.
+
+aarch64 Alpine guest (native in-guest Zig 0.17.0 build): the artifact runner (`scripts/test-linux-artifacts.sh`, SHA-256 `26b6542f06e60b5b5aebded3ed3aeccf0b909855f66aa7d7b1ebb99eeb6a7343`, updated to execute the new matrix) passed `native-callback-error-tests` **9/9**, `native-rejection-tests`, both `native-runtime-{c,zig}-tests` suites **7/7** each, offline CLI integration with two native library workflows, the RPC v1.1 fixture, and 84 context-budget checks. TypeScript SDK checks were skipped because the guest has no Node/pi SDK. This is Linux evidence for the validator's MCP and native-plugin rejection paths and for the full callback status mapping; it is not x86_64 or musl evidence.
+
 ## Opt-in capability and audit regressions
 
 The Linux native-arm64 run `b72eda066` built in an Alpine 3.24.3 guest in Colima using Zig 0.17.0, completed 114/114 build steps, and ran the expanded installed Linux artifact suite. The suite included `security-tests`, doctor, audit, extension-tool, MCP, C/Zig native runtime, harness, CLI, RPC, and context-budget executables. It passed the installed CLI and standalone RPC security fixture, native `.so` workflows, and 84 context-budget checks. Three SDK-dependent TypeScript tests skipped because the guest has neither Node nor the Pi SDK. The native Linux script runs headless artifacts, not Linux TUI. This is Linux arm64/musl evidence; Linux GNU and Linux TypeScript SDK coverage remain separate.
