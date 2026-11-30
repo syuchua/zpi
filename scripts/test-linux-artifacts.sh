@@ -25,6 +25,7 @@ for suite in core cli harness skills tool-selection context-files doctor error-h
     "$artifacts/bin/$suite-tests"
 done
 ZPI_REJECTION_DIR="$artifacts/lib" "$artifacts/bin/native-rejection-tests"
+ZPI_CALLBACK_ERROR_DIR="$artifacts/lib" "$artifacts/bin/native-callback-error-tests"
 ZPI_NATIVE_FIXTURE="$artifacts/lib/libzpi-native-c-fixture.so" "$artifacts/bin/native-runtime-c-tests"
 ZPI_NATIVE_FIXTURE="$artifacts/lib/libzpi-native-zig-fixture.so" "$artifacts/bin/native-runtime-zig-tests"
 binary="$artifacts/bin/zpi"

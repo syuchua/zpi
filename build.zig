@@ -618,6 +618,7 @@ pub fn build(b: *std.Build) void {
     const callback_error_run = b.addRunArtifact(callback_error_tests);
     for (callback_error_libraries) |library| callback_error_run.addFileInput(library.getEmittedBin());
     test_step.dependOn(&callback_error_run.step);
+    for (callback_error_libraries) |library| test_binaries.dependOn(&b.addInstallArtifact(library, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(callback_error_tests, .{}).step);
 
     const rejection_module = b.createModule(.{
