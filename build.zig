@@ -17,6 +17,9 @@ pub fn build(b: *std.Build) void {
     const optimize = defaultOptimizeOption(b);
     const TuiMode = enum { native, none };
     const tui_mode = b.option(TuiMode, "tui", "Terminal UI frontend: native (default) or none (headless)") orelse .native;
+    // Debug symbols are stripped when requested. Release archives set this to
+    // keep ELF binaries from embedding tens of megabytes of DWARF.
+    const strip = b.option(bool, "strip", "Omit debug symbols from the installed executable") orelse false;
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_tui", tui_mode == .native);
     const http_headers = b.addModule("http_headers", .{
@@ -330,6 +333,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .imports = if (tui_mode == .native) &.{
             .{ .name = "zpi", .module = core },
             .{ .name = "harness", .module = harness },

@@ -31,7 +31,7 @@ if [ "$version" != 0.17.0 ]; then
     printf 'Release builds require Zig 0.17.0 (found %s).\n' "$version" >&2
     exit 1
 fi
-set -- -Doptimize=ReleaseSafe -Dcpu=baseline --prefix "$stage/prefix" --summary all
+set -- -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip --prefix "$stage/prefix" --summary all
 if [ -n "${ZPI_RELEASE_TARGET:-}" ]; then
     set -- "$@" "-Dtarget=$ZPI_RELEASE_TARGET"
 fi
