@@ -25,7 +25,7 @@ fn toolCount(_: ?*anyopaque) callconv(.c) u32 {
 }
 const schema_entries = [_]native.Entry{
     .{ .key = runtime.span("type"), .value = .{ .tag = @backingInt(native.Tag.string), .flags = 0, .payload = .{ .span = runtime.span("object") } } },
-    .{ .key = runtime.span("additionalProperties"), .value = .{ .tag = @backingInt(native.Tag.boolean), .flags = 0, .payload = .{ .boolean = 1 } } },
+    .{ .key = runtime.span("additionalProperties"), .value = .{ .tag = @backingInt(native.Tag.boolean), .flags = 0, .payload = .{ .boolean = 0 } } },
 };
 fn toolAt(_: ?*anyopaque, index: u32, out: *runtime.Tool) callconv(.c) i32 {
     if (index != 0) return 1;
