@@ -34,8 +34,15 @@ pub fn branchSummaryMessage(a: std.mem.Allocator, summary: []const u8) !model.Me
     return .{ .role = .user, .content = try a.dupe(model.Content, &.{.{ .text = text }}) };
 }
 
+pub const SessionConfig = struct {
+    provider: []const u8,
+    model: []const u8,
+    thinking: model.ThinkingLevel,
+    explicit_thinking: bool = false,
+};
+
 const Record = struct {
-    type: enum { session, message, leaf, compaction, branch_summary },
+    type: enum { session, message, leaf, compaction, branch_summary, config },
     version: u32 = 1,
     format: []const u8 = "zpi",
     cwd: ?[]const u8 = null,
@@ -46,6 +53,7 @@ const Record = struct {
     first_kept_id: ?[]const u8 = null,
     tokens_before: ?u64 = null,
     from_id: ?[]const u8 = null,
+    config: ?SessionConfig = null,
 };
 
 fn messageVersion(message: model.Message) !u32 {
@@ -105,6 +113,7 @@ pub const Store = struct {
     write_offset: u64 = 0,
     corrupt_line: ?usize = null,
     failed: bool = false,
+    session_config: ?SessionConfig = null,
 
     pub fn memory(allocator: std.mem.Allocator, io: std.Io) Store {
         return .{ .allocator = allocator, .io = io, .arena = .init(allocator) };
@@ -138,6 +147,7 @@ pub const Store = struct {
             .permissions = .fromMode(0o600),
         });
         try self.writeRecord(.{ .type = .session, .cwd = self.cwd });
+        if (self.session_config) |config| try self.writeRecord(.{ .type = .config, .config = config });
         for (self.entries.items) |entry| {
             if (entry.branch_summary) |bs| {
                 try self.writeRecord(.{ .type = .branch_summary, .id = entry.id, .parent_id = entry.parent_id, .from_id = bs.from_id, .summary = bs.summary });
@@ -191,9 +201,40 @@ pub const Store = struct {
         if (self.file) |file| file.close(self.io);
         self.entries.deinit(self.allocator);
         self.id_index.deinit(self.allocator);
+        self.clearSessionConfig();
         self.arena.deinit();
         self.* = undefined;
     }
+    fn clearSessionConfig(self: *Store) void {
+        if (self.session_config) |config| {
+            self.allocator.free(config.provider);
+            self.allocator.free(config.model);
+        }
+        self.session_config = null;
+    }
+
+    pub fn setSessionConfig(self: *Store, config: SessionConfig) !void {
+        try self.updateSessionConfig(config, true);
+    }
+
+    fn updateSessionConfig(self: *Store, config: SessionConfig, persist: bool) !void {
+        for ([_][]const u8{ config.provider, config.model }) |id| {
+            if (id.len == 0 or std.mem.indexOfScalar(u8, id, 0) != null or !std.unicode.utf8ValidateSlice(id)) return error.InvalidSessionConfig;
+        }
+        if (self.session_config) |previous| {
+            if (previous.thinking == config.thinking and previous.explicit_thinking == config.explicit_thinking and
+                std.mem.eql(u8, previous.provider, config.provider) and std.mem.eql(u8, previous.model, config.model)) return;
+        }
+        var owned = config;
+        owned.provider = try self.allocator.dupe(u8, config.provider);
+        errdefer self.allocator.free(owned.provider);
+        owned.model = try self.allocator.dupe(u8, config.model);
+        errdefer self.allocator.free(owned.model);
+        if (persist) try self.writeRecord(.{ .type = .config, .config = owned });
+        self.clearSessionConfig();
+        self.session_config = owned;
+    }
+
     pub fn appendMessage(self: *Store, message: model.Message) ![]const u8 {
         if (self.failed) return error.SessionWriteFailed;
         if (self.next_id == std.math.maxInt(u64)) return error.SessionIdExhausted;
@@ -409,7 +450,7 @@ pub const Store = struct {
             }) catch return error.CorruptSessionEntry;
             if (!std.mem.eql(u8, record.format, "zpi")) return error.UnsupportedSessionVersion;
             switch (record.type) {
-                .session, .leaf, .compaction, .branch_summary => if (record.version != 1) return error.UnsupportedSessionVersion,
+                .session, .leaf, .compaction, .branch_summary, .config => if (record.version != 1) return error.UnsupportedSessionVersion,
                 .message => {
                     if (record.version < 1 or record.version > 3) return error.UnsupportedSessionVersion;
                     const message = record.message orelse return error.InvalidSessionEntry;
@@ -502,6 +543,10 @@ pub const Store = struct {
                     self.id_index.putAssumeCapacityNoClobber(entry.id, self.entries.items.len - 1);
                     self.active_leaf = entry.id;
                     self.next_id = @max(self.next_id, number + 1);
+                },
+                .config => {
+                    if (!header_seen) return error.MissingSessionHeader;
+                    try self.updateSessionConfig(record.config orelse return error.InvalidSessionConfig, false);
                 },
                 .leaf => {
                     if (!header_seen) return error.MissingSessionHeader;

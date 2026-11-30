@@ -352,12 +352,16 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/settings-switch/v1/responses':
                 items = request['input']
                 last_user = next(m['content'][0]['text'] for m in reversed(items) if m.get('role') == 'user')
+                assert request['model'] == 'gpt-5', request
                 if last_user == 'switched-turn':
                     assert request.get('reasoning') == {'effort': 'high', 'summary': 'auto'}, request
                     reply = 'switched model ok'
-                elif last_user == 'thinking-turn':
+                elif last_user in ('thinking-turn', 'resumed-model-turn'):
                     assert request.get('reasoning') == {'effort': 'minimal', 'summary': 'auto'}, request
-                    reply = 'switched thinking ok'
+                    reply = 'restored model and thinking ok' if last_user == 'resumed-model-turn' else 'switched thinking ok'
+                elif last_user == 'continued-model-turn':
+                    assert request.get('reasoning') == {'effort': 'low', 'summary': 'auto'}, request
+                    reply = 'continued config ok'
                 else:
                     raise AssertionError(f'Unexpected settings responses prompt: {last_user}')
                 events = [
@@ -2612,21 +2616,22 @@ def check_settings_and_model_switch(root, environment, server):
         'retry': {'enabled': True, 'maxRetries': 2, 'baseDelayMs': 100, 'maxAgentDelayMs': 5000},
     }))
     env = dict(environment, PI_CODING_AGENT_DIR=str(agent_dir))
-    res = run_repo_cli([str(BINARY), '--no-proxy', '-p', 'settings-check'],
+    res = run_repo_cli([str(BINARY), '--no-proxy', '--cwd', str(root), '-p', 'settings-check'],
                        input='', text=True, capture_output=True, env=env, timeout=20)
     assert res.returncode == 0 and res.stdout == 'settings ok\n', (res.stderr, res.stdout)
-    assert len(list(sessions_dir.glob('*.jsonl'))) == 1
+    original_session, = sessions_dir.glob('*.jsonl')
 
     overridden = run_repo_cli([str(BINARY), '--no-proxy', '--no-session', '--thinking', 'low', '-p', 'thinking-override'],
                               input='', text=True, capture_output=True, env=env, timeout=20)
     assert overridden.returncode == 0 and overridden.stdout == 'thinking override ok\n', overridden.stderr
 
-    # Exercise quietStartup, /model listing, /model switching to openai-responses:high, and /thinking minimal in a PTY.
+    # Exercise model/effort changes, in-process resume and persistence across restart.
+    switched_session = sessions_dir / 'switched.jsonl'
     master, slave = pty.openpty()
     before = termios.tcgetattr(slave)
     transcript = bytearray()
     process = subprocess.Popen(
-        [str(BINARY), '--no-proxy', '--no-session', '--tui-mode', 'regular'],
+        [str(BINARY), '--no-proxy', '--session', str(switched_session), '--tui-mode', 'regular'],
         cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
     )
     os.close(slave)
@@ -2700,6 +2705,20 @@ def check_settings_and_model_switch(root, environment, server):
         p = read_prompt(read_until(b'[thinking: minimal]', p))
         os.write(master, b'thinking-turn\n')
         p = read_prompt(read_until(b'switched thinking ok', p))
+        os.write(master, b'/resume ' + os.fsencode(original_session) + b'\n')
+        p = read_prompt(read_until(b'[resumed: ' + os.fsencode(original_session.name) + b']', p))
+        os.write(master, b'/session\n')
+        p = read_prompt(read_until(b'Model: settings-chat/chat-m (openai_completions, thinking: medium)', p))
+        os.write(master, b'/resume ' + os.fsencode(switched_session) + b'\n')
+        p = read_prompt(read_until(b'[resumed: switched.jsonl]', p))
+        os.write(master, b'resumed-model-turn\n')
+        reply = read_until(b'restored model and thinking ok', p)
+        idle = read_until(b'\x1b[?2004l', reply)
+        read_until(b'\x1b[?2004h', idle)
+        # Save a Shift+Tab change even without another turn.
+        mark = len(transcript)
+        os.write(master, b'\x1b[Z')
+        read_until(b'settings-resp/gpt-5 (low)', mark)
         os.write(master, b'/exit\n')
         while True:
             if not select.select([master], [], [], 5)[0]:
@@ -2723,6 +2742,9 @@ def check_settings_and_model_switch(root, environment, server):
             process.kill()
             process.wait(timeout=5)
 
+    continued = run_cli([str(BINARY), '--no-proxy', '--cwd', str(root), '-c', '-p', 'continued-model-turn'],
+                        input='', text=True, capture_output=True, env=env, timeout=20)
+    assert continued.returncode == 0 and continued.stdout == 'continued config ok\n', (continued, server.failures)
 
 
 def check_resume_picker(root, environment):

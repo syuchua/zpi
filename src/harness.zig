@@ -449,7 +449,41 @@ pub const Harness = struct {
         self.endpoint_override = if (options.endpoint) |p| try a.dupe(u8, p) else null;
         self.api_key_override = if (options.api_key) |p| try a.dupe(u8, p) else null;
 
-        self.selection = try config.load(a, io, environ, .{
+        var cwd: []const u8 = if (options.cwd) |path| try std.fs.path.resolveAlloc(a, &.{ host_cwd, path }) else host_cwd;
+        self.store.deinit();
+        self.store = if (options.no_session) zpi.session.Store.memory(gpa, io) else blk: {
+            var continuing = false;
+            const path = if (options.session) |path| try std.fs.path.resolveAlloc(a, &.{ host_cwd, path }) else blk2: {
+                const env_session_dir = environ.get("PI_CODING_AGENT_SESSION_DIR");
+                const fallback_session_dir = if (env_session_dir != null and env_session_dir.?.len > 0) env_session_dir else self.settings.session_dir;
+                const directory = try recent_session.resolveDirectory(a, host_cwd, home, options.session_dir, fallback_session_dir);
+                if (options.continue_session) {
+                    const discovered = try recent_session.newest(a, io, directory, cwd);
+                    if (discovered) |found| {
+                        continuing = true;
+                        break :blk2 found;
+                    }
+                }
+                var random: [16]u8 = undefined;
+                io.random(&random);
+                const name = try std.fmt.allocPrint(a, "{x}.jsonl", .{&random});
+                break :blk2 try std.fs.path.join(a, &.{ directory, name });
+            };
+            const opened = zpi.session.Store.open(gpa, io, path) catch |err| {
+                if (err != error.FileNotFound) return err;
+                if (options.branch != null or continuing) return error.FileNotFound;
+                break :blk try zpi.session.Store.deferred(gpa, io, path, cwd);
+            };
+            // The execution directory outlives the store selected at startup.
+            if (options.cwd == null and opened.cwd.len > 0) cwd = try a.dupe(u8, opened.cwd);
+            break :blk opened;
+        };
+        errdefer self.store.deinit();
+        self.cwd = cwd;
+
+        const saved_config = self.store.session_config;
+        const saved_route = if (options.provider == null and options.model == null) saved_config else null;
+        self.selection = if (saved_route) |saved| try self.loadSavedSelection(saved) else try config.load(a, io, environ, .{
             .provider = options.provider,
             .model = options.model,
             .endpoint = self.endpoint_override,
@@ -458,10 +492,15 @@ pub const Harness = struct {
             .default_provider = self.settings.default_provider,
             .default_model = self.settings.default_model,
         });
+        const saved_thinking = if (options.thinking == null and self.selection.thinking_suffix == null) saved_config else null;
         self.thinking_level = options.thinking orelse
             self.selection.thinking_suffix orelse
+            (if (saved_thinking) |saved| saved.thinking else null) orelse
             (try self.settings.thinkingFor(a, self.selection.provider, self.selection.model)) orelse
             .off;
+        self.explicit_thinking = if (saved_thinking) |saved| saved.explicit_thinking else options.thinking != null;
+        // Keep a fresh session lazy until it has conversation content.
+        if (self.store.pending_create) try self.store.setSessionConfig(sessionConfig(self.selection, self.thinking_level, self.explicit_thinking));
         self.compaction_settings = try self.settings.compactionFor(a, self.selection.provider, self.selection.model);
 
         const proxy_policy: zpi.openai.ProxyPolicy = if (options.no_proxy) .none else .system;
@@ -539,37 +578,6 @@ pub const Harness = struct {
             .gemini_generate_content => self.gemini_client.provider(),
         };
 
-        var cwd: []const u8 = if (options.cwd) |path| try std.fs.path.resolveAlloc(a, &.{ host_cwd, path }) else host_cwd;
-        self.store.deinit();
-        self.store = if (options.no_session) zpi.session.Store.memory(gpa, io) else blk: {
-            var continuing = false;
-            const path = if (options.session) |path| try std.fs.path.resolveAlloc(a, &.{ host_cwd, path }) else blk2: {
-                const env_session_dir = environ.get("PI_CODING_AGENT_SESSION_DIR");
-                const fallback_session_dir = if (env_session_dir != null and env_session_dir.?.len > 0) env_session_dir else self.settings.session_dir;
-                const directory = try recent_session.resolveDirectory(a, host_cwd, home, options.session_dir, fallback_session_dir);
-                if (options.continue_session) {
-                    const discovered = try recent_session.newest(a, io, directory, cwd);
-                    if (discovered) |found| {
-                        continuing = true;
-                        break :blk2 found;
-                    }
-                }
-                var random: [16]u8 = undefined;
-                io.random(&random);
-                const name = try std.fmt.allocPrint(a, "{x}.jsonl", .{&random});
-                break :blk2 try std.fs.path.join(a, &.{ directory, name });
-            };
-            const opened = zpi.session.Store.open(gpa, io, path) catch |err| {
-                if (err != error.FileNotFound) return err;
-                if (options.branch != null or continuing) return error.FileNotFound;
-                break :blk try zpi.session.Store.deferred(gpa, io, path, cwd);
-            };
-            // The execution directory outlives the store selected at startup.
-            if (options.cwd == null and opened.cwd.len > 0) cwd = try a.dupe(u8, opened.cwd);
-            break :blk opened;
-        };
-        errdefer self.store.deinit();
-        self.cwd = cwd;
         const env_allow = try a.alloc([]const u8, options.env_allow.len);
         for (options.env_allow, env_allow) |entry, *dst| {
             if (!zpi.sandbox.validateEnvVarName(entry)) return error.InvalidEnvAllowlist;
@@ -1044,6 +1052,21 @@ pub const Harness = struct {
         return list.toOwnedSlice(allocator);
     }
 
+    fn sessionConfig(selection: Selection, thinking: zpi.model.ThinkingLevel, explicit: bool) zpi.session.SessionConfig {
+        return .{ .provider = selection.provider, .model = selection.model, .thinking = thinking, .explicit_thinking = explicit };
+    }
+
+    fn loadSavedSelection(self: *Harness, saved: zpi.session.SessionConfig) !Selection {
+        return config.load(self.arena.allocator(), self.io, self.environ, .{
+            .provider = saved.provider,
+            .model = saved.model,
+            .literal_model = true,
+            .endpoint = self.endpoint_override,
+            .api_key = self.api_key_override,
+            .models_file = self.models_file,
+        });
+    }
+
     pub fn switchModel(self: *Harness, arg: []const u8) !SwitchModelResult {
         if (arg.len == 0) {
             var list_arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -1070,6 +1093,7 @@ pub const Harness = struct {
             (if (!self.explicit_thinking) (try self.settings.thinkingFor(a, next_selection.provider, next_selection.model)) else null) orelse
             self.thinking_level;
         const next_compaction = try self.settings.compactionFor(a, next_selection.provider, next_selection.model);
+        try self.store.setSessionConfig(sessionConfig(next_selection, next_thinking, self.explicit_thinking));
         self.selection = next_selection;
         self.thinking_level = next_thinking;
         self.compaction_settings = next_compaction;
@@ -1080,17 +1104,15 @@ pub const Harness = struct {
     pub fn setThinking(self: *Harness, arg: []const u8) !zpi.model.ThinkingLevel {
         if (arg.len == 0) return self.thinking_level;
         const level = zpi.model.ThinkingLevel.parse(arg) orelse return error.InvalidThinkingLevel;
+        try self.store.setSessionConfig(sessionConfig(self.selection, level, true));
         self.thinking_level = level;
         self.explicit_thinking = true;
         self.syncClients();
         return level;
     }
 
-    pub fn cycleThinking(self: *Harness) zpi.model.ThinkingLevel {
-        self.thinking_level = self.thinking_level.next();
-        self.explicit_thinking = true;
-        self.syncClients();
-        return self.thinking_level;
+    pub fn cycleThinking(self: *Harness) !zpi.model.ThinkingLevel {
+        return self.setThinking(@tagName(self.thinking_level.next()));
     }
 
     pub fn sessionDirectory(self: *const Harness, allocator: std.mem.Allocator) ![]u8 {
@@ -1126,6 +1148,7 @@ pub const Harness = struct {
             break :blk try zpi.session.Store.deferred(self.gpa, self.io, path, self.cwd);
         } else zpi.session.Store.memory(self.gpa, self.io);
         errdefer next.deinit();
+        try next.setSessionConfig(sessionConfig(self.selection, self.thinking_level, self.explicit_thinking));
         var staged = agent.Agent.init(self.gpa, self.io, self.provider, self.enabled_tools, self.cwd);
         staged.timing = self.runtime.timing;
         errdefer staged.deinit();
@@ -1188,6 +1211,13 @@ pub const Harness = struct {
         var installed = false;
         errdefer if (!installed) next_store.deinit();
 
+        const saved = next_store.session_config;
+        const selection = if (saved) |value| try self.loadSavedSelection(value) else self.selection;
+        const next_compaction = if (saved != null)
+            try self.settings.compactionFor(self.arena.allocator(), selection.provider, selection.model)
+        else
+            self.compaction_settings;
+
         const projected = try next_store.projectedActivePath(self.gpa);
         defer self.gpa.free(projected);
 
@@ -1212,6 +1242,13 @@ pub const Harness = struct {
         self.store.deinit();
         self.store = next_store;
         self.runtime = staged;
+        if (saved) |value| {
+            self.selection = selection;
+            self.thinking_level = value.thinking;
+            self.explicit_thinking = value.explicit_thinking;
+            self.compaction_settings = next_compaction;
+            self.syncClients();
+        }
         self.expireSessionGrants();
         installed = true;
         try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
@@ -1875,6 +1912,8 @@ pub const Harness = struct {
     }
 
     fn submitPreparedMessage(self: *Harness, message: zpi.model.Message) !SubmitResult {
+        if (self.runtime.running) return error.AgentBusy;
+        try self.store.setSessionConfig(sessionConfig(self.selection, self.thinking_level, self.explicit_thinking));
         try self.emitEvent(.turn_started);
         const preparation_started = zpi.model.Timing.start(self.runtime.timing, self.io);
         self.runtime.promptMessage(message, .{ .context = self, .emit = agentEmitErased }) catch |err| {
@@ -2292,9 +2331,9 @@ test "harness runs prompt against loopback HTTP server without TTY and tracks st
     try std.testing.expectEqual(@as(usize, 1), cap.settled);
 
     try std.testing.expectEqual(zpi.model.ThinkingLevel.high, try h.setThinking("high"));
-    try std.testing.expectEqual(zpi.model.ThinkingLevel.xhigh, h.cycleThinking());
-    try std.testing.expectEqual(zpi.model.ThinkingLevel.max, h.cycleThinking());
-    try std.testing.expectEqual(zpi.model.ThinkingLevel.off, h.cycleThinking());
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.xhigh, try h.cycleThinking());
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.max, try h.cycleThinking());
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.off, try h.cycleThinking());
     _ = try h.setThinking("high");
     const stats = try h.sessionStats();
     try std.testing.expectEqual(@as(usize, 2), stats.total_messages);

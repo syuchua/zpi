@@ -742,7 +742,7 @@ pub const Submit = struct {
     switch_model: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     model_source: ?*const fn (*anyopaque) anyerror!?ModelSource = null,
     set_thinking: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
-    cycle_thinking: ?*const fn (*anyopaque) void = null,
+    cycle_thinking: ?*const fn (*anyopaque) anyerror!void = null,
     resume_session: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     session_source: ?*const fn (*anyopaque) anyerror!?SessionSource = null,
     status_info: ?*const fn (*anyopaque) components.chrome.FooterInfo = null,
@@ -2907,7 +2907,7 @@ fn readPromptLine(
                             },
                             'Z' => {
                                 if (submit.cycle_thinking) |cycle| {
-                                    cycle(submit.context);
+                                    cycle(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err);
                                     dirty = true;
                                 }
                             },
@@ -2918,7 +2918,7 @@ fn readPromptLine(
                                     dirty = true;
                                 } else if (std.mem.eql(u8, params, "9;2")) {
                                     if (submit.cycle_thinking) |cycle| {
-                                        cycle(submit.context);
+                                        cycle(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err);
                                         dirty = true;
                                     }
                                 }

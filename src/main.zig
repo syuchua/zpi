@@ -640,10 +640,10 @@ const CliAdapter = struct {
         self.refreshCachedStats();
     }
 
-    fn cycleThinkingErased(context: *anyopaque) void {
+    fn cycleThinkingErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (self.harness) |h| {
-            _ = h.cycleThinking();
+            _ = try h.cycleThinking();
         }
     }
 

@@ -399,3 +399,25 @@ test "deferred session avoids file creation for system-only history and flushes 
     try std.testing.expectEqual(model.Role.user, active[1].message.role);
     try std.testing.expectEqualStrings("hello", active[1].message.content[0].text);
 }
+
+test "session config tracks latest model and thinking selection through reload" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/config.jsonl", .{&tmp.sub_path});
+    defer a.free(path);
+
+    var store = try session.Store.deferred(a, std.testing.io, path, "/workspace");
+    try store.setSessionConfig(.{ .provider = "openai", .model = "gpt-4.1", .thinking = .high });
+    try store.setSessionConfig(.{ .provider = "fixture", .model = "org/model:literal", .thinking = .minimal, .explicit_thinking = true });
+    _ = try store.appendMessage(.{ .role = .user, .content = &.{.{ .text = "remember config" }} });
+    store.deinit();
+
+    var reopened = try session.Store.open(a, std.testing.io, path);
+    defer reopened.deinit();
+    const config = reopened.session_config.?;
+    try std.testing.expectEqualStrings("fixture", config.provider);
+    try std.testing.expectEqualStrings("org/model:literal", config.model);
+    try std.testing.expectEqual(model.ThinkingLevel.minimal, config.thinking);
+    try std.testing.expect(config.explicit_thinking);
+}
