@@ -238,9 +238,6 @@ fn renderFullscreenConversation(
     view.pinned_hit_row = if (pinned_user) |user| user.row else null;
     view.pinned_header_rows = if (dialog.len == 0 and width > 0 and pinned_user != null) header_rows else 0;
     view.jump_latest_row = if (dialog.len == 0 and jump_latest_rows > 0 and width > 0) header_rows + body_rows + 1 else 0;
-    // Popup rows sit above the editor and its optional separator. Mouse rows are 1-based.
-    view.popup_row = rows - chrome_rows - popup_rows - rule_rows;
-    view.popup_rows = popup_rows;
     const hit_rows = try a.alloc(?components.text_selection.Row, rows);
     @memset(hit_rows, null);
 
@@ -361,6 +358,9 @@ fn renderFullscreenConversation(
         _ = try terminal.appendClippedText(&preview, a, text, width -| preview.items.len);
         try appendFullscreenRow(&rows_out, a, preview.items, width);
     }
+    // Record the painted position; multiline input can move the popup up.
+    view.popup_row = rows_out.items.len + 1;
+    view.popup_rows = popup_rows;
     for (popup[0..popup_rows]) |line| try appendFullscreenRow(&rows_out, a, line, width);
     if (rule_rows > 0) {
         var rule: std.ArrayList(u8) = .empty;
@@ -1018,14 +1018,24 @@ pub fn run(io: std.Io, options: Submit) !void {
         const raw = if (followups.items.len > 0) blk: {
             pending_dialog = null;
             const next = followups.orderedRemove(0);
-            const echo = try components.message.formatUserEchoAlloc(submit.allocator, th, next, terminalColumns(tc.file));
-            defer submit.allocator.free(echo);
-            if (submit.conversation_view) |view| {
-                try view.appendUserMessage(next, echo, if (th.mode == .none or terminalColumns(tc.file) < 5) 0 else 1);
-                try view.appendText("\n");
+            const command = next[0 .. std.mem.indexOfAny(u8, next, " \t\r\n") orelse next.len];
+            if (components.autocomplete.isBuiltin(command)) {
+                if (!submit.fullscreen) {
+                    const safe = try terminal.safeUtf8Alloc(submit.allocator, next);
+                    defer submit.allocator.free(safe);
+                    try tc.write(safe);
+                    try tc.write("\n");
+                }
             } else {
-                try tc.write(echo);
-                try tc.write("\n");
+                const echo = try components.message.formatUserEchoAlloc(submit.allocator, th, next, terminalColumns(tc.file));
+                defer submit.allocator.free(echo);
+                if (submit.conversation_view) |view| {
+                    try view.appendUserMessage(next, echo, if (th.mode == .none or terminalColumns(tc.file) < 5) 0 else 1);
+                    try view.appendText("\n");
+                } else {
+                    try tc.write(echo);
+                    try tc.write("\n");
+                }
             }
             break :blk next;
         } else if (bg_queue.items.len > 0) blk: {
@@ -1980,8 +1990,6 @@ const EditorState = struct {
     }
 };
 
-const builtin_commands = [_][]const u8{ "/help", "/hotkeys", "/search", "/copy", "/session", "/cost", "/context", "/new", "/resume", "/tree", "/model", "/login", "/logout", "/auth", "/thinking", "/compact", "/exit", "/quit" };
-
 fn handleTab(editor: *EditorState, io: std.Io, submit: Submit, cols: usize, color: bool, allow_list: bool) !bool {
     // Identify token immediately before cursor (bounded by whitespace).
     var token_start = editor.cursor;
@@ -1998,8 +2006,8 @@ fn handleTab(editor: *EditorState, io: std.Io, submit: Submit, cols: usize, colo
     var is_command = false;
     if (token_start == 0 and token[0] == '/') {
         is_command = true;
-        for (builtin_commands) |cmd| {
-            if (std.mem.startsWith(u8, cmd, token)) try appendUnique(&matches, editor.allocator, cmd);
+        for (components.autocomplete.builtin_commands) |cmd| {
+            if (std.mem.startsWith(u8, cmd.name, token)) try appendUnique(&matches, editor.allocator, cmd.name);
         }
         for (submit.commands) |cmd| {
             if (std.mem.startsWith(u8, cmd, token)) try appendUnique(&matches, editor.allocator, cmd);
@@ -2119,6 +2127,50 @@ fn applyAutocomplete(
         try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
     } else {
         popup.clear();
+    }
+}
+
+fn completeWithTab(editor: *EditorState, popup: *components.autocomplete.Popup, io: std.Io, submit: Submit) !bool {
+    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+    if (popup.items.items.len == 0) return false;
+    popup.dismissed = false;
+    if (popup.user_navigated or popup.items.items.len == 1) {
+        try applyAutocomplete(editor, popup, io, submit, popup.selectedItem().?);
+    } else {
+        const prefix_len = popup.commonPrefixLen();
+        const token_len = popup.token_end - popup.token_start;
+        if (prefix_len > token_len) {
+            const start = popup.token_start;
+            try editor.buf.replaceRange(editor.allocator, start, token_len, popup.items.items[0].label[0..prefix_len]);
+            editor.cursor = start + prefix_len;
+            try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+        } else {
+            popup.moveDown();
+        }
+    }
+    return true;
+}
+
+fn completeWithEnter(editor: *EditorState, popup: *components.autocomplete.Popup, io: std.Io, submit: Submit) !bool {
+    if (popup.selectedItem()) |candidate| {
+        if (popup.kind == .command and editor.cursor == editor.buf.items.len) {
+            const submit_now = components.autocomplete.isBuiltin(candidate.label) or std.mem.eql(u8, candidate.label, editor.buf.items);
+            try applyAutocomplete(editor, popup, io, submit, candidate);
+            return !submit_now;
+        }
+        if (popup.kind == .path and popup.user_navigated) {
+            try applyAutocomplete(editor, popup, io, submit, candidate);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn moveCompletionOrHistory(editor: *EditorState, popup: *components.autocomplete.Popup, io: std.Io, submit: Submit, history: *const History, direction: enum { up, down }) !void {
+    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+    switch (direction) {
+        .up => if (popup.isOpen()) popup.moveUp() else try editor.moveUpLineOrHistory(history),
+        .down => if (popup.isOpen()) popup.moveDown() else try editor.moveDownLineOrHistory(history),
     }
 }
 
@@ -2558,21 +2610,12 @@ fn readPromptLine(
                 if (th.mode != .none and dirty) {
                     try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
                 }
-                if (popup.isOpen() and popup.kind == .command and editor.cursor == editor.buf.items.len) {
-                    if (popup.selectedItem()) |candidate| {
-                        const execute = components.autocomplete.isBuiltin(candidate.label) or std.mem.eql(u8, candidate.label, editor.buf.items);
-                        try applyAutocomplete(&editor, &popup, io, submit, candidate);
-                        dirty = true;
-                        if (!execute) continue;
-                    }
+                const had_popup = popup.isOpen();
+                if (try completeWithEnter(&editor, &popup, io, submit)) {
+                    dirty = true;
+                    continue;
                 }
-                if (popup.isOpen() and popup.user_navigated and popup.kind == .path) {
-                    if (popup.selectedItem()) |candidate| {
-                        try applyAutocomplete(&editor, &popup, io, submit, candidate);
-                        dirty = true;
-                        continue;
-                    }
-                }
+                if (had_popup) dirty = true;
                 if (editor.cursor == editor.buf.items.len and editor.buf.items.len > 0 and editor.buf.items[editor.buf.items.len - 1] == '\\') {
                     editor.buf.items.len -= 1;
                     editor.cursor -= 1;
@@ -2693,32 +2736,7 @@ fn readPromptLine(
                     if (th.mode == .none) {
                         if (try handleTab(&editor, io, submit, cols, term_ansi, false)) dirty = true;
                     } else {
-                        try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
-                        if (popup.items.items.len > 0) {
-                            popup.dismissed = false;
-                            if (popup.user_navigated or popup.items.items.len == 1) {
-                                if (popup.selectedItem()) |cand| {
-                                    try applyAutocomplete(&editor, &popup, io, submit, cand);
-                                    dirty = true;
-                                }
-                            } else {
-                                const lcp_len = popup.commonPrefixLen();
-                                const tok_len = popup.token_end - popup.token_start;
-                                if (lcp_len > tok_len) {
-                                    const start = @min(popup.token_start, editor.buf.items.len);
-                                    const end = @min(popup.token_end, editor.buf.items.len);
-                                    const lcp = try editor.allocator.dupe(u8, popup.items.items[0].label[0..lcp_len]);
-                                    defer editor.allocator.free(lcp);
-                                    try editor.buf.replaceRange(editor.allocator, start, end - start, lcp);
-                                    editor.cursor = start + lcp.len;
-                                    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
-                                    dirty = true;
-                                } else {
-                                    popup.moveDown();
-                                    dirty = true;
-                                }
-                            }
-                        }
+                        if (try completeWithTab(&editor, &popup, io, submit)) dirty = true;
                     }
                 } else {
                     try editor.insertSlice("\t");
@@ -3168,7 +3186,7 @@ const LiveScreen = struct {
         if (self.loader.setProgress(pct, message)) self.notifyLocked();
     }
 
-    fn handleScrollKey(self: *LiveScreen, final: u8, params: []const u8, submit: Submit) !bool {
+    fn handleScrollKey(self: *LiveScreen, final: u8, params: []const u8, submit: Submit, editor: *EditorState, popup: *components.autocomplete.Popup, popup_current: bool) !bool {
         const view = self.conversation_view orelse return false;
         const selected_text: ?[]u8 = blk: {
             self.mutex.lockUncancelable(self.io);
@@ -3178,7 +3196,15 @@ const LiveScreen = struct {
                 return view.handleScrollKey(final, params);
             };
             switch (try handleTranscriptMouse(view, self.painter.?, terminalSize(self.output), event, submit.allocator)) {
-                .other => _ = navigateWithMouse(view, event),
+                .other => {
+                    if (!navigateWithMouse(view, event) and popup_current and event.kind == .left and popup.isOpen() and popup.kind == .command) {
+                        const index = event.row -| view.popup_row;
+                        const item = popup.scroll + index;
+                        if (event.row >= view.popup_row and index < view.popup_rows and index < components.autocomplete.Popup.max_visible and item < popup.items.items.len) {
+                            try applyAutocomplete(editor, popup, self.io, submit, popup.items.items[item]);
+                        }
+                    }
+                },
                 .handled => {},
                 .copy => |text| break :blk text,
             }
@@ -3333,6 +3359,7 @@ const LiveScreen = struct {
         followups: []const []const u8,
         submit: Submit,
         cols: usize,
+        popup: *const components.autocomplete.Popup,
     ) !void {
         const max_cols = @max(1, cols -| 1);
         self.mutex.lockUncancelable(self.io);
@@ -3379,6 +3406,9 @@ const LiveScreen = struct {
             return;
         }
 
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const popup_lines = if (popup.isOpen()) try popup.renderLinesAlloc(scratch.allocator(), self.th, cols) else &.{};
         var footer_lines: ?[4][]u8 = null;
         defer if (footer_lines) |lines| {
             for (lines) |line| self.allocator.free(line);
@@ -3391,7 +3421,7 @@ const LiveScreen = struct {
             }
         }
         if (self.conversation_view) |view| {
-            try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, loader_line, &.{}, &.{}, if (footer_lines) |*lines| lines else &.{}, followups, self.th, null, null);
+            try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, loader_line, &.{}, popup_lines, if (footer_lines) |*lines| lines else &.{}, followups, self.th, null, null);
             return;
         }
         const rendered = try renderLiveOverlayFrameWithChrome(
@@ -3403,6 +3433,7 @@ const LiveScreen = struct {
             self.th,
             loader_line,
             if (footer_lines) |*lines| lines else &.{},
+            popup_lines,
         );
         defer self.allocator.free(rendered.bytes);
         try self.updateOverlayLocked(rendered.bytes, rendered.cursor_row, cols);
@@ -3511,7 +3542,7 @@ fn renderLiveOverlayFrame(
     cols_raw: usize,
     color: bool,
 ) !LiveOverlayFrame {
-    return renderLiveOverlayFrameWithChrome(allocator, editor, followups, cols_raw, color, theme.Theme.init(if (color) .ansi16 else .none), null, &.{});
+    return renderLiveOverlayFrameWithChrome(allocator, editor, followups, cols_raw, color, theme.Theme.init(if (color) .ansi16 else .none), null, &.{}, &.{});
 }
 
 fn renderLiveOverlayFrameWithChrome(
@@ -3523,6 +3554,7 @@ fn renderLiveOverlayFrameWithChrome(
     th: theme.Theme,
     loader_line: ?[]const u8,
     footer_lines: []const []const u8,
+    popup_lines: []const []const u8,
 ) !LiveOverlayFrame {
     const show_editor = loader_line != null or editor.buf.items.len > 0;
     if (followups.len == 0 and !show_editor) {
@@ -3590,6 +3622,12 @@ fn renderLiveOverlayFrameWithChrome(
             try out.appendSlice(allocator, "\r\n");
             bottom_col = try EditorState.appendRuleLine(&out, allocator, th, cols, shell_mode);
             bottom_row += 1;
+        }
+        for (popup_lines) |line| {
+            try out.appendSlice(allocator, "\r\n");
+            try out.appendSlice(allocator, line);
+            bottom_row += 1;
+            bottom_col = terminal.visibleWidth(line);
         }
         for (footer_lines) |line| {
             if (line.len == 0) continue;
@@ -3694,6 +3732,8 @@ fn runTurnWithLiveEditor(
 
     var editor = EditorState{ .allocator = submit.allocator };
     defer editor.deinit();
+    var popup = components.autocomplete.Popup.init(submit.allocator);
+    defer popup.deinit();
     if (carried_draft.*) |draft| {
         if (draft.len > 0) try editor.insertSlice(draft);
         submit.allocator.free(draft);
@@ -3714,7 +3754,8 @@ fn runTurnWithLiveEditor(
         }
     };
     errdefer screen.clearOverlay() catch {};
-    try screen.renderLive(&editor, followups.items, submit, cols);
+    if (th.mode != .none) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+    try screen.renderLive(&editor, followups.items, submit, cols, &popup);
     if (submit.set_turn_active) |set_active| set_active(submit.context, true);
     defer {
         if (submit.set_turn_active) |set_active| set_active(submit.context, false);
@@ -3761,7 +3802,8 @@ fn runTurnWithLiveEditor(
             if (dirty or resized or animate or notice_expired or transient_notice_expired or (update_pending and now >= update_deadline)) {
                 cols = current_size.col;
                 last_size = current_size;
-                try screen.renderLive(&editor, followups.items, submit, cols);
+                if (th.mode != .none and !in_paste and dirty) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                try screen.renderLive(&editor, followups.items, submit, cols, &popup);
                 last_paint_ms = now;
                 dirty = false;
                 continue;
@@ -3828,6 +3870,11 @@ fn runTurnWithLiveEditor(
                     try editor.insertSlice("\n");
                     dirty = true;
                     continue;
+                }
+                if (th.mode != .none) {
+                    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                    if (popup.isOpen()) dirty = true;
+                    if (try completeWithEnter(&editor, &popup, io, submit)) continue;
                 }
                 const trimmed = std.mem.trim(u8, editor.buf.items, " \t\r\n");
                 if (trimmed.len > 0 and followups.items.len < max_queued_followups) {
@@ -3923,7 +3970,11 @@ fn runTurnWithLiveEditor(
             '\t' => {
                 if (!in_paste) {
                     cols = terminalColumns(output);
-                    if (try handleTab(&editor, io, submit, cols, use_sgr, false)) dirty = true;
+                    const completed = if (th.mode == .none)
+                        try handleTab(&editor, io, submit, cols, use_sgr, false)
+                    else
+                        try completeWithTab(&editor, &popup, io, submit);
+                    dirty = dirty or completed;
                 } else {
                     try editor.insertSlice("\t");
                     dirty = true;
@@ -3933,7 +3984,11 @@ fn runTurnWithLiveEditor(
                 const next = try queue.readByteWithWake(input_fd, wake, 25) orelse {
                     if (submit.conversation_view) |view| view.clearMouseGesture();
                     if (done.isCanceled()) break;
-                    if (editor.buf.items.len > 0) {
+                    if (th.mode != .none and dirty and !in_paste) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                    if (popup.isOpen()) {
+                        popup.dismiss();
+                        dirty = true;
+                    } else if (editor.buf.items.len > 0) {
                         try editor.replaceBuffer("");
                         editor.history_idx = null;
                         dirty = true;
@@ -3980,11 +4035,19 @@ fn runTurnWithLiveEditor(
                                 dirty = true;
                             },
                             'A' => {
-                                try editor.moveUpLineOrHistory(history);
+                                if (th.mode != .none and !in_paste) {
+                                    try moveCompletionOrHistory(&editor, &popup, io, submit, history, .up);
+                                } else {
+                                    try editor.moveUpLineOrHistory(history);
+                                }
                                 dirty = true;
                             },
                             'B' => {
-                                try editor.moveDownLineOrHistory(history);
+                                if (th.mode != .none and !in_paste) {
+                                    try moveCompletionOrHistory(&editor, &popup, io, submit, history, .down);
+                                } else {
+                                    try editor.moveDownLineOrHistory(history);
+                                }
                                 dirty = true;
                             },
                             'C' => {
@@ -4013,7 +4076,7 @@ fn runTurnWithLiveEditor(
                         }
                         const params = seq[0..slen];
                         if (!in_paste) if (final_byte) |fin| {
-                            if (try screen.handleScrollKey(fin, params, submit)) {
+                            if (try screen.handleScrollKey(fin, params, submit, &editor, &popup, !dirty and !approval_pending)) {
                                 dirty = true;
                                 continue;
                             }
@@ -4024,12 +4087,20 @@ fn runTurnWithLiveEditor(
                                 if (std.mem.eql(u8, params, "1;3")) {
                                     restoreFollowupsToEditor(&editor, followups, submit.allocator) catch {};
                                 } else {
-                                    try editor.moveUpLineOrHistory(history);
+                                    if (th.mode != .none and !in_paste) {
+                                        try moveCompletionOrHistory(&editor, &popup, io, submit, history, .up);
+                                    } else {
+                                        try editor.moveUpLineOrHistory(history);
+                                    }
                                 }
                                 dirty = true;
                             },
                             'B' => {
-                                try editor.moveDownLineOrHistory(history);
+                                if (th.mode != .none and !in_paste) {
+                                    try moveCompletionOrHistory(&editor, &popup, io, submit, history, .down);
+                                } else {
+                                    try editor.moveDownLineOrHistory(history);
+                                }
                                 dirty = true;
                             },
                             'C' => {
@@ -4057,8 +4128,11 @@ fn runTurnWithLiveEditor(
                             '~' => {
                                 if (std.mem.eql(u8, params, "200")) {
                                     in_paste = true;
+                                    popup.clear();
+                                    dirty = true;
                                 } else if (std.mem.eql(u8, params, "201")) {
                                     in_paste = false;
+                                    dirty = true;
                                 } else if (std.mem.eql(u8, params, "3")) {
                                     editor.deleteAtCursor();
                                     dirty = true;
@@ -4202,7 +4276,7 @@ test "renderLiveOverlayFrame clips queued previews and tracks multiline draft cu
     try editor.replaceBuffer("");
     const loader = "Working...";
     const status = [_][]const u8{ "cwd/status", "provider/model" };
-    const busy = try renderLiveOverlayFrameWithChrome(a, &editor, &.{}, 20, true, theme.Theme.init(.ansi16), loader, &status);
+    const busy = try renderLiveOverlayFrameWithChrome(a, &editor, &.{}, 20, true, theme.Theme.init(.ansi16), loader, &status, &.{});
     defer a.free(busy.bytes);
     try std.testing.expect(std.mem.indexOf(u8, busy.bytes, "Working...\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, busy.bytes, "\x1b[36m>\x1b[0m ") != null);
@@ -4210,7 +4284,7 @@ test "renderLiveOverlayFrame clips queued previews and tracks multiline draft cu
     try std.testing.expectEqual(@as(usize, 2), busy.cursor_row);
     try std.testing.expect(std.mem.endsWith(u8, busy.bytes, "\x1b[3A\r\x1b[2C"));
 
-    const plain = try renderLiveOverlayFrameWithChrome(a, &editor, &.{}, 20, false, theme.Theme.init(.none), loader, &.{});
+    const plain = try renderLiveOverlayFrameWithChrome(a, &editor, &.{}, 20, false, theme.Theme.init(.none), loader, &.{}, &.{});
     defer a.free(plain.bytes);
     try std.testing.expectEqualStrings("Working...\r\n> ", plain.bytes);
     try std.testing.expectEqual(@as(usize, 1), plain.cursor_row);

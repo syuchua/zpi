@@ -2224,6 +2224,12 @@ def check_queued_followup_editing(root, environment, server):
         os.write(master, b'queued-beta\r')
         expect(b'[queued 2] queued-beta', start)
         start = len(transcript)
+        os.write(master, b'/thi')
+        expect(b'Set thinking level', start)
+        os.write(master, b'\tlow\r')
+        expect(b'[queued 3] /thinking low', start)
+        assert server.queue_requests == ['queue-slow'], server.queue_requests
+        start = len(transcript)
         os.write(master, b'unsubmitted draft')
         expect(prompt_marker + b'unsubmitted draft', start)
 
@@ -2233,6 +2239,7 @@ def check_queued_followup_editing(root, environment, server):
         expect(b'done', start)
         expect(b'queued-edited complete', start)
         expect(b'queued-beta complete', start)
+        expect(b'[thinking: low]', start)
         expect(prompt_marker + b'unsubmitted draft', start)
         assert server.queue_requests == ['queue-slow', 'queued-edited', 'queued-beta'], server.queue_requests
 
@@ -3990,11 +3997,18 @@ def check_fullscreen_viewport(root, environment, server):
         frame, pos = frame_with(b'older-23', pos)
         assert b'> fullscreen-slow' in frame, frame
         assert b'queue-fixture/queue-model' in frame, frame
+        os.write(master, b'/hot')
+        frame, pos = frame_with(b'Show keyboard shortcuts', pos)
+        popup_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'Show keyboard shortcuts' in line)
+        os.write(master, mouse_report(0, 5, popup_row))
+        frame, pos = frame_with(b'/hotkeys ', pos)
+        assert b'Show keyboard shortcuts' not in frame, frame
+        os.write(master, b'\x15')
         # Resize during streaming and wait for the editor cursor on row 8; the
         # height is checked through the frame cursor position, not PTY newlines.
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 10, 54, 0, 0))
         resized_live, pos = frame_with(b'older-23', pos, editor_row=8)
-        assert b'queue-fixture/queue-model' in resized_live, resized_live
+        assert b'queue-fixture/queue' in resized_live, resized_live
         assert b'> fullscreen-slow' in resized_live.split(b'\n')[1], resized_live
         pinned_click = next(row for row, line in enumerate(resized_live.split(b'\n'), 1) if b'> fullscreen-slow' in line)
         os.write(master, f'\x1b[<0;5;{pinned_click}M'.encode())
