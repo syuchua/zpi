@@ -591,6 +591,35 @@ pub fn build(b: *std.Build) void {
         rejection_libraries[index] = library;
         rejection_options.addOptionPath(b.fmt("case_{d}", .{index}), library.getEmittedBin());
     }
+    // Callback-error matrix: one independently compiled library per callback so
+    // each host error mapping is exercised in isolation.
+    const callback_error_options = b.addOptions();
+    const callback_error_libraries = b.allocator.alloc(*std.Build.Step.Compile, 9) catch @panic("OOM");
+    for (0..9) |index| {
+        const fixture_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        fixture_module.addIncludePath(b.path("include"));
+        fixture_module.addCSourceFile(.{
+            .file = b.path("scripts/fixtures/native-callback-error-plugin.c"),
+            .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", b.fmt("-DCASE={d}", .{index}) },
+        });
+        const library = b.addLibrary(.{ .name = b.fmt("zpi-callback-error-{d}", .{index}), .linkage = .dynamic, .root_module = fixture_module });
+        callback_error_libraries[index] = library;
+        callback_error_options.addOptionPath(b.fmt("case_{d}", .{index}), library.getEmittedBin());
+    }
+    const callback_error_module = b.createModule(.{
+        .root_source_file = b.path("src/native_callback_error_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "native_runtime", .module = native_runtime }, .{ .name = "native_plugin", .module = native_plugin } },
+    });
+    callback_error_module.addOptions("callback_error_fixtures", callback_error_options);
+    const callback_error_tests = std.Build.Step.Compile.create(b, .{ .name = "native-callback-error-tests", .kind = .@"test", .linkage = .dynamic, .root_module = callback_error_module });
+    const callback_error_run = b.addRunArtifact(callback_error_tests);
+    for (callback_error_libraries) |library| callback_error_run.addFileInput(library.getEmittedBin());
+    test_step.dependOn(&callback_error_run.step);
+    test_binaries.dependOn(&b.addInstallArtifact(callback_error_tests, .{}).step);
+
     const rejection_module = b.createModule(.{
         .root_source_file = b.path("src/native_rejection_tests.zig"),
         .target = target,
