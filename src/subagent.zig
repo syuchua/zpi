@@ -42,7 +42,7 @@ pub const Context = struct {
 
 pub fn definition(a: std.mem.Allocator, context: *Context) !agent.Tool {
     const schema =
-        \\{"type":"object","properties":{"task":{"type":"string","description":"Self-contained task for one child"},"name":{"type":"string"},"tasks":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"name":{"type":"string"},"task":{"type":"string"},"isolation":{"type":"string","enum":["shared","worktree"]},"keepWorktree":{"type":"boolean"}},"required":["task"],"additionalProperties":false}},"isolation":{"type":"string","enum":["shared","worktree"]},"keepWorktree":{"type":"boolean"},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":3600},"maxTurns":{"type":"integer","minimum":1,"maximum":32}},"additionalProperties":false}
+        \\{"type":"object","properties":{"task":{"type":"string","description":"Self-contained task for one child"},"name":{"type":"string"},"tasks":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"name":{"type":"string"},"task":{"type":"string"},"isolation":{"type":"string","enum":["shared","worktree"]},"keepWorktree":{"type":"boolean"}},"required":["task"],"additionalProperties":false}},"isolation":{"type":"string","enum":["shared","worktree"]},"keepWorktree":{"type":"boolean"},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":3600},"maxTurns":{"type":"integer","minimum":1,"maximum":32}},"additionalProperties":false}
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, a, schema, .{});
     return .{

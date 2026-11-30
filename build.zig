@@ -59,11 +59,12 @@ pub fn build(b: *std.Build) void {
     const sandbox = b.addModule("sandbox", .{ .root_source_file = b.path("src/sandbox.zig"), .target = target, .optimize = optimize });
     const worktree = b.addModule("worktree", .{ .root_source_file = b.path("src/worktree.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "sandbox", .module = sandbox }} });
     const audit = b.addModule("audit", .{ .root_source_file = b.path("src/audit.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "security", .module = security }} });
+    const schema_mod = b.addModule("schema", .{ .root_source_file = b.path("src/schema.zig"), .target = target, .optimize = optimize });
     const agent = b.addModule("agent", .{
         .root_source_file = b.path("src/agent.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "security", .module = security } },
+        .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "security", .module = security }, .{ .name = "schema", .module = schema_mod } },
     });
     const session = b.addModule("session", .{
         .root_source_file = b.path("src/session.zig"),
@@ -648,6 +649,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(oauth_tests).step);
     test_step.dependOn(&b.addRunArtifact(skill_tools_tests).step);
     test_step.dependOn(&b.addRunArtifact(manage_tests).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "schema-tests", .root_module = schema_mod })).step);
     test_step.dependOn(&b.addRunArtifact(agent_tests).step);
     test_step.dependOn(&b.addRunArtifact(tool_tests).step);
     test_step.dependOn(&b.addRunArtifact(session_tests).step);

@@ -6,13 +6,27 @@ struct instance { unsigned live; unsigned outputs; };
 struct operation { struct instance *owner; unsigned polls; unsigned canceled; unsigned cancels; zpi_span call_id; };
 static const uint8_t tool_name[] = "echo_native";
 static const uint8_t tool_description[] = "Return the received call id";
+static const uint8_t key_type[] = "type";
+static const uint8_t key_additional[] = "additionalProperties";
+static const uint8_t key_properties[] = "properties";
+static const uint8_t key_call_id[] = "callId";
+static const uint8_t arg_object[] = "object";
+static const uint8_t arg_string[] = "string";
+/* {type: object, properties: {callId: {type: string}}, additionalProperties: false} */
+static const zpi_entry call_id_entries[] = {
+    { { key_type, sizeof(key_type) - 1 }, { ZPI_VALUE_STRING, 0, { .span = { arg_string, sizeof(arg_string) - 1 } } } },
+};
+static const zpi_entry properties_entries[] = {
+    { { key_call_id, sizeof(key_call_id) - 1 }, { ZPI_VALUE_OBJECT, 0, { .object = { call_id_entries, 1 } } } },
+};
 static const zpi_entry schema_entries[] = {
-    { { (const uint8_t *)"type", 4 }, { ZPI_VALUE_STRING, 0, { .span = { (const uint8_t *)"object", 6 } } } },
-    { { (const uint8_t *)"additionalProperties", 20 }, { ZPI_VALUE_BOOL, 0, { .boolean = 1 } } },
+    { { key_type, sizeof(key_type) - 1 }, { ZPI_VALUE_STRING, 0, { .span = { arg_object, sizeof(arg_object) - 1 } } } },
+    { { key_properties, sizeof(key_properties) - 1 }, { ZPI_VALUE_OBJECT, 0, { .object = { properties_entries, 1 } } } },
+    { { key_additional, sizeof(key_additional) - 1 }, { ZPI_VALUE_BOOL, 0, { .boolean = 0 } } },
 };
 static const zpi_value schema_value = {
     .tag = ZPI_VALUE_OBJECT, .flags = 0,
-    .payload.object = { schema_entries, 2 },
+    .payload.object = { schema_entries, 3 },
 };
 static int32_t create(const zpi_host_v1 *host, void **out) {
     if (!host || !out || host->abi_major != ZPI_ABI_MAJOR || !(host->capabilities & ZPI_CAP_TOOLS)) return 1;

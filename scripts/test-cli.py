@@ -831,7 +831,7 @@ class Handler(BaseHTTPRequestHandler):
             messages = request['messages']
             user = [m['content'] for m in messages if m['role'] == 'user'][-1]
             self.server.last_request = request
-            if user in ('mcp-workflow', 'mcp-disabled', 'mcp-multiple', 'mcp-excluded', 'mcp-opt-out', 'mcp-rpc-error', 'mcp-server-error') or user.startswith('mcp-response-limit'):
+            if user in ('mcp-workflow', 'mcp-disabled', 'mcp-multiple', 'mcp-excluded', 'mcp-opt-out', 'mcp-rpc-error', 'mcp-server-error', 'mcp-schema-reject') or user.startswith('mcp-response-limit'):
                 tool_name = 'mcp__other__echo_text' if user == 'mcp-multiple' else 'mcp__demo__echo_text'
                 declared = {t['function']['name']: t['function'] for t in request.get('tools', [])}
                 expected_tools = {
@@ -840,6 +840,7 @@ class Handler(BaseHTTPRequestHandler):
                     'mcp-rpc-error': {tool_name},
                     'mcp-opt-out': {'read'},
                     'mcp-server-error': {tool_name},
+                    'mcp-schema-reject': {tool_name},
                     'mcp-response-limit-accepted': {tool_name},
                     'mcp-response-limit-rejected': {tool_name},
                 }.get(user, set())
@@ -851,12 +852,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not results:
                     response = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
                         'index': 0, 'id': 'mcp-call', 'type': 'function',
-                        'function': {'name': tool_name, 'arguments': json.dumps({
-                            'text': {'mcp-rpc-error': 'fail after effect',
-                                     'mcp-server-error': 'reported tool failure',
-                                     'mcp-response-limit-accepted': 'z' * (49 * 1024),
-                                     'mcp-response-limit-rejected': 'z' * (50 * 1024 + 1)}.get(user, 'hello MCP'),
-                        })},
+                        'function': {'name': tool_name, 'arguments': json.dumps(
+                            {} if user == 'mcp-schema-reject' else {'text': {
+                                'mcp-rpc-error': 'fail after effect',
+                                'mcp-server-error': 'reported tool failure',
+                                'mcp-response-limit-accepted': 'z' * (49 * 1024),
+                                'mcp-response-limit-rejected': 'z' * (50 * 1024 + 1)}.get(user, 'hello MCP')}),
+                        },
                     }]}, 'finish_reason': 'tool_calls'}]}
                 else:
                     expected = {
@@ -866,6 +868,7 @@ class Handler(BaseHTTPRequestHandler):
                         'mcp-excluded': f'Unknown tool: {tool_name}',
                         'mcp-opt-out': f'Unknown tool: {tool_name}',
                         'mcp-server-error': 'fixture reported tool failure',
+                        'mcp-schema-reject': 'Invalid arguments for ' + tool_name + ': /text: is required',
                         'mcp-response-limit-accepted': 'demo says: ' + 'z' * (49 * 1024),
                         'mcp-response-limit-rejected': 'Tool failed: McpToolOutputTooLarge',
                     }[user]
@@ -1074,6 +1077,19 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     assert results[-1]['content'] == 'native-call', results
                     response = self.text('native complete')
+            elif user == 'native-schema-reject':
+                # The fixture declares additionalProperties: false, so an extra
+                # key must be rejected before the plugin is entered at all.
+                assert any(t['function']['name'] == 'echo_native' for t in request['tools'])
+                results = [m for m in messages if m['role'] == 'tool']
+                if not results:
+                    response = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                        'index': 0, 'id': 'native-schema-call', 'type': 'function',
+                        'function': {'name': 'echo_native', 'arguments': json.dumps({'unexpected': 1})},
+                    }]}, 'finish_reason': 'tool_calls'}]}
+                else:
+                    assert results[-1]['content'] == 'Invalid arguments for echo_native: /unexpected: is not allowed', results
+                    response = self.text('native rejected')
             elif user == 'native-resume':
                 assert any(m['role'] == 'tool' and m['content'] == 'native-call' for m in messages)
                 response = self.text('native resumed')
@@ -4538,6 +4554,7 @@ for line in sys.stdin:
                                   (['--tools', 'mcp__demo__*', '--exclude-tools', '*'], 'mcp-excluded'),
                                   (['--tools', 'read'], 'mcp-opt-out'),
                                   (['--tools', 'mcp__demo__*'], 'mcp-server-error'),
+                                  (['--tools', 'mcp__demo__*'], 'mcp-schema-reject'),
                                   (['--tools', 'mcp__demo__*'], 'mcp-response-limit-accepted'),
                                   (['--tools', 'mcp__demo__*'], 'mcp-response-limit-rejected')]:
                 server_calls_before = (root / 'mcp-calls.txt').read_text().splitlines() if (root / 'mcp-calls.txt').exists() else []
@@ -5336,6 +5353,13 @@ for line in sys.stdin:
                     selection_run = run_cli(native_args + flags + ['-p', prompt_name], input='',
                                                    text=True, capture_output=True, env=environment, timeout=20)
                     assert selection_run.returncode == 0 and selection_run.stdout == 'selection complete\n', (selection_run.stderr, server.failures)
+                # Use a dedicated session so the rejection does not pollute the
+                # history asserted by the workflow and resume checks below.
+                rejected_args = native_args.copy()
+                rejected_args[rejected_args.index('--session') + 1] = str(root / f'native-rejected-{plugin_index}.jsonl')
+                rejected_run = run_repo_cli(rejected_args + ['-p', 'native-schema-reject'], input='',
+                                              text=True, capture_output=True, env=environment, timeout=20)
+                assert rejected_run.returncode == 0 and rejected_run.stdout == 'native rejected\n', (rejected_run.stderr, server.failures)
                 native_run = run_repo_cli(native_args + ['--mode', 'json', 'native-workflow'],
                                             text=True, capture_output=True, env=environment, timeout=20)
                 assert native_run.returncode == 0, (native_run.stderr, server.failures)

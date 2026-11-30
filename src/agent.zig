@@ -3,6 +3,7 @@
 const std = @import("std");
 pub const model = @import("model");
 pub const security = @import("security");
+pub const schema = @import("schema");
 
 pub const ToolContext = struct {
     allocator: std.mem.Allocator,
@@ -359,6 +360,22 @@ pub const Agent = struct {
             return err;
         };
     }
+
+    /// Returns a model-visible error result when the arguments violate the
+    /// tool's declared JSON Schema, or null when they are acceptable. A tool
+    /// without an object schema is unconstrained; built-in decoders keep their
+    /// own checks, while plugin and MCP tools now fail closed here.
+    fn validateArguments(self: *Agent, allocator: std.mem.Allocator, tool: Tool, arguments: std.json.Value) !?ToolResult {
+        _ = self;
+        const outcome = try schema.validate(allocator, tool.definition.parameters, arguments);
+        return switch (outcome) {
+            .valid => null,
+            .invalid => |message| .{
+                .text = try std.fmt.allocPrint(allocator, "Invalid arguments for {s}: {s}", .{ tool.definition.name, message }),
+                .is_error = true,
+            },
+        };
+    }
     const Update = struct {
         call: model.ToolCall,
         sink: Sink,
@@ -397,6 +414,10 @@ pub const Agent = struct {
                 }
                 return err;
             };
+            // Reject arguments that violate the tool's declared schema before any
+            // side effect. Native plugins, MCP servers and built-ins all declare
+            // schemas, but only this point sees every source uniformly.
+            if (try self.validateArguments(allocator, tool, call.arguments)) |rejection| return rejection;
             const result = tool.execute(tool.context, context, call.arguments) catch |err| {
                 // Tool adapters use Canceled for lost transport or interrupted
                 // execution as well as explicit cancellation.
