@@ -40,8 +40,8 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
         server.requests.append(request)
+        self.wfile.write(body)
 
 
 class Acp:
@@ -202,8 +202,7 @@ def main():
             init = acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
             assert init["result"]["agentCapabilities"]["loadSession"] is True, init
 
-            # session/load restores the persistent transcript. Session config is
-            # process-scoped, so a restarted agent reports its own startup model.
+            # session/load restores the persistent transcript and selected model.
 
             load_id = acp.next_id
             acp.next_id += 1
@@ -228,7 +227,13 @@ def main():
                 elif update["sessionUpdate"] == "tool_call_update":
                     assert update["toolCallId"] == "acp-read-1" and update["status"] == "completed", update
             assert any("read note.txt" in text for text in replayed), replayed
-            assert loaded["configOptions"][0]["currentValue"] == "acp/acp-model", loaded
+            assert loaded["configOptions"][0]["currentValue"] == "acp/acp-model-2", loaded
+            before = len(server.requests)
+            after_load = acp.call("session/prompt", {
+                "sessionId": session_id, "prompt": [{"type": "text", "text": "after reload"}],
+            })
+            assert after_load["result"]["stopReason"] == "end_turn", after_load
+            assert [request["model"] for request in server.requests[before:]] == ["acp-model-2"]
             unknown_load = acp.call("session/load", {"sessionId": str(root / "missing.jsonl"), "cwd": str(root), "mcpServers": []})
             assert "error" in unknown_load, unknown_load
 

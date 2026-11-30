@@ -26,6 +26,7 @@ pub const Selection = struct {
     thinking_suffix: ?zpi.model.ThinkingLevel = null,
 };
 pub const Overrides = struct {
+    literal_model: bool = false,
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     endpoint: ?[]const u8 = null,
@@ -99,14 +100,14 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     var model_override = overrides.model orelse if (overrides.provider == null or (overrides.default_provider != null and std.mem.eql(u8, overrides.provider.?, overrides.default_provider.?))) overrides.default_model else null;
     var thinking_suffix: ?zpi.model.ThinkingLevel = null;
 
-    if (model_override) |raw_ref| {
+    if (!overrides.literal_model) if (model_override) |raw_ref| {
         if (splitThinkingSuffix(raw_ref)) |split| {
             if (!hasLiteralConfiguredModel(providers, overrides.provider, raw_ref)) {
                 model_override = split.base;
                 thinking_suffix = split.level;
             }
         }
-    }
+    };
 
     // Only split `provider/model` when the caller did not already supply a
     // provider (either via `--provider` or as a `defaultProvider` paired with
