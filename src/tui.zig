@@ -479,13 +479,25 @@ fn appendToolPanelRow(rows_out: *std.ArrayList([]const u8), a: std.mem.Allocator
     try th.appendOpen(&row, a, theme.Theme.tool_panel);
     if (kind == .hint) try th.appendOpen(&row, a, theme.Theme.tool_hint);
     if (kind == .output_title) try th.appendOpen(&row, a, theme.Theme.tool_output);
+    if (kind == .diff_add) try th.appendOpen(&row, a, theme.Theme.diff_add);
+    if (kind == .diff_del) try th.appendOpen(&row, a, theme.Theme.diff_del);
+    if (kind == .diff_hunk) try th.appendOpen(&row, a, theme.Theme.diff_hunk);
     var pos: usize = 0;
     while (pos < clipped.items.len) {
         if (clipped.items[pos] == '\x1b') {
             const end = terminal.skipEscapeSequence(clipped.items, pos);
             const seq = clipped.items[pos..end];
             try row.appendSlice(a, seq);
-            if (std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, "\x1b[m")) try th.appendOpen(&row, a, theme.Theme.tool_panel);
+            if (std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, "\x1b[m")) {
+                try th.appendOpen(&row, a, theme.Theme.tool_panel);
+                const diff_role: ?theme.ColorSpec = switch (kind) {
+                    .diff_add => theme.Theme.diff_add,
+                    .diff_del => theme.Theme.diff_del,
+                    .diff_hunk => theme.Theme.diff_hunk,
+                    else => null,
+                };
+                if (diff_role) |role| try th.appendOpen(&row, a, role);
+            }
             pos = end;
         } else {
             try row.append(a, clipped.items[pos]);
@@ -625,6 +637,7 @@ pub const LiveWriter = struct {
     set_progress: ?*const fn (*anyopaque, ?u8, []const u8) void = null,
     write_tool_text: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
     write_tool_body: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
+    write_notice: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     approve_once: ?*const fn (*anyopaque, agent.security.Request, ?agent.model.Cancel) anyerror!agent.security.ApprovalOutcome = null,
 };
 
@@ -738,6 +751,9 @@ pub const Submit = struct {
     run_user_shell: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, ?agent.model.Cancel) anyerror!agent.ToolResult = null,
     record_user_shell: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     push_steering: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    write_notice: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    turn_active: ?*const fn (*anyopaque) bool = null,
+    set_turn_active: ?*const fn (*anyopaque, bool) void = null,
     drain_steering: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![][]u8 = null,
     bg_wake: ?agent.model.Cancel = null,
     reset_bg_wake: ?*const fn (*anyopaque) void = null,
@@ -3025,6 +3041,9 @@ const LiveScreen = struct {
     authorization_visible: bool = false,
     authorization_decision: ?bool = null,
     authorization_label: std.ArrayList(u8) = .empty,
+    notice: [128]u8 = undefined,
+    notice_len: usize = 0,
+    notice_until_ms: i64 = 0,
     started_ms: i64 = 0,
 
     fn elapsedMs(self: *const LiveScreen) u64 {
@@ -3074,6 +3093,7 @@ const LiveScreen = struct {
             .set_progress = setProgressErased,
             .write_tool_text = if (self.conversation_view != null) writeToolTextErased else null,
             .write_tool_body = if (self.conversation_view != null) writeToolBodyErased else null,
+            .write_notice = writeNoticeErased,
             .approve_once = approveOnceErased,
         };
     }
@@ -3119,6 +3139,19 @@ const LiveScreen = struct {
     fn writeMarkdownErased(context: *anyopaque, delta: []const u8) anyerror!void {
         const self: *LiveScreen = @ptrCast(@alignCast(context));
         return self.writeMarkdown(delta);
+    }
+
+    fn writeNoticeErased(context: *anyopaque, text: []const u8) anyerror!void {
+        const self: *LiveScreen = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const safe = try terminal.safeUtf8Alloc(self.allocator, text);
+        defer self.allocator.free(safe);
+        const n = @min(safe.len, self.notice.len);
+        @memcpy(self.notice[0..n], safe[0..n]);
+        self.notice_len = n;
+        self.notice_until_ms = if (n == 0) 0 else std.Io.Timestamp.now(self.io, .awake).toMilliseconds() + 1800;
+        self.notifyLocked();
     }
 
     fn setPhaseErased(context: *anyopaque, phase: components.chrome.Phase, detail: []const u8) void {
@@ -3307,8 +3340,10 @@ const LiveScreen = struct {
         if (self.event_wake) |wake| if (wake.isCanceled()) wake.reset();
         var activity = self.loader;
         activity.elapsed_ms = self.elapsedMs();
-        const loader_line = try activity.renderLineAlloc(self.allocator, self.th, max_cols);
-        defer self.allocator.free(loader_line);
+        const base_loader_line = try activity.renderLineAlloc(self.allocator, self.th, max_cols);
+        defer self.allocator.free(base_loader_line);
+        const loader_line = if (self.notice_len > 0) try std.fmt.allocPrint(self.allocator, "{s}  {s}", .{ base_loader_line, self.notice[0..self.notice_len] }) else base_loader_line;
+        defer if (self.notice_len > 0) self.allocator.free(loader_line);
 
         self.authorization_visible = false;
         if (self.authorization_waiting and self.authorization_decision == null) {
@@ -3680,6 +3715,11 @@ fn runTurnWithLiveEditor(
     };
     errdefer screen.clearOverlay() catch {};
     try screen.renderLive(&editor, followups.items, submit, cols);
+    if (submit.set_turn_active) |set_active| set_active(submit.context, true);
+    defer {
+        if (submit.set_turn_active) |set_active| set_active(submit.context, false);
+        if (submit.write_notice) |write_notice| write_notice(submit.context, "") catch {};
+    }
     var worker = WorkerState{ .context = submit.context, .callback = run_worker, .text = text, .done = &done };
     var thread = try std.Thread.spawn(.{}, WorkerState.run, .{&worker});
     var joined = false;
@@ -3697,6 +3737,14 @@ fn runTurnWithLiveEditor(
 
     while (!done.isCanceled()) {
         const now = screen.elapsedMs();
+        const transient_notice_expired = blk: {
+            screen.mutex.lockUncancelable(io);
+            defer screen.mutex.unlock(io);
+            if (screen.notice_len == 0 or std.Io.Timestamp.now(io, .awake).toMilliseconds() < screen.notice_until_ms) break :blk false;
+            screen.notice_len = 0;
+            screen.notice_until_ms = 0;
+            break :blk true;
+        };
         const notice_expired = if (submit.conversation_view) |view| blk: {
             screen.mutex.lockUncancelable(io);
             defer screen.mutex.unlock(io);
@@ -3710,7 +3758,7 @@ fn runTurnWithLiveEditor(
             const current_size = terminalSize(output);
             const resized = !std.meta.eql(current_size, last_size);
             const animate = now / animation_interval_ms != last_paint_ms / animation_interval_ms;
-            if (dirty or resized or animate or notice_expired or (update_pending and now >= update_deadline)) {
+            if (dirty or resized or animate or notice_expired or transient_notice_expired or (update_pending and now >= update_deadline)) {
                 cols = current_size.col;
                 last_size = current_size;
                 try screen.renderLive(&editor, followups.items, submit, cols);
@@ -3834,15 +3882,28 @@ fn runTurnWithLiveEditor(
             0x13 => {
                 const trimmed = std.mem.trim(u8, editor.buf.items, " \t\r\n");
                 if (trimmed.len > 0) {
-                    if (submit.push_steering) |steer| {
-                        try history.push(trimmed);
-                        try steer(submit.context, trimmed);
-                        try editor.replaceBuffer("");
-                        editor.history_idx = null;
-                        if (editor.draft) |d| {
-                            submit.allocator.free(d);
-                            editor.draft = null;
+                    const active = if (submit.turn_active) |is_active| is_active(submit.context) else false;
+                    if (active) {
+                        if (submit.push_steering) |steer| {
+                            steer(submit.context, trimmed) catch |err| {
+                                const message = try std.fmt.allocPrint(submit.allocator, "zpi: steer failed: {s}\n", .{@errorName(err)});
+                                defer submit.allocator.free(message);
+                                if (submit.write_notice) |write_notice| try write_notice(submit.context, message);
+                                dirty = true;
+                                continue;
+                            };
+                            try history.push(trimmed);
+                            if (submit.write_notice) |write_notice| try write_notice(submit.context, "Steer queued");
+                            try editor.replaceBuffer("");
+                            editor.history_idx = null;
+                            if (editor.draft) |d| {
+                                submit.allocator.free(d);
+                                editor.draft = null;
+                            }
+                            dirty = true;
                         }
+                    } else {
+                        if (submit.write_notice) |write_notice| try write_notice(submit.context, "zpi: no active turn to steer; use Enter to queue a follow-up\n");
                         dirty = true;
                     }
                 }

@@ -460,12 +460,14 @@ test "Loader and Footer clip to width and format model, thinking, git branch, us
         .context_tokens = 25000,
         .context_window = 100000,
         .queued_count = 2,
+        .steering_count = 1,
         .bg_running_count = 1,
         .expanded = true,
     }, 80);
     defer for (lines) |line| a.free(line);
     try std.testing.expect(std.mem.indexOf(u8, lines[0], "workspace/zpi (feat/tui)") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines[0], "2 queued") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[0], "1 steer") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines[0], "1 bg") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines[0], "expanded") != null);
     try std.testing.expect(terminal.visibleWidth(lines[0]) <= 80);
