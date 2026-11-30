@@ -1445,14 +1445,19 @@ const CliAdapter = struct {
                         else
                             null;
                         const id = entry.message.tool_call_id orelse "";
-                        if (result_text.items.len > 0) {
+                        const failure = if (entry.message.is_error)
+                            tui.components.tool_card.splitFailure(entry.message.tool_name orelse "", result_text.items)
+                        else
+                            null;
+                        const body_text = if (failure) |parts| parts.body else result_text.items;
+                        if (body_text.len > 0) {
                             if (self.fullscreen_view) |view| {
-                                try view.appendToolBody(result_text.items, id);
+                                try view.appendToolBody(body_text, id);
                             } else {
                                 const body = try tui.components.tool_card.formatBodyPreviewAlloc(
                                     self.allocator,
                                     self.tui_theme,
-                                    result_text.items,
+                                    body_text,
                                     if (self.isExpanded()) 20 else tui.ConversationView.compact_tool_rows,
                                     cols,
                                 );
@@ -1470,16 +1475,8 @@ const CliAdapter = struct {
                                 try view.appendToolDiff(text, id);
                             } else try self.writeDiffPreview(text, id);
                         }
-                        if (entry.message.is_error) {
-                            var first_text: []const u8 = "";
-                            for (entry.message.content) |part| switch (part) {
-                                .text => |txt| {
-                                    first_text = txt;
-                                    break;
-                                },
-                                else => {},
-                            };
-                            const err_line = try tui.components.tool_card.formatEndErrorAlloc(self.allocator, self.tui_theme, first_text);
+                        if (failure) |parts| {
+                            const err_line = try tui.components.tool_card.formatEndErrorAlloc(self.allocator, self.tui_theme, parts.status);
                             defer self.allocator.free(err_line);
                             if (self.fullscreen_view) |view| {
                                 try view.appendToolText(std.mem.trim(u8, err_line, "\r\n"), id);
@@ -1772,11 +1769,12 @@ const CliAdapter = struct {
                             if (self.fullscreen_view != null or update.result.text.len == 0) return;
                             const expanded = self.isExpanded();
                             const max_lines: usize = if (expanded) 512 else tui.ConversationView.compact_tool_rows;
-                            const block = try tui.components.tool_card.formatBodyBlockAlloc(
+                            const block = try tui.components.tool_card.formatBodyPreviewAlloc(
                                 self.allocator,
                                 self.tui_theme,
                                 update.result.text,
                                 max_lines -| self.live_tool_lines,
+                                tui.terminal.terminalColumns(.stdout()),
                             );
                             defer self.allocator.free(block.text);
                             if (block.text.len > 0) try self.toolSegment(block.text, update.call.id);
@@ -1801,39 +1799,57 @@ const CliAdapter = struct {
                             if (self.live_writer) |writer| {
                                 if (writer.set_phase) |set_phase| set_phase(writer.context, .streaming, "");
                             }
-                            if (self.live_writer) |writer| {
-                                if (writer.write_tool_body) |write_body| {
-                                    if (ended.result.text.len > 0 and !ended.result.is_error) {
-                                        try write_body(writer.context, ended.result.text, ended.call.id);
-                                    }
+                            const failure = if (ended.result.is_error)
+                                tui.components.tool_card.splitFailure(ended.call.name, ended.result.text)
+                            else
+                                null;
+                            const body_text = if (failure) |parts| parts.body else ended.result.text;
+                            const write_body = if (self.live_writer) |writer| writer.write_tool_body else null;
+                            if (write_body) |write| {
+                                if (body_text.len > 0) try write(self.live_writer.?.context, body_text, ended.call.id);
+                            } else if (failure != null and body_text.len > 0 and self.live_tool_lines == 0) {
+                                const expanded = self.isExpanded();
+                                const preview = try tui.components.tool_card.formatBodyPreviewAlloc(
+                                    self.allocator,
+                                    self.tui_theme,
+                                    body_text,
+                                    if (expanded) 20 else tui.ConversationView.compact_tool_rows,
+                                    tui.terminal.terminalColumns(.stdout()),
+                                );
+                                defer self.allocator.free(preview.text);
+                                try self.toolSegment(preview.text, ended.call.id);
+                                if (preview.truncated) {
+                                    const hint = try tui.components.tool_card.formatBodyLineAlloc(self.allocator, self.tui_theme, if (expanded) "... (preview truncated)" else "... (Ctrl+O to expand)");
+                                    defer self.allocator.free(hint);
+                                    try self.toolSegment(hint, ended.call.id);
                                 }
                             }
-                            if (ended.result.is_error) {
-                                const err_line = try tui.components.tool_card.formatEndErrorAlloc(self.allocator, self.tui_theme, ended.result.text);
-                                defer self.allocator.free(err_line);
-                                try self.toolSegment(err_line, ended.call.id);
-                            } else {
-                                if (ended.result.details) |details_val| {
-                                    if (details_val == .object) {
-                                        if (std.mem.eql(u8, ended.call.name, "edit")) {
-                                            if (details_val.object.get("diff")) |diff_val| {
-                                                if (diff_val == .string and diff_val.string.len > 0) {
-                                                    if (self.fullscreen_view) |view| {
-                                                        try view.appendToolDiff(diff_val.string, ended.call.id);
-                                                    } else try self.writeDiffPreview(diff_val.string, ended.call.id);
-                                                }
+                            if (ended.result.details) |details| {
+                                if (details == .object) {
+                                    if (std.mem.eql(u8, ended.call.name, "edit") and failure == null) {
+                                        if (details.object.get("diff")) |diff| {
+                                            if (diff == .string and diff.string.len > 0) {
+                                                if (self.fullscreen_view) |view| {
+                                                    try view.appendToolDiff(diff.string, ended.call.id);
+                                                } else try self.writeDiffPreview(diff.string, ended.call.id);
                                             }
-                                        } else if (std.mem.eql(u8, ended.call.name, "bash")) {
-                                            if (details_val.object.get("fullOutputPath")) |path_val| {
-                                                if (path_val == .string and path_val.string.len > 0) {
-                                                    const spill = try tui.components.tool_card.formatSpillLineAlloc(self.allocator, self.tui_theme, path_val.string);
-                                                    defer self.allocator.free(spill);
-                                                    try self.toolSegment(spill, ended.call.id);
-                                                }
+                                        }
+                                    } else if (std.mem.eql(u8, ended.call.name, "bash")) {
+                                        if (details.object.get("fullOutputPath")) |path| {
+                                            if (path == .string and path.string.len > 0) {
+                                                const spill = try tui.components.tool_card.formatSpillLineAlloc(self.allocator, self.tui_theme, path.string);
+                                                defer self.allocator.free(spill);
+                                                try self.toolSegment(spill, ended.call.id);
                                             }
                                         }
                                     }
                                 }
+                            }
+                            if (failure) |parts| {
+                                const line = try tui.components.tool_card.formatEndErrorAlloc(self.allocator, self.tui_theme, parts.status);
+                                defer self.allocator.free(line);
+                                try self.toolSegment(line, ended.call.id);
+                            } else {
                                 const elapsed_ms: u64 = if (self.tool_started_ms > 0) blk: {
                                     const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
                                     break :blk if (now_ms > self.tool_started_ms) @intCast(now_ms - self.tool_started_ms) else 0;

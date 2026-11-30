@@ -628,7 +628,7 @@ class Handler(BaseHTTPRequestHandler):
                     bash_turns = sum(1 for m in messages if m['role'] == 'user' and m['content'] == 'stream-bash')
                     bash_results = sum(1 for r in results if r.get('tool_call_id', '').startswith('comp-bash-'))
                     if bash_results < bash_turns:
-                        cmd = "i=1; while [ $i -le 12 ]; do echo B$i; i=$((i+1)); done"
+                        cmd = "i=1; while [ $i -le 12 ]; do echo B$i; i=$((i+1)); done; exit 1"
                         c = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
                             'index': 0, 'id': f'comp-bash-{bash_turns}', 'type': 'function',
                             'function': {'name': 'bash', 'arguments': json.dumps({'command': cmd, 'timeout': 5})},
@@ -746,6 +746,23 @@ class Handler(BaseHTTPRequestHandler):
                         'index': 0, 'id': 'live-read', 'type': 'function',
                         'function': {'name': 'read', 'arguments': json.dumps({'path': 'live-read.txt'})},
                     }]}, 'finish_reason': 'tool_calls'}]}
+                    data = ('data: ' + json.dumps(response) + '\n\ndata: [DONE]\n\n').encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if user == 'fullscreen-failure':
+                    if messages[-1]['role'] == 'tool':
+                        assert messages[-1]['content'].endswith('\n\nCommand exited with code 1'), messages[-1]
+                        response = self.text('fullscreen failure checked')
+                    else:
+                        cmd = "i=1; while [ $i -le 12 ]; do printf 'failure output %02d\\n' \"$i\"; i=$((i+1)); done; exit 1"
+                        response = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': 'live-failure', 'type': 'function',
+                            'function': {'name': 'bash', 'arguments': json.dumps({'command': cmd})},
+                        }]}, 'finish_reason': 'tool_calls'}]}
                     data = ('data: ' + json.dumps(response) + '\n\ndata: [DONE]\n\n').encode()
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/event-stream')
@@ -2404,6 +2421,7 @@ def check_tui_components(root, environment, server):
         expect(b'[tool: bash]', start)
         expect(b'B1', start)
         expect(b'Ctrl+O to expand', start)
+        expect(b'Command exited with code 1', start)
         done1 = expect(b'bash stream done', start)
         expect(b'\x1b[?2004h', done1)
         assert b'B12' not in transcript[start:done1], transcript[start:done1]
@@ -2416,7 +2434,9 @@ def check_tui_components(root, environment, server):
         expect(b'\x1b[0m s', start)
         os.write(master, b'tream-bash\n')
         expect(b'B12', start)
+        expect(b'Command exited with code 1', start)
         done2 = expect(b'bash stream done', start)
+        assert transcript[start:done2].count(b'B12') == 1
         expect(b'\x1b[?2004h', done2)
         assert b'Ctrl+O to expand' not in transcript[start:], transcript[start:]
         os.write(master, b'\x0f')
@@ -3462,7 +3482,7 @@ def check_fullscreen_viewport(root, environment, server):
             'role': 'assistant', 'content': [{'tool_call': {
                 'id': 'fullscreen-read-1', 'name': 'read', 'arguments': {'path': 'first.txt'},
             }}, {'tool_call': {
-                'id': 'fullscreen-read-2', 'name': 'read', 'arguments': {'path': 'second.txt'},
+                'id': 'fullscreen-read-2', 'name': 'bash', 'arguments': {'command': 'exit 1'},
             }}],
         }},
         {'type': 'message', 'id': '3', 'parent_id': '2', 'message': {
@@ -3470,8 +3490,9 @@ def check_fullscreen_viewport(root, environment, server):
             'content': [{'text': 'first result marker\n' * 12}],
         }},
         {'type': 'message', 'id': '4', 'parent_id': '3', 'message': {
-            'role': 'tool_result', 'tool_call_id': 'fullscreen-read-2', 'tool_name': 'read',
-            'content': [{'text': 'second result marker\n' * 12}]
+            'role': 'tool_result', 'tool_call_id': 'fullscreen-read-2', 'tool_name': 'bash',
+            'is_error': True,
+            'content': [{'text': '\n'.join(['second result marker'] * 12) + '\n\nCommand exited with code 1'}],
         }},
         {'type': 'message', 'id': '5', 'parent_id': '4', 'message': {
             'role': 'assistant', 'content': [{'text': 'restored assistant'}],
@@ -3847,6 +3868,7 @@ def check_fullscreen_viewport(root, environment, server):
         assert frame.count(b'Input') == 2 and frame.count(b'Output') == 2, frame
         assert frame.count(b'(click to show more)') == 2, frame
         assert frame.count(b'first result marker') == frame.count(b'second result marker') == 2, frame
+        assert frame.count(b'Command exited with code 1') == 1, frame
         assert b'> restored user' in frame and b'> restored user' not in frame.split(b'\n')[1], frame
         assert b'first result marker' in frame and b'second result marker' in frame, frame
         assert b'click to show more' in frame, frame
@@ -3889,6 +3911,7 @@ def check_fullscreen_viewport(root, environment, server):
         os.write(master, f'\x1b[<0;5;{second_result_row}M\x1b[<0;5;{second_result_row}m'.encode())
         frame, pos = frame_with(b'second result marker', pos)
         assert frame.count(b'first result marker') >= 10 and frame.count(b'second result marker') == 12, frame
+        assert frame.count(b'Command exited with code 1') == 1, frame
         assert frame.count(b'(click to collapse)') == 2, frame
 
         second_hint_row = max(row for row, line in enumerate(frame.split(b'\n'), 1) if b'(click to collapse)' in line)
@@ -4183,6 +4206,18 @@ def check_fullscreen_viewport(root, environment, server):
             failed = expect(b'zpi: copy failed.', pos)
             frame, pos = frame_with(b'fullscreen-new-output', failed)
             assert not clipboard_capture.exists() and session.read_bytes() == saved
+
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 80, 0, 0))
+        os.write(master, b'fullscreen-failure\n')
+        frame, pos = frame_with(b'fullscreen failure checked', pos)
+        assert b'failure output 01' in frame and b'failure output 12' not in frame, frame
+        assert frame.count(b'Command exited with code 1') == 1, frame
+        hint_rows = [row for row, line in enumerate(frame.split(b'\n'), 1) if b'(click to show more)' in line]
+        assert hint_rows, frame
+        hint_row = hint_rows[-1]
+        os.write(master, mouse_report(0, 5, hint_row) + mouse_report(0, 5, hint_row, final='m'))
+        frame, pos = frame_with(b'failure output 12', pos)
+        assert frame.count(b'Command exited with code 1') == 1, frame
 
         os.write(master, b'/quit\n')
         leave = expect(b'\x1b[?1049l', pos)
