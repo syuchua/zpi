@@ -172,6 +172,27 @@ pub fn formatEndOkWithDurationAlloc(allocator: std.mem.Allocator, th: theme.Them
     return try out.toOwnedSlice(allocator);
 }
 
+/// Keep diagnostic output in the foldable body. Bash appends a stable status
+/// line to its result text; show that line even when its output is collapsed.
+pub fn splitFailure(tool_name: []const u8, text: []const u8) struct { body: []const u8, status: []const u8 } {
+    if (std.mem.eql(u8, tool_name, "bash")) {
+        if (std.mem.lastIndexOf(u8, text, "\n\n")) |end| {
+            const last = text[end + 2 ..];
+            const prefix = "Command exited with code ";
+            if (std.mem.eql(u8, last, "Command terminated without an exit code")) return .{ .body = text[0..end], .status = last };
+            if (std.mem.startsWith(u8, last, prefix)) {
+                const code = last[prefix.len..];
+                if (code.len > 0 and code.len <= 3) {
+                    var digits = true;
+                    for (code) |byte| digits = digits and std.ascii.isDigit(byte);
+                    if (digits) return .{ .body = text[0..end], .status = last };
+                }
+            }
+        }
+    }
+    return .{ .body = text, .status = "Failed" };
+}
+
 pub fn formatEndErrorAlloc(allocator: std.mem.Allocator, th: theme.Theme, err_text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
