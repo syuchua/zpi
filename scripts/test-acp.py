@@ -186,6 +186,14 @@ def main():
             second = acp.call("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "again"}]})
             assert second["result"]["stopReason"] == "end_turn", second
 
+            # A model chosen through set_config_option must survive later prompts
+            # in the same process instead of silently reverting to the startup model.
+            acp.call("session/set_config_option", {
+                "sessionId": session_id, "configId": "model", "value": "acp/acp-model-2",
+            })
+            third = acp.call("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "again"}]})
+            assert third["result"]["stopReason"] == "end_turn", third
+
             # Simulate Zed restarting its ACP process before reopening the thread.
             acp.process.stdin.close()
             acp.process.wait(timeout=10)

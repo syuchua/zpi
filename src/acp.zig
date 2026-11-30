@@ -46,6 +46,9 @@ const Server = struct {
     initialized: bool = false,
     eof: bool = false,
     session_id: ?[]u8 = null,
+    // Model selected through session/set_config_option, reapplied before each
+    // prompt so an in-process session change survives later turns.
+    model_spec: ?[]u8 = null,
     session_seq: u64 = 0,
     request_seq: u64 = 0,
     stop_reason: ?zpi.model.StopReason = null,
@@ -195,9 +198,13 @@ const Server = struct {
             }
         }
         if (!valid) return self.rpcError(id, -32602, "Model value is not an available option");
+        if (self.model_spec) |old| self.h.gpa.free(old);
+        self.model_spec = null;
         const switched = self.h.switchModel(value.string) catch |err| return self.rpcError(id, -32602, @errorName(err));
         switch (switched) {
-            .switched => {},
+            .switched => |summary| {
+                self.model_spec = self.h.gpa.print("{s}/{s}", .{ summary.provider, summary.model }) catch |err| return self.rpcError(id, -32603, @errorName(err));
+            },
             .listed => unreachable,
         }
         const options = self.configOptions(allocator) catch |err| return self.rpcError(id, -32603, @errorName(err));
@@ -359,6 +366,9 @@ const Server = struct {
         if (std.mem.trim(u8, text.items, " \t\r\n").len == 0) return self.rpcError(id, -32602, "Empty prompt");
         if (id != .string and id != .number_string and id != .integer)
             return self.rpcError(id, -32600, "session/prompt requires a string or integer id");
+        if (self.model_spec) |spec| {
+            _ = self.h.switchModel(spec) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        }
         const job = try self.h.gpa.create(PromptJob);
         errdefer self.h.gpa.destroy(job);
         const job_id: JobId = switch (id) {
@@ -601,6 +611,7 @@ pub fn run(h: *harness.Harness, interrupt: *zpi.model.Interrupt) !void {
         server.mutex.unlock(h.io);
         server.joinWorker();
         if (server.session_id) |session_id| h.gpa.free(session_id);
+        if (server.model_spec) |spec| h.gpa.free(spec);
     }
     const buffer = try h.gpa.alloc(u8, max_frame_bytes + 2);
     defer h.gpa.free(buffer);
