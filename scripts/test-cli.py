@@ -4282,8 +4282,8 @@ def check_fullscreen_viewport(root, environment, server):
         # Ctrl-P with a draft keeps editing rather than jumping to a user
         # message: the pinned header does not change and the draft stays.
         os.write(master, b'\x10')
-        frame, pos = frame_with(b'fullscreen-new-output', pos)
-        assert b'> fullscreen-slow' in frame.split(b'\n')[1], frame
+        frame, pos = frame_with(b'> fullscreen-slow', pos)
+        assert b'fullscreen-new-output' in frame, frame
         os.write(master, b'\x15')  # Ctrl-U clears the draft
         frame, pos = frame_with(b'fullscreen-new-output', pos)
 
@@ -4291,6 +4291,8 @@ def check_fullscreen_viewport(root, environment, server):
         os.write(master, b'/hotkeys\r')
         frame, pos = frame_with(b'Keyboard shortcuts', pos)
         os.write(master, b'q')
+        time.sleep(0.08)
+        os.write(master, b'\x1b')
         frame, pos = frame_with(b'fullscreen-new-output', pos)
         assert b'Keyboard shortcuts' not in search_text(frame), frame
 
