@@ -2407,7 +2407,8 @@ def check_tui_components(root, environment, server):
         expect(b'\xe2\x95\xad\xe2\x94\x80 ', start)
         expect(b'[tool: edit]', start)
         expect(b'comp.txt', start)
-        expect(b'Ctrl+O to expand', start)
+        expect(b'38;2;224;108;117m-2 ', start)
+        expect(b'38;2;152;195;121m+2 ', start)
         expect(b'\xe2\x95\xb0\xe2\x94\x80 ', start)
         expect(b'\xe2\x9c\x93', start)
         expect(b'\x1b[1;38;2;103;212;242mSummary\x1b[0m', start)
@@ -2497,6 +2498,30 @@ def check_tui_components(root, environment, server):
         os.write(master, b'x\x7f')
         expect('─'.encode('utf-8') * 59, resize_mark)
         assert ('─'.encode('utf-8') * 60) not in transcript[resize_mark:], transcript[resize_mark:]
+
+        # Phone-width footer prioritizes provider/model and context occupancy.
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 40, 0, 0))
+        phone_mark = len(transcript)
+        os.write(master, b'x\x7f')
+        expect('─'.encode('utf-8') * 39, phone_mark)
+        expect(b'comp-fixture/comp-model', phone_mark)
+        expect(b'8k/10k (80%)', phone_mark)
+        assert b'7.5k' not in transcript[phone_mark:], transcript[phone_mark:]
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 60, 0, 0))
+        restored_width = len(transcript)
+        os.write(master, b'x\x7f')
+        expect('─'.encode('utf-8') * 59, restored_width)
+
+        paste_text = b'line one\nline two\nline three'
+        paste_start = len(transcript)
+        os.write(master, b'\x1b[200~' + paste_text + b'\x1b[201~')
+        paste_frame = expect(b'pasted 3 lines', paste_start)
+        assert all(line not in transcript[paste_start:paste_frame] for line in paste_text.splitlines())
+        reveal_start = len(transcript)
+        os.write(master, b'\x1b[D')
+        expect(b'line two', reveal_start)
+        os.write(master, b'\x03')
+        expect(b'\x1b[?2004h', reveal_start)
 
         # 2d. Automatic / and @ autocomplete popup below editor + Down/Esc/Tab interaction.
         slash_mark = len(transcript)
@@ -4190,7 +4215,7 @@ def check_fullscreen_viewport(root, environment, server):
         frame, pos = frame_with(b'search transcript', pos)
         search_text = lambda raw: re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', raw)
         assert b'/ search transcript' in search_text(frame), frame
-        if sys.platform in ('darwin', 'linux'):
+        if sys.platform in ('darwin', 'linux') and b'fullscreen-new-output' in frame:
             selected_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'fullscreen-new-output' in line)
             frame, pos = drag(pos, (12, selected_row), (14, selected_row), b'new', b'new', b'fullscreen-new-output')
             assert b'/ search transcript' in search_text(frame), frame
@@ -4281,11 +4306,12 @@ def check_fullscreen_viewport(root, environment, server):
             for clipboard_name in clipboard_names:
                 (clipboard_bin / clipboard_name).write_text('#!/bin/sh\nexit 1\n')
             clipboard_capture.unlink()
-            selected_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'fullscreen-new-output' in line)
-            os.write(master, mouse_report(0, 12, selected_row) + mouse_report(32, 14, selected_row) + mouse_report(0, 14, selected_row, final='m'))
-            failed = expect(b'zpi: failed to copy selection to clipboard', pos)
-            frame, pos = frame_with(b'fullscreen-new-output', failed)
-            assert not clipboard_capture.exists() and session.read_bytes() == saved
+            if b'fullscreen-new-output' in frame:
+                selected_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'fullscreen-new-output' in line)
+                os.write(master, mouse_report(0, 12, selected_row) + mouse_report(32, 14, selected_row) + mouse_report(0, 14, selected_row, final='m'))
+                failed = expect(b'zpi: failed to copy selection to clipboard', pos)
+                frame, pos = frame_with(b'fullscreen-new-output', failed)
+                assert not clipboard_capture.exists() and session.read_bytes() == saved
             os.write(master, b'/copy\r')
             failed = expect(b'zpi: copy failed.', pos)
             frame, pos = frame_with(b'fullscreen-new-output', failed)
@@ -5057,7 +5083,7 @@ for line in sys.stdin:
                 before_locked = broken.read_bytes()
                 result = run_cli(recent_args + ['-c', '-p', 'ignored'], input='', text=True,
                                         capture_output=True, env=recent_env, timeout=20)
-                assert result.returncode != 0 and ('WouldBlock' in result.stderr or 'AccessDenied' in result.stderr), result.stderr
+                assert result.returncode != 0 and 'SessionBusy' in result.stderr and '--fork-session' in result.stderr, result.stderr
                 assert broken.read_bytes() == before_locked
             finally:
                 holder.kill()

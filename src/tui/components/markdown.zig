@@ -173,7 +173,7 @@ fn parseCodeLang(raw: []const u8) CodeLang {
     if (std.ascii.eqlIgnoreCase(lang, "js") or std.ascii.eqlIgnoreCase(lang, "ts") or std.ascii.eqlIgnoreCase(lang, "jsx") or std.ascii.eqlIgnoreCase(lang, "tsx") or std.ascii.eqlIgnoreCase(lang, "javascript") or std.ascii.eqlIgnoreCase(lang, "typescript")) return .js_ts;
     if (std.ascii.eqlIgnoreCase(lang, "py") or std.ascii.eqlIgnoreCase(lang, "python")) return .python;
     if (std.ascii.eqlIgnoreCase(lang, "sh") or std.ascii.eqlIgnoreCase(lang, "bash") or std.ascii.eqlIgnoreCase(lang, "zsh") or std.ascii.eqlIgnoreCase(lang, "shell")) return .shell;
-    if (std.ascii.eqlIgnoreCase(lang, "json") or std.ascii.eqlIgnoreCase(lang, "jsonc")) return .json;
+    if (std.ascii.eqlIgnoreCase(lang, "json") or std.ascii.eqlIgnoreCase(lang, "jsonc") or std.ascii.eqlIgnoreCase(lang, "context")) return .json;
     if (std.ascii.eqlIgnoreCase(lang, "diff") or std.ascii.eqlIgnoreCase(lang, "patch")) return .diff;
     return .plain;
 }

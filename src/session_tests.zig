@@ -47,6 +47,37 @@ test "torn final append is removed and a new message remains readable" {
     try std.testing.expectEqualStrings("new reply", active[1].message.content[0].text);
 }
 
+test "forked session snapshot is independent from a live writer and retains saved selection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/source.jsonl", .{&tmp.sub_path});
+    defer std.testing.allocator.free(source);
+    const destination = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/company.jsonl", .{&tmp.sub_path});
+    defer std.testing.allocator.free(destination);
+
+    var live = try session.Store.create(std.testing.allocator, std.testing.io, source, "/workspace");
+    defer live.deinit();
+    try live.setSessionConfig(.{ .provider = "fixture", .model = "model-a", .thinking = .high, .explicit_thinking = true });
+    _ = try live.appendMessage(.{ .role = .user, .content = &.{.{ .text = "home draft" }} });
+
+    try session.Store.forkSnapshot(std.testing.allocator, std.testing.io, source, destination);
+    try std.testing.expectError(error.SameSessionPath, session.Store.forkSnapshot(std.testing.allocator, std.testing.io, source, source));
+    try std.testing.expectError(error.SessionBusy, session.Store.open(std.testing.allocator, std.testing.io, source));
+
+    _ = try live.appendMessage(.{ .role = .assistant, .content = &.{.{ .text = "home continues" }} });
+
+    var copy = try session.Store.open(std.testing.allocator, std.testing.io, destination);
+    defer copy.deinit();
+    try std.testing.expectEqualStrings("fixture", copy.session_config.?.provider);
+    try std.testing.expectEqualStrings("model-a", copy.session_config.?.model);
+    try std.testing.expect(copy.session_config.?.explicit_thinking);
+    try std.testing.expectEqual(@as(usize, 1), copy.entries.items.len);
+    try std.testing.expectEqualStrings("home draft", copy.entries.items[0].message.content[0].text);
+    try std.testing.expectEqualStrings("/workspace", copy.cwd);
+    _ = try copy.appendMessage(.{ .role = .assistant, .content = &.{.{ .text = "company continues" }} });
+    try std.testing.expectEqual(@as(usize, 2), copy.entries.items.len);
+}
+
 test "binary images round trip in v3 session records without changing legacy record versions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

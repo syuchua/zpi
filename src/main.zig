@@ -26,6 +26,7 @@ const help =
     \\       zpi models list|sync|set-default         Browse/sync model catalog or set default
     \\       zpi mcp list|add|login|remove            Manage stdio/HTTP/SSE MCP servers
     \\       zpi --import-pi-session SOURCE --session DESTINATION
+    \\       zpi --fork-session SOURCE --session DESTINATION
     \\
     \\Examples:
     \\  zpi doctor
@@ -51,6 +52,7 @@ const help =
     \\  --no-proxy             Explicitly connect directly
     \\  --cwd PATH             Working directory for tools and new sessions
     \\  --session PATH         Open an existing Zpi session or create one
+    \\  --fork-session SOURCE Copy a committed snapshot; combine with --session DESTINATION
     \\  --session-dir PATH     Session directory for new sessions and --continue
     \\                          Defaults to PI_CODING_AGENT_SESSION_DIR when set
     \\  -c, --continue         Continue the newest Zpi session for the working directory
@@ -213,6 +215,15 @@ fn run(init: std.process.Init) !void {
         if (argv.len != 5 or argv[2].len == 0 or !std.mem.eql(u8, argv[3], "--session") or argv[4].len == 0)
             return error.InvalidPiSessionImportArguments;
         return pi_session.convert(init.gpa, init.io, argv[2], argv[4]);
+    }
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--fork-session")) {
+        if (argv.len != 5 or argv[2].len == 0 or !std.mem.eql(u8, argv[3], "--session") or argv[4].len == 0)
+            return error.InvalidForkSessionArguments;
+        const cwd = try std.process.currentPathAlloc(init.io, a);
+        const source = try std.fs.path.resolveAlloc(a, &.{ cwd, argv[2] });
+        const destination = try std.fs.path.resolveAlloc(a, &.{ cwd, argv[4] });
+        try zpi.session.Store.forkSnapshot(init.gpa, init.io, source, destination);
+        return;
     }
     const input_tty = try std.Io.File.stdin().isTty(init.io);
     const output_tty = try std.Io.File.stdout().isTty(init.io);
@@ -473,6 +484,7 @@ fn run(init: std.process.Init) !void {
                 .resume_session = CliAdapter.resumeErased,
                 .session_source = if (std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb")) null else CliAdapter.sessionSourceErased,
                 .status_info = CliAdapter.statusInfoErased,
+                .error_hint = CliAdapter.errorHintErased,
                 .toggle_expand = CliAdapter.toggleExpandErased,
                 .tool_outputs_expanded = h.settings.tool_outputs_expanded,
                 .run_user_shell = CliAdapter.runUserShellErased,
@@ -693,6 +705,10 @@ const CliAdapter = struct {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (self.harness) |h| return try h.drainSteering(allocator);
         return try allocator.alloc([]u8, 0);
+    }
+
+    fn errorHintErased(err: anyerror) ?[]const u8 {
+        return if (error_hint.hintFor(@errorName(err))) |hint| hint.text else null;
     }
 
     fn statusInfoErased(context: *anyopaque) tui.components.chrome.FooterInfo {
