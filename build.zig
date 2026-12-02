@@ -135,7 +135,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "native_plugin", .module = native_plugin }},
+        .imports = &.{ .{ .name = "native_plugin", .module = native_plugin }, .{ .name = "native_json", .module = native_json }, .{ .name = "schema", .module = schema_mod } },
     });
     const native_tools = b.addModule("native_tools", .{
         .root_source_file = b.path("src/native_tools.zig"),

@@ -20,6 +20,7 @@ pub const Options = struct {
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     thinking: ?zpi.model.ThinkingLevel = null,
+    show_thinking: bool = false,
     endpoint: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     models_file: ?[]const u8 = null,
@@ -43,6 +44,7 @@ pub const Options = struct {
     append_system_prompt: std.ArrayList([]const u8) = .empty,
     skills: std.ArrayList([]const u8) = .empty,
     no_skills: bool = false,
+    trust_project: bool = false,
     trust_project_skills: bool = false,
     prompt_templates: std.ArrayList([]const u8) = .empty,
     no_prompt_templates: bool = false,
@@ -174,6 +176,10 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         }
         if (!positional_only and std.mem.eql(u8, arg, "--verbose")) {
             result.verbose = true;
+            continue;
+        }
+        if (!positional_only and std.mem.eql(u8, arg, "--show-thinking")) {
+            result.show_thinking = true;
             continue;
         }
         if (!positional_only and (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))) {
@@ -326,6 +332,13 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         }
         if (!positional_only and std.mem.eql(u8, arg, "--no-skills")) {
             result.no_skills = true;
+            continue;
+        }
+        if (!positional_only and std.mem.eql(u8, arg, "--trust-project")) {
+            result.trust_project = true;
+            result.trust_project_skills = true;
+            result.trust_project_prompts = true;
+            result.trust_project_mcp = true;
             continue;
         }
         if (!positional_only and std.mem.eql(u8, arg, "--trust-project-skills")) {
@@ -502,6 +515,17 @@ fn takeValue(args: []const [:0]const u8, index: *usize) ParseError![]const u8 {
     if (index.* + 1 >= args.len) return error.MissingValue;
     index.* += 1;
     return args[index.*];
+}
+
+test "unified project trust enables explicit project resource opt-ins" {
+    const a = std.testing.allocator;
+    var options = try parse(a, &.{ "--trust-project", "prompt" }, false, false);
+    defer options.prompt.deinit(a);
+    try std.testing.expect(options.trust_project);
+    try std.testing.expect(options.trust_project_skills);
+    try std.testing.expect(options.trust_project_prompts);
+    try std.testing.expect(options.trust_project_mcp);
+    try std.testing.expect(!options.context_files);
 }
 
 test "security options are explicit and reject unknown capability ids" {
@@ -689,6 +713,9 @@ test "CLI parses modes, overrides, positionals and conflicts" {
     try std.testing.expectEqual(@as(usize, 2), native.native_plugins.items.len);
     try std.testing.expectEqualStrings("/tmp/one.so", native.native_plugins.items[0]);
     try std.testing.expectError(error.EmptyPluginPath, parse(std.testing.allocator, &.{ "--native-plugin=", "hi" }, false, false));
+    var show_thinking = try parse(std.testing.allocator, &.{ "--show-thinking", "-p", "hi" }, false, false);
+    defer show_thinking.prompt.deinit(std.testing.allocator);
+    try std.testing.expect(show_thinking.show_thinking);
     var thinking_opts = try parse(std.testing.allocator, &.{ "--thinking", "high", "hi" }, false, false);
     defer thinking_opts.prompt.deinit(std.testing.allocator);
     try std.testing.expectEqual(zpi.model.ThinkingLevel.high, thinking_opts.thinking.?);

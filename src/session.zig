@@ -5,6 +5,7 @@ const std = @import("std");
 const model = @import("model");
 const agent = @import("agent");
 const compaction = @import("compaction");
+const builtin = @import("builtin");
 
 pub const max_session_bytes = 128 * 1024 * 1024;
 pub const max_record_bytes = 8 * 1024 * 1024;
@@ -39,6 +40,13 @@ pub const SessionConfig = struct {
     model: []const u8,
     thinking: model.ThinkingLevel,
     explicit_thinking: bool = false,
+};
+
+const SessionConfigFile = struct {
+    version: u32,
+    session_path: []const u8,
+    session_inode: u64,
+    config: SessionConfig,
 };
 
 const Record = struct {
@@ -111,6 +119,7 @@ pub const Store = struct {
     file: ?std.Io.File = null,
     pending_create: bool = false,
     write_offset: u64 = 0,
+    file_inode: u64 = 0,
     corrupt_line: ?usize = null,
     failed: bool = false,
     session_config: ?SessionConfig = null,
@@ -136,6 +145,7 @@ pub const Store = struct {
         return store;
     }
     pub fn ensureMaterialized(self: *Store) !void {
+        if (self.failed) return error.SessionWriteFailed;
         if (!self.pending_create) return;
         const path = self.file_path orelse return;
         if (std.fs.path.dirname(path)) |parent| if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(self.io, parent);
@@ -146,8 +156,9 @@ pub const Store = struct {
             .lock_nonblocking = true,
             .permissions = .fromMode(0o600),
         });
+        // Bind the sidecar identity before any record write refreshes it.
+        self.file_inode = @intCast((try self.file.?.stat(self.io)).inode);
         try self.writeRecord(.{ .type = .session, .cwd = self.cwd });
-        if (self.session_config) |config| try self.writeRecord(.{ .type = .config, .config = config });
         for (self.entries.items) |entry| {
             if (entry.branch_summary) |bs| {
                 try self.writeRecord(.{ .type = .branch_summary, .id = entry.id, .parent_id = entry.parent_id, .from_id = bs.from_id, .summary = bs.summary });
@@ -158,6 +169,8 @@ pub const Store = struct {
             }
         }
         self.pending_create = false;
+        errdefer self.failed = true;
+        try self.refreshSessionConfigSidecar();
     }
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Store {
         return openForWorkspace(allocator, io, path, null);
@@ -178,6 +191,7 @@ pub const Store = struct {
         const file = store.file.?;
         const metadata = try file.stat(io);
         if (metadata.kind != .file) return error.SessionNotRegularFile;
+        store.file_inode = @intCast(metadata.inode);
         if (!try file.tryLock(io, .exclusive)) return error.WouldBlock;
         store.file_path = try store.arena.allocator().dupe(u8, path);
         const len = try file.length(io);
@@ -192,8 +206,8 @@ pub const Store = struct {
             defer allocator.free(normalized);
             if (!std.mem.eql(u8, expected, normalized)) return error.SessionCwdMismatch;
         }
-        // A newline is the commit marker. Remove a torn final record before
-        // appending; completed malformed records fail instead of being skipped.
+        try store.loadSessionConfigSidecar();
+        // The newline commit marker excludes a torn final record.
         if (store.write_offset < len) try file.setLength(io, store.write_offset);
         return store;
     }
@@ -205,6 +219,53 @@ pub const Store = struct {
         self.arena.deinit();
         self.* = undefined;
     }
+    fn sessionConfigPath(self: *const Store, allocator: std.mem.Allocator) !?[]u8 {
+        const path = self.file_path orelse return null;
+        return try allocator.print("{s}.config.json", .{path});
+    }
+
+    fn loadSessionConfigSidecar(self: *Store) !void {
+        const path = try self.sessionConfigPath(self.allocator) orelse return;
+        defer self.allocator.free(path);
+        const fd = std.posix.openat(std.Io.Dir.cwd().handle, path, .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+            .NONBLOCK = true,
+        }, 0) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return error.InvalidSessionConfig,
+        };
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        defer file.close(self.io);
+        const stat = file.stat(self.io) catch return error.InvalidSessionConfig;
+        if (!privateConfigFile(file, stat) or stat.size > 4096) return error.InvalidSessionConfig;
+        const bytes = try self.allocator.alloc(u8, @intCast(stat.size));
+        defer self.allocator.free(bytes);
+        if ((file.readPositionalAll(self.io, bytes, 0) catch return error.InvalidSessionConfig) != bytes.len) return error.InvalidSessionConfig;
+        const parsed = std.json.parseFromSlice(SessionConfigFile, self.allocator, bytes, .{ .ignore_unknown_fields = false, .max_value_len = 4096 }) catch return error.InvalidSessionConfig;
+        defer parsed.deinit();
+        if (parsed.value.version != 1) return error.UnsupportedSessionConfigVersion;
+        const session_path = self.file_path orelse return;
+        if (self.file_inode == 0) return;
+        if (!std.mem.eql(u8, parsed.value.session_path, session_path) or parsed.value.session_inode != self.file_inode) return;
+        try self.updateSessionConfig(parsed.value.config, false);
+    }
+
+    fn privateConfigFile(file: std.Io.File, stat: std.Io.File.Stat) bool {
+        if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return false;
+        if (comptime builtin.os.tag == .linux) {
+            var metadata: std.os.linux.Statx = undefined;
+            const rc = std.os.linux.statx(file.handle, "", std.os.linux.AT.EMPTY_PATH, .{ .UID = true }, &metadata);
+            return rc == 0 and metadata.mask.UID and metadata.uid == std.os.linux.geteuid();
+        }
+        if (comptime builtin.os.tag == .macos or builtin.os.tag.isBSD()) {
+            var metadata: std.c.Stat = undefined;
+            return std.c.fstat(file.handle, &metadata) == 0 and metadata.uid == std.c.geteuid();
+        }
+        return false;
+    }
+
     fn clearSessionConfig(self: *Store) void {
         if (self.session_config) |config| {
             self.allocator.free(config.provider);
@@ -214,12 +275,13 @@ pub const Store = struct {
     }
 
     pub fn setSessionConfig(self: *Store, config: SessionConfig) !void {
+        if (self.failed) return error.SessionWriteFailed;
         try self.updateSessionConfig(config, true);
     }
 
     fn updateSessionConfig(self: *Store, config: SessionConfig, persist: bool) !void {
         for ([_][]const u8{ config.provider, config.model }) |id| {
-            if (id.len == 0 or std.mem.indexOfScalar(u8, id, 0) != null or !std.unicode.utf8ValidateSlice(id)) return error.InvalidSessionConfig;
+            if (id.len == 0 or id.len > 1024 or std.mem.indexOfScalar(u8, id, 0) != null or !std.unicode.utf8ValidateSlice(id)) return error.InvalidSessionConfig;
         }
         if (self.session_config) |previous| {
             if (previous.thinking == config.thinking and previous.explicit_thinking == config.explicit_thinking and
@@ -230,9 +292,34 @@ pub const Store = struct {
         errdefer self.allocator.free(owned.provider);
         owned.model = try self.allocator.dupe(u8, config.model);
         errdefer self.allocator.free(owned.model);
-        if (persist) try self.writeRecord(.{ .type = .config, .config = owned });
         self.clearSessionConfig();
         self.session_config = owned;
+        // The session record file is created lazily, so the sidecar is the only
+        // durable copy of the config until the first record is written.
+        if (persist) try self.refreshSessionConfigSidecar();
+    }
+
+    fn refreshSessionConfigSidecar(self: *Store) !void {
+        // The sidecar is bound to one inode, so it is only meaningful once the
+        // record file exists. Before that the config lives in memory and is
+        // written together with the first record.
+        if (self.file_inode == 0) return;
+        if (self.session_config) |config| try self.writeSessionConfigSidecar(config);
+    }
+
+    fn writeSessionConfigSidecar(self: *Store, config: SessionConfig) !void {
+        const path = try self.sessionConfigPath(self.allocator) orelse return;
+        defer self.allocator.free(path);
+        var atomic = try std.Io.Dir.cwd().createFileAtomic(self.io, path, .{ .permissions = .fromMode(0o600), .replace = true });
+        defer atomic.deinit(self.io);
+        const session_path = self.file_path orelse return;
+        const encoded = try std.json.Stringify.valueAlloc(self.allocator, SessionConfigFile{ .version = 1, .session_path = session_path, .session_inode = self.file_inode, .config = config }, .{});
+        defer self.allocator.free(encoded);
+        if (encoded.len + 1 > 4096) return error.InvalidSessionConfig;
+        try atomic.file.writePositionalAll(self.io, encoded, 0);
+        try atomic.file.writePositionalAll(self.io, "\n", encoded.len);
+        try atomic.file.sync(self.io);
+        try atomic.replace(self.io);
     }
 
     pub fn appendMessage(self: *Store, message: model.Message) ![]const u8 {
@@ -430,6 +517,7 @@ pub const Store = struct {
         try file.writePositionalAll(self.io, line, self.write_offset);
         try file.sync(self.io);
         self.write_offset += line.len;
+        if (!self.pending_create and self.file_path != null) try self.refreshSessionConfigSidecar();
     }
     fn parse(self: *Store, bytes: []const u8) !void {
         var offset: usize = 0;
@@ -544,6 +632,7 @@ pub const Store = struct {
                     self.active_leaf = entry.id;
                     self.next_id = @max(self.next_id, number + 1);
                 },
+                // Read the development format introduced before sidecars.
                 .config => {
                     if (!header_seen) return error.MissingSessionHeader;
                     try self.updateSessionConfig(record.config orelse return error.InvalidSessionConfig, false);

@@ -10,6 +10,7 @@ pub const renderer = @import("tui/renderer.zig");
 pub const components = struct {
     pub const text_selection = @import("tui/text_selection.zig");
     pub const markdown = @import("tui/components/markdown.zig");
+    pub const diff_view = @import("tui/components/diff_view.zig");
     pub const message = @import("tui/components/message.zig");
     pub const tool_card = @import("tui/components/tool_card.zig");
     pub const chrome = @import("tui/components/chrome.zig");
@@ -157,6 +158,13 @@ fn topVisibleLineId(a: std.mem.Allocator, view: *const ConversationView, width: 
         };
         pending = false;
         const text = if (line_id) |line| view.lineAt(line) orelse continue else view.pending.items;
+        if (line_id) |line| if (view.diffAt(line)) |diff| {
+            const height = diff.height(width);
+            if (used_rows + height > body_rows) break;
+            used_rows += height;
+            top_id = line;
+            continue;
+        };
         const row_limit = if (line_id) |line| view.toolBodyRowLimit(line) else null;
         const wrap_width = if (row_limit != null) ConversationView.toolBodyWidth(width) else @max(1, width);
         const wrapped_full = try terminal.wrapAnsiAlloc(a, text, wrap_width);
@@ -279,6 +287,23 @@ fn renderFullscreenConversation(
             pending = false;
             const text = if (line_id) |line| view.lineAt(line) orelse continue else view.pending.items;
             const tool_kind = if (line_id) |line| view.toolRowKind(line) else null;
+            if (line_id) |line| if (view.diffAt(line)) |diff| {
+                const formatted = try components.diff_view.formatRow(a, th, diff, width);
+                var parts = std.mem.splitBackwardsScalar(u8, formatted, '\n');
+                var wrap_from_end: usize = 0;
+                while (body.items.len < body_rows) : (wrap_from_end += 1) {
+                    var part = parts.next() orelse break;
+                    if (search_query) |query| if (view.search_hit_row == line) {
+                        part = try components.search.highlightAlloc(a, th, part, query);
+                    };
+                    try body.append(a, .{
+                        .text = part,
+                        .hit = .{ .id = line, .wrap_from_end = wrap_from_end, .prefix = if (width >= 3) 2 else 0, .selectable = diff.kind != .columns },
+                        .kind = .text,
+                    });
+                }
+                continue;
+            };
             const row_limit = if (line_id) |line| view.toolBodyRowLimit(line) else null;
             const wrap_width = if (row_limit != null) ConversationView.toolBodyWidth(width) else @max(1, width);
             var wrapped = try terminal.wrapAnsiAlloc(a, text, wrap_width);
@@ -479,9 +504,6 @@ fn appendToolPanelRow(rows_out: *std.ArrayList([]const u8), a: std.mem.Allocator
     try th.appendOpen(&row, a, theme.Theme.tool_panel);
     if (kind == .hint) try th.appendOpen(&row, a, theme.Theme.tool_hint);
     if (kind == .output_title) try th.appendOpen(&row, a, theme.Theme.tool_output);
-    if (kind == .diff_add) try th.appendOpen(&row, a, theme.Theme.diff_add);
-    if (kind == .diff_del) try th.appendOpen(&row, a, theme.Theme.diff_del);
-    if (kind == .diff_hunk) try th.appendOpen(&row, a, theme.Theme.diff_hunk);
     var pos: usize = 0;
     while (pos < clipped.items.len) {
         if (clipped.items[pos] == '\x1b') {
@@ -490,13 +512,6 @@ fn appendToolPanelRow(rows_out: *std.ArrayList([]const u8), a: std.mem.Allocator
             try row.appendSlice(a, seq);
             if (std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, "\x1b[m")) {
                 try th.appendOpen(&row, a, theme.Theme.tool_panel);
-                const diff_role: ?theme.ColorSpec = switch (kind) {
-                    .diff_add => theme.Theme.diff_add,
-                    .diff_del => theme.Theme.diff_del,
-                    .diff_hunk => theme.Theme.diff_hunk,
-                    else => null,
-                };
-                if (diff_role) |role| try th.appendOpen(&row, a, role);
             }
             pos = end;
         } else {
@@ -633,10 +648,13 @@ pub const LiveWriter = struct {
     context: *anyopaque,
     write_segment: *const fn (*anyopaque, []const u8, []const u8, []const u8) anyerror!void,
     write_markdown: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    write_thinking: ?*const fn (*anyopaque, []const u8, bool) anyerror!void = null,
+    finish_markdown: ?*const fn (*anyopaque) anyerror!void = null,
     set_phase: ?*const fn (*anyopaque, components.chrome.Phase, []const u8) void = null,
     set_progress: ?*const fn (*anyopaque, ?u8, []const u8) void = null,
     write_tool_text: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
     write_tool_body: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
+    write_tool_diff: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
     write_notice: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     approve_once: ?*const fn (*anyopaque, agent.security.Request, ?agent.model.Cancel) anyerror!agent.security.ApprovalOutcome = null,
 };
@@ -2998,6 +3016,7 @@ test {
     _ = theme;
     _ = renderer;
     _ = components.markdown;
+    _ = components.diff_view;
     _ = components.message;
     _ = components.tool_card;
     _ = components.chrome;
@@ -3046,6 +3065,8 @@ const LiveScreen = struct {
     conversation_view: ?*ConversationView = null,
     painter: ?*renderer.FullscreenRenderer = null,
     md: components.markdown.MarkdownStyler = .{},
+    markdown_active: bool = false,
+    markdown_open_line: bool = false,
     loader: components.chrome.Loader = .{},
     mutex: std.Io.Mutex = .init,
     pending_line: std.ArrayList(u8) = .empty,
@@ -3107,10 +3128,13 @@ const LiveScreen = struct {
             .context = self,
             .write_segment = writeSegmentErased,
             .write_markdown = writeMarkdownErased,
+            .write_thinking = if (self.conversation_view != null) writeThinkingErased else null,
+            .finish_markdown = finishMarkdownErased,
             .set_phase = setPhaseErased,
             .set_progress = setProgressErased,
             .write_tool_text = if (self.conversation_view != null) writeToolTextErased else null,
             .write_tool_body = if (self.conversation_view != null) writeToolBodyErased else null,
+            .write_tool_diff = if (self.conversation_view != null) writeToolDiffErased else null,
             .write_notice = writeNoticeErased,
             .approve_once = approveOnceErased,
         };
@@ -3157,6 +3181,27 @@ const LiveScreen = struct {
     fn writeMarkdownErased(context: *anyopaque, delta: []const u8) anyerror!void {
         const self: *LiveScreen = @ptrCast(@alignCast(context));
         return self.writeMarkdown(delta);
+    }
+
+    fn writeThinkingErased(context: *anyopaque, text: []const u8, truncated: bool) anyerror!void {
+        const self: *LiveScreen = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.conversation_view.?.appendThinking(self.th, text, truncated);
+        self.notifyLocked();
+    }
+
+    fn finishMarkdownErased(context: *anyopaque) anyerror!void {
+        const self: *LiveScreen = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.markdown_active) return;
+        // Flush and style the last unterminated line, then reset fence state.
+        const has_pending = if (self.conversation_view) |view| view.pending.items.len > 0 else self.pending_line.items.len > 0 or self.markdown_open_line;
+        if (has_pending) try self.writeMarkdownLocked("\n");
+        self.md = .{};
+        self.markdown_active = false;
+        self.markdown_open_line = false;
     }
 
     fn writeNoticeErased(context: *anyopaque, text: []const u8) anyerror!void {
@@ -3271,6 +3316,13 @@ const LiveScreen = struct {
     fn writeMarkdown(self: *LiveScreen, delta: []const u8) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        return self.writeMarkdownLocked(delta);
+    }
+
+    fn writeMarkdownLocked(self: *LiveScreen, delta: []const u8) !void {
+        if (delta.len == 0) return;
+        self.markdown_active = true;
+        self.markdown_open_line = delta[delta.len - 1] != '\n';
         if (self.conversation_view) |view| {
             const clean = try terminal.safeUtf8Alloc(self.allocator, delta);
             defer self.allocator.free(clean);
@@ -3503,6 +3555,14 @@ const LiveScreen = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         try self.conversation_view.?.appendToolBody(text, id);
+        self.notifyLocked();
+    }
+
+    fn writeToolDiffErased(context: *anyopaque, text: []const u8, id: []const u8) anyerror!void {
+        const self: *LiveScreen = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.conversation_view.?.appendToolDiff(text, id);
         self.notifyLocked();
     }
 

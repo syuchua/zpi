@@ -25,6 +25,7 @@ pub const Options = struct {
     models_file: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
     pi_sdk: ?[]const u8 = null,
+    trust_project: bool = false,
     no_skills: bool = false,
     skills: []const []const u8 = &.{},
     trust_project_skills: bool = false,
@@ -191,17 +192,17 @@ fn mcpReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: 
     };
     try writer.print("  mcp:      {d} configured{s}\n", .{
         entries.len,
-        if (options.trust_project_mcp) " (project mcp.json trusted)" else "",
+        if (options.trust_project or options.trust_project_mcp) " (project mcp.json trusted)" else "",
     });
 }
 
 fn skillsReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
-    const found = skills.discover(a, io, options.host_cwd, options.cwd orelse options.host_cwd, options.home, options.environ.get("PI_CODING_AGENT_DIR"), options.skills, options.trust_project_skills, true) catch |err| {
+    const found = skills.discover(a, io, options.host_cwd, options.cwd orelse options.host_cwd, options.home, options.environ.get("PI_CODING_AGENT_DIR"), options.skills, options.trust_project or options.trust_project_skills, true) catch |err| {
         try writer.print("  skills:   unavailable ({s})\n", .{@errorName(err)});
         return;
     };
     defer skills.freeSkills(a, found);
-    try writer.print("  skills:   {d} available{s}\n", .{ found.len, if (options.trust_project_skills) " (project skills trusted)" else "" });
+    try writer.print("  skills:   {d} available{s}\n", .{ found.len, if (options.trust_project or options.trust_project_skills) " (project skills trusted)" else "" });
 }
 
 fn templatesReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
@@ -212,20 +213,23 @@ fn templatesReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, opt
         .agent_dir = options.environ.get("PI_CODING_AGENT_DIR"),
         .paths = options.prompt_templates,
         .defaults = true,
-        .trust_project = options.trust_project_prompts,
+        .trust_project = options.trust_project or options.trust_project_prompts,
     }) catch |err| {
         try writer.print("  templates: unavailable ({s})\n", .{@errorName(err)});
         return;
     };
-    try writer.print("  templates: {d} available{s}\n", .{ found.len, if (options.trust_project_prompts) " (project templates trusted)" else "" });
+    try writer.print("  templates: {d} available{s}\n", .{ found.len, if (options.trust_project or options.trust_project_prompts) " (project templates trusted)" else "" });
 }
 
 fn contextReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
     const project = options.cwd orelse options.host_cwd;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const project_settings = settings_mod.loadProjectScoped(arena.allocator(), io, project, options.environ) catch settings_mod.Settings{};
-    const opt_in: context_files.OptIn = .{ .setting = project_settings.load_project_context };
+    const project_settings = if (options.trust_project)
+        settings_mod.loadProjectScoped(arena.allocator(), io, project, options.environ) catch settings_mod.Settings{}
+    else
+        settings_mod.Settings{};
+    const opt_in: context_files.OptIn = .{ .setting = options.trust_project and project_settings.load_project_context };
     const report = context_files.probe(io, arena.allocator(), project) catch |err| {
         try writer.print("  context:  unavailable ({s})\n", .{@errorName(err)});
         return;

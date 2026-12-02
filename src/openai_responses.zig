@@ -22,7 +22,7 @@ pub const Config = struct {
     /// no `system` item in `input`, omits `max_output_tokens`). Also auto-enabled
     /// when `endpoint` contains `/codex/responses`.
     codex_backend: bool = false,
-    timeout_ms: i64 = 120000,
+    timeout_ms: i64 = http_transport.default_request_timeout_ms,
 };
 
 pub const min_output_tokens: u32 = 16;

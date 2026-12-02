@@ -197,6 +197,10 @@ pub const Agent = struct {
                 } else return err;
             };
             var reason = collected.reason orelse return error.MissingProviderCompletion;
+            // Tool schemas are validated at registration, but a provider can
+            // still emit arguments that violate them. Reject the whole batch
+            // before any side effect and answer every call, so history stays paired.
+            const rejected_batch = try self.validateCallBatch(turn_alloc, collected.calls.items);
             if (reason == .length and collected.text.items.len == 0 and collected.calls.items.len == 0 and !overflow_recovered) {
                 if (self.compaction_hook) |hook| {
                     if (hook.recover_overflow) |recover| {
@@ -231,9 +235,6 @@ pub const Agent = struct {
                 try sink.emit(sink.context, .settled);
                 return;
             }
-            const batch_has_invalid_arguments = for (collected.calls.items) |call| {
-                if (call.arguments_error != null) break true;
-            } else false;
             var steered = false;
             for (collected.calls.items) |call| {
                 if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
@@ -247,11 +248,8 @@ pub const Agent = struct {
                 const tool_started = model.Timing.start(self.timing, self.io);
                 const result: ToolResult = if (steered)
                     .{ .text = "Skipped due to queued user message.", .is_error = true }
-                else if (batch_has_invalid_arguments)
-                    .{ .text = if (call.arguments_error != null)
-                        "Tool call rejected: arguments must be a valid JSON object. No calls in this batch were executed. Re-issue the corrected tool calls."
-                    else
-                        "Tool call rejected because another call in this batch had invalid arguments. No calls in this batch were executed. Re-issue the corrected tool calls.", .is_error = true }
+                else if (rejected_batch) |reason_text|
+                    .{ .text = try std.fmt.allocPrint(turn_alloc, "{s} No calls in this batch were executed. Re-issue the corrected tool calls.", .{reason_text}), .is_error = true }
                 else
                     try self.executeTool(call, turn_alloc, sink);
                 model.Timing.finish(self.timing, self.io, tool_started, "tool_execute_only");
@@ -361,21 +359,29 @@ pub const Agent = struct {
         };
     }
 
-    /// Returns a model-visible error result when the arguments violate the
-    /// tool's declared JSON Schema, or null when they are acceptable. A tool
-    /// without an object schema is unconstrained; built-in decoders keep their
-    /// own checks, while plugin and MCP tools now fail closed here.
-    fn validateArguments(self: *Agent, allocator: std.mem.Allocator, tool: Tool, arguments: std.json.Value) !?ToolResult {
-        _ = self;
-        const outcome = try schema.validate(allocator, tool.definition.parameters, arguments);
-        return switch (outcome) {
-            .valid => null,
-            .invalid => |message| .{
-                .text = try std.fmt.allocPrint(allocator, "Invalid arguments for {s}: {s}", .{ tool.definition.name, message }),
-                .is_error = true,
-            },
-        };
+    /// Returns a rejection explanation when any call in the batch has invalid
+    /// arguments or a schema violation, so the caller fails the whole batch
+    /// closed. A tool without a declared schema is unconstrained; built-in
+    /// decoders keep their own checks, while plugin and MCP tools fail here.
+    fn validateCallBatch(self: *Agent, allocator: std.mem.Allocator, calls: []const model.ToolCall) !?[]const u8 {
+        for (calls) |call| {
+            if (call.arguments_error != null) return "Tool call rejected: arguments must be a valid JSON object.";
+            for (self.tools) |tool| {
+                if (!std.mem.eql(u8, call.name, tool.definition.name)) continue;
+                const outcome = schema.validate(allocator, tool.definition.parameters, call.arguments) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return "Tool call rejected: the declared tool schema is invalid.",
+                };
+                switch (outcome) {
+                    .valid => {},
+                    .invalid => |message| return try std.fmt.allocPrint(allocator, "Tool call rejected: {s}.", .{message}),
+                }
+                break;
+            }
+        }
+        return null;
     }
+
     const Update = struct {
         call: model.ToolCall,
         sink: Sink,
@@ -417,7 +423,6 @@ pub const Agent = struct {
             // Reject arguments that violate the tool's declared schema before any
             // side effect. Native plugins, MCP servers and built-ins all declare
             // schemas, but only this point sees every source uniformly.
-            if (try self.validateArguments(allocator, tool, call.arguments)) |rejection| return rejection;
             const result = tool.execute(tool.context, context, call.arguments) catch |err| {
                 // Tool adapters use Canceled for lost transport or interrupted
                 // execution as well as explicit cancellation.

@@ -404,7 +404,9 @@ test "session config tracks latest model and thinking selection through reload" 
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/config.jsonl", .{&tmp.sub_path});
+    const cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    defer a.free(cwd);
+    const path = try std.fs.path.resolveAlloc(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path, "config.jsonl" });
     defer a.free(path);
 
     var store = try session.Store.deferred(a, std.testing.io, path, "/workspace");

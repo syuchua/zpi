@@ -63,6 +63,7 @@ pub const Options = struct {
     append_system_prompt: []const []const u8 = &.{},
     skills: []const []const u8 = &.{},
     no_skills: bool = false,
+    trust_project: bool = false,
     trust_project_skills: bool = false,
     prompt_templates: []const []const u8 = &.{},
     no_prompt_templates: bool = false,
@@ -605,7 +606,7 @@ pub const Harness = struct {
             home,
             environ.get("PI_CODING_AGENT_DIR"),
             options.skills,
-            options.trust_project_skills,
+            options.trust_project or options.trust_project_skills,
             !options.no_skills,
         );
         errdefer skills.freeSkills(a, self.discovered_skills);
@@ -618,7 +619,7 @@ pub const Harness = struct {
             .agent_dir = environ.get("PI_CODING_AGENT_DIR"),
             .paths = options.prompt_templates,
             .defaults = !options.no_prompt_templates,
-            .trust_project = options.trust_project_prompts,
+            .trust_project = options.trust_project or options.trust_project_prompts,
         });
 
         self.tool_set = try zpi.tools.ToolSet.initWithOptions(gpa, .{
@@ -961,8 +962,8 @@ pub const Harness = struct {
 
     /// Project AGENTS.md/CLAUDE.md opt-in from the project's own
     /// `.zpi/agent/settings.json`. A user-level settings file never grants it.
-    pub fn projectContextSetting(self: *Harness, scratch: std.mem.Allocator) bool {
-        const project = settings_mod.loadProjectScoped(scratch, self.io, self.host_cwd, self.environ) catch return false;
+    pub fn projectContextSetting(self: *Harness, scratch: std.mem.Allocator, project_dir: []const u8) bool {
+        const project = settings_mod.loadProjectScoped(scratch, self.io, project_dir, self.environ) catch return false;
         return project.load_project_context;
     }
 

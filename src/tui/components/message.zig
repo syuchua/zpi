@@ -48,19 +48,43 @@ fn appendPanelPadding(out: *std.ArrayList(u8), allocator: std.mem.Allocator, th:
     try out.append(allocator, '\n');
 }
 
-pub fn formatThinkingHeaderAlloc(allocator: std.mem.Allocator, th: theme.Theme) ![]u8 {
+pub const thinking_preview_bytes = 16 * 1024;
+pub const folded_thinking_hint = "· reasoning folded (Ctrl+O to expand)";
+
+pub fn isThinkingSummary(text: []const u8) bool {
+    return text.len <= 240 and std.mem.indexOfScalar(u8, text, '\n') == null;
+}
+
+pub fn thinkingPrefix(text: []const u8, limit: usize) usize {
+    var end = @min(text.len, limit);
+    while (end > 0 and end < text.len and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
+    return end;
+}
+
+pub fn formatThinkingBlockAlloc(allocator: std.mem.Allocator, th: theme.Theme, text: []const u8, truncated: bool, expanded: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try th.paint(&out, allocator, theme.Theme.thinking, "· thinking");
+    if (!expanded and (truncated or !isThinkingSummary(text))) {
+        try th.paint(&out, allocator, theme.Theme.thinking, "· reasoning folded (Ctrl+O for future replies)");
+    } else {
+        try th.paint(&out, allocator, theme.Theme.thinking, "· reasoning");
+        try out.append(allocator, '\n');
+        const body = try formatThinkingDeltaAlloc(allocator, th, text);
+        defer allocator.free(body);
+        try out.appendSlice(allocator, body);
+        if (truncated) try out.appendSlice(allocator, "\n· reasoning preview limit reached");
+    }
     try out.append(allocator, '\n');
-    return try out.toOwnedSlice(allocator);
+    return out.toOwnedSlice(allocator);
 }
 
 pub fn formatThinkingDeltaAlloc(allocator: std.mem.Allocator, th: theme.Theme, delta: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try th.appendOpen(&out, allocator, theme.Theme.thinking);
-    try terminal.appendSanitizedText(&out, allocator, delta);
+    const safe = try terminal.safeUtf8Alloc(allocator, delta);
+    defer allocator.free(safe);
+    try out.appendSlice(allocator, safe);
     try th.appendClose(&out, allocator);
     return try out.toOwnedSlice(allocator);
 }

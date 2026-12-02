@@ -57,8 +57,14 @@ def measure(command, directory, environment, expected):
                 signal.alarm(0)
         stdout.seek(0)
         stderr.seek(0)
-        if process.returncode != 0 or stdout.read() != expected or stderr.read(1):
-            raise RuntimeError(f'{command[1]} returned unexpected output or exit status {process.returncode}')
+        stdout_bytes = stdout.read()
+        stderr_bytes = stderr.read()
+        if process.returncode != 0 or stdout_bytes != expected or stderr_bytes:
+            detail = stderr_bytes.decode(errors='replace').strip()
+            raise RuntimeError(
+                f'{command[1]} returned unexpected output or exit status {process.returncode}: '
+                f'{detail or stdout_bytes[:512]!r}'
+            )
     rss_bytes = usage.ru_maxrss if platform.system() == 'Darwin' else usage.ru_maxrss * 1024
     return {'elapsed_ns': elapsed, 'peak_rss_bytes': rss_bytes,
             'cpu_seconds': usage.ru_utime + usage.ru_stime}
@@ -79,10 +85,14 @@ def summarize(samples):
 def create_session(path, directory, count):
     with path.open('w', encoding='utf-8') as transcript:
         print(json.dumps({'type': 'session', 'version': 3, 'id': 'bench', 'cwd': str(directory)}), file=transcript)
-        for index in range(count):
+        for index in range(count - 1):
             print(json.dumps({'type': 'message', 'id': str(index), 'parentId': str(index - 1) if index else None,
                               'message': {'role': 'user', 'content': f'Synthetic message {index} ' + 'x' * 128}}),
                   file=transcript)
+        # The last imported user entry is the turn that the provider must answer.
+        # Without it, session restore correctly resumes the last synthetic prompt.
+        print(json.dumps({'type': 'message', 'id': str(count - 1), 'parentId': str(count - 2) if count > 1 else None,
+                          'message': {'role': 'user', 'content': 'Resume benchmark'}}), file=transcript)
 
 
 def main():
@@ -98,6 +108,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix='zpi-benchmark-') as scratch, HTTPServer(('127.0.0.1', 0), Provider) as server:
         directory = Path(scratch).resolve()
         environment = {'PATH': os.defpath, 'HOME': scratch}
+        agent_dir = Path(scratch) / '.zpi' / 'agent'
+        agent_dir.mkdir(parents=True)
+        environment['PI_CODING_AGENT_DIR'] = str(agent_dir)
+        (agent_dir / 'settings.json').write_text(
+            json.dumps({'compaction': {'enabled': False}}), encoding='utf-8'
+        )
         base = [str(binary)]
         version = subprocess.check_output(base + ['--version'], cwd=directory, env=environment,
                                           stdin=subprocess.DEVNULL, timeout=30)
@@ -113,7 +129,7 @@ def main():
             config.write_text(json.dumps({'providers': {'bench': {
                 'api': 'openai-completions', 'baseUrl': f'http://127.0.0.1:{server.server_port}/v1',
                 'models': [{'id': 'benchmark'}],
-            }}}), encoding='utf-8')
+            }}, 'settings': {'compaction': {'enabled': False}}}), encoding='utf-8')
             for count in (128, 8192):
                 source = directory / 'source.jsonl'
                 session = directory / 'converted.jsonl'

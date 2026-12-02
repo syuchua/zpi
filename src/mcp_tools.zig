@@ -275,6 +275,7 @@ fn appendListingTools(
         const schema = field(remote, "inputSchema");
         if (name_value != .string or !mcp.validToolName(name_value.string) or schema != .object) return error.InvalidMcpTools;
         if (description_value != .null and (description_value != .string or description_value.string.len > 4096)) return error.InvalidMcpTools;
+        agent.schema.validateDefinition(a, schema) catch return error.InvalidMcpTools;
         const object_type = field(schema, "type");
         if (object_type != .string or !std.mem.eql(u8, object_type.string, "object")) return error.InvalidMcpTools;
         const function_name_owned = try formatToolName(a, server, name_value.string);
