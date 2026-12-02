@@ -153,6 +153,8 @@ pub const FooterInfo = struct {
     mcp_count: usize = 0,
     secure_mode: bool = false,
     expanded: bool = false,
+    /// At very narrow widths keep only provider/model and context occupancy.
+    responsive_min_cols: usize = 46,
 
     pub fn branch(self: *const FooterInfo) []const u8 {
         if (self.git_branch.len > 0) return self.git_branch;
@@ -269,6 +271,9 @@ pub const Footer = struct {
     }
 
     fn renderTopLineAlloc(allocator: std.mem.Allocator, th: theme.Theme, info: FooterInfo, max_cols: usize) ![]u8 {
+        if (max_cols < info.responsive_min_cols) {
+            return try renderNarrowModelLineAlloc(allocator, th, info, max_cols);
+        }
         var left: std.ArrayList(u8) = .empty;
         defer left.deinit(allocator);
         if (info.cwd.len > 0) {
@@ -326,7 +331,56 @@ pub const Footer = struct {
         return try joinAlignedLineAlloc(allocator, th, left.items, right.items, max_cols);
     }
 
+    fn renderNarrowModelLineAlloc(allocator: std.mem.Allocator, th: theme.Theme, info: FooterInfo, max_cols: usize) ![]u8 {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(allocator);
+        if (info.provider.len > 0 or info.model.len > 0) {
+            const owned_label = if (info.provider.len > 0 and info.model.len > 0)
+                try allocator.print("{s}/{s}", .{ info.provider, info.model })
+            else
+                null;
+            defer if (owned_label) |label| allocator.free(label);
+            const label = owned_label orelse if (info.model.len > 0) info.model else info.provider;
+            try th.appendOpen(&line, allocator, theme.Theme.muted);
+            _ = try terminal.appendClippedText(&line, allocator, label, max_cols);
+            try th.appendClose(&line, allocator);
+        }
+        return try clippedOwned(allocator, line.items, max_cols);
+    }
+
+    fn renderNarrowContextLineAlloc(allocator: std.mem.Allocator, th: theme.Theme, info: FooterInfo, max_cols: usize) ![]u8 {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(allocator);
+        if (info.context_window > 0) {
+            var used_buf: [24]u8 = undefined;
+            var win_buf: [24]u8 = undefined;
+            const pct = @min(@as(u64, 100), (info.context_tokens *| 100) / info.context_window);
+            const role = if (pct >= 90) theme.Theme.tool_err else if (pct >= 70) theme.Theme.warn else theme.Theme.muted;
+            try th.appendOpen(&line, allocator, role);
+            try line.print(allocator, "{s}/{s} ({d}%)", .{
+                formatTokensBuf(&used_buf, info.context_tokens),
+                formatTokensBuf(&win_buf, info.context_window),
+                pct,
+            });
+            try th.appendClose(&line, allocator);
+        } else if (info.context_tokens > 0) {
+            var used_buf: [24]u8 = undefined;
+            try th.appendOpen(&line, allocator, theme.Theme.muted);
+            try line.print(allocator, "~{s} tok", .{formatTokensBuf(&used_buf, info.context_tokens)});
+            try th.appendClose(&line, allocator);
+        }
+        return try clippedOwned(allocator, line.items, max_cols);
+    }
+
+    fn clippedOwned(allocator: std.mem.Allocator, text: []const u8, max_cols: usize) ![]u8 {
+        var clipped: std.ArrayList(u8) = .empty;
+        errdefer clipped.deinit(allocator);
+        _ = try terminal.appendTruncatedAnsi(&clipped, allocator, text, max_cols, "…");
+        return try clipped.toOwnedSlice(allocator);
+    }
+
     fn renderBottomLineAlloc(allocator: std.mem.Allocator, th: theme.Theme, info: FooterInfo, max_cols: usize) ![]u8 {
+        if (max_cols < info.responsive_min_cols) return try renderNarrowContextLineAlloc(allocator, th, info, max_cols);
         var left: std.ArrayList(u8) = .empty;
         defer left.deinit(allocator);
         var has_left = false;
@@ -485,6 +539,26 @@ test "Loader and Footer clip to width and format model, thinking, git branch, us
     defer for (f_narrow) |line| a.free(line);
     try std.testing.expect(terminal.visibleWidth(f_narrow[0]) <= 18);
     try std.testing.expect(terminal.visibleWidth(f_narrow[1]) <= 18);
+
+    const f_phone = try Footer.renderLinesAlloc(a, th, .{
+        .provider = "openai",
+        .model = "gpt-5-mobile-preview",
+        .cwd = "/Users/dev/workspace/zpi",
+        .git_branch = "feat/long-branch",
+        .input_tokens = 10000,
+        .output_tokens = 2000,
+        .context_tokens = 10000,
+        .context_window = 1_000_000,
+        .secure_mode = true,
+        .queued_count = 2,
+    }, 32);
+    defer for (f_phone) |line| a.free(line);
+    try std.testing.expect(std.mem.indexOf(u8, f_phone[0], "openai/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f_phone[0], "cwd") == null);
+    try std.testing.expect(std.mem.indexOf(u8, f_phone[1], "10k/1M (1%)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f_phone[1], "↑") == null);
+    try std.testing.expect(terminal.visibleWidth(f_phone[0]) <= 32);
+    try std.testing.expect(terminal.visibleWidth(f_phone[1]) <= 32);
 
     const f_warn = try Footer.renderLinesAlloc(a, theme.Theme.init(.truecolor), .{
         .provider = "openai",

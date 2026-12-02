@@ -176,6 +176,41 @@ pub const Store = struct {
         return openForWorkspace(allocator, io, path, null);
     }
 
+    /// Validate and copy one bounded read of the source's complete records. The
+    /// source writer can keep its lock because committed records are append-only.
+    pub fn forkSnapshot(allocator: std.mem.Allocator, io: std.Io, source_path: []const u8, destination_path: []const u8) !void {
+        if (std.mem.eql(u8, source_path, destination_path)) return error.SameSessionPath;
+        var source = memory(allocator, io);
+        defer source.deinit();
+        const handle = try std.posix.openat(std.Io.Dir.cwd().handle, source_path, .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+            .NONBLOCK = true,
+        }, 0);
+        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
+        defer file.close(io);
+        const metadata = try file.stat(io);
+        if (metadata.kind != .file) return error.SessionNotRegularFile;
+        if (metadata.size > max_session_bytes) return error.SessionTooLarge;
+        source.file_inode = @intCast(metadata.inode);
+        source.file_path = source_path;
+        const bytes = try allocator.alloc(u8, @intCast(metadata.size));
+        defer allocator.free(bytes);
+        if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.SessionChanged;
+        try source.parse(bytes);
+        try source.loadSessionConfigSidecar();
+
+        var target = try std.Io.Dir.cwd().createFileAtomic(io, destination_path, .{ .permissions = .fromMode(0o600) });
+        defer target.deinit(io);
+        var offset = source.write_offset;
+        try target.file.writePositionalAll(io, bytes[0..@intCast(offset)], 0);
+        // Embed the saved selection so the snapshot publishes as a single file.
+        if (source.session_config) |config| try writeRecordAt(allocator, io, target.file, &offset, .{ .type = .config, .config = config });
+        try target.file.sync(io);
+        try target.link(io);
+    }
+
     pub fn openForWorkspace(allocator: std.mem.Allocator, io: std.Io, path: []const u8, cwd: ?[]const u8) !Store {
         var store = memory(allocator, io);
         errdefer store.deinit();
@@ -192,7 +227,7 @@ pub const Store = struct {
         const metadata = try file.stat(io);
         if (metadata.kind != .file) return error.SessionNotRegularFile;
         store.file_inode = @intCast(metadata.inode);
-        if (!try file.tryLock(io, .exclusive)) return error.WouldBlock;
+        if (!try file.tryLock(io, .exclusive)) return error.SessionBusy;
         store.file_path = try store.arena.allocator().dupe(u8, path);
         const len = try file.length(io);
         if (len > max_session_bytes) return error.SessionTooLarge;

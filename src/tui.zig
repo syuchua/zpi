@@ -71,18 +71,23 @@ fn writeConversationText(io: std.Io, output: std.Io.File, view: ?*ConversationVi
     try output.writeStreamingAll(io, text);
 }
 
-fn reportTurnError(io: std.Io, view: ?*ConversationView, colored: bool, err: anyerror) !void {
+fn reportTurnError(io: std.Io, view: ?*ConversationView, colored: bool, err: anyerror, hint: ?[]const u8) !void {
     if (view) |conversation| {
         try conversation.appendText("\n");
         if (colored) try conversation.appendText("\x1b[31m");
         try conversation.appendText("zpi: ");
         try conversation.appendText(@errorName(err));
+        if (hint) |text| {
+            try conversation.appendText(" — ");
+            try conversation.appendText(text);
+        }
         if (colored) try conversation.appendText("\x1b[0m");
         try conversation.appendText("\n");
         return;
     }
     var line: [128]u8 = undefined;
     try writeTuiError(io, try std.fmt.bufPrint(&line, "zpi: {s}", .{@errorName(err)}), colored);
+    if (hint) |text| try writeTuiError(io, text, colored);
 }
 
 test {
@@ -210,7 +215,10 @@ fn renderFullscreenConversation(
     if (size.row != view.frame_size.row or size.col != view.frame_size.col) view.clearCopiedNotice();
     if (view.copy_notice_until_ms != null) _ = view.expireCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds());
     try view.layoutTools(width);
-    const prompt_rows = computeLayout(editor.buf.items, editor.cursor, width, 2).end_row + 1;
+    var paste_label: [64]u8 = undefined;
+    const editor_text = editor.displayText(&paste_label, width);
+    const display_cursor = if (editor.collapsed_paste) editor_text.len else editor.cursor;
+    const prompt_rows = if (editor.collapsed_paste) 1 else computeLayout(editor_text, display_cursor, width, 2).end_row + 1;
 
     const base_header_rows: usize = @intFromBool(rows >= 3);
     const base_layout = fullscreenChromeLayout(rows, width, base_header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing(), prompt_rows);
@@ -394,18 +402,17 @@ fn renderFullscreenConversation(
     }
     const editor_row = rows_out.items.len;
 
-    const text = editor.buf.items;
     const editor_content_width = @max(1, width -| prefix_width);
     var cursor_row: usize = 0;
     var cursor_col: usize = prefix_width;
     var row_offset: usize = 0;
     var line_start: usize = 0;
-    while (line_start <= text.len) {
-        const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
-        const line = text[line_start..line_end];
+    while (line_start <= editor_text.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, editor_text, line_start, '\n') orelse editor_text.len;
+        const line = editor_text[line_start..line_end];
         const is_first = line_start == 0;
-        const is_cursor_line = editor.cursor >= line_start and editor.cursor <= line_end;
-        const logical_cursor = if (is_cursor_line) editor.cursor - line_start else 0;
+        const is_cursor_line = display_cursor >= line_start and display_cursor <= line_end;
+        const logical_cursor = if (is_cursor_line) display_cursor - line_start else 0;
         const line_cursor = terminal.computeLayout(line, logical_cursor, width, if (is_first) prefix_width else 2);
         if (is_cursor_line) {
             cursor_row = row_offset + line_cursor.cursor_row;
@@ -415,7 +422,7 @@ fn renderFullscreenConversation(
         var current_row: std.ArrayList(u8) = .empty;
         defer current_row.deinit(a);
         if (is_first and prefix_width > 0) {
-            if (isBangMode(text)) {
+            if (isBangMode(editor.buf.items)) {
                 try th.paint(&current_row, a, theme.Theme.tool_ok, "! ");
             } else try th.paint(&current_row, a, theme.Theme.accent, "> ");
         } else if (!is_first) {
@@ -423,15 +430,15 @@ fn renderFullscreenConversation(
         }
         const active_prompt_width = if (is_first) prefix_width else 2;
         var segment_start = line_start;
-        while (segment_start < line_end or (segment_start == line_end and line_start == text.len)) {
+        while (segment_start < line_end or (segment_start == line_end and line_start == editor_text.len)) {
             const available_width = @max(1, editor_content_width);
-            const remaining = text[segment_start..line_end];
+            const remaining = editor_text[segment_start..line_end];
             const take = terminal.advanceByColumns(remaining, available_width);
-            const segment_end = if (take == 0 and remaining.len > 0) segment_start + (std.unicode.utf8ByteSequenceLength(text[segment_start]) catch 1) else segment_start + take;
-            _ = try terminal.appendClippedText(&current_row, a, text[segment_start..@min(segment_end, line_end)], available_width);
-            if (editor.cursor >= segment_start and editor.cursor <= segment_end and is_cursor_line) {
+            const segment_end = if (take == 0 and remaining.len > 0) segment_start + (std.unicode.utf8ByteSequenceLength(editor_text[segment_start]) catch 1) else segment_start + take;
+            _ = try terminal.appendClippedText(&current_row, a, editor_text[segment_start..@min(segment_end, line_end)], available_width);
+            if (display_cursor >= segment_start and display_cursor <= segment_end and is_cursor_line) {
                 cursor_row = row_offset;
-                cursor_col = active_prompt_width + terminal.visibleWidth(text[segment_start..editor.cursor]);
+                cursor_col = active_prompt_width + terminal.visibleWidth(editor_text[segment_start..display_cursor]);
             }
             const row = if (is_first and row_offset == 0 and notice_on_editor)
                 try copiedNoticeRow(a, th, current_row.items, width, notice_label)
@@ -444,7 +451,7 @@ fn renderFullscreenConversation(
             segment_start = segment_end;
             try current_row.appendSlice(a, "  ");
         }
-        if (row_offset >= input_rows or line_end == text.len) break;
+        if (row_offset >= input_rows or line_end == editor_text.len) break;
         line_start = line_end + 1;
     }
     while (row_offset < input_rows) : (row_offset += 1) try rows_out.append(a, "");
@@ -764,6 +771,7 @@ pub const Submit = struct {
     resume_session: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     session_source: ?*const fn (*anyopaque) anyerror!?SessionSource = null,
     status_info: ?*const fn (*anyopaque) components.chrome.FooterInfo = null,
+    error_hint: ?*const fn (anyerror) ?[]const u8 = null,
     toggle_expand: ?*const fn (*anyopaque) bool = null,
     tool_outputs_expanded: bool = false,
     run_user_shell: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, ?agent.model.Cancel) anyerror!agent.ToolResult = null,
@@ -779,6 +787,10 @@ pub const Submit = struct {
     color_mode: ?theme.ColorMode = null,
     quiet_startup: bool = false,
     startup_info: StartupInfo = .{},
+
+    fn hintFor(self: Submit, err: anyerror) ?[]const u8 {
+        return if (self.error_hint) |hint| hint(err) else null;
+    }
 };
 
 fn copyLastReply(submit: Submit, screen: ScreenIo) !void {
@@ -1101,7 +1113,7 @@ pub fn run(io: std.Io, options: Submit) !void {
             if (std.mem.eql(u8, text, "/new")) {
                 try tc.eraseSubmittedPromptLine();
                 if (submit.new_session) |new_session| {
-                    new_session(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err);
+                    new_session(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
                 } else try tc.writeStderr("zpi: /new unavailable\n");
                 continue;
             }
@@ -1472,11 +1484,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                     path_arg = try submit.allocator.dupe(u8, chosen_path);
                     break :blk path_arg.?;
                 } else raw_arg;
-                run_resume(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
+                run_resume(submit.context, arg) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
             } else {
                 try tc.writeStderr("zpi: /resume unavailable\n");
             }
@@ -1485,7 +1493,7 @@ pub fn run(io: std.Io, options: Submit) !void {
         if (color and submit.set_live_writer != null) {
             try runTurnWithLiveEditor(io, input.handle, tc.file, &queue, &history, submit, submit.run, text, .streaming, &followups, &bg_queue, &carried_draft, use_sgr, th, tc.painter);
         } else {
-            submit.run(submit.context, text) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err);
+            submit.run(submit.context, text) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
         }
     }
 }
@@ -1714,6 +1722,7 @@ const summary_confirmation = "Send departed branch to provider? y/n";
 
 const EditorState = struct {
     allocator: std.mem.Allocator,
+    collapsed_paste: bool = false,
     buf: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     history_idx: ?usize = null,
@@ -1727,6 +1736,22 @@ const EditorState = struct {
         if (self.draft) |d| self.allocator.free(d);
         if (self.last_tab_prefix) |p| self.allocator.free(p);
         if (self.completion_hint) |h| self.allocator.free(h);
+    }
+
+    fn displayText(self: *const EditorState, label: *[64]u8, width: usize) []const u8 {
+        if (!self.collapsed_paste) return self.buf.items;
+        const breaks = std.mem.countScalar(u8, self.buf.items, '\n');
+        const lines = breaks + @intFromBool(self.buf.items[self.buf.items.len - 1] != '\n');
+        const summary = std.fmt.bufPrint(label, "[pasted {d} lines]", .{lines}) catch unreachable;
+        return summary[0..@min(summary.len, width -| 2)];
+    }
+
+    fn finishPaste(self: *EditorState) void {
+        self.collapsed_paste = std.mem.indexOfScalar(u8, self.buf.items, '\n') != null;
+    }
+
+    fn revealPasteOnEdit(self: *EditorState) void {
+        self.collapsed_paste = false;
     }
 
     fn resetCompletionTrack(self: *EditorState) void {
@@ -1743,12 +1768,14 @@ const EditorState = struct {
     fn insertSlice(self: *EditorState, bytes: []const u8) !void {
         if (bytes.len == 0) return;
         if (self.buf.items.len + bytes.len > max_prompt_bytes) return error.StreamTooLong;
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         try self.buf.insertSlice(self.allocator, self.cursor, bytes);
         self.cursor += bytes.len;
     }
 
     fn moveLeft(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (self.cursor == 0) return;
         self.cursor -= 1;
@@ -1756,6 +1783,7 @@ const EditorState = struct {
     }
 
     fn moveRight(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (self.cursor >= self.buf.items.len) return;
         const seq_len = std.unicode.utf8ByteSequenceLength(self.buf.items[self.cursor]) catch 1;
@@ -1763,18 +1791,21 @@ const EditorState = struct {
     }
 
     fn moveHome(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         const line_start = if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |nl| nl + 1 else 0;
         self.cursor = line_start;
     }
 
     fn moveEnd(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         const line_end = if (std.mem.indexOfScalarPos(u8, self.buf.items, self.cursor, '\n')) |nl| nl else self.buf.items.len;
         self.cursor = line_end;
     }
 
     fn moveWordLeft(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         while (self.cursor > 0 and std.ascii.isWhitespace(self.buf.items[self.cursor - 1])) : (self.cursor -= 1) {}
         while (self.cursor > 0 and !std.ascii.isWhitespace(self.buf.items[self.cursor - 1])) {
@@ -1784,6 +1815,7 @@ const EditorState = struct {
     }
 
     fn moveWordRight(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         while (self.cursor < self.buf.items.len and std.ascii.isWhitespace(self.buf.items[self.cursor])) : (self.cursor += 1) {}
         while (self.cursor < self.buf.items.len and !std.ascii.isWhitespace(self.buf.items[self.cursor])) {
@@ -1792,6 +1824,7 @@ const EditorState = struct {
     }
 
     fn backspace(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (self.cursor == 0) return;
         const prev = self.cursor;
@@ -1801,6 +1834,7 @@ const EditorState = struct {
     }
 
     fn deleteAtCursor(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (self.cursor >= self.buf.items.len) return;
         const seq_len = @min(self.buf.items.len - self.cursor, std.unicode.utf8ByteSequenceLength(self.buf.items[self.cursor]) catch 1);
@@ -1808,6 +1842,7 @@ const EditorState = struct {
     }
 
     fn killToLineStart(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         const line_start = if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |nl| nl + 1 else 0;
         if (self.cursor > line_start) {
@@ -1817,6 +1852,7 @@ const EditorState = struct {
     }
 
     fn killToLineEnd(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         const line_end = if (std.mem.indexOfScalarPos(u8, self.buf.items, self.cursor, '\n')) |nl| nl else self.buf.items.len;
         if (line_end > self.cursor) {
@@ -1825,6 +1861,7 @@ const EditorState = struct {
     }
 
     fn killWordBack(self: *EditorState) void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         const orig = self.cursor;
         while (self.cursor > 0 and std.ascii.isWhitespace(self.buf.items[self.cursor - 1])) : (self.cursor -= 1) {}
@@ -1836,6 +1873,7 @@ const EditorState = struct {
     }
 
     fn moveUpLineOrHistory(self: *EditorState, history: *const History) !void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |cur_nl| {
             const col = utf8Columns(self.buf.items[cur_nl + 1 .. self.cursor]);
@@ -1854,6 +1892,7 @@ const EditorState = struct {
     }
 
     fn moveDownLineOrHistory(self: *EditorState, history: *const History) !void {
+        self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (std.mem.indexOfScalarPos(u8, self.buf.items, self.cursor, '\n')) |next_nl| {
             const line_start = if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |p| p + 1 else 0;
@@ -1878,6 +1917,7 @@ const EditorState = struct {
     }
 
     fn replaceBuffer(self: *EditorState, text: []const u8) !void {
+        self.collapsed_paste = false;
         self.buf.clearRetainingCapacity();
         try self.buf.appendSlice(self.allocator, text);
         self.cursor = self.buf.items.len;
@@ -1954,8 +1994,11 @@ const EditorState = struct {
         }
 
         // Compute visual coordinates (prompt width = 2 on line 0) across newlines and soft wraps.
-        const layout = computeLayout(self.buf.items, self.cursor, cols, 2);
-        try appendSafeTerminalBytes(&out, self.allocator, self.buf.items);
+        var paste_label: [64]u8 = undefined;
+        const editor_text = self.displayText(&paste_label, cols -| 1);
+        const display_cursor = if (self.collapsed_paste) editor_text.len else self.cursor;
+        const layout = computeLayout(editor_text, display_cursor, cols, 2);
+        try appendSafeTerminalBytes(&out, self.allocator, editor_text);
 
         var total_end_row = layout.end_row;
         var total_end_col = layout.end_col;
@@ -2456,10 +2499,10 @@ fn readPromptLine(
     }
 
     while (true) {
-        if ((dirty and !queue.hasBuffered()) or (dialog != null and !dialog_on_screen)) {
+        if (!in_paste and ((dirty and !queue.hasBuffered()) or (dialog != null and !dialog_on_screen))) {
             cols = terminalColumns(output);
             if (th.mode != .none and !in_paste) {
-                if (!skip_popup_refresh) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                if (editor.collapsed_paste) popup.clear() else if (!skip_popup_refresh) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
             } else {
                 popup.clear();
             }
@@ -2625,7 +2668,7 @@ fn readPromptLine(
                     dirty = true;
                     continue;
                 }
-                if (th.mode != .none and dirty) {
+                if (th.mode != .none and dirty and !editor.collapsed_paste) {
                     try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
                 }
                 const had_popup = popup.isOpen();
@@ -2634,7 +2677,7 @@ fn readPromptLine(
                     continue;
                 }
                 if (had_popup) dirty = true;
-                if (editor.cursor == editor.buf.items.len and editor.buf.items.len > 0 and editor.buf.items[editor.buf.items.len - 1] == '\\') {
+                if (!editor.collapsed_paste and editor.cursor == editor.buf.items.len and editor.buf.items.len > 0 and editor.buf.items[editor.buf.items.len - 1] == '\\') {
                     editor.buf.items.len -= 1;
                     editor.cursor -= 1;
                     try editor.insertSlice("\n");
@@ -2943,7 +2986,7 @@ fn readPromptLine(
                             },
                             'Z' => {
                                 if (submit.cycle_thinking) |cycle| {
-                                    cycle(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err);
+                                    cycle(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
                                     dirty = true;
                                 }
                             },
@@ -2954,7 +2997,7 @@ fn readPromptLine(
                                     dirty = true;
                                 } else if (std.mem.eql(u8, params, "9;2")) {
                                     if (submit.cycle_thinking) |cycle| {
-                                        cycle(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err);
+                                        cycle(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
                                         dirty = true;
                                     }
                                 }
@@ -2964,6 +3007,9 @@ fn readPromptLine(
                                     in_paste = true;
                                 } else if (std.mem.eql(u8, params, "201")) {
                                     in_paste = false;
+                                    editor.finishPaste();
+                                    popup.clear();
+                                    dirty = true;
                                 } else if (std.mem.eql(u8, params, "3")) {
                                     editor.deleteAtCursor();
                                     dirty = true;
@@ -3664,6 +3710,9 @@ fn renderLiveOverlayFrameWithChrome(
 
     if (show_editor) {
         const shell_mode = isBangMode(editor.buf.items);
+        var paste_label: [64]u8 = undefined;
+        const editor_text = editor.displayText(&paste_label, cols -| 1);
+        const display_cursor = if (editor.collapsed_paste) editor_text.len else editor.cursor;
         if (th.mode != .none) {
             _ = try EditorState.appendRuleLine(&out, allocator, th, cols, shell_mode);
             try out.appendSlice(allocator, "\r\n");
@@ -3674,8 +3723,8 @@ fn renderLiveOverlayFrameWithChrome(
         } else {
             try out.appendSlice(allocator, if (color) "\x1b[36m>\x1b[0m " else "> ");
         }
-        const layout = computeLayout(editor.buf.items, editor.cursor, cols, 2);
-        try appendSafeTerminalBytes(&out, allocator, editor.buf.items);
+        const layout = computeLayout(editor_text, display_cursor, cols, 2);
+        try appendSafeTerminalBytes(&out, allocator, editor_text);
         var bottom_row = layout.end_row;
         var bottom_col = layout.end_col;
         if (th.mode != .none and footer_lines.len != 4) {
@@ -3862,7 +3911,7 @@ fn runTurnWithLiveEditor(
             if (dirty or resized or animate or notice_expired or transient_notice_expired or (update_pending and now >= update_deadline)) {
                 cols = current_size.col;
                 last_size = current_size;
-                if (th.mode != .none and !in_paste and dirty) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                if (editor.collapsed_paste) popup.clear() else if (th.mode != .none and !in_paste and dirty) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
                 try screen.renderLive(&editor, followups.items, submit, cols, &popup);
                 last_paint_ms = now;
                 dirty = false;
@@ -3924,14 +3973,14 @@ fn runTurnWithLiveEditor(
                     dirty = true;
                     continue;
                 }
-                if (editor.cursor == editor.buf.items.len and editor.buf.items.len > 0 and editor.buf.items[editor.buf.items.len - 1] == '\\') {
+                if (!editor.collapsed_paste and editor.cursor == editor.buf.items.len and editor.buf.items.len > 0 and editor.buf.items[editor.buf.items.len - 1] == '\\') {
                     editor.buf.items.len -= 1;
                     editor.cursor -= 1;
                     try editor.insertSlice("\n");
                     dirty = true;
                     continue;
                 }
-                if (th.mode != .none) {
+                if (th.mode != .none and !editor.collapsed_paste) {
                     try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
                     if (popup.isOpen()) dirty = true;
                     if (try completeWithEnter(&editor, &popup, io, submit)) continue;
@@ -4192,6 +4241,8 @@ fn runTurnWithLiveEditor(
                                     dirty = true;
                                 } else if (std.mem.eql(u8, params, "201")) {
                                     in_paste = false;
+                                    editor.finishPaste();
+                                    popup.clear();
                                     dirty = true;
                                 } else if (std.mem.eql(u8, params, "3")) {
                                     editor.deleteAtCursor();
@@ -4256,7 +4307,7 @@ fn runTurnWithLiveEditor(
     }
 
     if (worker.err) |err| {
-        try reportTurnError(io, submit.conversation_view, use_sgr, err);
+        try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
         carried_draft.* = try buildCarriedDraft(submit.allocator, followups, editor.buf.items);
     } else {
         try collectBgNotifications(submit, io, output, bg_queue, false);

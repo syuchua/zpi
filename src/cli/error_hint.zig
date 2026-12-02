@@ -107,6 +107,9 @@ const rules = [_]Rule{
     .{ .name = "AccessDenied", .text = "permission denied for a referenced path", .exit_code = 2 },
     .{ .name = "NotDir", .text = "a referenced path component is not a directory", .exit_code = 2 },
     .{ .name = "InvalidSessionDirectory", .text = "--session-dir needs a local directory path", .exit_code = 2 },
+    .{ .name = "InvalidForkSessionArguments", .text = "use `zpi --fork-session SOURCE --session DESTINATION` to copy committed history into a new independent writable session", .exit_code = 2 },
+    .{ .name = "SameSessionPath", .text = "choose a different destination path; a fork must never overwrite its source", .exit_code = 2 },
+    .{ .name = "SessionBusy", .text = "this session is locked for writing by another Zpi process. Use `zpi --fork-session SOURCE --session DESTINATION` to continue from an independent snapshot" },
     .{ .name = "UnsupportedSessionDirectoryUrl", .text = "--session-dir needs a local directory path, not a URL", .exit_code = 2 },
     .{ .name = "StdinTooLarge", .text = "piped stdin is limited to 1 MiB of UTF-8 text", .exit_code = 1 },
     .{ .name = "InvalidStdinUtf8", .text = "piped stdin must be UTF-8 text", .exit_code = 1 },
@@ -114,6 +117,8 @@ const rules = [_]Rule{
     .{ .name = "RipgrepNotInstalled", .text = "the grep tool needs `rg` on PATH; run `zpi doctor`", .exit_code = 1 },
     .{ .name = "FdNotInstalled", .text = "the find tool needs `fd` or `fdfind` on PATH; run `zpi doctor`", .exit_code = 1 },
     .{ .name = "HttpRequestFailed", .text = "the provider request failed; check connectivity, endpoint and credentials (`zpi doctor` checks presence only)", .exit_code = 1 },
+    .{ .name = "HttpConnectionClosing", .text = "the provider or proxy closed the connection before sending response headers. Check provider and proxy logs for disconnects or upstream time limits", .exit_code = 1 },
+    .{ .name = "RequestTimeout", .text = "the provider request exceeded Zpi's end-to-end deadline, including streaming time", .exit_code = 1 },
     .{ .name = "HttpStatusError", .text = "the provider rejected the request; check provider, model and credentials", .exit_code = 1 },
     .{ .name = "ConnectionTimedOut", .text = "the provider connection timed out; check network and endpoint", .exit_code = 1 },
     .{ .name = "TlsInitializationFailed", .text = "TLS setup failed; check SSL_CERT_FILE and system certificate stores", .exit_code = 1 },
@@ -159,6 +164,8 @@ test "diagnostics keep the error-name line and add static detail only when verbo
         "IncompleteAuditLog",                 "AuditLogFailed",
     }) |name| try std.testing.expect(hintFor(name) != null);
     try std.testing.expect(hintFor("SomeUnlistedError") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hintFor("HttpConnectionClosing").?.text, "before sending response headers") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hintFor("RequestTimeout").?.text, "end-to-end deadline") != null);
     for (&rules) |*rule| {
         try std.testing.expect(rule.text.len > 0);
         try std.testing.expect(!std.mem.endsWith(u8, rule.text, " "));

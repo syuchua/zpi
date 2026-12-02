@@ -2,6 +2,23 @@
 const std = @import("std");
 const terminal = @import("../terminal.zig");
 const theme = @import("../theme.zig");
+const markdown = @import("markdown.zig");
+
+fn styleUserMarkdownAlloc(allocator: std.mem.Allocator, th: theme.Theme, text: []const u8) ![]u8 {
+    var output: std.ArrayList(u8) = .empty;
+    errdefer output.deinit(allocator);
+    var styler: markdown.MarkdownStyler = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (!first) try output.append(allocator, '\n');
+        first = false;
+        const styled = try styler.styleLine(allocator, th, line);
+        defer allocator.free(styled);
+        try output.appendSlice(allocator, styled);
+    }
+    return output.toOwnedSlice(allocator);
+}
 
 /// Render a user message in a full-width semantic panel that wraps to the
 /// available terminal width. Colored panels include a padding row on each side
@@ -20,7 +37,9 @@ pub fn formatUserEchoAlloc(allocator: std.mem.Allocator, th: theme.Theme, text: 
 
     const expanded = try std.mem.replaceOwned(u8, allocator, safe, "\t", "    ");
     defer allocator.free(expanded);
-    const wrapped = try terminal.wrapAnsiAlloc(allocator, expanded, width - 2);
+    const styled = try styleUserMarkdownAlloc(allocator, th, expanded);
+    defer allocator.free(styled);
+    const wrapped = try terminal.wrapAnsiAlloc(allocator, styled, width - 2);
     defer allocator.free(wrapped);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -31,7 +50,15 @@ pub fn formatUserEchoAlloc(allocator: std.mem.Allocator, th: theme.Theme, text: 
         if (!first) try out.append(allocator, '\n');
         try th.appendOpen(&out, allocator, theme.Theme.user_panel);
         try out.appendSlice(allocator, if (first) "> " else "  ");
-        try out.appendSlice(allocator, line);
+        // Markdown closes its own style with SGR 0, which also clears the panel background.
+        var rest = line;
+        while (std.mem.indexOf(u8, rest, "\x1b[0m")) |index| {
+            const end = index + "\x1b[0m".len;
+            try out.appendSlice(allocator, rest[0..end]);
+            try th.appendOpen(&out, allocator, theme.Theme.user_panel);
+            rest = rest[end..];
+        }
+        try out.appendSlice(allocator, rest);
         try out.appendNTimes(allocator, ' ', width -| (terminal.visibleWidth(line) + 2));
         try th.appendClose(&out, allocator);
         first = false;
