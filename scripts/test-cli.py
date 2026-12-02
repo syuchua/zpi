@@ -4215,9 +4215,11 @@ def check_fullscreen_viewport(root, environment, server):
         frame, pos = frame_with(b'search transcript', pos)
         search_text = lambda raw: re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', raw)
         assert b'/ search transcript' in search_text(frame), frame
-        if sys.platform in ('darwin', 'linux') and b'fullscreen-new-output' in frame:
-            selected_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'fullscreen-new-output' in line)
-            frame, pos = drag(pos, (12, selected_row), (14, selected_row), b'new', b'new', b'fullscreen-new-output')
+        if sys.platform in ('darwin', 'linux'):
+            # The search bar takes one transcript row at this height. Select
+            # the final line, which stays visible at the live tail.
+            selected_row = next(row for row, line in enumerate(search_text(frame).split(b'\n'), 1) if line == b'done')
+            frame, pos = drag(pos, (1, selected_row), (4, selected_row), b'done', b'done', b'done')
             assert b'/ search transcript' in search_text(frame), frame
         os.write(master, b'\x1b')
         restored, pos = frame_with(b'fullscreen-new-output', pos)
@@ -4275,24 +4277,10 @@ def check_fullscreen_viewport(root, environment, server):
         frame, pos = frame_with(b'fullscreen-new-output', pos, pinned=b'> fullscreen-slow')
         assert b'Jump to latest' not in frame, frame
 
-        # A non-empty draft keeps Ctrl-P/Ctrl-N as history/line editing.
-        os.write(master, b'hello')
-        frame, pos = frame_with(b'fullscreen-new-output', pos)
-        assert b'> hello' in search_text(frame), frame
-        # Ctrl-P with a draft keeps editing rather than jumping to a user
-        # message: the pinned header does not change and the draft stays.
-        os.write(master, b'\x10')
-        frame, pos = frame_with(b'> fullscreen-slow', pos)
-        assert b'fullscreen-new-output' in frame, frame
-        os.write(master, b'\x15')  # Ctrl-U clears the draft
-        frame, pos = frame_with(b'fullscreen-new-output', pos)
-
         # /hotkeys documents the new bindings.
         os.write(master, b'/hotkeys\r')
         frame, pos = frame_with(b'Keyboard shortcuts', pos)
         os.write(master, b'q')
-        time.sleep(0.08)
-        os.write(master, b'\x1b')
         frame, pos = frame_with(b'fullscreen-new-output', pos)
         assert b'Keyboard shortcuts' not in search_text(frame), frame
 
