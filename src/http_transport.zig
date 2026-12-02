@@ -6,6 +6,13 @@ const model = @import("model");
 const sse = @import("sse");
 const http_headers = @import("http_headers");
 
+/// Wall-clock budget for one provider request, including its SSE stream.
+pub const default_request_timeout_ms: i64 = 300_000;
+
+test "provider request timeout default is five minutes" {
+    try std.testing.expectEqual(@as(i64, 300_000), default_request_timeout_ms);
+}
+
 pub const ProxyPolicy = enum { system, none };
 
 pub fn retryHint(err: anyerror, status: ?std.http.Status, retry_after_ms: ?u64) model.RetryHint {

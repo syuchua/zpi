@@ -269,6 +269,7 @@ pub fn combine(
 
             const schema = item.object.get("parameters") orelse return error.InvalidSkillToolsFile;
             if (schema != .object) return error.InvalidSkillToolsFile;
+            agent.schema.validateDefinition(a, schema) catch return error.InvalidSkillToolsFile;
             const schema_type = jsonStr(schema, "type") orelse return error.InvalidSkillToolsFile;
             if (!std.mem.eql(u8, schema_type, "object")) return error.InvalidSkillToolsFile;
 

@@ -152,6 +152,89 @@ test "malformed tool arguments are returned to the model without running the too
     try std.testing.expectEqualStrings("recovered", runtime.messages.items[runtime.messages.items.len - 1].content[0].text);
 }
 
+test "schema-violating tool arguments are returned to the model without running the tool" {
+    const Repair = struct {
+        turn: usize = 0,
+        fn run(context: *anyopaque, allocator: std.mem.Allocator, messages: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.turn += 1;
+            if (self.turn == 1) {
+                // `mode` is a valid enum member but `limit` is below its minimum.
+                const bad = try std.json.parseFromSlice(std.json.Value, allocator, "{\"mode\":\"raw\",\"limit\":0}", .{});
+                defer bad.deinit();
+                try sink.emit(sink.context, .start);
+                try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "c1", .name = "fetch", .arguments = bad.value } } });
+                try sink.emit(sink.context, .{ .done = .tool_use });
+                return;
+            }
+            try std.testing.expectEqual(@as(usize, 3), messages.len);
+            try std.testing.expect(messages[2].is_error);
+            try std.testing.expectEqualStrings("c1", messages[2].tool_call_id.?);
+            try std.testing.expect(std.mem.indexOf(u8, messages[2].content[0].text, "Tool call rejected") != null);
+            try std.testing.expect(std.mem.indexOf(u8, messages[2].content[0].text, "/limit") != null);
+            try std.testing.expect(std.mem.indexOf(u8, messages[2].content[0].text, "below the minimum") != null);
+            try sink.emit(sink.context, .start);
+            try sink.emit(sink.context, .{ .text_delta = "recovered" });
+            try sink.emit(sink.context, .{ .done = .stop });
+        }
+    };
+    const Handler = struct {
+        fn run(context: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            const calls: *usize = @ptrCast(@alignCast(context.?));
+            calls.* += 1;
+            return .{ .text = "must not run" };
+        }
+    };
+    var schema_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer schema_arena.deinit();
+    const parameters = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        schema_arena.allocator(),
+        \\{"type":"object","properties":{"mode":{"type":"string","enum":["readable","raw"]},"limit":{"type":"integer","minimum":1}},"required":["mode"],"additionalProperties":false}
+    ,
+        .{},
+    );
+    var provider_state = Repair{};
+    var executed: usize = 0;
+    const tools = [_]agent.Tool{.{
+        .definition = .{ .name = "fetch", .description = "fetch", .parameters = parameters },
+        .context = &executed,
+        .execute = Handler.run,
+    }};
+    var runtime = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &provider_state, .run_fn = Repair.run }, &tools, "/tmp");
+    defer runtime.deinit();
+    var events: Events = .{};
+    try runtime.prompt("fetch", .{ .context = &events, .emit = Events.emit });
+    try std.testing.expectEqual(@as(usize, 2), provider_state.turn);
+    try std.testing.expectEqual(@as(usize, 0), executed);
+    try std.testing.expectEqualStrings("recovered", runtime.messages.items[runtime.messages.items.len - 1].content[0].text);
+}
+
+test "schema-conforming arguments still reach the tool handler" {
+    var schema_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer schema_arena.deinit();
+    const parameters = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        schema_arena.allocator(),
+        \\{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"],"additionalProperties":false}
+    ,
+        .{},
+    );
+    var fake: Fake = .{};
+    var writer: WriterTool = .{};
+    const tools = [_]agent.Tool{.{
+        .definition = .{ .name = "write", .description = "write", .parameters = parameters },
+        .context = &writer,
+        .execute = WriterTool.execute,
+    }};
+    var runtime = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &fake, .run_fn = Fake.run }, &tools, "/tmp");
+    defer runtime.deinit();
+    var events: Events = .{};
+    try runtime.prompt("write the file", .{ .context = &events, .emit = Events.emit });
+    try std.testing.expect(writer.executed);
+    try std.testing.expectEqualStrings("wrote", runtime.messages.items[2].content[0].text);
+}
+
 test "secure policy denies a tool before its handler runs" {
     const OneCall = struct {
         calls: usize = 0,

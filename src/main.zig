@@ -43,6 +43,7 @@ const help =
     \\  --provider ID          Provider from models.json, openai, anthropic, or gemini
     \\  --model ID             Exact ID or known PROVIDER/ID[:THINKING] (without --provider)
     \\  --thinking LEVEL       Reasoning level: off, minimal, low, medium, high, xhigh, max
+    \\  --show-thinking        Include provider reasoning in print-mode stderr output
     \\  --models-file PATH     Explicit models.json (e.g. ~/.pi/agent/models.json)
     \\  --endpoint URL         Provider base URL or API endpoint
     \\  --api-key KEY          Credential override; prefer environment/config
@@ -59,6 +60,7 @@ const help =
     \\  --append-system-prompt TEXT|PATH Append instructions (repeatable)
     \\  -s, --skills PATH      Load an additional skill directory or SKILL.md (repeatable)
     \\  --no-skills            Disable automatic discovery and explicit skill loading
+    \\  --trust-project        Trust project skills, prompts, context settings, and MCP config
     \\  --trust-project-skills Load project skills from .agents/skills and .zpi/agent/skills
     \\  --prompt-template PATH Load a Markdown /command template (repeatable)
     \\  -np, --no-prompt-templates Disable default template discovery
@@ -143,6 +145,7 @@ fn runDoctor(init: std.process.Init, a: std.mem.Allocator, options: *const args_
         .cwd = options.cwd,
         .pi_sdk = options.pi_sdk,
         .no_skills = options.no_skills,
+        .trust_project = options.trust_project,
         .skills = options.skills.items,
         .trust_project_skills = options.trust_project_skills,
         .no_prompt_templates = options.no_prompt_templates,
@@ -176,7 +179,7 @@ fn loadProjectContext(init: std.process.Init, a: std.mem.Allocator, host_cwd: []
     const opt_in: context_files.OptIn = .{
         .flag = options.context_files,
         .suppress = options.no_context_files,
-        .setting = h.projectContextSetting(a),
+        .setting = options.trust_project and h.projectContextSetting(a, options.cwd orelse host_cwd),
     };
     if (!opt_in.enabled()) return;
     const doc = try context_files.load(init.io, a, a, host_cwd, opt_in);
@@ -282,7 +285,7 @@ fn run(init: std.process.Init) !void {
         host_cwd,
         options.cwd orelse host_cwd,
         init.environ_map,
-        options.trust_project_mcp,
+        options.trust_project or options.trust_project_mcp,
         options.no_mcp_config,
     );
     const cli_mcp = try a.alloc(mcp_config.CliServer, options.mcp_servers.items.len);
@@ -324,10 +327,13 @@ fn run(init: std.process.Init) !void {
         .arena = a,
         .io = init.io,
         .mode = options.mode,
+        .show_thinking = options.show_thinking,
         .interrupt = if (interrupt) |*int| int else null,
         .stderr_is_tty = std.Io.File.stderr().isTty(init.io) catch false,
         .stderr_color = std.Io.File.stderr().supportsAnsiEscapeCodes(init.io) catch false,
     };
+
+    defer adapter.live_thinking.deinit(init.gpa);
 
     const show_startup_status = options.mode == .interactive and input_tty and output_tty and (std.Io.File.stdout().supportsAnsiEscapeCodes(init.io) catch false);
     if (show_startup_status) try std.Io.File.stdout().writeStreamingAll(init.io, "\r\x1b[2K⠋ Initializing Zpi...");
@@ -352,6 +358,7 @@ fn run(init: std.process.Init) !void {
         .append_system_prompt = options.append_system_prompt.items,
         .skills = options.skills.items,
         .no_skills = options.no_skills,
+        .trust_project = options.trust_project,
         .trust_project_skills = options.trust_project_skills,
         .prompt_templates = options.prompt_templates.items,
         .no_prompt_templates = options.no_prompt_templates,
@@ -502,6 +509,7 @@ const CliAdapter = struct {
     arena: std.mem.Allocator,
     io: std.Io,
     mode: args_module.OutputMode,
+    show_thinking: bool = false,
     fullscreen_view: if (build_options.enable_tui) ?*tui.ConversationView else ?void = null,
     interrupt: ?*zpi.model.Interrupt = null,
     stderr_is_tty: bool = false,
@@ -511,7 +519,7 @@ const CliAdapter = struct {
     in_thinking: bool = false,
     turn_user_committed: bool = false,
     herdr_seq: std.atomic.Value(u64) = .init(0),
-    live_thinking_bytes: usize = 0,
+    live_thinking: std.ArrayList(u8) = .empty,
     live_thinking_truncated: bool = false,
     live_tool_lines: usize = 0,
     live_tool_truncated: bool = false,
@@ -801,35 +809,45 @@ const CliAdapter = struct {
         try writer.interface.flush();
     }
 
+    fn finishMarkdown(self: *CliAdapter) !void {
+        if (comptime build_options.enable_tui) if (self.live_writer) |writer| {
+            if (writer.finish_markdown) |finish| try finish(writer.context);
+        };
+    }
+
+    fn finishThinking(self: *CliAdapter) !void {
+        if (self.in_thinking) {
+            self.in_thinking = false;
+            try self.errSegment("\n", "", "");
+        }
+        if (comptime build_options.enable_tui) {
+            if (self.live_thinking.items.len == 0 and !self.live_thinking_truncated) return;
+            defer self.live_thinking.clearRetainingCapacity();
+            defer self.live_thinking_truncated = false;
+            const text = std.mem.trim(u8, self.live_thinking.items, " \t\r\n");
+            if (text.len == 0 and !self.live_thinking_truncated) return;
+            try self.finishMarkdown();
+            if (self.live_writer) |writer| {
+                if (writer.write_thinking) |write| return write(writer.context, text, self.live_thinking_truncated);
+            }
+            const rendered = try tui.components.message.formatThinkingBlockAlloc(self.allocator, self.tui_theme, text, self.live_thinking_truncated, self.isExpanded());
+            defer self.allocator.free(rendered);
+            try self.errSegment(rendered, "", "");
+        }
+    }
+
     fn submitWithImages(self: *CliAdapter, prompt: []const u8, images: []const zpi.model.Image) !void {
-        self.in_thinking = false;
         self.turn_user_committed = false;
         self.status_mutex.lockUncancelable(self.io);
         self.has_live_usage = false;
         self.status_mutex.unlock(self.io);
         const result = try self.harness.?.submitWithImages(prompt, images);
         if (result.handled) return;
-        if (self.in_thinking) {
-            self.in_thinking = false;
-            if (self.mode == .interactive) try self.errSegment("\n", "", "");
-        }
+        try self.finishThinking();
         if (self.mode == .print and result.final_text.len > 0) {
             try std.Io.File.stdout().writeStreamingAll(self.io, result.final_text);
         }
-        if (self.mode != .json) {
-            if (comptime build_options.enable_tui) {
-                if (self.mode == .interactive) {
-                    if (self.live_writer) |writer| {
-                        if (writer.write_markdown) |write_md| {
-                            try write_md(writer.context, "\n");
-                            self.refreshCachedStats();
-                            return;
-                        }
-                    }
-                }
-            }
-            try self.outSegment("\n", "", "");
-        }
+        if (self.mode != .json) try self.outSegment("\n", "", "");
         self.refreshCachedStats();
     }
 
@@ -1369,21 +1387,18 @@ const CliAdapter = struct {
                     var md = if (comptime build_options.enable_tui) tui.components.markdown.MarkdownStyler{} else {};
                     for (entry.message.content) |part| switch (part) {
                         .thinking => |thk| if (!hide_thinking and thk.text.len > 0) {
-                            const txt = thk.text;
-                            const max_len: usize = if (expanded) 16 * 1024 else 240;
-                            var take = @min(txt.len, max_len);
-                            if (take < txt.len) {
-                                while (take > 0 and (txt[take] & 0xc0) == 0x80) : (take -= 1) {}
-                            }
                             if (comptime build_options.enable_tui) {
-                                const hdr = try tui.components.message.formatThinkingHeaderAlloc(self.allocator, self.tui_theme);
-                                defer self.allocator.free(hdr);
-                                try output.text(hdr, true);
-                                const body = try tui.components.message.formatThinkingDeltaAlloc(self.allocator, self.tui_theme, txt[0..take]);
-                                defer self.allocator.free(body);
-                                try output.text(body, true);
-                                if (take < txt.len) try output.text(" ...", true);
-                                try output.text("\n", true);
+                                const text = std.mem.trim(u8, thk.text, " \t\r\n");
+                                const limit = tui.components.message.thinkingPrefix(text, tui.components.message.thinking_preview_bytes);
+                                if (text.len > 0) {
+                                    if (self.fullscreen_view) |view| {
+                                        try view.appendThinking(self.tui_theme, text[0..limit], limit < text.len);
+                                    } else {
+                                        const rendered = try tui.components.message.formatThinkingBlockAlloc(self.allocator, self.tui_theme, text[0..limit], limit < text.len, expanded);
+                                        defer self.allocator.free(rendered);
+                                        try output.text(rendered, true);
+                                    }
+                                }
                             }
                         },
                         .text => |txt| if (txt.len > 0) {
@@ -1473,7 +1488,18 @@ const CliAdapter = struct {
                         if (diff) |text| {
                             if (self.fullscreen_view) |view| {
                                 try view.appendToolDiff(text, id);
-                            } else try self.writeDiffPreview(text, id);
+                            } else {
+                                const preview = try tui.components.diff_view.formatPreview(
+                                    self.allocator,
+                                    self.tui_theme,
+                                    text,
+                                    cols -| 1,
+                                    if (expanded) 20 else tui.components.diff_view.compact_rows,
+                                    expanded,
+                                );
+                                defer self.allocator.free(preview);
+                                try output.text(preview, true);
+                            }
                         }
                         if (failure) |parts| {
                             const err_line = try tui.components.tool_card.formatEndErrorAlloc(self.allocator, self.tui_theme, parts.status);
@@ -1568,6 +1594,8 @@ const CliAdapter = struct {
                 };
             },
             .turn_error => |err| {
+                self.finishThinking() catch {};
+                self.finishMarkdown() catch {};
                 if (self.mode == .interactive) self.outSegment("\n", "", "") catch {};
                 if (self.mode == .json) try self.json(.{ .type = "error", .error_code = @errorName(err) });
             },
@@ -1619,12 +1647,19 @@ const CliAdapter = struct {
                 .provider => |provider_event| {
                     if (self.mode == .json) {
                         try self.json(.{ .type = "provider_event", .event = provider_event });
+                    } else if (self.mode == .print) switch (provider_event) {
+                        .thinking_delta => |text| if (self.show_thinking and text.len > 0 and !(if (self.harness) |h| h.settings.hide_thinking_block else false)) {
+                            if (!self.in_thinking) {
+                                self.in_thinking = true;
+                                try self.errSegment("[reasoning]\n", "", "");
+                            }
+                            try self.errSegment("", text, "");
+                        },
+                        .text_delta, .done, .start => try self.finishThinking(),
+                        else => {},
                     } else if (self.mode == .interactive) switch (provider_event) {
                         .text_delta => |text| {
-                            if (self.in_thinking) {
-                                self.in_thinking = false;
-                                try self.errSegment("\n", "", "");
-                            }
+                            try self.finishThinking();
                             if (comptime build_options.enable_tui) {
                                 if (self.live_writer) |writer| {
                                     if (writer.set_phase) |set_phase| set_phase(writer.context, .streaming, "");
@@ -1636,52 +1671,23 @@ const CliAdapter = struct {
                             }
                             try self.outSegment("", text, "");
                         },
-                        .thinking_delta => |text| if (!(if (self.harness) |h| h.settings.hide_thinking_block else false)) {
+                        .thinking_delta => |text| {
                             if (comptime build_options.enable_tui) {
+                                if (text.len == 0) return;
                                 if (self.live_writer) |writer| {
                                     if (writer.set_phase) |set_phase| set_phase(writer.context, .thinking, "");
                                 }
-                                if (!self.in_thinking) {
-                                    self.in_thinking = true;
-                                    self.live_thinking_bytes = 0;
-                                    self.live_thinking_truncated = false;
-                                    const hdr = try tui.components.message.formatThinkingHeaderAlloc(self.allocator, self.tui_theme);
-                                    defer self.allocator.free(hdr);
-                                    try self.errSegment(hdr, "", "");
-                                }
-                                const expanded = self.isExpanded();
-                                const max_thinking_bytes: usize = if (expanded) 16 * 1024 else 240;
-                                if (self.live_thinking_bytes < max_thinking_bytes) {
-                                    const remain = max_thinking_bytes - self.live_thinking_bytes;
-                                    var take = @min(text.len, remain);
-                                    if (take < text.len) {
-                                        while (take > 0 and (text[take] & 0xc0) == 0x80) : (take -= 1) {}
-                                    }
-                                    if (take > 0) {
-                                        const chunk = try tui.components.message.formatThinkingDeltaAlloc(self.allocator, self.tui_theme, text[0..take]);
-                                        defer self.allocator.free(chunk);
-                                        try self.errSegment(chunk, "", "");
-                                        self.live_thinking_bytes += take;
-                                    }
-                                    if (take < text.len and !self.live_thinking_truncated) {
-                                        self.live_thinking_truncated = true;
-                                        const note = try tui.components.message.formatThinkingDeltaAlloc(self.allocator, self.tui_theme, " ... (Ctrl+O to expand)");
-                                        defer self.allocator.free(note);
-                                        try self.errSegment(note, "", "");
-                                    }
-                                } else if (!self.live_thinking_truncated) {
-                                    self.live_thinking_truncated = true;
-                                    const note = try tui.components.message.formatThinkingDeltaAlloc(self.allocator, self.tui_theme, " ... (Ctrl+O to expand)");
-                                    defer self.allocator.free(note);
-                                    try self.errSegment(note, "", "");
-                                }
-                            } else {
-                                try self.errSegment(
-                                    if (self.stderr_color) "\x1b[2m" else "",
-                                    text,
-                                    if (self.stderr_color) "\x1b[0m" else "",
-                                );
+                                if (self.harness) |h| if (h.settings.hide_thinking_block) return;
+                                if (self.live_thinking_truncated) return;
+                                const remaining = tui.components.message.thinking_preview_bytes - self.live_thinking.items.len;
+                                const take = tui.components.message.thinkingPrefix(text, remaining);
+                                try self.live_thinking.appendSlice(self.allocator, text[0..take]);
+                                self.live_thinking_truncated = take < text.len;
                             }
+                        },
+                        .done => {
+                            try self.finishThinking();
+                            try self.finishMarkdown();
                         },
                         .start => {
                             self.status_mutex.lockUncancelable(self.io);
@@ -1715,10 +1721,8 @@ const CliAdapter = struct {
                 .tool_start => |call| {
                     if (self.mode == .json) try self.json(.{ .type = "tool_execution_start", .id = call.id, .name = call.name });
                     if (self.mode == .interactive) {
-                        if (self.in_thinking) {
-                            self.in_thinking = false;
-                            try self.errSegment("\n", "", "");
-                        }
+                        try self.finishThinking();
+                        try self.finishMarkdown();
                         if (comptime build_options.enable_tui) {
                             self.live_tool_lines = 0;
                             self.live_tool_truncated = false;
@@ -1829,9 +1833,7 @@ const CliAdapter = struct {
                                     if (std.mem.eql(u8, ended.call.name, "edit") and failure == null) {
                                         if (details.object.get("diff")) |diff| {
                                             if (diff == .string and diff.string.len > 0) {
-                                                if (self.fullscreen_view) |view| {
-                                                    try view.appendToolDiff(diff.string, ended.call.id);
-                                                } else try self.writeDiffPreview(diff.string, ended.call.id);
+                                                try self.writeDiffPreview(diff.string, ended.call.id);
                                             }
                                         }
                                     } else if (std.mem.eql(u8, ended.call.name, "bash")) {
@@ -1866,9 +1868,7 @@ const CliAdapter = struct {
                                     if (std.mem.eql(u8, ended.call.name, "edit")) {
                                         if (details_val.object.get("diff")) |diff_val| {
                                             if (diff_val == .string and diff_val.string.len > 0) {
-                                                if (self.fullscreen_view) |view| {
-                                                    try view.appendToolDiff(diff_val.string, ended.call.id);
-                                                } else try self.writeDiffPreview(diff_val.string, ended.call.id);
+                                                try self.writeDiffPreview(diff_val.string, ended.call.id);
                                             }
                                         }
                                     } else if (std.mem.eql(u8, ended.call.name, "bash")) {
@@ -1884,6 +1884,9 @@ const CliAdapter = struct {
                     }
                 },
                 .retry_scheduled => |r| {
+                    self.live_thinking.clearRetainingCapacity();
+                    self.live_thinking_truncated = false;
+                    try self.finishThinking();
                     if (self.mode == .json) {
                         try self.json(.{ .type = "auto_retry_start", .attempt = r.attempt, .max_attempts = r.max_attempts, .delay_ms = r.delay_ms, .error_code = r.error_code });
                     } else if (self.mode == .interactive) {
@@ -1936,37 +1939,28 @@ const CliAdapter = struct {
     }
 
     fn writeDiffPreview(self: *CliAdapter, diff: []const u8, id: []const u8) !void {
-        const limit: usize = if (comptime build_options.enable_tui) (if (self.isExpanded()) 20 else 1) else 40;
-        var lines = std.mem.splitScalar(u8, diff, '\n');
-        var count: usize = 0;
-        while (lines.next()) |line| {
-            if (count >= limit) {
-                if (comptime build_options.enable_tui) {
-                    const msg = if (self.isExpanded()) "... (preview truncated)" else "... (Ctrl+O to expand)";
-                    const trunc = try tui.components.tool_card.formatBodyLineAlloc(self.allocator, self.tui_theme, msg);
-                    defer self.allocator.free(trunc);
-                    try self.toolSegment(trunc, id);
-                } else {
-                    try self.errSegment(if (self.stderr_color) "\x1b[2m... (preview truncated)\x1b[0m\n" else "... (preview truncated)\n", "", "");
-                }
-                break;
+        if (comptime build_options.enable_tui) {
+            if (self.live_writer) |writer| {
+                if (writer.write_tool_diff) |write| return write(writer.context, diff, id);
             }
-            if (comptime build_options.enable_tui) {
-                const formatted = try tui.components.tool_card.formatDiffLineAlloc(self.allocator, self.tui_theme, line);
-                defer self.allocator.free(formatted);
-                try self.toolSegment(formatted, id);
-            } else if (self.stderr_color) {
-                const prefix = if (std.mem.startsWith(u8, line, "+"))
-                    "\x1b[32m"
-                else if (std.mem.startsWith(u8, line, "-"))
-                    "\x1b[31m"
-                else
-                    "\x1b[2m";
-                try self.errSegment(prefix, line, "\x1b[0m\n");
-            } else {
+            const expanded = self.isExpanded();
+            const preview = try tui.components.diff_view.formatPreview(
+                self.allocator,
+                self.tui_theme,
+                diff,
+                tui.terminal.terminalColumns(.stdout()) -| 1,
+                if (expanded) 20 else tui.components.diff_view.compact_rows,
+                expanded,
+            );
+            defer self.allocator.free(preview);
+            try self.toolSegment(preview, id);
+        } else {
+            var lines = std.mem.splitScalar(u8, diff, '\n');
+            for (0..40) |_| {
+                const line = lines.next() orelse return;
                 try self.errSegment("", line, "\n");
             }
-            count += 1;
+            if (lines.next() != null) try self.errSegment("… diff preview limit reached\n", "", "");
         }
     }
 

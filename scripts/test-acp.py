@@ -134,11 +134,14 @@ def main():
             session_id = new["result"]["sessionId"]
             assert Path(session_id).is_absolute() and session_id.endswith(".jsonl"), new
             config = new["result"]["configOptions"]
-            assert len(config) == 1 and config[0]["id"] == "model", config
+            ids = [option["id"] for option in config]
+            assert ids == ["model", "thought_level"], config
             assert config[0]["category"] == "model" and config[0]["type"] == "select", config
             assert config[0]["currentValue"] == "acp/acp-model", config
             option_values = {option["value"] for option in config[0]["options"]}
             assert {"acp/acp-model", "acp/acp-model-2"} <= option_values, config
+            assert config[1]["category"] == "thought_level" and config[1]["type"] == "select", config
+            assert config[1]["currentValue"] == "off", config
 
             changed = acp.call("session/set_config_option", {
                 "sessionId": session_id, "configId": "model", "value": "acp/acp-model-2",

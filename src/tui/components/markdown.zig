@@ -26,13 +26,14 @@ pub const MarkdownStyler = struct {
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len == 0) return false;
         if (std.mem.startsWith(u8, trimmed, "```")) return true;
-        if (trimmed[0] == '#') return true;
+        if (trimmed[0] == '#' and headingLevel(trimmed) != null) return true;
         if (std.mem.startsWith(u8, trimmed, "> ")) return true;
         if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) return true;
         if (orderedListPrefixLen(trimmed) != null) return true;
         if (trimmed[0] == '|' and std.mem.indexOfScalarPos(u8, trimmed, 1, '|') != null) return true;
         if (isHorizontalRule(trimmed)) return true;
         if (std.mem.indexOfScalar(u8, line, '`') != null) return true;
+        if (std.mem.indexOf(u8, line, "~~") != null) return true;
         if (std.mem.indexOf(u8, line, "**") != null) return true;
         if (std.mem.indexOfScalar(u8, line, '*') != null) return true;
         if (std.mem.indexOf(u8, line, "](") != null) return true;
@@ -91,8 +92,14 @@ pub const MarkdownStyler = struct {
             return try out.toOwnedSlice(allocator);
         }
 
-        if (headingLevel(trimmed)) |_| {
-            try th.paint(&out, allocator, theme.Theme.md_heading, line);
+        if (headingLevel(trimmed)) |level| {
+            const heading = std.mem.trim(u8, trimmed[level..], " \t");
+            const end = std.mem.trimEnd(u8, heading, "#").len;
+            const content = if (end > 0 and end < heading.len and (heading[end - 1] == ' ' or heading[end - 1] == '\t'))
+                std.mem.trimEnd(u8, heading[0..end], " \t")
+            else
+                heading;
+            try th.paint(&out, allocator, theme.Theme.md_heading, content);
             return try out.toOwnedSlice(allocator);
         }
 
@@ -107,8 +114,14 @@ pub const MarkdownStyler = struct {
         if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) {
             const indent_len = line.len - trimmed.len;
             try out.appendSlice(allocator, line[0..indent_len]);
-            try th.paint(&out, allocator, theme.Theme.accent, "• ");
-            try appendInlineStyled(&out, allocator, th, trimmed[2..]);
+            const item = trimmed[2..];
+            if (item.len >= 4 and item[0] == '[' and (item[1] == ' ' or item[1] == 'x' or item[1] == 'X') and item[2] == ']' and item[3] == ' ') {
+                try th.paint(&out, allocator, theme.Theme.accent, if (item[1] == 'x' or item[1] == 'X') "☑ " else "☐ ");
+                try appendInlineStyled(&out, allocator, th, item[4..]);
+            } else {
+                try th.paint(&out, allocator, theme.Theme.accent, "• ");
+                try appendInlineStyled(&out, allocator, th, item);
+            }
             return try out.toOwnedSlice(allocator);
         }
 
@@ -390,8 +403,17 @@ fn appendInlineStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.T
         if (text[i] == '`') {
             if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |end| {
                 if (end > i + 1) {
-                    try th.paint(out, a, theme.Theme.md_code, text[i .. end + 1]);
+                    try th.paint(out, a, theme.Theme.md_code, text[i + 1 .. end]);
                     i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if (i + 1 < text.len and text[i] == '~' and text[i + 1] == '~') {
+            if (std.mem.indexOfPos(u8, text, i + 2, "~~")) |end| {
+                if (end > i + 2) {
+                    try th.paint(out, a, theme.Theme.muted, text[i + 2 .. end]);
+                    i = end + 2;
                     continue;
                 }
             }
@@ -439,16 +461,29 @@ test "MarkdownStyler styles headings, framed syntax-highlighted code, diffs, lin
     const th = theme.Theme.init(.ansi16);
     var styler = MarkdownStyler{};
 
-    const h = try styler.styleLine(a, th, "## Overview");
+    const h = try styler.styleLine(a, th, "## Overview ##");
     defer a.free(h);
-    try std.testing.expect(std.mem.indexOf(u8, h, "\x1b[1;36m## Overview\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h, "\x1b[1;36mOverview\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h, "##") == null);
 
     const inline_line = try styler.styleLine(a, th, "- Use **Zig** *fast* `0.17.0` [docs](https://ziglang.org)");
     defer a.free(inline_line);
     try std.testing.expect(std.mem.indexOf(u8, inline_line, "• ") != null);
     try std.testing.expect(std.mem.indexOf(u8, inline_line, "Zig") != null);
-    try std.testing.expect(std.mem.indexOf(u8, inline_line, "`0.17.0`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inline_line, "0.17.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inline_line, "`0.17.0`") == null);
     try std.testing.expect(std.mem.indexOf(u8, inline_line, "\x1b[34mdocs\x1b[0m") != null);
+
+    const task = try styler.styleLine(a, th, "- [x] Finished **work**");
+    defer a.free(task);
+    try std.testing.expect(std.mem.indexOf(u8, task, "☑ ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, task, "Finished") != null);
+    try std.testing.expect(std.mem.indexOf(u8, task, "[x]") == null);
+
+    const strike = try styler.styleLine(a, th, "Deprecated ~~syntax~~");
+    defer a.free(strike);
+    try std.testing.expect(std.mem.indexOf(u8, strike, "syntax") != null);
+    try std.testing.expect(std.mem.indexOf(u8, strike, "~~") == null);
 
     const ordered = try styler.styleLine(a, th, "1. First step");
     defer a.free(ordered);

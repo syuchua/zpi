@@ -1,6 +1,8 @@
 //! Experimental serial native plugin loader. Explicit trusted libraries only.
 const std = @import("std");
 const native = @import("native_plugin");
+const json = @import("native_json");
+const schema = @import("schema");
 pub const cap_values: u64 = 1;
 pub const cap_tools: u64 = 2;
 pub const HostTable = extern struct {
@@ -109,6 +111,10 @@ pub const Module = struct {
         _ = try spanText(tool.description, 16384);
         try native.validate(tool.parameters, .{});
         if (tool.parameters.tag != @backingInt(native.Tag.object)) return error.InvalidPluginSchema;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const parameters = json.toJson(arena.allocator(), tool.parameters, .{}) catch return error.InvalidPluginSchema;
+        schema.validateDefinition(arena.allocator(), parameters) catch return error.InvalidPluginSchema;
         return tool;
     }
     pub fn start(self: *Module, index: u32, call: Call) !Operation {

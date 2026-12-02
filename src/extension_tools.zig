@@ -131,6 +131,7 @@ pub fn combine(a: std.mem.Allocator, host: *extensions.Host, ready: std.json.Val
         const description = spec.object.get("description") orelse return error.InvalidExtensionTool;
         const parameters = spec.object.get("parameters") orelse return error.InvalidExtensionTool;
         if (name != .string or description != .string or parameters != .object or name.string.len == 0 or name.string.len > 64) return error.InvalidExtensionTool;
+        agent.schema.validateDefinition(a, parameters) catch return error.InvalidExtensionTool;
         for (name.string) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return error.InvalidExtensionTool;
         const entry = try a.create(Entry);
         entry.* = .{ .host = host, .name = try a.dupe(u8, name.string), .schema = try agent.cloneValue(a, parameters, 0) };

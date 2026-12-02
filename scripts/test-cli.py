@@ -725,6 +725,16 @@ class Handler(BaseHTTPRequestHandler):
                 messages = request['messages']
                 user = [m['content'] for m in messages if m['role'] == 'user'][-1]
                 self.server.queue_requests.append(user)
+                if user == 'fullscreen-reasoning':
+                    c_reason = {'choices': [{'index': 0, 'delta': {'reasoning_content': 'Reasoning body marker\n' + 'Checking the input. ' * 15}}]}
+                    c_final = self.text('## Reasoning fixture complete')
+                    data = ('data: ' + json.dumps(c_reason) + '\n\ndata: ' + json.dumps(c_final) + '\n\ndata: [DONE]\n\n').encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if user == 'fullscreen-read':
                     if messages[-1]['role'] == 'tool':
                         # Stream the answer in slow chunks so the PTY can observe
@@ -889,7 +899,7 @@ class Handler(BaseHTTPRequestHandler):
                         'mcp-excluded': f'Unknown tool: {tool_name}',
                         'mcp-opt-out': f'Unknown tool: {tool_name}',
                         'mcp-server-error': 'fixture reported tool failure',
-                        'mcp-schema-reject': 'Invalid arguments for ' + tool_name + ': /text: is required',
+                        'mcp-schema-reject': 'Tool call rejected: /text: is required. No calls in this batch were executed. Re-issue the corrected tool calls.',
                         'mcp-response-limit-accepted': 'demo says: ' + 'z' * (49 * 1024),
                         'mcp-response-limit-rejected': 'Tool failed: McpToolOutputTooLarge',
                     }[user]
@@ -1109,7 +1119,7 @@ class Handler(BaseHTTPRequestHandler):
                         'function': {'name': 'echo_native', 'arguments': json.dumps({'unexpected': 1})},
                     }]}, 'finish_reason': 'tool_calls'}]}
                 else:
-                    assert results[-1]['content'] == 'Invalid arguments for echo_native: /unexpected: is not allowed', results
+                    assert results[-1]['content'] == 'Tool call rejected: /unexpected: is not allowed. No calls in this batch were executed. Re-issue the corrected tool calls.', results
                     response = self.text('native rejected')
             elif user == 'native-resume':
                 assert any(m['role'] == 'tool' and m['content'] == 'native-call' for m in messages)
@@ -2400,7 +2410,7 @@ def check_tui_components(root, environment, server):
         expect(b'Ctrl+O to expand', start)
         expect(b'\xe2\x95\xb0\xe2\x94\x80 ', start)
         expect(b'\xe2\x9c\x93', start)
-        expect(b'\x1b[1;38;2;103;212;242m## Summary\x1b[0m', start)
+        expect(b'\x1b[1;38;2;103;212;242mSummary\x1b[0m', start)
         expect(b'\xe2\x80\xa2 ', start)
         expect(b'\x1b[38;2;198;120;221mconst\x1b[0m', start)
         reply = expect(b'\x1b[38;2;198;120;221mtrue\x1b[0m', start)
@@ -3444,6 +3454,66 @@ def check_rpc(root, environment, server):
     assert not (root / 'rpc-forbidden.txt').exists()
 
 
+def check_fullscreen_reasoning(root, environment, server):
+    """A fresh session proves long streamed reasoning is folded and toggleable."""
+    agent_dir = root / 'reasoning-agent'
+    agent_dir.mkdir()
+    (agent_dir / 'models.json').write_text(json.dumps({'providers': {'queue-fixture': {
+        'api': 'openai-completions',
+        'baseUrl': f'http://127.0.0.1:{server.server_port}/queue-fixture',
+        'apiKey': 'queue-key',
+        'models': [{'id': 'queue-model'}],
+    }}}))
+    env = dict(environment, PI_CODING_AGENT_DIR=str(agent_dir), TERM='xterm-256color', COLORTERM='truecolor')
+    env.pop('NO_COLOR', None)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+    process = subprocess.Popen(
+        [str(BINARY), '--no-proxy', '--no-session', '--provider', 'queue-fixture'],
+        cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+        preexec_fn=lambda: (os.setsid(), fcntl.ioctl(slave, termios.TIOCSCTTY, 0)),
+    )
+    os.close(slave)
+    transcript = bytearray()
+
+    def expect(marker, start=0):
+        deadline = time.monotonic() + 15
+        while transcript.find(marker, start) < 0:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, ('reasoning PTY timed out', marker, bytes(transcript[-3000:]))
+            if not select.select([master], [], [], remaining)[0]:
+                continue
+            try:
+                transcript.extend(os.read(master, 16384))
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    raise AssertionError(('reasoning PTY exited early', marker, bytes(transcript[-3000:]))) from exc
+                raise
+        return transcript.find(marker, start)
+
+    try:
+        expect(b'queue-fixture/queue-model')
+        os.write(master, b'fullscreen-reasoning\n')
+        mark = len(transcript)
+        expect(b'\x1b[1;38;2;103;212;242mReasoning fixture complete', mark)
+        expect(b'reasoning folded (Ctrl+O to expand)', mark)
+        assert b'Reasoning body marker' not in transcript[mark:], transcript[mark:]
+        os.write(master, b'\x0f')
+        expanded_mark = len(transcript)
+        expect(b'Reasoning body marker', expanded_mark)
+        os.write(master, b'\x0f')
+        folded_mark = len(transcript)
+        expect(b'reasoning folded (Ctrl+O to expand)', folded_mark)
+        os.write(master, b'/quit\n')
+        expect(b'\x1b[?1049l', mark)
+        assert wait_for_pty_exit(process, master, transcript, timeout=10) == 0, bytes(transcript[-3000:])
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        os.close(master)
+
+
 def check_fullscreen_viewport(root, environment, server):
     agent_dir = root / 'fullscreen-agent'
     agent_dir.mkdir()
@@ -3533,7 +3603,7 @@ def check_fullscreen_viewport(root, environment, server):
         {'type': 'message', 'id': '3', 'parent_id': '2', 'message': {
             'role': 'tool_result', 'tool_call_id': 'edit-diff', 'tool_name': 'edit',
             'content': [{'text': 'Edited 1 block(s) in preview.txt'}],
-            'details': {'diff': '@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma'},
+            'details': {'diff': '@@ -1,10 +1,10 @@\n' + ''.join(f'-{i} old-{i}\n+{i} new-{i}\n' for i in range(1, 11))},
         }},
         {'type': 'message', 'id': '4', 'parent_id': '3', 'message': {
             'role': 'assistant', 'content': [{'text': 'diff replay complete'}],
@@ -3541,7 +3611,7 @@ def check_fullscreen_viewport(root, environment, server):
     ]
     diff_session.write_text(''.join(json.dumps(record) + '\n' for record in diff_records))
     diff_master, diff_slave = pty.openpty()
-    fcntl.ioctl(diff_slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 70, 0, 0))
+    fcntl.ioctl(diff_slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 80, 0, 0))
     diff_before = termios.tcgetattr(diff_slave)
     diff_process = subprocess.Popen(
         [str(BINARY), '--no-proxy', '--provider', 'queue-fixture', '--session', str(diff_session)],
@@ -3557,9 +3627,23 @@ def check_fullscreen_viewport(root, environment, server):
             assert remaining > 0, ('fullscreen diff replay timed out', bytes(diff_transcript[-2000:]))
             if select.select([diff_master], [], [], remaining)[0]:
                 diff_transcript.extend(os.read(diff_master, 16384))
-        assert b'+BETA' in diff_transcript and b'-beta' in diff_transcript, diff_transcript
-        assert b'38;2;152;195;121m+BETA' in diff_transcript, diff_transcript
-        assert b'38;2;224;108;117m-beta' in diff_transcript, diff_transcript
+        assert b'38;2;224;108;117m-8 ' in diff_transcript and b'\x1b[7mold\x1b[27m-8' in diff_transcript, diff_transcript
+        assert b'38;2;152;195;121m+8 ' in diff_transcript and b'\x1b[7mnew\x1b[27m-8' in diff_transcript, diff_transcript
+        assert b'more diff' in diff_transcript, diff_transcript
+        assert b'old-9' not in diff_transcript and b'new-9' not in diff_transcript, diff_transcript
+        assert b'38;2;224;108;117m-1 ' in diff_transcript
+        assert b'38;2;152;195;121m+1 ' in diff_transcript
+        assert b'\x1b[7mold\x1b[27m-1' in diff_transcript
+        assert b'\x1b[7mnew\x1b[27m-1' in diff_transcript
+        os.write(diff_master, b'\x0f')
+        expanded_at = len(diff_transcript)
+        diff_deadline = time.monotonic() + 5
+        while b'\x1b[7mold\x1b[27m-9' not in diff_transcript[expanded_at:]:
+            remaining = diff_deadline - time.monotonic()
+            assert remaining > 0, bytes(diff_transcript[-2000:])
+            if select.select([diff_master], [], [], remaining)[0]:
+                diff_transcript.extend(os.read(diff_master, 16384))
+        assert b'\x1b[7mnew\x1b[27m-9' in diff_transcript[expanded_at:], diff_transcript[expanded_at:]
         os.write(diff_master, b'/exit\r')
         assert wait_for_pty_exit(diff_process, diff_master, diff_transcript) == 0, diff_transcript
         diff_after = termios.tcgetattr(diff_master)
@@ -4324,6 +4408,11 @@ def main():
             environment['ZPI_TEST_HEADER_TOKEN'] = 'header-secret'
             environment['ZPI_TEST_KEY_PART'] = 'key'
             environment['ZPI_EMPTY_HEADER'] = ''
+            if sys.argv[1:] == ['--reasoning-only']:
+                check_fullscreen_reasoning(root, environment, server)
+                assert not server.failures, server.failures
+                print('Fullscreen reasoning fold fixture passed')
+                return
             if sys.argv[1:] == ['--fullscreen-only']:
                 check_fullscreen_viewport(root, environment, server)
                 assert not server.failures, server.failures

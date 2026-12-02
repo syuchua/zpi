@@ -7,7 +7,7 @@ const http_transport = @import("http_transport");
 const context_budget = @import("context_budget");
 
 pub const ProxyPolicy = http_transport.ProxyPolicy;
-pub const Config = struct { endpoint: []const u8, model_id: []const u8, api_key: []const u8, use_oauth_bearer: bool = false, headers: []const std.http.Header = &.{}, max_tokens: u32 = 1024, context_window: u32 = 0, timeout_ms: i64 = 120000 };
+pub const Config = struct { endpoint: []const u8, model_id: []const u8, api_key: []const u8, use_oauth_bearer: bool = false, headers: []const std.http.Header = &.{}, max_tokens: u32 = 1024, context_window: u32 = 0, timeout_ms: i64 = http_transport.default_request_timeout_ms };
 pub const Client = struct {
     io: std.Io,
     config: Config,

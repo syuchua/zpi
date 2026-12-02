@@ -2,11 +2,12 @@
 //!
 //! This is a strict subset of JSON Schema draft 2020-12 covering the keywords
 //! Zpi itself emits and the ones MCP servers and native plugins commonly
-//! publish. Keywords outside the supported set are ignored, so an unfamiliar
-//! schema degrades to "validates nothing" rather than rejecting valid calls.
+//! publish. Unknown keywords and unsupported dialects are rejected at tool
+//! registration instead of silently weakening the declared contract.
 //!
-//! Validation is fail-closed for the supported keywords: a violated
-//! constraint produces a diagnostic and the tool is never dispatched.
+//! Validation is fail-closed for supported constraints: violations produce a
+//! diagnostic and the tool is never dispatched. `true` and `false` boolean
+//! schemas retain their JSON Schema meaning.
 const std = @import("std");
 
 pub const Keyword = enum {
@@ -91,11 +92,90 @@ pub const Outcome = union(enum) {
     invalid: []const u8,
 };
 
-/// Validates `value` against `schema`. A `null` or non-object schema performs
-/// no validation, matching a tool that declares no parameter contract.
+pub const SchemaError = error{InvalidSchema};
+
+fn validTypeName(value: []const u8) bool {
+    inline for (.{ "object", "array", "string", "boolean", "integer", "number", "null" }) |name| {
+        if (std.mem.eql(u8, value, name)) return true;
+    }
+    return false;
+}
+
+fn validStringArray(value: std.json.Value, allow_empty: bool) bool {
+    if (value != .array or (!allow_empty and value.array.items.len == 0)) return false;
+    for (value.array.items) |item| if (item != .string) return false;
+    return true;
+}
+
+fn validateSchema(a: std.mem.Allocator, schema: std.json.Value, depth: usize) SchemaError!void {
+    if (depth > max_depth) return error.InvalidSchema;
+    if (schema == .null or schema == .bool) return;
+    if (schema != .object) return error.InvalidSchema;
+    if (schema.object.get("$schema")) |dialect| {
+        if (dialect != .string or !std.mem.eql(u8, dialect.string, "https://json-schema.org/draft/2020-12/schema")) return error.InvalidSchema;
+    }
+    for (schema.object.keys()) |key| {
+        if (std.mem.eql(u8, key, "$schema") or std.mem.eql(u8, key, "$id") or std.mem.eql(u8, key, "$anchor") or
+            std.mem.eql(u8, key, "$comment") or std.mem.eql(u8, key, "title") or std.mem.eql(u8, key, "description") or
+            std.mem.eql(u8, key, "default") or std.mem.eql(u8, key, "examples") or std.mem.eql(u8, key, "deprecated") or
+            std.mem.eql(u8, key, "readOnly") or std.mem.eql(u8, key, "writeOnly")) continue;
+        if (keywords.get(key) == null) return error.InvalidSchema;
+        const value = schema.object.get(key).?;
+        switch (keywords.get(key).?) {
+            .type => switch (value) {
+                .string => |name| if (!validTypeName(name)) return error.InvalidSchema,
+                .array => |names| {
+                    if (names.items.len == 0) return error.InvalidSchema;
+                    for (names.items) |item| if (item != .string or !validTypeName(item.string)) return error.InvalidSchema;
+                },
+                else => return error.InvalidSchema,
+            },
+            .properties => if (value != .object) return error.InvalidSchema,
+            .required => if (!validStringArray(value, true)) return error.InvalidSchema,
+            .enum_ => if (value != .array or value.array.items.len == 0) return error.InvalidSchema,
+            .oneOf, .anyOf, .allOf => {
+                if (value != .array or value.array.items.len == 0) return error.InvalidSchema;
+                for (value.array.items) |variant| if (variant != .object and variant != .bool) return error.InvalidSchema;
+            },
+            .additionalProperties, .items => if (value != .bool and value != .object) return error.InvalidSchema,
+
+            .minItems, .maxItems, .minProperties, .maxProperties, .minLength, .maxLength => if (value != .integer or value.integer < 0) return error.InvalidSchema,
+            .minimum, .maximum => if (numericValue(value) == null) return error.InvalidSchema,
+            .const_ => {},
+        }
+    }
+    if (schema.object.get("properties")) |properties| for (properties.object.values()) |child| try validateSchema(a, child, depth + 1);
+    if (schema.object.get("items")) |items| try validateSchema(a, items, depth + 1);
+    if (schema.object.get("additionalProperties")) |additional| if (additional == .object) try validateSchema(a, additional, depth + 1);
+    for ([_][]const u8{ "oneOf", "anyOf", "allOf" }) |name| if (schema.object.get(name)) |variants| for (variants.array.items) |variant| try validateSchema(a, variant, depth + 1);
+}
+
+/// Registration-time validation. MCP and plugin schemas are not trusted and
+/// must be checked before the tool reaches the provider or dispatcher.
+pub fn validateDefinition(allocator: std.mem.Allocator, schema: std.json.Value) !void {
+    // `null` denotes a tool with no declared parameter contract.
+    if (schema == .null) return;
+    try validateSchema(allocator, schema, 0);
+}
+
+pub fn validateArguments(a: std.mem.Allocator, schema: std.json.Value, value: std.json.Value) !Outcome {
+    return validate(a, schema, value);
+}
+
+/// Validates `value` against `schema`. A null schema denotes no declared
+/// contract; boolean schemas retain their JSON Schema meaning.
 /// Returns `.invalid` with a bounded, model-facing diagnostic on failure.
 pub fn validate(a: std.mem.Allocator, schema: std.json.Value, value: std.json.Value) !Outcome {
-    if (schema != .object) return .valid;
+    try validateDefinition(a, schema);
+    if (schema == .null or (schema == .bool and schema.bool)) return .valid;
+    if (schema == .bool) {
+        var buffer: std.ArrayList(u8) = .empty;
+        errdefer buffer.deinit(a);
+        var failures: usize = 0;
+        _ = append(a, &buffer, &failures, "", .type_mismatch);
+        return .{ .invalid = try buffer.toOwnedSlice(a) };
+    }
+    if (schema != .object) return error.InvalidSchema;
     var buffer: std.ArrayList(u8) = .empty;
     errdefer buffer.deinit(a);
     var failures: usize = 0;
@@ -147,6 +227,7 @@ fn childPath(a: std.mem.Allocator, path: []const u8, key: []const u8) ![]const u
 }
 
 fn check(schema: std.json.Value, value: std.json.Value, path: []const u8, depth: usize, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) bool {
+    if (schema == .bool) return if (schema.bool) true else append(a, buffer, failures, path, .type_mismatch);
     if (schema != .object) return true;
     if (depth > max_depth) return append(a, buffer, failures, path, .depth_exceeded);
     const object = schema.object;
@@ -309,7 +390,7 @@ fn checkArray(schema: std.json.ObjectMap, items: []const std.json.Value, path: [
     if (schema.get("maxItems")) |limit| if (limit == .integer) {
         if (items.len > @as(usize, @intCast(@max(limit.integer, 0)))) ok = append(a, buffer, failures, path, .too_many_items) and ok;
     };
-    if (schema.get("items")) |item_schema| if (item_schema == .object) {
+    if (schema.get("items")) |item_schema| if (item_schema == .object or item_schema == .bool) {
         for (items, 0..) |item, index| {
             const child = std.fmt.allocPrint(a, "{s}[{d}]", .{ path, index }) catch return false;
             defer a.free(child);
@@ -446,12 +527,41 @@ test "nested arrays, bounds and oneOf" {
     try std.testing.expect(bad_pick_outcome == .invalid);
 }
 
+test "invalid schemas and unknown keywords fail closed" {
+    const a = std.testing.allocator;
+    const value = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+    defer value.deinit();
+    const unknown = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\",\"patternProperties\":{\"^x\":{\"type\":\"string\"}}}", .{});
+    defer unknown.deinit();
+    try std.testing.expectError(error.InvalidSchema, validateDefinition(a, unknown.value));
+    try std.testing.expectError(error.InvalidSchema, validate(a, unknown.value, value.value));
+    const unsupported = try std.json.parseFromSlice(std.json.Value, a, "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\"}", .{});
+    defer unsupported.deinit();
+    try std.testing.expectError(error.InvalidSchema, validateDefinition(a, unsupported.value));
+    const malformed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\",\"required\":\"name\"}", .{});
+    defer malformed.deinit();
+    try std.testing.expectError(error.InvalidSchema, validateDefinition(a, malformed.value));
+
+    const forbidden = try std.json.parseFromSlice(std.json.Value, a, "false", .{});
+    defer forbidden.deinit();
+    const rejected = try validate(a, forbidden.value, value.value);
+    defer if (rejected == .invalid) a.free(rejected.invalid);
+    try std.testing.expect(rejected == .invalid);
+
+    const bool_items = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"array\",\"items\":false}", .{});
+    defer bool_items.deinit();
+    const values = try std.json.parseFromSlice(std.json.Value, a, "[1]", .{});
+    defer values.deinit();
+    const invalid_item = try validate(a, bool_items.value, values.value);
+    defer if (invalid_item == .invalid) a.free(invalid_item.invalid);
+    try std.testing.expect(invalid_item == .invalid);
+}
+
 test "absent or non-object schemas disable validation" {
     const a = std.testing.allocator;
     const value = try std.json.parseFromSlice(std.json.Value, a, "{\"anything\":true}", .{});
     defer value.deinit();
     try std.testing.expect(.valid == try validate(a, .null, value.value));
-    try std.testing.expect(.valid == try validate(a, .{ .string = "nope" }, value.value));
 }
 
 test "diagnostics are bounded" {

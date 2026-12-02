@@ -138,6 +138,8 @@ const Server = struct {
         options: []const ConfigSelectOption,
     };
 
+    const thinking_levels = [_][]const u8{ "off", "minimal", "low", "medium", "high", "xhigh", "max" };
+
     fn configOptions(self: *Server, allocator: std.mem.Allocator) ![]ConfigOption {
         const result = try self.h.switchModel("");
         var model_list = switch (result) {
@@ -161,7 +163,9 @@ const Server = struct {
         if (current_value.len == 0) {
             current_value = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_list.active_provider, model_list.active_model });
         }
-        const config_options = try allocator.alloc(ConfigOption, 1);
+        const thought_options = try allocator.alloc(ConfigSelectOption, thinking_levels.len);
+        for (thinking_levels, thought_options) |level, *option| option.* = .{ .value = level, .name = level };
+        const config_options = try allocator.alloc(ConfigOption, 2);
         config_options[0] = .{
             .id = "model",
             .name = "Model",
@@ -170,6 +174,14 @@ const Server = struct {
             .currentValue = current_value,
             .options = options,
         };
+        config_options[1] = .{
+            .id = "thought_level",
+            .name = "Reasoning effort",
+            .category = "thought_level",
+            .type = "select",
+            .currentValue = @tagName(self.h.statusSummary().thinking_level),
+            .options = thought_options,
+        };
         return config_options;
     }
 
@@ -177,25 +189,32 @@ const Server = struct {
         const session = params.get("sessionId") orelse return self.rpcError(id, -32602, "Missing sessionId");
         if (session != .string or self.session_id == null or !std.mem.eql(u8, session.string, self.session_id.?))
             return self.rpcError(id, -32602, "Unknown sessionId");
-        if (self.isBusy()) return self.rpcError(id, -32000, "Cannot change the model while a prompt is in progress");
+        if (self.isBusy()) return self.rpcError(id, -32000, "Cannot change settings while a prompt is in progress");
         const config_id = params.get("configId") orelse return self.rpcError(id, -32602, "Missing configId");
-        if (config_id != .string or !std.mem.eql(u8, config_id.string, "model"))
-            return self.rpcError(id, -32602, "Unknown config option");
+        if (config_id != .string) return self.rpcError(id, -32602, "configId must be a string");
+        const is_model = std.mem.eql(u8, config_id.string, "model");
+        const is_thought = std.mem.eql(u8, config_id.string, "thought_level");
+        if (!is_model and !is_thought) return self.rpcError(id, -32602, "Unknown config option");
         const value = params.get("value") orelse return self.rpcError(id, -32602, "Missing value");
-        if (value != .string or value.string.len == 0) return self.rpcError(id, -32602, "Model value must be a nonempty string");
+        if (value != .string or value.string.len == 0) return self.rpcError(id, -32602, "Config value must be a nonempty string");
         var arena = std.heap.ArenaAllocator.init(self.h.gpa);
         defer arena.deinit();
         const allocator = arena.allocator();
         const before = self.configOptions(allocator) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        const index: usize = if (is_model) 0 else 1;
         var valid = false;
-        for (before[0].options) |option| {
+        for (before[index].options) |option| {
             if (std.mem.eql(u8, option.value, value.string)) {
                 valid = true;
                 break;
             }
         }
-        if (!valid) return self.rpcError(id, -32602, "Model value is not an available option");
-        _ = self.h.switchModel(value.string) catch |err| return self.rpcError(id, -32602, @errorName(err));
+        if (!valid) return self.rpcError(id, -32602, "Value is not an available option");
+        if (is_model) {
+            _ = self.h.switchModel(value.string) catch |err| return self.rpcError(id, -32602, @errorName(err));
+        } else {
+            _ = self.h.setThinking(value.string) catch |err| return self.rpcError(id, -32602, @errorName(err));
+        }
         const options = self.configOptions(allocator) catch |err| return self.rpcError(id, -32603, @errorName(err));
         return self.response(id, .{ .configOptions = options });
     }
@@ -240,7 +259,8 @@ const Server = struct {
         var arena = std.heap.ArenaAllocator.init(self.h.gpa);
         defer arena.deinit();
         const options = self.configOptions(arena.allocator()) catch |err| return self.rpcError(id, -32603, @errorName(err));
-        return self.response(id, .{ .sessionId = self.session_id.?, .configOptions = options });
+        try self.response(id, .{ .sessionId = self.session_id.?, .configOptions = options });
+        try self.sendAvailableCommands(self.session_id.?);
     }
 
     /// `session/load` restores a previous Zpi session and replays its transcript
@@ -327,7 +347,97 @@ const Server = struct {
         var arena = std.heap.ArenaAllocator.init(self.h.gpa);
         defer arena.deinit();
         const options = self.configOptions(arena.allocator()) catch |err| return self.rpcError(id, -32603, @errorName(err));
-        return self.response(id, .{ .configOptions = options });
+        try self.response(id, .{ .configOptions = options });
+        try self.sendAvailableCommands(self.session_id.?);
+    }
+
+    const AvailableCommand = struct {
+        name: []const u8,
+        description: []const u8,
+    };
+
+    /// ACP v1 advertises slash commands through a session notification. Built-in
+    /// TUI-only commands are omitted: they change editor state, not the agent.
+    fn sendAvailableCommands(self: *Server, session_id: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.h.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var commands: std.ArrayList(AvailableCommand) = .empty;
+        for (self.h.discovered_skills) |skill| {
+            if (skill.disable_model_invocation) continue;
+            try commands.append(a, .{
+                .name = try a.print("skill:{s}", .{skill.name}),
+                .description = if (skill.description.len > 0) skill.description else "Skill",
+            });
+        }
+        for (self.h.discovered_templates) |template| {
+            try commands.append(a, .{ .name = try a.dupe(u8, template.name), .description = "Prompt template" });
+        }
+        for (self.h.discovered_mcp_prompts) |mcp_prompt| {
+            try commands.append(a, .{
+                .name = try a.dupe(u8, mcp_prompt.command_name),
+                .description = if (mcp_prompt.description.len > 0) mcp_prompt.description else "MCP prompt",
+            });
+        }
+        try self.update(session_id, .{
+            .sessionUpdate = "available_commands_update",
+            .availableCommands = commands.items,
+        });
+    }
+
+    /// Expand a registered slash command before the prompt reaches the model.
+    /// Harness expansion covers the agent-facing commands; commands that only
+    /// exist in the TUI are answered inline so they are not sent as text.
+    fn resolveCommand(self: *Server, scratch: std.mem.Allocator, text: []const u8) !?[]const u8 {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0 or trimmed[0] != '/') return text;
+        const token_end = std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse trimmed.len;
+        const token = trimmed[0..token_end];
+        const local_reply = try self.runSessionCommand(scratch, trimmed, token, token_end);
+        if (local_reply) |reply| {
+            try self.update(self.session_id orelse "", .{
+                .sessionUpdate = "agent_message_chunk",
+                .content = .{ .type = "text", .text = reply, .annotations = null },
+            });
+            return null;
+        }
+        return text;
+    }
+
+    /// Commands that change session settings are executed here rather than sent
+    /// to the model. The reply is emitted as an agent message chunk.
+    fn runSessionCommand(self: *Server, scratch: std.mem.Allocator, trimmed: []const u8, token: []const u8, token_end: usize) !?[]const u8 {
+        const arg = std.mem.trim(u8, trimmed[token_end..], " \t\r\n");
+        if (std.mem.eql(u8, token, "/thinking")) {
+            const level = if (arg.len == 0)
+                self.h.statusSummary().thinking_level
+            else
+                self.h.setThinking(arg) catch return error.InvalidThinkingLevel;
+            return try scratch.print("Thinking level is {s}.", .{@tagName(level)});
+        }
+        if (std.mem.eql(u8, token, "/model")) {
+            const summary = if (arg.len == 0)
+                self.h.statusSummary()
+            else switch (self.h.switchModel(arg) catch return error.InvalidModelReference) {
+                .switched => |status| status,
+                .listed => self.h.statusSummary(),
+            };
+            return try scratch.print("Model is {s}/{s}.", .{ summary.provider, summary.model });
+        }
+        if (std.mem.eql(u8, token, "/compact")) {
+            const compacted = self.h.compact(arg) catch return error.CompactionFailed;
+            return try scratch.dupe(u8, if (compacted) "Context compacted." else "Nothing to compact.");
+        }
+        if (std.mem.eql(u8, token, "/cost") or std.mem.eql(u8, token, "/context") or
+            std.mem.eql(u8, token, "/session") or std.mem.eql(u8, token, "/jobs") or
+            std.mem.eql(u8, token, "/auth"))
+        {
+            return try scratch.print("Use the Zpi terminal UI for {s}.", .{token});
+        }
+        if (std.mem.eql(u8, token, "/help") or std.mem.eql(u8, token, "/hotkeys")) {
+            return try scratch.dupe(u8, "Slash commands: use the command list in the composer, or type /skill:NAME or a prompt template name.");
+        }
+        return null;
     }
 
     fn prompt(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
@@ -424,10 +534,20 @@ const Server = struct {
         defer job.deinit(self.h.gpa);
         var scratch = std.heap.ArenaAllocator.init(self.h.gpa);
         defer scratch.deinit();
-        const prepared = self.h.preparePrompt(scratch.allocator(), job.text, "acp") catch |err| {
+        const resolved = self.resolveCommand(scratch.allocator(), job.text) catch |err| {
             self.finishPrompt(job, err);
             return;
         };
+        const resolved_text = resolved orelse job.text;
+        const prepared = self.h.preparePrompt(scratch.allocator(), resolved_text, "acp") catch |err| {
+            self.finishPrompt(job, err);
+            return;
+        };
+        if (prepared == null) {
+            // Harness expansion consumed this command without a provider turn.
+            self.finishPrompt(job, .{ .handled = true, .final_text = "" });
+            return;
+        }
         self.mutex.lockUncancelable(self.h.io);
         self.stop_reason = null;
         self.mutex.unlock(self.h.io);
