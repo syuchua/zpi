@@ -30,6 +30,7 @@ pub fn diagnosticModel(a: std.mem.Allocator, io: std.Io, environ: *const std.pro
     var effective = overrides;
     effective.default_provider = settings.default_provider;
     effective.default_model = settings.default_model;
+    effective.allow_auth_refresh = false;
     return config.load(a, io, environ, effective);
 }
 
