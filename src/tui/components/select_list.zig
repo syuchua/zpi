@@ -6,6 +6,8 @@ const renderer_mod = @import("../renderer.zig");
 const terminal = @import("../terminal.zig");
 const theme = @import("../theme.zig");
 
+const program_status = @import("../program_status.zig");
+
 pub const Item = struct {
     id: []const u8,
     role: []const u8 = "",
@@ -40,6 +42,7 @@ pub const Options = struct {
     footer_medium: []const u8 = "Up/Down Enter Esc",
     footer_narrow: []const u8 = "Up/Down Enter Esc",
     confirm_prompt: ?[]const u8 = null,
+    status_transport: program_status.Transport = .disabled,
     max_visible: usize = 20,
 };
 
@@ -223,6 +226,8 @@ pub fn run(
     var dirty = true;
     var in_paste = false;
     var confirm_summary = false;
+    var question_reported = false;
+    defer if (question_reported) options.status_transport.report(io, output, .idle);
     var filtering = options.mode == .direct_filter;
 
     while (true) {
@@ -234,6 +239,10 @@ pub fn run(
         if (confirm_summary and !can_confirm) {
             confirm_summary = false;
             dirty = true;
+        }
+        if (question_reported != confirm_summary) {
+            question_reported = confirm_summary;
+            options.status_transport.report(io, output, if (question_reported) .question else .idle);
         }
         const show_filter_bar = filtering or list.filter.items.len > 0;
         const header_rows: usize = @as(usize, @intFromBool(size.row >= 3)) + @as(usize, @intFromBool(show_filter_bar and size.row >= 4));

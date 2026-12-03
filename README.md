@@ -39,7 +39,7 @@ Optional next steps: `zpi --continue` resumes the newest session in this directo
 | | Zpi | pi |
 | --- | --- | --- |
 | Runtime | Zig executable; no Node runtime required for core CLI/TUI | Node.js 22.19+ |
-| Interactive UI | Fullscreen transcript with search and an optional native-scrollback mode, plus streaming, session resume, steering and queued prompts | Full-featured interactive TUI with a broader extension UI |
+| Interactive UI | Fullscreen transcript with search and an optional native-scrollback mode, plus streaming, session resume, steering and queued prompts; interactive TUI reports idle/working/blocked lifecycle through OSC 7501 | Full-featured interactive TUI with a broader extension UI |
 | Built-in web/background tools | `web_search`, `web_fetch`, `get_content`, `bg_run`, `bg_status`, `bg_logs`, `bg_kill` | `web_search`, `web_fetch` and related tools are available through pi's tool/extension ecosystem, depending on setup |
 | Sessions | Zpi JSONL format; offline import for a supported subset of pi v3 sessions | pi session format and broader session tooling |
 | Extensions | Experimental opt-in compatibility host for selected pi TypeScript extensions; experimental C/Zig native plugins | Broad TypeScript extension and package ecosystem |
