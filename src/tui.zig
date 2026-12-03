@@ -4,6 +4,7 @@
 //! and restores termios attributes before every command turn or exit.
 const std = @import("std");
 const agent = @import("agent");
+pub const program_status = @import("tui/program_status.zig");
 pub const terminal = @import("tui/terminal.zig");
 pub const theme = @import("tui/theme.zig");
 pub const renderer = @import("tui/renderer.zig");
@@ -787,6 +788,7 @@ pub const Submit = struct {
     color_mode: ?theme.ColorMode = null,
     quiet_startup: bool = false,
     startup_info: StartupInfo = .{},
+    status_transport: program_status.Transport = .disabled,
 
     fn hintFor(self: Submit, err: anyerror) ?[]const u8 {
         return if (self.error_hint) |hint| hint(err) else null;
@@ -991,6 +993,8 @@ pub fn run(io: std.Io, options: Submit) !void {
     if (submit.fullscreen) submit.conversation_view = &fullscreen_view;
     var alternate_screen = false;
     defer if (alternate_screen) output.writeStreamingAll(io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l") catch {};
+    submit.status_transport.report(io, output, .idle);
+    defer submit.status_transport.report(io, output, .clear);
     var painter = renderer.FullscreenRenderer.init(submit.allocator, use_sgr);
     defer painter.deinit();
     if (submit.fullscreen) {
@@ -1363,6 +1367,8 @@ pub fn run(io: std.Io, options: Submit) !void {
                 const arg = if (raw_arg.len == 0 and color) blk: {
                     tc.invalidate();
                     try tc.eraseSubmittedPromptLine();
+                    submit.status_transport.report(io, output, .auth);
+                    defer submit.status_transport.report(io, output, .idle);
                     const picked = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Login Provider", th) catch |err| switch (err) {
                         error.Canceled => {
                             queue.start = queue.end;
@@ -1379,6 +1385,8 @@ pub fn run(io: std.Io, options: Submit) !void {
                     try tc.write("Usage: /login <provider> [--manual] [--no-browser] [--code CODE]\n");
                     continue;
                 }
+                submit.status_transport.report(io, output, .auth);
+                defer submit.status_transport.report(io, output, .idle);
                 tc.invalidate();
                 const was_alt = alternate_screen;
                 if (was_alt) {
@@ -1414,6 +1422,8 @@ pub fn run(io: std.Io, options: Submit) !void {
                 const arg = if (raw_arg.len == 0 and color) blk: {
                     tc.invalidate();
                     try tc.eraseSubmittedPromptLine();
+                    submit.status_transport.report(io, output, .auth);
+                    defer submit.status_transport.report(io, output, .idle);
                     const picked = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Logout Provider", th) catch |err| switch (err) {
                         error.Canceled => {
                             queue.start = queue.end;
@@ -1493,6 +1503,8 @@ pub fn run(io: std.Io, options: Submit) !void {
         if (color and submit.set_live_writer != null) {
             try runTurnWithLiveEditor(io, input.handle, tc.file, &queue, &history, submit, submit.run, text, .streaming, &followups, &bg_queue, &carried_draft, use_sgr, th, tc.painter);
         } else {
+            submit.status_transport.report(io, output, .working);
+            defer submit.status_transport.report(io, output, .idle);
             submit.run(submit.context, text) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
         }
     }
@@ -1546,6 +1558,7 @@ fn selectTree(
             .footer_medium = "Up/Down Enter s=summary Esc",
             .footer_narrow = "Up/Down Enter Esc",
             .confirm_prompt = summary_confirmation,
+            .status_transport = submit.status_transport,
             .max_visible = 20,
         },
         th,
@@ -3122,6 +3135,7 @@ const LiveScreen = struct {
     overlay_active: bool = false,
     event_wake: ?*agent.model.Interrupt = null,
     authorization_condition: std.Io.Condition = .init,
+    status_transport: program_status.Transport = .disabled,
     authorization_waiting: bool = false,
     authorization_visible: bool = false,
     authorization_decision: ?bool = null,
@@ -3151,6 +3165,7 @@ const LiveScreen = struct {
         th: theme.Theme,
         conversation_view: ?*ConversationView,
         painter: ?*renderer.FullscreenRenderer,
+        status_transport: program_status.Transport,
     ) LiveScreen {
         return .{
             .allocator = allocator,
@@ -3160,6 +3175,7 @@ const LiveScreen = struct {
             .th = th,
             .conversation_view = conversation_view,
             .painter = painter,
+            .status_transport = status_transport,
         };
     }
 
@@ -3201,11 +3217,13 @@ const LiveScreen = struct {
         if (self.authorization_waiting or token.isCanceled()) return .denied;
         try self.authorization_label.print(self.allocator, "{s}  {s}", .{ request.capability.name(), target });
         self.authorization_waiting = true;
+        self.status_transport.report(self.io, self.output, .permission);
         defer {
             self.authorization_decision = null;
             self.authorization_waiting = false;
             self.authorization_visible = false;
             self.authorization_label.clearRetainingCapacity();
+            if (!token.isCanceled()) self.status_transport.report(self.io, self.output, .working);
             self.notifyLocked();
         }
         self.notifyLocked();
@@ -3824,7 +3842,7 @@ fn runTurnWithLiveEditor(
 
     var cols = terminalColumns(output);
     var last_size = terminalSize(output);
-    var screen = LiveScreen.init(submit.allocator, io, output, use_sgr, th, submit.conversation_view, painter);
+    var screen = LiveScreen.init(submit.allocator, io, output, use_sgr, th, submit.conversation_view, painter, submit.status_transport);
     defer if (submit.conversation_view) |view| {
         view.mouse_gesture = null;
     };
@@ -3871,7 +3889,9 @@ fn runTurnWithLiveEditor(
         if (submit.write_notice) |write_notice| write_notice(submit.context, "") catch {};
     }
     var worker = WorkerState{ .context = submit.context, .callback = run_worker, .text = text, .done = &done };
-    var thread = try std.Thread.spawn(.{}, WorkerState.run, .{&worker});
+    // Publish working before the worker can reach an approval or write output.
+    submit.status_transport.report(io, output, .working);
+    const thread = try std.Thread.spawn(.{}, WorkerState.run, .{&worker});
     var joined = false;
     errdefer if (!joined) {
         if (submit.trigger_cancel) |trig| trig(submit.context);
@@ -4292,6 +4312,7 @@ fn runTurnWithLiveEditor(
 
     thread.join();
     joined = true;
+    submit.status_transport.report(io, output, .idle);
     try screen.clearOverlay();
 
     if (submit.drain_steering) |drain| {

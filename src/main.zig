@@ -499,6 +499,7 @@ fn run(init: std.process.Init) !void {
                 .pop_bg_notifications = CliAdapter.popBgNotificationsErased,
                 .color_mode = adapter.tui_theme.mode,
                 .quiet_startup = status.quiet_startup,
+                .status_transport = tui.program_status.Transport.detect(init.io, std.Io.File.stdout(), init.environ_map),
                 .startup_info = .{
                     .version = startup_res.version,
                     .skills = startup_res.skills,
