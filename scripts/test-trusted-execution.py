@@ -429,7 +429,7 @@ rl.on('line', async (line) => {{
   if (req.op === 'load') {{
     process.stdout.write(JSON.stringify({{
       id: req.id, ok: true, result: {{
-        protocol: 'zpi-ts-host', protocolVersion: 1, version: '1.6.0',
+        protocol: 'zpi-ts-host', protocolVersion: 1, version: '1.7.0',
         tools: [{{ name: 'ts_probe', description: 'Probe TS sandbox', parameters: {{ type: 'object', properties: {{}} }} }}],
       }}
     }}) + '\\n');

@@ -77,7 +77,7 @@ def check():
             str(ROOT / 'scripts/fixtures/ts-extension.ts'),
         ]})
         assert result['ok'], result
-        assert result['result']['version'] in ('1.5.2', '1.6.0')
+        assert result['result']['version'] == json.loads((SDK / 'package.json').read_text())['version']
         assert result['result']['context']['hasUI'] is False
         assert {t['name'] for t in result['result']['tools']} == {'hello', 'wait_fixture', 'throw_fixture'}
         transformed = host.call('input', {'text': '?quick Zig'})

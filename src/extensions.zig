@@ -81,7 +81,7 @@ pub const Host = struct {
         const version = value.object.get("protocolVersion") orelse return error.InvalidExtensionHandshake;
         const sdk_version = value.object.get("version") orelse return error.InvalidExtensionHandshake;
         const tools = value.object.get("tools") orelse return error.InvalidExtensionHandshake;
-        const valid_sdk = sdk_version == .string and (std.mem.eql(u8, sdk_version.string, "1.5.2") or std.mem.eql(u8, sdk_version.string, "1.6.0"));
+        const valid_sdk = sdk_version == .string and sdk_version.string.len > 0 and sdk_version.string.len <= 64;
         if (protocol != .string or !std.mem.eql(u8, protocol.string, "zpi-ts-host") or version != .number_string or !std.mem.eql(u8, version.number_string, "1") or !valid_sdk or tools != .array or tools.array.items.len > 256) return error.InvalidExtensionHandshake;
         return response;
     }
