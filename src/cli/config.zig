@@ -34,6 +34,9 @@ pub const Overrides = struct {
     models_file: ?[]const u8 = null,
     default_provider: ?[]const u8 = null,
     default_model: ?[]const u8 = null,
+    /// Diagnostic/local preflight callers can resolve stored credentials without
+    /// refreshing expired OAuth tokens or making network requests.
+    allow_auth_refresh: bool = true,
 };
 pub const ModelChoice = struct {
     provider: []const u8,
@@ -165,7 +168,7 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     // Resolve OAuth / auth.json credentials when no explicit CLI key or env key overrides.
     var auth_headers: []const std.http.Header = &.{};
     if (overrides.api_key == null and result.api_key.len == 0) {
-        if (oauth.resolveValidCredential(allocator, io, env, provider, true) catch null) |resolved_auth| {
+        if (oauth.resolveValidCredential(allocator, io, env, provider, overrides.allow_auth_refresh) catch null) |resolved_auth| {
             result.api_key = resolved_auth.token;
             result.use_oauth_bearer = resolved_auth.is_oauth;
             if (resolved_auth.endpoint_override) |ep| {
