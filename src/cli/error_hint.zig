@@ -107,7 +107,7 @@ const rules = [_]Rule{
     .{ .name = "AccessDenied", .text = "permission denied for a referenced path", .exit_code = 2 },
     .{ .name = "NotDir", .text = "a referenced path component is not a directory", .exit_code = 2 },
     .{ .name = "InvalidSessionDirectory", .text = "--session-dir needs a local directory path", .exit_code = 2 },
-    .{ .name = "InvalidForkSessionArguments", .text = "use `zpi --fork-session SOURCE --session DESTINATION` to copy committed history into a new independent writable session", .exit_code = 2 },
+    .{ .name = "InvalidForkSessionArguments", .text = "use `zpi --fork-session SOURCE --session DESTINATION` to copy committed history into a new independent writable session; this mode cannot be combined with `-p`", .exit_code = 2 },
     .{ .name = "SameSessionPath", .text = "choose a different destination path; a fork must never overwrite its source", .exit_code = 2 },
     .{ .name = "SessionBusy", .text = "this session is locked for writing by another Zpi process. Use `zpi --fork-session SOURCE --session DESTINATION` to continue from an independent snapshot" },
     .{ .name = "UnsupportedSessionDirectoryUrl", .text = "--session-dir needs a local directory path, not a URL", .exit_code = 2 },
