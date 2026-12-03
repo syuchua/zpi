@@ -26,6 +26,8 @@ pub const Options = struct {
     cwd: ?[]const u8 = null,
     pi_sdk: ?[]const u8 = null,
     trust_project: bool = false,
+    enable_project_context: bool = false,
+    no_context_files: bool = false,
     no_skills: bool = false,
     skills: []const []const u8 = &.{},
     trust_project_skills: bool = false,
@@ -57,7 +59,12 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     const sandbox_status = if (zpi.sandbox.detectBackend(io, .auto)) |backend| @tagName(backend) else |_| "unavailable";
     try writer.print("  sandbox:  {s} (opt-in via --sandbox or --security secure)\n", .{sandbox_status});
     try subagentReport(io, a, writer, options);
-    try writer.writeAll("  policy:   project files are untrusted data; nothing in them is executed or trusted\n");
+    try writer.print("  policy:   project resources {s}; project files remain untrusted data and MCP commands are never run by doctor\n", .{
+        if (options.trust_project or options.trust_project_skills or options.trust_project_prompts or options.trust_project_mcp or options.enable_project_context)
+            "included in this report by explicit trust flags"
+        else
+            "not loaded unless explicitly trusted",
+    });
     if (warnings == 0) {
         try writer.writeAll("\nno warnings; start with `zpi` in a terminal or `zpi -p \"hello\"`\n");
     } else {
@@ -131,6 +138,13 @@ fn models(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Opt
 
 /// Only the URL scheme is reported so a proxy or fixture is recognizable
 /// without exposing hosts, paths, queries or embedded credentials.
+fn isWithin(path: []const u8, directory: []const u8) bool {
+    if (std.mem.eql(u8, path, directory)) return true;
+    if (!std.mem.startsWith(u8, path, directory)) return false;
+    if (directory.len == 0 or std.fs.path.isSep(directory[directory.len - 1])) return true;
+    return path.len > directory.len and std.fs.path.isSep(path[directory.len]);
+}
+
 fn endpointShape(endpoint: []const u8) []const u8 {
     if (std.mem.startsWith(u8, endpoint, "https://")) return "https scheme";
     if (std.mem.startsWith(u8, endpoint, "http://")) return "http scheme";
@@ -161,6 +175,7 @@ fn hintFor(err: anyerror) ?[]const u8 {
         .{ "ProviderNotConfigured", "set --provider openai, anthropic, or gemini, or add a provider to models.json" },
         .{ "MissingProviderEndpoint", "add baseUrl to the provider entry in models.json" },
         .{ "MissingCredentialEnvironment", "set the environment variable named by the models.json credential reference" },
+        .{ "MissingProviderCredential", "provide a credential or recognized auth header before making a provider request" },
         .{ "InvalidModelsConfig", "models.json must use the supported JSON-with-comments subset" },
         .{ "InvalidModelsUtf8", "models.json must be UTF-8 text" },
         .{ "FileNotFound", "an explicit --models-file or ZPI_MODELS_FILE path does not exist" },
@@ -190,9 +205,14 @@ fn mcpReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: 
         try writer.print("  mcp:      unavailable ({s})\n", .{@errorName(err)});
         return;
     };
-    try writer.print("  mcp:      {d} configured{s}\n", .{
+    var project_count: usize = 0;
+    for (entries) |entry| if (entry.source == .project) {
+        project_count += 1;
+    };
+    try writer.print("  mcp:      {d} configured ({d} project){s}\n", .{
         entries.len,
-        if (options.trust_project or options.trust_project_mcp) " (project mcp.json trusted)" else "",
+        project_count,
+        if (options.trust_project or options.trust_project_mcp) " [project trust enabled]" else "",
     });
 }
 
@@ -202,23 +222,45 @@ fn skillsReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, option
         return;
     };
     defer skills.freeSkills(a, found);
-    try writer.print("  skills:   {d} available{s}\n", .{ found.len, if (options.trust_project or options.trust_project_skills) " (project skills trusted)" else "" });
+    var project_count: usize = 0;
+    for (found) |skill| if (isWithin(skill.path, options.cwd orelse options.host_cwd)) {
+        project_count += 1;
+    };
+    try writer.print("  skills:   {d} available ({d} project){s}\n", .{
+        found.len,
+        project_count,
+        if (options.trust_project or options.trust_project_skills) " [project trust enabled]" else "",
+    });
 }
 
 fn templatesReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
-    const found = prompt_templates.discover(a, io, .{
+    const base = prompt_templates.discover(a, io, .{
         .launch_cwd = options.host_cwd,
         .project_cwd = options.cwd orelse options.host_cwd,
         .home = options.home,
         .agent_dir = options.environ.get("PI_CODING_AGENT_DIR"),
         .paths = options.prompt_templates,
         .defaults = true,
-        .trust_project = options.trust_project or options.trust_project_prompts,
+        .trust_project = false,
     }) catch |err| {
         try writer.print("  templates: unavailable ({s})\n", .{@errorName(err)});
         return;
     };
-    try writer.print("  templates: {d} available{s}\n", .{ found.len, if (options.trust_project or options.trust_project_prompts) " (project templates trusted)" else "" });
+    const trust = options.trust_project or options.trust_project_prompts;
+    const found = if (trust) try prompt_templates.discover(a, io, .{
+        .launch_cwd = options.host_cwd,
+        .project_cwd = options.cwd orelse options.host_cwd,
+        .home = options.home,
+        .agent_dir = options.environ.get("PI_CODING_AGENT_DIR"),
+        .paths = options.prompt_templates,
+        .defaults = true,
+        .trust_project = true,
+    }) else base;
+    try writer.print("  templates: {d} available ({d} project){s}\n", .{
+        found.len,
+        if (trust) found.len -| base.len else 0,
+        if (trust) " [project trust enabled]" else "",
+    });
 }
 
 fn contextReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
@@ -229,15 +271,22 @@ fn contextReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, optio
         settings_mod.loadProjectScoped(arena.allocator(), io, project, options.environ) catch settings_mod.Settings{}
     else
         settings_mod.Settings{};
-    const opt_in: context_files.OptIn = .{ .setting = options.trust_project and project_settings.load_project_context };
+    const opt_in: context_files.OptIn = .{
+        .flag = options.enable_project_context,
+        .suppress = options.no_context_files,
+        .setting = options.trust_project and project_settings.load_project_context,
+    };
     const report = context_files.probe(io, arena.allocator(), project) catch |err| {
         try writer.print("  context:  unavailable ({s})\n", .{@errorName(err)});
         return;
     };
-    try writer.print("  context:  {s}; {d} of {d} project context file(s) present{s}\n", .{
-        if (opt_in.enabled()) "opt-in enabled for this project" else "disabled until --enable-project-context or settings loadProjectContext",
+    const loaded = if (opt_in.enabled()) context_files.load(io, arena.allocator(), arena.allocator(), project, opt_in) catch null else null;
+    const loaded_count = if (loaded) |doc| doc.files.len else 0;
+    try writer.print("  context:  {s}; {d} of {d} present, {d} loadable{s}\n", .{
+        if (opt_in.enabled()) "project context opt-in enabled" else "disabled until --enable-project-context or settings loadProjectContext",
         report.present,
         context_files.file_names.len,
+        loaded_count,
         if (report.capped) " (more than Zpi reads)" else "",
     });
 }
@@ -360,6 +409,11 @@ test "package version metadata accepts pinned pi-ai manifests only" {
     try std.testing.expectError(error.InvalidSdkManifest, parsePackageVersion(a, "{\"name\":\"other\",\"version\":\"1.6.0\"}"));
     try std.testing.expectError(error.InvalidSdkManifest, parsePackageVersion(a, "{\"name\":\"@earendil-works/pi-ai\",\"version\":\"$TOKEN\"}"));
     try std.testing.expectError(error.InvalidSdkManifest, parsePackageVersion(a, "not json"));
+}
+
+test "project path boundary excludes neighboring directories" {
+    try std.testing.expect(isWithin("/work/project/.agents/skills/x/SKILL.md", "/work/project"));
+    try std.testing.expect(!isWithin("/work/project-copy/.agents/skills/x/SKILL.md", "/work/project"));
 }
 
 test "endpoint shape never includes host or path" {
