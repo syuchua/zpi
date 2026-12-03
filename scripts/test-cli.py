@@ -2089,13 +2089,15 @@ def check_tree_navigation(root, environment, server):
         start = len(transcript)
         os.write(master, b'\x1b[A' * 5 + b's')
         confirmation = b'Send departed branch to provider? y/n'
-        expect(confirmation, start)
+        end_confirmation = expect(confirmation, start)
+        assert b'\x1b]7501;state=blocked:app=zpi:kind=question\x1b\\' in transcript[start:end_confirmation], transcript[start:end_confirmation]
         assert session.read_bytes() == switched and server.tree_summary_requests == 2
 
         # Enter, arrows, and bracketed paste cannot confirm disclosure.
         start = len(transcript)
         os.write(master, b'\r\x1b[A\x1b[200~y\x1b[201~n')
         frame_end = expect(picker_ready, start)
+        assert b'\x1b]7501;state=idle:app=zpi\x1b\\' in transcript[start:frame_end], transcript[start:frame_end]
         selected = transcript[:frame_end].split(b'\x1b[7m>')[-1].lstrip()
         assert selected.startswith(b'4 user '), selected
         assert session.read_bytes() == switched and server.tree_summary_requests == 2
@@ -3700,6 +3702,7 @@ def check_fullscreen_viewport(root, environment, server):
                 fresh_buf.extend(os.read(fresh_master, 16384))
         assert b'____  ____  ___' in fresh_buf and b'fullscreen-fixture' in fresh_buf, fresh_buf
         assert b'Ctrl-C interrupt' in fresh_buf and b'[Tools]' in fresh_buf, fresh_buf
+        assert b'\x1b]7501;state=idle:app=zpi\x1b\\' in fresh_buf, fresh_buf
     finally:
         os.write(fresh_master, b'/exit\r')
         try:
@@ -4125,8 +4128,10 @@ def check_fullscreen_viewport(root, environment, server):
         frame, pos = frame_with(b'(click to collapse)', pos)
         assert frame.count(b'live read marker') == 12, frame
 
+        working_at = len(transcript)
         os.write(master, b'fullscreen-slow\n')
         frame, pos = frame_with(b'older-23', pos)
+        assert b'\x1b]7501;state=working:app=zpi\x1b\\' in transcript[working_at:], transcript[working_at:]
         assert b'> fullscreen-slow' in frame, frame
         assert b'queue-fixture/queue-model' in frame, frame
         os.write(master, b'/hot')
@@ -4182,6 +4187,7 @@ def check_fullscreen_viewport(root, environment, server):
         os.write(master, f'\x1b[<0;5;{button_row}M'.encode())
         frame, pos = frame_with(b'fullscreen-new-output', pos)
         assert b'> fullscreen-slow' in frame.split(b'\n')[1] and b'done' in frame, frame
+        assert b'\x1b]7501;state=idle:app=zpi\x1b\\' in transcript[working_at:], transcript[working_at:]
         assert b'Jump to latest' not in frame, frame
 
         # Idle navigation crosses two user-message boundaries. The entire padded
@@ -4323,7 +4329,8 @@ def check_fullscreen_viewport(root, environment, server):
         leave = expect(b'\x1b[?1049l', pos)
         assert b'\x1b[?1002l\x1b[?1006l' in transcript[pos:leave], transcript[pos:leave]
         assert wait_for_pty_exit(process, master, transcript, timeout=10) == 0, bytes(transcript[-4096:])
-        assert transcript[leave + len(b'\x1b[?1049l'):].splitlines() == [b'Saved session: ' + os.fsencode(session.name)], transcript[leave:]
+        assert b'Saved session: ' + os.fsencode(session.name) in transcript[leave:], transcript[leave:]
+        assert transcript[leave:].endswith(b'\x1b]7501;state=clear:app=zpi\x1b\\'), transcript[leave:]
         assert transcript.count(b'\x1b[?1049l') == 1, transcript[pos:leave]
         after = termios.tcgetattr(master)
         after[3] &= ~getattr(termios, 'PENDIN', 0)
@@ -4336,6 +4343,65 @@ def check_fullscreen_viewport(root, environment, server):
             process.kill()
             process.wait(timeout=5)
         os.close(master)
+
+
+def check_program_status(args, root, environment):
+    idle = b'state=idle:app=zpi'
+    working = b'state=working:app=zpi'
+    permission = b'state=blocked:app=zpi:kind=permission'
+    clear = b'state=clear:app=zpi'
+    osc = re.compile(rb'\x1b\]7501;([^\x1b]*)\x1b\\')
+    audit = root / 'osc-approval-audit.jsonl'
+    args = args + ['--no-session', '--tui-mode', 'regular', '--security', 'secure', '--audit-log', str(audit)]
+    for settings in ({}, {'TMUX': '/fixture/socket,123,0'}, {'ZPI_PROGRAM_STATUS': '0'}, {'TERM': 'dumb'}):
+        env = dict(environment, TERM='xterm-256color')
+        env.update(settings)
+        master, slave = pty.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+            process = subprocess.Popen(args, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave,
+                                       start_new_session=True)
+        finally:
+            os.close(slave)
+        transcript = bytearray()
+
+        def expect(marker, start=0):
+            deadline = time.monotonic() + 10
+            while (pos := transcript.find(marker, start)) < 0:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, (marker, bytes(transcript[-2000:]))
+                if select.select([master], [], [], remaining)[0]:
+                    chunk = os.read(master, 16384)
+                    assert chunk, (marker, bytes(transcript[-2000:]))
+                    transcript.extend(chunk)
+            return pos + len(marker)
+
+        try:
+            ready = expect(b'\x1b[?2004h')
+            if not settings:
+                os.write(master, b'secure-write-denied\r')
+                approval = expect(b'Allow once? [y/N]', ready)
+                assert osc.findall(transcript) == [idle, working, permission], transcript
+                os.write(master, b'n')
+                settled = expect(b'\x1b]7501;' + idle + b'\x1b\\', approval)
+                ready = expect(b'\x1b[?2004h', settled)
+                assert b'secure write denial handled' in transcript[approval:settled], transcript
+                assert not (root / 'secure-forbidden.txt').exists()
+            os.write(master, b'/exit\r')
+            assert wait_for_pty_exit(process, master, transcript) == 0, transcript[-2000:]
+            if not settings:
+                assert osc.findall(transcript) == [idle, working, permission, working, idle, clear], transcript
+            elif 'TMUX' in settings:
+                wrapped = re.findall(rb'\x1bPtmux;\x1b\x1b\]7501;([^\x1b]*)\x1b\x1b\\\x1b\\', transcript)
+                assert wrapped == [idle, clear], transcript
+            else:
+                assert b']7501;' not in transcript, transcript
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            os.close(master)
+
 
 
 def installed_version():
@@ -4419,7 +4485,8 @@ def main():
                       '--provider', 'fixture', '--cwd', directory, '--session', str(session)]
             environment = {k: v for k, v in os.environ.items()
                            if k not in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_MODEL', 'ZPI_MODELS_FILE',
-                                        'PI_CODING_AGENT_SESSION_DIR', 'PI_CODING_AGENT_DIR') and not k.startswith('HERDR_')}
+                                        'PI_CODING_AGENT_SESSION_DIR', 'PI_CODING_AGENT_DIR', 'TMUX', 'ZPI_PROGRAM_STATUS')
+                           and not k.startswith('HERDR_')}
             environment['HOME'] = str(root)
             environment['ZPI_TEST_HEADER_TOKEN'] = 'header-secret'
             environment['ZPI_TEST_KEY_PART'] = 'key'
@@ -4428,6 +4495,11 @@ def main():
                 check_fullscreen_reasoning(root, environment, server)
                 assert not server.failures, server.failures
                 print('Fullscreen reasoning fold fixture passed')
+                return
+            if sys.argv[1:] == ['--program-status-only']:
+                check_program_status(common[:-2], root, environment)
+                assert not server.failures, server.failures
+                print('OSC 7501 program status integration passed')
                 return
             if sys.argv[1:] == ['--fullscreen-only']:
                 check_fullscreen_viewport(root, environment, server)
@@ -5201,6 +5273,7 @@ for line in sys.stdin:
             wf_ssrf = run_repo_cli(common[:-2] + ['--no-session', '-p', 'web-fetch-ssrf'], input='', text=True,
                                    capture_output=True, env=environment, timeout=20)
             assert wf_ssrf.returncode == 0 and wf_ssrf.stdout == 'ssrf blocked ok\n', (wf_ssrf.stderr, server.failures)
+            check_program_status(common[:-2], root, environment)
             secure_audit = root / 'secure-web-fetch-audit.jsonl'
             web_before = len(server.get_paths)
             secure_web = run_repo_cli(common[:-2] + ['--no-session', '--security=secure', '--audit-log', str(secure_audit),
@@ -5287,6 +5360,7 @@ for line in sys.stdin:
             json_stdin = run_cli(common + ['--mode', 'json'], input='stdin-only-prompt',
                                         text=True, capture_output=True, env=environment, timeout=20)
             assert json_stdin.returncode == 0, json_stdin.stderr
+            assert '\x1b]7501;' not in json_stdin.stdout + json_stdin.stderr
             assert json.loads(json_stdin.stdout.splitlines()[-1])['type'] == 'agent_settled'
             # Input rejection happens before creating a session or loading a library.
             rejected_session = root / 'rejected.jsonl'
