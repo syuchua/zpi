@@ -237,14 +237,24 @@ async function main() {
   if (!packagePath) throw new Error('Usage: ts-host.mjs SDK_PACKAGE_DIRECTORY');
   const root = resolve(packagePath);
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-  if (manifest.name !== '@earendil-works/pi-coding-agent' || !['1.5.2', '1.6.0'].includes(manifest.version)) throw new Error('UnsupportedPiSdkVersion');
+  if (manifest.name !== '@earendil-works/pi-coding-agent' || typeof manifest.version !== 'string' || manifest.version.length > 64) throw new Error('InvalidPiSdkManifest');
   sdkInfo = { sdk: manifest.name, version: manifest.version, protocol: 'zpi-ts-host', protocolVersion: 1 };
   sdk = await import(pathToFileURL(join(root, 'dist/index.js')).href);
-  // loadExtensions is exported from this internal entry but not the package's
-  // public root; the exact package version is required for that dependency.
+  // Probe the API surface used below instead of pinning package versions. New
+  // upstream releases are usable when their extension runtime stays compatible.
   loader = await import(pathToFileURL(join(root, 'dist/core/extensions/index.js')).href);
+  const required = [
+    [sdk, 'createExtensionRuntime'], [sdk, 'createEventBus'], [sdk, 'ExtensionRunner'],
+    [loader, 'loadExtensions'],
+  ];
+  if (required.some(([module, name]) => typeof module[name] !== 'function')) throw new Error('PiSdkCapabilitiesUnavailable');
+  const runnerMethods = [
+    'getAllRegisteredTools', 'getToolDefinition', 'getExtensionPaths', 'bindCore', 'setUIContext',
+    'onError', 'emit', 'emitInput', 'emitToolCall', 'emitToolResult', 'createToolContext', 'invalidate',
+  ];
+  if (runnerMethods.some(name => typeof sdk.ExtensionRunner.prototype[name] !== 'function')) throw new Error('PiSdkCapabilitiesUnavailable');
   const { api: ai } = await loadPiAi(root, manifest.version);
-  if (typeof ai.validateToolArguments !== 'function') throw new Error('PiSdkToolValidationUnavailable');
+  if (typeof ai.validateToolArguments !== 'function') throw new Error('PiSdkCapabilitiesUnavailable');
   validateToolArguments = ai.validateToolArguments;
   let pending = Buffer.alloc(0);
   process.stdin.on('data', bytes => {
