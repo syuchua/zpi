@@ -84,6 +84,30 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
     var result: Options = .{};
     if (args.len > 0 and std.mem.eql(u8, args[0], "doctor")) {
         result.doctor_subcommand = true;
+        // Doctor accepts the same read-only resource trust flags as normal
+        // invocation; parse these rather than silently discarding them.
+        for (args[1..]) |arg| {
+            if (std.mem.eql(u8, arg, "--trust-project")) {
+                result.trust_project = true;
+                result.trust_project_skills = true;
+                result.trust_project_prompts = true;
+                result.trust_project_mcp = true;
+            } else if (std.mem.eql(u8, arg, "--trust-project-skills")) {
+                result.trust_project_skills = true;
+            } else if (std.mem.eql(u8, arg, "--trust-project-prompts")) {
+                result.trust_project_prompts = true;
+            } else if (std.mem.eql(u8, arg, "--trust-project-mcp")) {
+                result.trust_project_mcp = true;
+            } else if (std.mem.eql(u8, arg, "--enable-project-context")) {
+                result.context_files = true;
+            } else if (std.mem.eql(u8, arg, "--no-context-files")) {
+                result.no_context_files = true;
+            } else if (std.mem.eql(u8, arg, "--no-skills")) {
+                result.no_skills = true;
+            } else if (std.mem.eql(u8, arg, "--no-prompt-templates")) {
+                result.no_prompt_templates = true;
+            } else return error.UnknownOption;
+        }
         return result;
     }
     if (args.len > 0) {
@@ -515,6 +539,14 @@ fn takeValue(args: []const [:0]const u8, index: *usize) ParseError![]const u8 {
     if (index.* + 1 >= args.len) return error.MissingValue;
     index.* += 1;
     return args[index.*];
+}
+
+test "doctor parses explicit resource trust flags and rejects unsupported arguments" {
+    const a = std.testing.allocator;
+    const options = try parse(a, &.{ "doctor", "--trust-project" }, false, false);
+    try std.testing.expect(options.doctor_subcommand and options.trust_project);
+    try std.testing.expect(options.trust_project_skills and options.trust_project_prompts and options.trust_project_mcp);
+    try std.testing.expectError(error.UnknownOption, parse(a, &.{ "doctor", "--typo" }, false, false));
 }
 
 test "unified project trust enables explicit project resource opt-ins" {
