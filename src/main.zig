@@ -148,6 +148,8 @@ fn runDoctor(init: std.process.Init, a: std.mem.Allocator, options: *const args_
         .pi_sdk = options.pi_sdk,
         .no_skills = options.no_skills,
         .trust_project = options.trust_project,
+        .enable_project_context = options.context_files,
+        .no_context_files = options.no_context_files,
         .skills = options.skills.items,
         .trust_project_skills = options.trust_project_skills,
         .no_prompt_templates = options.no_prompt_templates,
@@ -175,6 +177,32 @@ fn verbose_probe(init: std.process.Init) bool {
     var it = init.minimal.args.iterate();
     while (it.next()) |arg| if (std.mem.eql(u8, arg, "--verbose")) return true;
     return false;
+}
+
+fn validateLocalProviderConfig(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, host_cwd: []const u8, options: args_module.Options) !void {
+    const selection = try harness.diagnosticModel(a, io, env, host_cwd, .{
+        .provider = options.provider,
+        .model = options.model,
+        .endpoint = options.endpoint,
+        .api_key = options.api_key,
+        .models_file = options.models_file,
+    });
+    // Anonymous custom endpoints are valid; require auth only for known
+    // providers when neither a resolved key nor an auth header is available.
+    const provider = selection.provider;
+    const built_in = inline for (.{
+        "openai", "openai-codex", "anthropic", "gemini", "github-copilot", "copilot", "google", "google-gemini-cli", "claude", "codex", "openrouter", "opencode-go", "opencode", "deepseek",
+    }) |name| {
+        if (std.mem.eql(u8, provider, name)) break true;
+    } else false;
+    var credential_header = false;
+    for (selection.headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization") or
+            std.ascii.eqlIgnoreCase(header.name, "x-api-key") or
+            std.ascii.eqlIgnoreCase(header.name, "x-goog-api-key")) credential_header = true;
+    }
+    const explicit_endpoint = options.endpoint != null or (if (std.mem.eql(u8, provider, "openai")) env.get("OPENAI_BASE_URL") != null else false);
+    if (selection.api_key.len == 0 and built_in and !credential_header and !explicit_endpoint) return error.MissingProviderCredential;
 }
 
 fn loadProjectContext(init: std.process.Init, a: std.mem.Allocator, host_cwd: []const u8, h: *harness.Harness, options: args_module.Options) !void {
@@ -267,6 +295,15 @@ fn run(init: std.process.Init) !void {
     defer image_input.deinit();
     const images = try initial_prompt.buildImages(image_input.allocator(), init.io, host_cwd, init.environ_map.get("HOME"), options.image_files.items);
     if (prompt.len == 0 and images.len == 0 and options.mode != .interactive and options.mode != .rpc and options.mode != .acp) return error.EmptyPrompt;
+    // Resolve provider/model and credential presence before launching MCP or
+    // plugin resources. This path never refreshes OAuth or performs network IO.
+    if ((prompt.len > 0 or images.len > 0) and options.security_mode == .compatibility and
+        options.security_policy_file == null and options.allow_capabilities.items.len == 0 and
+        options.request_capabilities.items.len == 0 and options.session_capabilities.items.len == 0 and
+        options.audit_log == null and options.sandbox_mode == null and !options.unattended)
+    {
+        try validateLocalProviderConfig(a, init.io, init.environ_map, host_cwd, options);
+    }
 
     var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp) try zpi.model.Interrupt.init() else null;
     var old_sigint: ?std.posix.Sigaction = null;
