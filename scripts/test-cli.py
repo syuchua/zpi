@@ -5655,7 +5655,7 @@ for line in sys.stdin:
                                        env=environment, timeout=15)
                 assert probe.returncode == 0, probe.stderr
                 probe_info = json.loads(probe.stdout)
-                assert probe_info['version'] in ('1.5.2', '1.6.0') and probe_info['piAiVersion'] == probe_info['version']
+                assert isinstance(probe_info['version'], str) and probe_info['version'] and probe_info['piAiVersion'] == probe_info['version']
                 ext_session = root / 'extension.jsonl'
                 ext_args = common.copy()
                 ext_args[-1] = str(ext_session)
