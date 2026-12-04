@@ -24,6 +24,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = Path(os.environ.get('ZPI_TEST_BINARY', ROOT / 'zig-out/bin/zpi')).resolve()
 HAS_SEARCH = bool(shutil.which('rg') and (shutil.which('fd') or shutil.which('fdfind')))
+MARKDOWN_CHUNKS = (
+    'Name | Nu', 'm\n:--- | --', '-:\n中文 | 7\n',
+    'longwordlongwordlongword | 42\n\n~~', '~diff\n',
+    '+12345678901234567890123456789012345678901234567890\n',
+    '~~~\nfinal | literal',
+)
 
 
 def run_cli(command, **kwargs):
@@ -93,6 +99,21 @@ class Handler(BaseHTTPRequestHandler):
         try:
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             assert request['stream'] is True
+            if self.path == '/markdown-fixture/chat/completions':
+                assert [m['content'] for m in request['messages'] if m['role'] == 'user'][-1] == 'render markdown'
+                chunks = [json.dumps({'choices': [{'index': 0, 'delta': {'content': piece}}]})
+                          for piece in MARKDOWN_CHUNKS]
+                chunks.append(json.dumps(self.text('')))
+                data = ''.join(f'data: {chunk}\n\n' for chunk in chunks).encode() + b'data: [DONE]\n\n'
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                # Split the Markdown syntax across distinct SSE deltas.
+                for segment in data.splitlines(keepends=True):
+                    self.wfile.write(segment)
+                    self.wfile.flush()
+                return
             if self.path == '/invalid-args/chat/completions':
                 messages = request['messages']
                 user = next(m['content'] for m in messages if m['role'] == 'user')
@@ -3481,6 +3502,77 @@ def check_rpc(root, environment, server):
     assert not (root / 'rpc-forbidden.txt').exists()
 
 
+def check_markdown_rendering(root, environment, server):
+    env = dict(environment, TERM='xterm-256color', COLORTERM='truecolor', ZPI_PROGRAM_STATUS='1')
+    env.pop('NO_COLOR', None)
+    config = root / 'markdown-models.json'
+    config.write_text(json.dumps({'providers': {'markdown': {
+        'api': 'openai-completions', 'apiKey': 'fixture',
+        'baseUrl': f'http://127.0.0.1:{server.server_port}/markdown-fixture',
+        'models': [{'id': 'fixture'}],
+    }}}))
+    args = [str(BINARY), '--no-proxy', '--no-tools', '--models-file', str(config), '--provider', 'markdown']
+    idle = b'\x1b]7501;state=idle:app=zpi\x1b\\'
+    clear_sgr = re.compile(rb'\x1b\[[0-9;]*m')
+
+    def check_pty(mode, session, replay):
+        master, slave = pty.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 36, 34, 0, 0))
+            process = subprocess.Popen(args + ['--session', str(session), '--tui-mode', mode],
+                                       cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave,
+                                       start_new_session=True)
+        finally:
+            os.close(slave)
+        transcript = bytearray()
+
+        def expect(marker, start=0):
+            deadline = time.monotonic() + 10
+            while (pos := transcript.find(marker, start)) < 0:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, (mode, replay, marker, bytes(transcript[-3000:]))
+                if select.select([master], [], [], remaining)[0]:
+                    try:
+                        chunk = os.read(master, 16384)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            raise AssertionError((mode, replay, marker, bytes(transcript[-3000:]))) from exc
+                        raise
+                    assert chunk, (mode, replay, marker)
+                    transcript.extend(chunk)
+            return pos + len(marker)
+
+        try:
+            ready = expect(b'\x1b[?2004h')
+            if not replay:
+                os.write(master, b'render markdown\r')
+                expect(idle, expect(b'\x1b]7501;state=working:app=zpi\x1b\\', ready))
+            expect(b'final | literal', 0 if replay else ready)
+            os.write(master, b'/exit\r')
+            assert wait_for_pty_exit(process, master, transcript) == 0, bytes(transcript[-3000:])
+            text = clear_sgr.sub(b'', transcript).decode()
+            assert '┌' in text and '┼' in text and '└' in text, text
+            assert re.search(r'│ 中文 +│ +7 │', text), text
+            assert '│ longwordlongwo │' in text and '│ rdlongword     │' in text, text
+            assert '42 │' in text and text.count('┌') == 1 and text.count('└') == 1, text
+            assert '╭─ diff ' in text and '╰' in text and '╯' in text, text
+            assert '│ +1234567890123456789012345678 │' in text, text
+            assert '│ 9012345678901234567890        │' in text, text
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            os.close(master)
+
+    for mode in ('regular', 'fullscreen'):
+        session = root / f'markdown-{mode}.jsonl'
+        check_pty(mode, session, replay=False)
+        check_pty(mode, session, replay=True)
+    plain = run_cli(args + ['--no-session', '-p', 'render markdown'], cwd=root, env=env,
+                    input='', text=True, capture_output=True, timeout=10)
+    assert plain.returncode == 0 and plain.stdout == ''.join(MARKDOWN_CHUNKS) + '\n', plain
+
+
 def check_fullscreen_reasoning(root, environment, server):
     """A fresh session proves long streamed reasoning is folded and toggleable."""
     agent_dir = root / 'reasoning-agent'
@@ -4491,6 +4583,11 @@ def main():
             environment['ZPI_TEST_HEADER_TOKEN'] = 'header-secret'
             environment['ZPI_TEST_KEY_PART'] = 'key'
             environment['ZPI_EMPTY_HEADER'] = ''
+            if sys.argv[1:] == ['--markdown-only']:
+                check_markdown_rendering(root, environment, server)
+                assert not server.failures, server.failures
+                print('Markdown rendering integration passed')
+                return
             if sys.argv[1:] == ['--reasoning-only']:
                 check_fullscreen_reasoning(root, environment, server)
                 assert not server.failures, server.failures
@@ -5687,6 +5784,7 @@ for line in sys.stdin:
             check_queued_followup_editing(root, environment, server)
             check_bg_tasks_pty(root, environment, server)
             check_tui_components(root, environment, server)
+            check_markdown_rendering(root, environment, server)
             check_fullscreen_viewport(root, environment, server)
             assert not server.failures, server.failures
             tools = 'write/edit/read/bash/grep/find/ls' if HAS_SEARCH else 'write/edit/read/bash (search dependencies absent)'

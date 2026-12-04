@@ -520,6 +520,15 @@ pub fn appendTruncatedAnsi(
 /// Word/column-wrap a single ANSI-styled line to `max_cols` visible columns,
 /// closing and re-opening active SGR sequences across line breaks.
 pub fn wrapAnsiAlloc(allocator: std.mem.Allocator, text: []const u8, max_cols_raw: usize) ![]u8 {
+    return wrapAnsi(allocator, text, max_cols_raw, true);
+}
+
+/// Hard-wrap styled code, preserving whitespace and active highlighting.
+pub fn wrapAnsiColumnsAlloc(allocator: std.mem.Allocator, text: []const u8, max_cols: usize) ![]u8 {
+    return wrapAnsi(allocator, text, max_cols, false);
+}
+
+fn wrapAnsi(allocator: std.mem.Allocator, text: []const u8, max_cols_raw: usize, word_breaks: bool) ![]u8 {
     const max_cols = @max(1, max_cols_raw);
     if (visibleWidth(text) <= max_cols) return try allocator.dupe(u8, text);
 
@@ -600,7 +609,7 @@ pub fn wrapAnsiAlloc(allocator: std.mem.Allocator, text: []const u8, max_cols_ra
             continue;
         }
 
-        if (text[i] == ' ' and step == 1) {
+        if (word_breaks and text[i] == ' ' and step == 1) {
             break_out_idx = out.items.len;
             break_in_idx = i + 1;
             break_sgr.clearRetainingCapacity();
