@@ -748,6 +748,21 @@ def check_phase4_unattended_fail_stop(binary, server, root, ws, env):
         r = run_zpi(binary, base + extra, unattended_ws, env)
         assert r.returncode != 0 and expected_err in r.stderr, (extra, r.returncode, r.stderr)
 
+    # Secure settings defaults must not stand in for an explicit CLI policy.
+    agent_dir = root / "unattended-agent"
+    agent_dir.mkdir()
+    default_audit = agent_dir / "audit.jsonl"
+    (agent_dir / "settings.json").write_text(json.dumps({
+        "securityMode": "secure",
+        "securityPolicy": str(policy),
+        "auditLog": str(default_audit),
+    }))
+    req_before = len(server.requests)
+    r = run_zpi(binary, base + ["--unattended", "ignored"], unattended_ws,
+                dict(env, PI_CODING_AGENT_DIR=str(agent_dir)))
+    assert r.returncode == 2 and "UnattendedRequiresSecurityPolicy" in r.stderr, r
+    assert len(server.requests) == req_before and not default_audit.exists()
+
     # 2. Fail-stop runtime behavior: step 1 succeeds, step 2 denied -> halts immediately, step 3 never executes.
     server.plans["unattended-fail-stop"] = [
         ("write", {"path": "allowed/step1.txt", "content": "one"}),
