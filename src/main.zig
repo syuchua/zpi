@@ -205,14 +205,14 @@ fn validateLocalProviderConfig(a: std.mem.Allocator, io: std.Io, env: *const std
     if (selection.api_key.len == 0 and built_in and !credential_header and !explicit_endpoint) return error.MissingProviderCredential;
 }
 
-fn loadProjectContext(init: std.process.Init, a: std.mem.Allocator, host_cwd: []const u8, h: *harness.Harness, options: args_module.Options) !void {
+fn loadProjectContext(init: std.process.Init, a: std.mem.Allocator, h: *harness.Harness, options: args_module.Options) !void {
     const opt_in: context_files.OptIn = .{
         .flag = options.context_files,
         .suppress = options.no_context_files,
-        .setting = options.trust_project and h.projectContextSetting(a, options.cwd orelse host_cwd),
+        .setting = h.settings.load_project_context or (options.trust_project and h.projectContextSetting(a, h.cwd)),
     };
     if (!opt_in.enabled()) return;
-    const doc = try context_files.load(init.io, a, a, host_cwd, opt_in);
+    const doc = try context_files.load(init.io, a, a, h.cwd, opt_in);
     const formatted = try context_files.formatPrompt(a, doc);
     h.setProjectContext(formatted);
     try h.applyProjectContext();
@@ -295,12 +295,17 @@ fn run(init: std.process.Init) !void {
     defer image_input.deinit();
     const images = try initial_prompt.buildImages(image_input.allocator(), init.io, host_cwd, init.environ_map.get("HOME"), options.image_files.items);
     if (prompt.len == 0 and images.len == 0 and options.mode != .interactive and options.mode != .rpc and options.mode != .acp) return error.EmptyPrompt;
+    const settings = try harness.loadSettings(a, init.io, host_cwd, init.environ_map);
+    const security_mode = options.security_mode orelse settings.security_mode;
+    if (options.unattended and options.security_policy_file == null) return error.UnattendedRequiresSecurityPolicy;
+    const security_policy = options.security_policy_file orelse if (security_mode == .secure) settings.security_policy else null;
+    const audit_log = options.audit_log orelse settings.audit_log;
     // Resolve provider/model and credential presence before launching MCP or
     // plugin resources. This path never refreshes OAuth or performs network IO.
-    if ((prompt.len > 0 or images.len > 0) and options.security_mode == .compatibility and
-        options.security_policy_file == null and options.allow_capabilities.items.len == 0 and
+    if ((prompt.len > 0 or images.len > 0) and security_mode == .compatibility and
+        security_policy == null and options.allow_capabilities.items.len == 0 and
         options.request_capabilities.items.len == 0 and options.session_capabilities.items.len == 0 and
-        options.audit_log == null and options.sandbox_mode == null and !options.unattended)
+        audit_log == null and options.sandbox_mode == null and !options.unattended)
     {
         try validateLocalProviderConfig(a, init.io, init.environ_map, host_cwd, options);
     }
@@ -388,6 +393,7 @@ fn run(init: std.process.Init) !void {
     var startup_status_active = show_startup_status;
     defer if (startup_status_active) std.Io.File.stdout().writeStreamingAll(init.io, "\r\x1b[2K") catch {};
     const h = try harness.Harness.create(init.gpa, init.io, init.environ_map, .{
+        .settings = settings,
         .host_cwd = host_cwd,
         .cwd = options.cwd,
         .provider = options.provider,
@@ -421,12 +427,12 @@ fn run(init: std.process.Init) !void {
         .no_builtin_tools = options.no_builtin_tools,
         .no_tools = options.no_tools,
         .allow_loopback_web_fetch = options.allow_loopback_web_fetch,
-        .security_mode = options.security_mode,
+        .security_mode = security_mode,
         .allow_capabilities = options.allow_capabilities.items,
         .request_capabilities = options.request_capabilities.items,
         .session_capabilities = options.session_capabilities.items,
-        .security_policy_file = options.security_policy_file,
-        .audit_log = options.audit_log,
+        .security_policy_file = security_policy,
+        .audit_log = audit_log,
         .sandbox_mode = options.sandbox_mode,
         .sandbox_network = options.sandbox_network,
         .sandbox_backend = options.sandbox_backend,
@@ -448,7 +454,7 @@ fn run(init: std.process.Init) !void {
             std.Io.File.stderr().writeStreamingAll(init.io, "zpi: native plugin retained with undrained work\n") catch {};
         }
     }
-    try loadProjectContext(init, a, host_cwd, h, options);
+    try loadProjectContext(init, a, h, options);
     if (options.mode != .rpc and options.mode != .acp) try warnUnmatchedTools(init.io, a, h, options.tools);
     if (options.mode == .rpc) {
         const timings_enabled = std.mem.eql(u8, init.environ_map.get("ZPI_RPC_TIMINGS") orelse "", "1");
@@ -460,6 +466,7 @@ fn run(init: std.process.Init) !void {
         const out_color = std.Io.File.stdout().supportsAnsiEscapeCodes(init.io) catch false;
         adapter.tui_theme = tui.theme.Theme.init(tui.theme.Theme.detect(init.environ_map, out_color));
         adapter.expanded_details = h.settings.tool_outputs_expanded;
+        adapter.thinking_expanded = if (h.settings.collapse_thinking) |collapse| !collapse else null;
         adapter.refreshCachedStats();
     }
 
@@ -481,7 +488,7 @@ fn run(init: std.process.Init) !void {
                 startup_status_active = false;
             }
             const status = h.statusSummary();
-            if (options.security_mode == .secure and !options.unattended) {
+            if (security_mode == .secure and !options.unattended) {
                 h.approval = CliAdapter.approveOnceErased;
                 h.approval_context = &adapter;
             }
@@ -494,6 +501,9 @@ fn run(init: std.process.Init) !void {
                 .cost_info = CliAdapter.costInfoErased,
                 .context_info = CliAdapter.contextInfoErased,
                 .auth_info = CliAdapter.authInfoErased,
+                .security_info = CliAdapter.securityInfoErased,
+                .paste_image = CliAdapter.pasteImageErased,
+                .run_with_images = CliAdapter.submitImagesErased,
                 .auth_login = CliAdapter.authLoginErased,
                 .auth_logout = CliAdapter.authLogoutErased,
                 .copy_last_reply = CliAdapter.copyLastReplyErased,
@@ -524,6 +534,7 @@ fn run(init: std.process.Init) !void {
                 .error_hint = CliAdapter.errorHintErased,
                 .toggle_expand = CliAdapter.toggleExpandErased,
                 .tool_outputs_expanded = h.settings.tool_outputs_expanded,
+                .thinking_expanded = adapter.thinking_expanded,
                 .run_user_shell = CliAdapter.runUserShellErased,
                 .record_user_shell = CliAdapter.recordUserShellResultErased,
                 .push_steering = CliAdapter.pushSteeringErased,
@@ -575,6 +586,7 @@ const CliAdapter = struct {
     live_tool_truncated: bool = false,
     tool_started_ms: i64 = 0,
     expanded_details: bool = false,
+    thinking_expanded: ?bool = null,
     active_turn: bool = false,
     has_live_usage: bool = false,
     status_mutex: std.Io.Mutex = .init,
@@ -711,11 +723,18 @@ const CliAdapter = struct {
         return self.expanded_details;
     }
 
+    fn isThinkingExpanded(self: *CliAdapter) bool {
+        self.status_mutex.lockUncancelable(self.io);
+        defer self.status_mutex.unlock(self.io);
+        return self.thinking_expanded orelse self.expanded_details;
+    }
+
     fn toggleExpandErased(context: *anyopaque) bool {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         self.status_mutex.lockUncancelable(self.io);
         self.expanded_details = !self.expanded_details;
         const expanded = self.expanded_details;
+        self.thinking_expanded = expanded;
         self.status_mutex.unlock(self.io);
         return expanded;
     }
@@ -795,8 +814,36 @@ const CliAdapter = struct {
         return "";
     }
 
+    fn pasteImageErased(context: *anyopaque) anyerror!zpi.model.Image {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return error.SessionUnavailable;
+        const process = try h.authorizeWithoutPrompt(.{ .capability = .process_exec, .source = .system, .target = .{ .kind = .command } }, null);
+        if (!process.result.allowed()) return error.CapabilityDenied;
+        const clipboard = try h.authorizeWithoutPrompt(.{ .capability = .clipboard_read, .source = .system }, process.event_id);
+        if (!clipboard.result.allowed()) return error.CapabilityDenied;
+        const image = @import("clipboard_image").paste(self.io, self.allocator, h.environ, h.settings.image_paste_max_bytes) catch |err| {
+            const outcome: zpi.security.Outcome = switch (err) {
+                error.ClipboardImageTimeout => .unknown,
+                error.Canceled => .cancelled,
+                else => .failed,
+            };
+            try h.auditOutcome(outcome, process);
+            try h.auditOutcome(outcome, clipboard);
+            return err;
+        };
+        errdefer self.allocator.free(image.bytes);
+        try h.auditOutcome(.allowed, process);
+        try h.auditOutcome(.allowed, clipboard);
+        return image;
+    }
+
     fn submit(self: *CliAdapter, prompt: []const u8) !void {
         return self.submitWithImages(prompt, &.{});
+    }
+
+    fn submitImagesErased(context: *anyopaque, prompt: []const u8, images: []const zpi.model.Image) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        return self.submitWithImages(prompt, images);
     }
 
     fn reportHerdrState(self: *CliAdapter, state: []const u8) !void {
@@ -884,7 +931,7 @@ const CliAdapter = struct {
             if (self.live_writer) |writer| {
                 if (writer.write_thinking) |write| return write(writer.context, text, self.live_thinking_truncated);
             }
-            const rendered = try tui.components.message.formatThinkingBlockAlloc(self.allocator, self.tui_theme, text, self.live_thinking_truncated, self.isExpanded());
+            const rendered = try tui.components.message.formatThinkingBlockAlloc(self.allocator, self.tui_theme, text, self.live_thinking_truncated, self.isThinkingExpanded());
             defer self.allocator.free(rendered);
             try self.errSegment(rendered, "", "");
         }
@@ -1194,6 +1241,18 @@ const CliAdapter = struct {
         try self.historyText(buf.items, false);
     }
 
+    fn securityInfoErased(context: *anyopaque) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness.?;
+        var buffer: [512]u8 = undefined;
+        const text = try std.fmt.bufPrint(
+            &buffer,
+            "Security mode: {s}\nSandbox: {s} (network {s})\nChild environment: {s}\nAudit log: {s}\nPersistent policy: {s}\nChange startup settings with --security or settings.json, then restart Zpi.\n",
+            .{ @tagName(h.security_policy.mode), h.sandbox.mode.name(), @tagName(h.sandbox.network), @tagName(h.sandbox.env_isolation), if (h.audit_sink.enabled()) "enabled" else "disabled", if (h.security_policy.active_scopes.persistent) "loaded" else "not loaded" },
+        );
+        try self.historyText(text, false);
+    }
+
     fn authInfoErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness.?;
@@ -1448,7 +1507,7 @@ const CliAdapter = struct {
                                     if (self.fullscreen_view) |view| {
                                         try view.appendThinking(self.tui_theme, text[0..limit], limit < text.len);
                                     } else {
-                                        const rendered = try tui.components.message.formatThinkingBlockAlloc(self.allocator, self.tui_theme, text[0..limit], limit < text.len, expanded);
+                                        const rendered = try tui.components.message.formatThinkingBlockAlloc(self.allocator, self.tui_theme, text[0..limit], limit < text.len, self.isThinkingExpanded());
                                         defer self.allocator.free(rendered);
                                         try output.text(rendered, true);
                                     }
@@ -1617,8 +1676,13 @@ const CliAdapter = struct {
         self.status_mutex.lockUncancelable(self.io);
         self.expanded_details = h.settings.tool_outputs_expanded;
         const tools_expanded = self.expanded_details;
+        const thinking_expanded: ?bool = if (h.settings.collapse_thinking) |collapse| !collapse else null;
+        self.thinking_expanded = thinking_expanded;
         self.status_mutex.unlock(self.io);
-        if (self.fullscreen_view) |view| view.setToolsExpanded(tools_expanded);
+        if (self.fullscreen_view) |view| {
+            view.setToolsExpanded(tools_expanded);
+            view.thinking_expanded = thinking_expanded;
+        }
         self.resetLiveUsageAndRefresh();
         const notice = try std.fmt.allocPrint(self.allocator, "[resumed: {s}]\n", .{std.fs.path.basename(arg)});
         defer self.allocator.free(notice);

@@ -36,6 +36,7 @@ pub const builtin_commands = [_]BuiltinCommandDesc{
     .{ .name = "/login", .description = "Log in to an OAuth / subscription provider" },
     .{ .name = "/logout", .description = "Remove stored OAuth login" },
     .{ .name = "/auth", .description = "Show provider auth & OAuth status" },
+    .{ .name = "/security", .description = "Show active security and sandbox settings" },
     .{ .name = "/thinking", .description = "Set thinking level" },
     .{ .name = "/compact", .description = "Compact conversation context" },
     .{ .name = "/copy", .description = "Copy last assistant reply to clipboard" },

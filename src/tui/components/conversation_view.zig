@@ -33,6 +33,7 @@ pub const ConversationView = struct {
     pending_clipped: bool = false,
     expanded_tools: std.StringHashMapUnmanaged(bool) = .empty,
     tools_expanded: bool = false,
+    thinking_expanded: ?bool = null,
     // Absolute exclusive end of the page being read. Null follows the live tail.
     anchor: ?usize = null,
     first_id: usize = 0,
@@ -291,6 +292,7 @@ pub const ConversationView = struct {
     pub fn setToolsExpanded(self: *ConversationView, enabled: bool) void {
         self.mouse_gesture = null;
         self.tools_expanded = enabled;
+        self.thinking_expanded = enabled;
         self.clearToolOverrides();
     }
 
@@ -550,8 +552,8 @@ pub const ConversationView = struct {
             .always, .output_title => line.text,
             .body => if (line.compact_rows > 0 or self.expanded(line)) line.text else null,
             .expanded_limit => if (self.expanded(line)) line.text else null,
-            .thinking_body => if (self.tools_expanded) line.text else null,
-            .thinking_hint => if (self.tools_expanded) null else line.text,
+            .thinking_body => if (self.thinking_expanded orelse self.tools_expanded) line.text else null,
+            .thinking_hint => if (self.thinking_expanded orelse self.tools_expanded) null else line.text,
             .diff_row => if (line.compact_rows > 0 or self.expanded(line)) line.text else null,
             .diff_columns => if (self.tool_layout_width >= diff_view.min_split_width) line.text else null,
             .diff_hint => if (!line.foldable) null else if (self.expanded(line)) "│ (click to collapse diff)" else "│ … more diff (click or Ctrl+O)",
