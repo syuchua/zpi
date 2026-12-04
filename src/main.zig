@@ -297,8 +297,9 @@ fn run(init: std.process.Init) !void {
     if (prompt.len == 0 and images.len == 0 and options.mode != .interactive and options.mode != .rpc and options.mode != .acp) return error.EmptyPrompt;
     const settings = try harness.loadSettings(a, init.io, host_cwd, init.environ_map);
     const security_mode = options.security_mode orelse settings.security_mode;
-    if (options.unattended and options.security_policy_file == null) return error.UnattendedRequiresSecurityPolicy;
-    const security_policy = options.security_policy_file orelse if (security_mode == .secure) settings.security_policy else null;
+    // Leave unattended validation to the harness, but never satisfy its
+    // explicit --security-policy requirement from settings.
+    const security_policy = options.security_policy_file orelse if (security_mode == .secure and !options.unattended) settings.security_policy else null;
     const audit_log = options.audit_log orelse settings.audit_log;
     // Resolve provider/model and credential presence before launching MCP or
     // plugin resources. This path never refreshes OAuth or performs network IO.
