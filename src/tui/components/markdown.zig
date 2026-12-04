@@ -1,7 +1,5 @@
-//! Incremental Markdown line styler for streaming terminal output.
-//! Provides framed code fences, lightweight token-level syntax highlighting,
-//! diff fence coloring, inline code/bold/italic/links, ordered lists, and tables
-//! while never dropping or corrupting user-visible characters.
+//! Incremental Markdown rendering for the terminal, with bounded table
+//! lookahead and lightweight syntax highlighting for fenced code.
 const std = @import("std");
 const terminal = @import("../terminal.zig");
 const theme = @import("../theme.zig");
@@ -18,148 +16,454 @@ pub const CodeLang = enum {
     diff,
 };
 
-pub const MarkdownStyler = struct {
-    in_code_fence: bool = false,
-    code_lang: CodeLang = .plain,
+const max_block_width = 240;
+const max_table_cols = 16;
+const max_table_line_bytes = 4096;
+const Align = enum { left, center, right };
 
-    pub fn hasSyntax(line: []const u8) bool {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) return false;
-        if (std.mem.startsWith(u8, trimmed, "```")) return true;
-        if (trimmed[0] == '#' and headingLevel(trimmed) != null) return true;
-        if (std.mem.startsWith(u8, trimmed, "> ")) return true;
-        if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) return true;
-        if (orderedListPrefixLen(trimmed) != null) return true;
-        if (trimmed[0] == '|' and std.mem.indexOfScalarPos(u8, trimmed, 1, '|') != null) return true;
-        if (isHorizontalRule(trimmed)) return true;
-        if (std.mem.indexOfScalar(u8, line, '`') != null) return true;
-        if (std.mem.indexOf(u8, line, "~~") != null) return true;
-        if (std.mem.indexOf(u8, line, "**") != null) return true;
-        if (std.mem.indexOfScalar(u8, line, '*') != null) return true;
-        if (std.mem.indexOf(u8, line, "](") != null) return true;
-        return false;
+const Fence = struct {
+    marker: u8,
+    count: usize,
+    indent: usize,
+    lang: CodeLang,
+
+    const Run = struct { marker: u8, count: usize, indent: usize, info: []const u8 };
+
+    fn scan(line: []const u8) ?Run {
+        const body = std.mem.trimStart(u8, line, " ");
+        const indent = line.len - body.len;
+        if (indent > 3 or body.len < 3 or (body[0] != '`' and body[0] != '~')) return null;
+        var count: usize = 1;
+        while (count < body.len and body[count] == body[0]) : (count += 1) {}
+        if (count < 3) return null;
+        return .{ .marker = body[0], .count = count, .indent = indent, .info = std.mem.trim(u8, body[count..], " \t") };
+    }
+};
+
+const Cells = struct {
+    items: [max_table_cols][]const u8 = undefined,
+    len: usize = 0,
+
+    fn add(self: *Cells, cell: []const u8) bool {
+        if (self.len == self.items.len) return false;
+        self.items[self.len] = std.mem.trim(u8, cell, " \t");
+        self.len += 1;
+        return true;
     }
 
-    pub fn styleLine(self: *MarkdownStyler, allocator: std.mem.Allocator, th: theme.Theme, raw_line: []const u8) ![]u8 {
-        var sanitized: std.ArrayList(u8) = .empty;
-        defer sanitized.deinit(allocator);
-        try terminal.appendSanitizedText(&sanitized, allocator, std.mem.trimEnd(u8, raw_line, "\r"));
-        const line = sanitized.items;
-
-        if (th.mode == .none) {
-            const trimmed = std.mem.trim(u8, line, " \t");
-            if (std.mem.startsWith(u8, trimmed, "```")) {
-                self.in_code_fence = !self.in_code_fence;
-                self.code_lang = if (self.in_code_fence) parseCodeLang(trimmed[3..]) else .plain;
+    fn parse(raw: []const u8) ?Cells {
+        if (raw.len > max_table_line_bytes) return null;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        var cells: Cells = .{};
+        var start: usize = 0;
+        var escaped = false;
+        var saw_pipe = false;
+        for (line, 0..) |byte, i| {
+            if (byte == '\\') {
+                escaped = !escaped;
+                continue;
             }
-            return try allocator.dupe(u8, line);
+            if (byte == '|' and !escaped) {
+                saw_pipe = true;
+                if (i != 0 and !cells.add(line[start..i])) return null;
+                start = i + 1;
+            }
+            escaped = false;
         }
+        if (start < line.len and !cells.add(line[start..])) return null;
+        return if (saw_pipe and cells.len > 0) cells else null;
+    }
+};
 
+const Table = struct {
+    widths: [max_table_cols]usize = @splat(0),
+    alignment_by_column: [max_table_cols]Align = @splat(.left),
+    len: usize,
+    // Keep an over-wide table literal through its last row, rather than dropping columns.
+    fits: bool,
+
+    fn init(a: std.mem.Allocator, header: Cells, separator: Cells, width: usize) !?Table {
+        if (header.len != separator.len) return null;
+        var table = Table{ .len = header.len, .fits = width >= 5 * header.len + 1 };
+        var preferred: [max_table_cols]usize = @splat(2);
+        for (separator.items[0..table.len], 0..) |cell, i| {
+            table.alignment_by_column[i] = alignment(cell) orelse return null;
+            if (table.fits) {
+                const label = try styleCell(a, .init(.none), header.items[i]);
+                defer a.free(label);
+                preferred[i] = @max(2, terminal.visibleWidth(label));
+            }
+        }
+        if (!table.fits) return table;
+        // Reserve separators/padding and two columns per cell (one wide glyph).
+        // Grow to the header's natural widths first, then share remaining space
+        // across cells. Once printed, rows can stream without rewriting the header.
+        var room = width - (5 * table.len + 1);
+        @memset(table.widths[0..table.len], 2);
+        while (room > 0) {
+            var grew = false;
+            for (table.widths[0..table.len], preferred[0..table.len]) |*w, want| {
+                if (w.* >= want) continue;
+                w.* += 1;
+                room -= 1;
+                grew = true;
+                if (room == 0) break;
+            }
+            if (!grew) break;
+        }
+        for (table.widths[0..table.len], 0..) |*w, i| {
+            w.* += room / table.len + @intFromBool(i < room % table.len);
+        }
+        return table;
+    }
+
+    fn alignment(cell: []const u8) ?Align {
+        if (cell.len == 0 or std.mem.eql(u8, cell, ":")) return null;
+        const left = cell[0] == ':';
+        const right = cell[cell.len - 1] == ':';
+        const dashes = cell[@intFromBool(left) .. cell.len - @intFromBool(right)];
+        if (dashes.len == 0) return null;
+        for (dashes) |c| if (c != '-') return null;
+        return if (left and right) .center else if (right) .right else .left;
+    }
+
+    fn displayWidth(self: Table) usize {
+        var width: usize = 3 * self.len + 1;
+        for (self.widths[0..self.len]) |w| width += w;
+        return width;
+    }
+
+    fn border(self: Table, out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, glyphs: [3][]const u8) !void {
+        try th.appendOpen(out, a, theme.Theme.border);
+        try out.appendSlice(a, glyphs[0]);
+        for (self.widths[0..self.len], 0..) |w, i| {
+            try repeatRule(out, a, w + 2);
+            try out.appendSlice(a, if (i + 1 == self.len) glyphs[2] else glyphs[1]);
+        }
+        try th.appendClose(out, a);
+    }
+
+    fn row(self: Table, out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, cells: Cells, header: bool) !void {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        var lines: [max_table_cols]std.mem.SplitIterator(u8, .scalar) = undefined;
+        for (0..self.len) |i| {
+            const cell = if (i < cells.len) cells.items[i] else "";
+            const styled = try styleCell(tmp, th, cell);
+            lines[i] = std.mem.splitScalar(u8, try terminal.wrapAnsiAlloc(tmp, styled, self.widths[i]), '\n');
+        }
+        var more = true;
+        while (more) {
+            more = false;
+            try th.paint(out, a, theme.Theme.border, "│");
+            for (0..self.len) |i| {
+                const part = lines[i].next() orelse "";
+                more = more or lines[i].index != null;
+                const pad = self.widths[i] -| terminal.visibleWidth(part);
+                const left = switch (self.alignment_by_column[i]) {
+                    .left => 0,
+                    .center => pad / 2,
+                    .right => pad,
+                };
+                try out.appendNTimes(a, ' ', left + 1);
+                // Inline tokens own their own SGR; don't nest an SGR reset inside header styling.
+                if (header and std.mem.indexOfScalar(u8, part, '\x1b') == null)
+                    try th.paint(out, a, theme.Theme.md_table_header, part)
+                else
+                    try out.appendSlice(a, part);
+                try out.appendNTimes(a, ' ', pad - left + 1);
+                try th.paint(out, a, theme.Theme.border, "│");
+            }
+            if (more) try out.append(a, '\n');
+        }
+    }
+};
+
+/// Incremental Markdown block renderer. Only a possible table header is held
+/// back (one bounded line); the next line either confirms it or releases it.
+pub const MarkdownStyler = struct {
+    fence: ?Fence = null,
+    table: ?Table = null,
+    header: [max_table_line_bytes]u8 = undefined,
+    header_len: usize = 0,
+
+    pub fn wantsLine(self: *const MarkdownStyler, line: []const u8) bool {
+        if (self.fence != null or self.table != null or self.header_len != 0) return true;
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        return Fence.scan(line) != null or headingLevel(trimmed) != null or orderedListPrefixLen(trimmed) != null or
+            std.mem.startsWith(u8, trimmed, "> ") or std.mem.startsWith(u8, trimmed, "- ") or
+            std.mem.startsWith(u8, trimmed, "* ") or isHorizontalRule(std.mem.trimEnd(u8, trimmed, " \t\r")) or
+            std.mem.indexOfAny(u8, line, "|`*~[") != null;
+    }
+
+    /// The caller appends a newline after a non-null result. Null means the
+    /// candidate header was deferred. `wrap_prose` is false for the retained
+    /// transcript, which wraps ordinary lines when the viewport is painted.
+    pub fn pushLine(self: *MarkdownStyler, a: std.mem.Allocator, th: theme.Theme, raw: []const u8, cols: usize, wrap_prose: bool) !?[]u8 {
+        const width = @min(@max(1, cols), max_block_width);
+        const line = try terminal.safeUtf8Alloc(a, std.mem.trimEnd(u8, raw, "\r"));
+        defer a.free(line);
+        if (th.mode == .none) return try wrapProse(a, line, cols, wrap_prose);
         var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
+        errdefer out.deinit(a);
+        if (self.fence) |fence| {
+            if (Fence.scan(line)) |run| {
+                if (run.marker == fence.marker and run.count >= fence.count and run.info.len == 0) {
+                    self.fence = null;
+                    return try codeBorder(a, th, width, null);
+                }
+            }
+            var indent: usize = 0;
+            while (indent < @min(fence.indent, line.len) and line[indent] == ' ') : (indent += 1) {}
+            return try codeRow(a, th, fence.lang, line[indent..], width, cols, wrap_prose);
+        }
 
         const trimmed = std.mem.trimStart(u8, line, " \t");
-        if (std.mem.startsWith(u8, trimmed, "```")) {
-            const indent_len = line.len - trimmed.len;
-            try out.appendSlice(allocator, line[0..indent_len]);
-            if (!self.in_code_fence) {
-                const raw_lang = std.mem.trim(u8, trimmed[3..], " \t");
-                self.in_code_fence = true;
-                self.code_lang = parseCodeLang(raw_lang);
-                try th.paint(&out, allocator, theme.Theme.border, "╭─");
-                if (raw_lang.len > 0) {
-                    try out.append(allocator, ' ');
-                    try th.paint(&out, allocator, theme.Theme.md_fence, raw_lang[0..@min(raw_lang.len, 24)]);
-                    try out.append(allocator, ' ');
+        const opening_fence = if (Fence.scan(line)) |run| blk: {
+            if (run.marker == '`' and std.mem.indexOfScalar(u8, run.info, '`') != null) break :blk null;
+            break :blk run;
+        } else null;
+        const other_block = opening_fence != null or headingLevel(trimmed) != null or orderedListPrefixLen(trimmed) != null or
+            std.mem.startsWith(u8, trimmed, "> ") or std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ");
+        const cells = if (other_block) null else Cells.parse(line);
+        if (self.header_len != 0) {
+            const header = self.header[0..self.header_len];
+            self.header_len = 0;
+            if (cells) |separator| {
+                const header_cells = Cells.parse(header).?;
+                if (try Table.init(a, header_cells, separator, width)) |table| {
+                    self.table = table;
+                    if (table.fits) {
+                        try table.border(&out, a, th, .{ "┌", "┬", "┐" });
+                        try out.append(a, '\n');
+                        try table.row(&out, a, th, header_cells, true);
+                        try out.append(a, '\n');
+                        try table.border(&out, a, th, .{ "├", "┼", "┤" });
+                    } else {
+                        try appendProse(&out, a, th, header, cols, wrap_prose, true);
+                        try out.append(a, '\n');
+                        try appendProse(&out, a, th, line, cols, wrap_prose, true);
+                    }
+                    return try out.toOwnedSlice(a);
                 }
-                try th.paint(&out, allocator, theme.Theme.border, "────────────────────────");
-            } else {
-                self.in_code_fence = false;
-                self.code_lang = .plain;
-                try th.paint(&out, allocator, theme.Theme.border, "╰──────────────────────────────");
             }
-            return try out.toOwnedSlice(allocator);
+            try appendProse(&out, a, th, header, cols, wrap_prose, false);
+            try out.append(a, '\n');
         }
-
-        if (self.in_code_fence) {
-            try th.paint(&out, allocator, theme.Theme.border, "│ ");
-            try appendHighlightedCode(&out, allocator, th, self.code_lang, line);
-            return try out.toOwnedSlice(allocator);
-        }
-
-        if (isHorizontalRule(std.mem.trim(u8, line, " \t"))) {
-            try th.paint(&out, allocator, theme.Theme.border, "────────────────────────────────");
-            return try out.toOwnedSlice(allocator);
-        }
-
-        if (headingLevel(trimmed)) |level| {
-            const heading = std.mem.trim(u8, trimmed[level..], " \t");
-            const end = std.mem.trimEnd(u8, heading, "#").len;
-            const content = if (end > 0 and end < heading.len and (heading[end - 1] == ' ' or heading[end - 1] == '\t'))
-                std.mem.trimEnd(u8, heading[0..end], " \t")
-            else
-                heading;
-            try th.paint(&out, allocator, theme.Theme.md_heading, content);
-            return try out.toOwnedSlice(allocator);
-        }
-
-        if (std.mem.startsWith(u8, trimmed, "> ")) {
-            const indent_len = line.len - trimmed.len;
-            try out.appendSlice(allocator, line[0..indent_len]);
-            try th.paint(&out, allocator, theme.Theme.border, "│ ");
-            try th.paint(&out, allocator, theme.Theme.md_quote, trimmed[2..]);
-            return try out.toOwnedSlice(allocator);
-        }
-
-        if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) {
-            const indent_len = line.len - trimmed.len;
-            try out.appendSlice(allocator, line[0..indent_len]);
-            const item = trimmed[2..];
-            if (item.len >= 4 and item[0] == '[' and (item[1] == ' ' or item[1] == 'x' or item[1] == 'X') and item[2] == ']' and item[3] == ' ') {
-                try th.paint(&out, allocator, theme.Theme.accent, if (item[1] == 'x' or item[1] == 'X') "☑ " else "☐ ");
-                try appendInlineStyled(&out, allocator, th, item[4..]);
-            } else {
-                try th.paint(&out, allocator, theme.Theme.accent, "• ");
-                try appendInlineStyled(&out, allocator, th, item);
+        if (self.table) |table| {
+            if (cells) |row| {
+                if ((!table.fits or table.displayWidth() <= width) and row.len <= table.len) {
+                    if (table.fits) try table.row(&out, a, th, row, false) else try appendProse(&out, a, th, line, cols, wrap_prose, true);
+                    return try out.toOwnedSlice(a);
+                }
+                // A resize or malformed row must not make any cells disappear.
+                try self.endTable(&out, a, th, cols);
+                self.table = .{ .len = table.len, .fits = false };
+                try appendProse(&out, a, th, line, cols, wrap_prose, true);
+                return try out.toOwnedSlice(a);
             }
-            return try out.toOwnedSlice(allocator);
+            try self.endTable(&out, a, th, cols);
         }
-
-        if (orderedListPrefixLen(trimmed)) |plen| {
-            const indent_len = line.len - trimmed.len;
-            try out.appendSlice(allocator, line[0..indent_len]);
-            try th.paint(&out, allocator, theme.Theme.accent, trimmed[0..plen]);
-            try appendInlineStyled(&out, allocator, th, trimmed[plen..]);
-            return try out.toOwnedSlice(allocator);
+        if (opening_fence) |run| {
+            self.fence = .{ .marker = run.marker, .count = run.count, .indent = run.indent, .lang = parseCodeLang(run.info) };
+            const border = try codeBorder(a, th, width, run.info);
+            defer a.free(border);
+            try out.appendSlice(a, border);
+            return try out.toOwnedSlice(a);
         }
+        if (cells != null) {
+            @memcpy(self.header[0..line.len], line);
+            self.header_len = line.len;
+            if (out.items.len == 0) return null;
+            _ = out.pop(); // caller supplies the final newline
+        } else try appendProse(&out, a, th, line, cols, wrap_prose, false);
+        return try out.toOwnedSlice(a);
+    }
 
-        if (trimmed.len >= 3 and trimmed[0] == '|' and std.mem.indexOfScalarPos(u8, trimmed, 1, '|') != null) {
-            const indent_len = line.len - trimmed.len;
-            try out.appendSlice(allocator, line[0..indent_len]);
-            if (isTableSeparatorRow(trimmed)) {
-                try th.paint(&out, allocator, theme.Theme.border, trimmed);
-            } else {
-                try appendTableRowStyled(&out, allocator, th, trimmed);
+    fn endTable(self: *MarkdownStyler, out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, cols: usize) !void {
+        const table = self.table orelse return;
+        self.table = null;
+        if (!table.fits) return;
+        if (table.displayWidth() > cols) {
+            try appendRule(out, a, th, @max(1, cols));
+        } else {
+            try table.border(out, a, th, .{ "└", "┴", "┘" });
+        }
+        try out.append(a, '\n');
+    }
+
+    pub fn finish(self: *MarkdownStyler, a: std.mem.Allocator, th: theme.Theme, cols: usize, wrap_prose: bool) !?[]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try self.endTable(&out, a, th, cols);
+        if (self.header_len != 0) {
+            try appendProse(&out, a, th, self.header[0..self.header_len], cols, wrap_prose, false);
+            self.header_len = 0;
+        } else if (self.fence != null) {
+            self.fence = null;
+            return try codeBorder(a, th, @min(@max(1, cols), max_block_width), null);
+        } else if (out.items.len > 0) {
+            _ = out.pop();
+        }
+        return if (out.items.len == 0) null else try out.toOwnedSlice(a);
+    }
+};
+
+fn wrapProse(a: std.mem.Allocator, text: []const u8, cols: usize, wrap: bool) ![]u8 {
+    return if (wrap) terminal.wrapAnsiAlloc(a, text, cols) else a.dupe(u8, text);
+}
+
+fn appendProse(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, line: []const u8, cols: usize, wrap: bool, literal: bool) !void {
+    const styled = if (literal) try a.dupe(u8, line) else try styleProse(a, th, line, @max(1, cols));
+    defer a.free(styled);
+    if (wrap and terminal.visibleWidth(styled) > @max(1, cols)) {
+        const wrapped = try terminal.wrapAnsiAlloc(a, styled, cols);
+        defer a.free(wrapped);
+        try out.appendSlice(a, wrapped);
+    } else try out.appendSlice(a, styled);
+}
+
+fn styleCell(a: std.mem.Allocator, th: theme.Theme, cell: []const u8) ![]u8 {
+    // Tokenize runs of backslashes so only the escape actually protecting a
+    // pipe is consumed. This also works inside inline code, as in GFM tables.
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(a);
+    var slashes: usize = 0;
+    for (cell) |byte| {
+        if (byte == '\\') {
+            slashes += 1;
+            continue;
+        }
+        try plain.appendNTimes(a, '\\', slashes - @intFromBool(byte == '|' and slashes % 2 == 1));
+        slashes = 0;
+        if (byte == '\t') try plain.appendSlice(a, "    ") else try plain.append(a, byte);
+    }
+    try plain.appendNTimes(a, '\\', slashes);
+    var styled: std.ArrayList(u8) = .empty;
+    errdefer styled.deinit(a);
+    try appendInlineStyled(&styled, a, th, plain.items);
+    return styled.toOwnedSlice(a);
+}
+
+fn repeatRule(out: *std.ArrayList(u8), a: std.mem.Allocator, count: usize) !void {
+    for (0..count) |_| try out.appendSlice(a, "─");
+}
+
+fn appendRule(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, count: usize) !void {
+    try th.appendOpen(out, a, theme.Theme.border);
+    try repeatRule(out, a, count);
+    try th.appendClose(out, a);
+}
+
+fn codeBorder(a: std.mem.Allocator, th: theme.Theme, width: usize, info: ?[]const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try th.appendOpen(&out, a, theme.Theme.border);
+    try out.appendSlice(a, if (info != null) "╭" else "╰");
+    if (width > 1) try repeatRule(&out, a, 1);
+    try th.appendClose(&out, a);
+    var used: usize = @min(width, 2);
+    if (info) |label| {
+        if (label.len > 0 and width >= 8) {
+            var clipped: std.ArrayList(u8) = .empty;
+            defer clipped.deinit(a);
+            const label_width = try terminal.appendClippedText(&clipped, a, label, @min(32, width - 6));
+            if (label_width > 0) {
+                try out.append(a, ' ');
+                try th.paint(&out, a, theme.Theme.md_fence, clipped.items);
+                try out.append(a, ' ');
+                used += label_width + 2;
             }
-            return try out.toOwnedSlice(allocator);
         }
+    }
+    if (width > used) {
+        try th.appendOpen(&out, a, theme.Theme.border);
+        try repeatRule(&out, a, width - used - 1);
+        try out.appendSlice(a, if (info != null) "╮" else "╯");
+        try th.appendClose(&out, a);
+    }
+    return out.toOwnedSlice(a);
+}
 
-        try appendInlineStyled(&out, allocator, th, line);
+fn codeRow(a: std.mem.Allocator, th: theme.Theme, lang: CodeLang, line: []const u8, width: usize, cols: usize, wrap_prose: bool) ![]u8 {
+    const expanded = try std.mem.replaceOwned(u8, a, line, "\t", "    ");
+    defer a.free(expanded);
+    var styled: std.ArrayList(u8) = .empty;
+    defer styled.deinit(a);
+    try appendHighlightedCode(&styled, a, th, lang, expanded);
+    if (width < 6) return wrapProse(a, styled.items, cols, wrap_prose);
+    const inner = width - 4;
+    // Hard wrapping keeps every space and highlights the original logical line
+    // only once (e.g. a string or a diff line retains its color across wraps).
+    const wrapped = try terminal.wrapAnsiColumnsAlloc(a, styled.items, inner);
+    defer a.free(wrapped);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var lines = std.mem.splitScalar(u8, wrapped, '\n');
+    while (lines.next()) |part| {
+        try th.paint(&out, a, theme.Theme.border, "│ ");
+        try out.appendSlice(a, part);
+        try out.appendNTimes(a, ' ', inner -| terminal.visibleWidth(part));
+        try th.paint(&out, a, theme.Theme.border, " │");
+        if (lines.index != null) try out.append(a, '\n');
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn styleProse(allocator: std.mem.Allocator, th: theme.Theme, line: []const u8, width: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    if (isHorizontalRule(std.mem.trim(u8, line, " \t"))) {
+        try appendRule(&out, allocator, th, @min(32, width));
         return try out.toOwnedSlice(allocator);
     }
 
-    pub fn styleWrappedLineAlloc(
-        self: *MarkdownStyler,
-        allocator: std.mem.Allocator,
-        th: theme.Theme,
-        raw_line: []const u8,
-        max_cols: usize,
-    ) ![]u8 {
-        const styled = try self.styleLine(allocator, th, raw_line);
-        defer allocator.free(styled);
-        return try terminal.wrapAnsiAlloc(allocator, styled, max_cols);
+    if (headingLevel(trimmed)) |level| {
+        const heading = std.mem.trim(u8, trimmed[level..], " \t");
+        const end = std.mem.trimEnd(u8, heading, "#").len;
+        const content = if (end > 0 and end < heading.len and (heading[end - 1] == ' ' or heading[end - 1] == '\t'))
+            std.mem.trimEnd(u8, heading[0..end], " \t")
+        else
+            heading;
+        try th.paint(&out, allocator, theme.Theme.md_heading, content);
+        return try out.toOwnedSlice(allocator);
     }
-};
+
+    if (std.mem.startsWith(u8, trimmed, "> ")) {
+        const indent_len = line.len - trimmed.len;
+        try out.appendSlice(allocator, line[0..indent_len]);
+        try th.paint(&out, allocator, theme.Theme.border, "│ ");
+        try th.paint(&out, allocator, theme.Theme.md_quote, trimmed[2..]);
+        return try out.toOwnedSlice(allocator);
+    }
+
+    if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) {
+        const indent_len = line.len - trimmed.len;
+        try out.appendSlice(allocator, line[0..indent_len]);
+        const item = trimmed[2..];
+        if (item.len >= 4 and item[0] == '[' and (item[1] == ' ' or item[1] == 'x' or item[1] == 'X') and item[2] == ']' and item[3] == ' ') {
+            try th.paint(&out, allocator, theme.Theme.accent, if (item[1] == 'x' or item[1] == 'X') "☑ " else "☐ ");
+            try appendInlineStyled(&out, allocator, th, item[4..]);
+        } else {
+            try th.paint(&out, allocator, theme.Theme.accent, "• ");
+            try appendInlineStyled(&out, allocator, th, item);
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+
+    if (orderedListPrefixLen(trimmed)) |plen| {
+        const indent_len = line.len - trimmed.len;
+        try out.appendSlice(allocator, line[0..indent_len]);
+        try th.paint(&out, allocator, theme.Theme.accent, trimmed[0..plen]);
+        try appendInlineStyled(&out, allocator, th, trimmed[plen..]);
+        return try out.toOwnedSlice(allocator);
+    }
+
+    try appendInlineStyled(&out, allocator, th, line);
+    return out.toOwnedSlice(allocator);
+}
 
 fn parseCodeLang(raw: []const u8) CodeLang {
     const trimmed = std.mem.trim(u8, raw, " \t");
@@ -358,30 +662,6 @@ fn orderedListPrefixLen(trimmed: []const u8) ?usize {
     return null;
 }
 
-fn isTableSeparatorRow(trimmed: []const u8) bool {
-    var saw_dash = false;
-    for (trimmed) |c| {
-        if (c == '-') {
-            saw_dash = true;
-        } else if (c != '|' and c != ':' and c != ' ' and c != '\t') {
-            return false;
-        }
-    }
-    return saw_dash;
-}
-
-fn appendTableRowStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, trimmed: []const u8) !void {
-    var start: usize = 0;
-    for (trimmed, 0..) |c, idx| {
-        if (c == '|') {
-            if (idx > start) try appendInlineStyled(out, a, th, trimmed[start..idx]);
-            try th.paint(out, a, theme.Theme.border, "│");
-            start = idx + 1;
-        }
-    }
-    if (start < trimmed.len) try appendInlineStyled(out, a, th, trimmed[start..]);
-}
-
 fn isHorizontalRule(trimmed: []const u8) bool {
     if (trimmed.len < 3) return false;
     const ch = trimmed[0];
@@ -456,17 +736,17 @@ fn appendInlineStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.T
     }
 }
 
-test "MarkdownStyler styles headings, framed syntax-highlighted code, diffs, links, lists, and tables" {
+test "MarkdownStyler styles headings, framed syntax-highlighted code, diffs, links and lists" {
     const a = std.testing.allocator;
     const th = theme.Theme.init(.ansi16);
     var styler = MarkdownStyler{};
 
-    const h = try styler.styleLine(a, th, "## Overview ##");
+    const h = (try styler.pushLine(a, th, "## Overview ##", 80, true)).?;
     defer a.free(h);
     try std.testing.expect(std.mem.indexOf(u8, h, "\x1b[1;36mOverview\x1b[0m") != null);
     try std.testing.expect(std.mem.indexOf(u8, h, "##") == null);
 
-    const inline_line = try styler.styleLine(a, th, "- Use **Zig** *fast* `0.17.0` [docs](https://ziglang.org)");
+    const inline_line = (try styler.pushLine(a, th, "- Use **Zig** *fast* `0.17.0` [docs](https://ziglang.org)", 80, true)).?;
     defer a.free(inline_line);
     try std.testing.expect(std.mem.indexOf(u8, inline_line, "• ") != null);
     try std.testing.expect(std.mem.indexOf(u8, inline_line, "Zig") != null);
@@ -474,55 +754,55 @@ test "MarkdownStyler styles headings, framed syntax-highlighted code, diffs, lin
     try std.testing.expect(std.mem.indexOf(u8, inline_line, "`0.17.0`") == null);
     try std.testing.expect(std.mem.indexOf(u8, inline_line, "\x1b[34mdocs\x1b[0m") != null);
 
-    const task = try styler.styleLine(a, th, "- [x] Finished **work**");
+    const task = (try styler.pushLine(a, th, "- [x] Finished **work**", 80, true)).?;
     defer a.free(task);
     try std.testing.expect(std.mem.indexOf(u8, task, "☑ ") != null);
     try std.testing.expect(std.mem.indexOf(u8, task, "Finished") != null);
     try std.testing.expect(std.mem.indexOf(u8, task, "[x]") == null);
 
-    const strike = try styler.styleLine(a, th, "Deprecated ~~syntax~~");
+    const strike = (try styler.pushLine(a, th, "Deprecated ~~syntax~~", 80, true)).?;
     defer a.free(strike);
     try std.testing.expect(std.mem.indexOf(u8, strike, "syntax") != null);
     try std.testing.expect(std.mem.indexOf(u8, strike, "~~") == null);
 
-    const ordered = try styler.styleLine(a, th, "1. First step");
+    const ordered = (try styler.pushLine(a, th, "1. First step", 80, true)).?;
     defer a.free(ordered);
     try std.testing.expect(std.mem.indexOf(u8, ordered, "\x1b[36m1. \x1b[0m") != null);
 
-    const f1 = try styler.styleLine(a, th, "```zig");
+    const f1 = (try styler.pushLine(a, th, "```zig", 80, true)).?;
     defer a.free(f1);
-    try std.testing.expect(styler.in_code_fence);
-    try std.testing.expectEqual(CodeLang.zig, styler.code_lang);
+    try std.testing.expect(styler.fence != null);
+    try std.testing.expectEqual(CodeLang.zig, styler.fence.?.lang);
     try std.testing.expect(std.mem.indexOf(u8, f1, "╭─") != null);
     try std.testing.expect(std.mem.indexOf(u8, f1, "zig") != null);
 
-    const code = try styler.styleLine(a, th, "const x: u32 = 42; // hi");
+    const code = (try styler.pushLine(a, th, "const x: u32 = 42; // hi", 80, true)).?;
     defer a.free(code);
     try std.testing.expect(std.mem.indexOf(u8, code, "\x1b[35mconst\x1b[0m") != null);
     try std.testing.expect(std.mem.indexOf(u8, code, "\x1b[36mu32\x1b[0m") != null);
     try std.testing.expect(std.mem.indexOf(u8, code, "\x1b[33m42\x1b[0m") != null);
     try std.testing.expect(std.mem.indexOf(u8, code, "// hi") != null);
 
-    const f2 = try styler.styleLine(a, th, "```");
+    const f2 = (try styler.pushLine(a, th, "```", 80, true)).?;
     defer a.free(f2);
-    try std.testing.expect(!styler.in_code_fence);
-    try std.testing.expect(std.mem.indexOf(u8, f2, "╰─") != null);
+    try std.testing.expect(styler.fence == null);
+    try std.testing.expect(std.mem.indexOf(u8, f2, "╰") != null);
 
     // Diff fence highlighting.
-    const df1 = try styler.styleLine(a, th, "```diff");
+    const df1 = (try styler.pushLine(a, th, "```diff", 80, true)).?;
     defer a.free(df1);
-    const dadd = try styler.styleLine(a, th, "+added line");
+    const dadd = (try styler.pushLine(a, th, "+added line", 80, true)).?;
     defer a.free(dadd);
     try std.testing.expect(std.mem.indexOf(u8, dadd, "\x1b[32m+added line\x1b[0m") != null);
-    const df2 = try styler.styleLine(a, th, "```");
+    const df2 = (try styler.pushLine(a, th, "```", 80, true)).?;
     defer a.free(df2);
 
     // ColorMode.none preserves plain text verbatim.
-    const plain_styler_out = try styler.styleLine(a, theme.Theme.init(.none), "## Plain");
+    const plain_styler_out = (try styler.pushLine(a, theme.Theme.init(.none), "## Plain", 80, true)).?;
     defer a.free(plain_styler_out);
     try std.testing.expectEqualStrings("## Plain", plain_styler_out);
 
-    const wrapped = try styler.styleWrappedLineAlloc(a, th, "- First item with **bold words** inside", 16);
+    const wrapped = (try styler.pushLine(a, th, "- First item with **bold words** inside", 16, true)).?;
     defer a.free(wrapped);
     var lines_it = std.mem.splitScalar(u8, wrapped, '\n');
     var count: usize = 0;
@@ -531,4 +811,77 @@ test "MarkdownStyler styles headings, framed syntax-highlighted code, diffs, lin
         count += 1;
     }
     try std.testing.expect(count >= 2);
+}
+
+fn expectPlain(a: std.mem.Allocator, expected: []const u8, rendered: []const u8) !void {
+    const plain = try terminal.stripAnsi(a, rendered);
+    defer a.free(plain);
+    try std.testing.expectEqualStrings(expected, plain);
+}
+
+test "tables confirm the header before rendering and align by terminal cells" {
+    const a = std.testing.allocator;
+    const th = theme.Theme.init(.truecolor);
+    var md: MarkdownStyler = .{};
+    try std.testing.expect(try md.pushLine(a, th, "Name | Num | Tag", 21, true) == null);
+    const header = (try md.pushLine(a, th, ":--- | ---: | :---:", 21, true)).?;
+    defer a.free(header);
+    try expectPlain(a, "┌───────┬─────┬─────┐\n│ Name  │ Num │ Tag │\n├───────┼─────┼─────┤", header);
+    const row = (try md.pushLine(a, th, "| 中文 | 7 | x |", 21, true)).?;
+    defer a.free(row);
+    try expectPlain(a, "│ 中文  │   7 │  x  │", row);
+    const wrapped = (try md.pushLine(a, th, "| `a\\|b` | 42 | **中文** |", 21, true)).?;
+    defer a.free(wrapped);
+    try expectPlain(a, "│ a|b   │  42 │ 中  │\n│       │     │ 文  │", wrapped);
+    const next = (try md.pushLine(a, th, "## Next", 21, true)).?;
+    defer a.free(next);
+    try expectPlain(a, "└───────┴─────┴─────┘\nNext", next);
+    try std.testing.expect(try md.finish(a, th, 21, true) == null);
+}
+
+test "invalid or over-wide tables preserve their source and a final candidate is flushed" {
+    const a = std.testing.allocator;
+    const th = theme.Theme.init(.ansi16);
+    var md: MarkdownStyler = .{};
+    try std.testing.expect(try md.pushLine(a, th, "a | b", 60, false) == null);
+    try std.testing.expect(md.wantsLine("plain"));
+    const invalid = (try md.pushLine(a, th, ": | ---", 60, false)).?;
+    defer a.free(invalid);
+    try std.testing.expectEqualStrings("a | b", invalid);
+    const tail = (try md.finish(a, th, 60, false)).?;
+    defer a.free(tail);
+    try std.testing.expectEqualStrings(": | ---", tail);
+
+    try std.testing.expect(try md.pushLine(a, th, "a | b", 10, false) == null);
+    const narrow = (try md.pushLine(a, th, "--- | ---", 10, false)).?;
+    defer a.free(narrow);
+    try std.testing.expectEqualStrings("a | b\n--- | ---", narrow);
+    const long = (try md.pushLine(a, th, "x | y | z", 10, false)).?;
+    defer a.free(long);
+    try std.testing.expectEqualStrings("x | y | z", long);
+    try std.testing.expect(try md.finish(a, th, 10, false) == null);
+}
+
+test "code fences match marker and length, preserve spaces and color on wrapped rows" {
+    const a = std.testing.allocator;
+    const th = theme.Theme.init(.ansi16);
+    var md: MarkdownStyler = .{};
+    const top = (try md.pushLine(a, th, "  ~~~~diff 中文备注", 12, true)).?;
+    defer a.free(top);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(top));
+    try std.testing.expectEqual(@as(usize, 12), terminal.visibleWidth(top));
+    const short_fence = (try md.pushLine(a, th, "  ~~~", 12, true)).?;
+    defer a.free(short_fence);
+    try std.testing.expect(md.fence != null);
+    const row = (try md.pushLine(a, th, "  +123456  中x", 12, true)).?;
+    defer a.free(row);
+    try expectPlain(a, "│ +123456  │\n│  中x     │", row);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, row, "\x1b[32m"));
+    const still_code = (try md.pushLine(a, th, "~~~~~info", 12, true)).?;
+    defer a.free(still_code);
+    try std.testing.expect(md.fence != null);
+    const bottom = (try md.pushLine(a, th, "~~~~~ ", 12, true)).?;
+    defer a.free(bottom);
+    try expectPlain(a, "╰──────────╯", bottom);
+    try std.testing.expect(md.fence == null);
 }

@@ -1441,7 +1441,7 @@ const CliAdapter = struct {
         var writer = stdout.writerStreaming(self.io, &storage);
         const output = HistoryOutput{ .cli = self, .writer = &writer.interface };
         const cols = if (comptime build_options.enable_tui) tui.terminal.terminalColumns(stdout) else 80;
-        const wrap_cols = @max(@as(usize, 16), cols -| 1);
+        const wrap_cols = @max(@as(usize, 1), cols -| 1);
         const hide_thinking = h.settings.hide_thinking_block;
         const expanded = if (comptime build_options.enable_tui) self.isExpanded() else false;
 
@@ -1497,7 +1497,6 @@ const CliAdapter = struct {
                     };
                 },
                 .assistant => {
-                    var md = if (comptime build_options.enable_tui) tui.components.markdown.MarkdownStyler{} else {};
                     for (entry.message.content) |part| switch (part) {
                         .thinking => |thk| if (!hide_thinking and thk.text.len > 0) {
                             if (comptime build_options.enable_tui) {
@@ -1516,12 +1515,18 @@ const CliAdapter = struct {
                         },
                         .text => |txt| if (txt.len > 0) {
                             if (comptime build_options.enable_tui) {
+                                var md: tui.components.markdown.MarkdownStyler = .{};
+                                const wrap_prose = self.fullscreen_view == null;
                                 var lines = std.mem.splitScalar(u8, txt, '\n');
                                 while (lines.next()) |line| {
-                                    const styled = if (self.fullscreen_view != null)
-                                        try md.styleLine(self.allocator, self.tui_theme, line)
-                                    else
-                                        try md.styleWrappedLineAlloc(self.allocator, self.tui_theme, line, wrap_cols);
+                                    if (line.len == 0 and lines.index == null) break;
+                                    if (try md.pushLine(self.allocator, self.tui_theme, line, wrap_cols, wrap_prose)) |styled| {
+                                        defer self.allocator.free(styled);
+                                        try output.text(styled, true);
+                                        try output.text("\n", true);
+                                    }
+                                }
+                                if (try md.finish(self.allocator, self.tui_theme, wrap_cols, wrap_prose)) |styled| {
                                     defer self.allocator.free(styled);
                                     try output.text(styled, true);
                                     try output.text("\n", true);

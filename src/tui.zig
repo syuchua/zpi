@@ -3440,7 +3440,15 @@ const LiveScreen = struct {
         // Flush and style the last unterminated line, then reset fence state.
         const has_pending = if (self.conversation_view) |view| view.pending.items.len > 0 else self.pending_line.items.len > 0 or self.markdown_open_line;
         if (has_pending) try self.writeMarkdownLocked("\n");
-        self.md = .{};
+        const cols = self.markdownWidth();
+        if (try self.md.finish(self.allocator, self.th, cols, self.conversation_view == null)) |tail| {
+            defer self.allocator.free(tail);
+            if (self.conversation_view) |view| {
+                try view.appendText(tail);
+                try view.flush();
+                self.notifyLocked();
+            } else try self.writeSegmentLocked(tail, "", "\n");
+        }
         self.markdown_active = false;
         self.markdown_open_line = false;
     }
@@ -3510,6 +3518,10 @@ const LiveScreen = struct {
     fn writeSegment(self: *LiveScreen, prefix: []const u8, safe: []const u8, suffix: []const u8) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        return self.writeSegmentLocked(prefix, safe, suffix);
+    }
+
+    fn writeSegmentLocked(self: *LiveScreen, prefix: []const u8, safe: []const u8, suffix: []const u8) !void {
         if (self.conversation_view) |view| {
             // Tool text never writes to the terminal directly in fullscreen; the
             // next retained-row paint shows it.
@@ -3560,6 +3572,11 @@ const LiveScreen = struct {
         return self.writeMarkdownLocked(delta);
     }
 
+    fn markdownWidth(self: *const LiveScreen) usize {
+        const cols = if (self.conversation_view != null) terminalColumns(self.output) else self.overlay_cols;
+        return @max(1, cols -| 1);
+    }
+
     fn writeMarkdownLocked(self: *LiveScreen, delta: []const u8) !void {
         if (delta.len == 0) return;
         self.markdown_active = true;
@@ -3567,16 +3584,35 @@ const LiveScreen = struct {
         if (self.conversation_view) |view| {
             const clean = try terminal.safeUtf8Alloc(self.allocator, delta);
             defer self.allocator.free(clean);
+            const cols = self.markdownWidth();
             var rest = clean;
             while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
                 try view.appendText(rest[0..nl]);
-                if (!view.pending_clipped) {
-                    const styled = try self.md.styleLine(self.allocator, self.th, view.pending.items);
-                    defer self.allocator.free(styled);
+                if (view.pending_clipped and self.md.fence == null) {
+                    // Keep the clipped preview out of table detection and emit it
+                    // after any deferred header / table border.
+                    const tail = try self.md.finish(self.allocator, self.th, cols, false);
+                    if (tail) |text| {
+                        defer self.allocator.free(text);
+                        var pending: std.ArrayList(u8) = .empty;
+                        std.mem.swap(std.ArrayList(u8), &pending, &view.pending);
+                        defer pending.deinit(self.allocator);
+                        view.pending_clipped = false;
+                        try view.appendText(text);
+                        try view.flush();
+                        try view.appendText(pending.items);
+                    }
+                    try view.flush();
+                } else {
+                    const styled = try self.md.pushLine(self.allocator, self.th, view.pending.items, cols, false);
                     view.pending.clearRetainingCapacity();
-                    try view.appendText(styled);
+                    view.pending_clipped = false;
+                    if (styled) |text| {
+                        defer self.allocator.free(text);
+                        try view.appendText(text);
+                        try view.flush();
+                    }
                 }
-                try view.flush();
                 rest = rest[nl + 1 ..];
             }
             try view.appendText(rest);
@@ -3607,19 +3643,21 @@ const LiveScreen = struct {
             if (had_pending) try full_line.appendSlice(self.allocator, self.pending_line.items);
             try full_line.appendSlice(self.allocator, seg);
 
-            const wrap_cols = @max(16, self.overlay_cols -| 1);
-            const needs_style = self.th.mode != .none and (self.md.in_code_fence or components.markdown.MarkdownStyler.hasSyntax(full_line.items));
+            const wrap_cols = self.markdownWidth();
+            const needs_style = self.th.mode != .none and self.md.wantsLine(full_line.items);
             const needs_wrap = self.color and terminal.visibleWidth(full_line.items) > wrap_cols;
             if (needs_style or needs_wrap) {
-                const styled = try self.md.styleWrappedLineAlloc(self.allocator, self.th, full_line.items, wrap_cols);
-                defer self.allocator.free(styled);
+                const styled = try self.md.pushLine(self.allocator, self.th, full_line.items, wrap_cols, true);
+                defer if (styled) |text| self.allocator.free(text);
                 if (had_pending) {
                     const p_rows = pendingLineRows(self.pending_line.items, self.overlay_cols);
                     if (p_rows > 0) try frame.print(self.allocator, "\x1b[{d}A", .{p_rows});
                     try frame.appendSlice(self.allocator, "\r\x1b[J");
                 }
-                try frame.appendSlice(self.allocator, styled);
-                try frame.append(self.allocator, '\n');
+                if (styled) |text| {
+                    try frame.appendSlice(self.allocator, text);
+                    try frame.append(self.allocator, '\n');
+                }
             } else {
                 if (seg.len > 0) try appendSanitizedText(&frame, self.allocator, seg);
                 try frame.append(self.allocator, '\n');

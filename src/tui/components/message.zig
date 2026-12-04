@@ -4,19 +4,24 @@ const terminal = @import("../terminal.zig");
 const theme = @import("../theme.zig");
 const markdown = @import("markdown.zig");
 
-fn styleUserMarkdownAlloc(allocator: std.mem.Allocator, th: theme.Theme, text: []const u8) ![]u8 {
+fn styleUserMarkdownAlloc(allocator: std.mem.Allocator, th: theme.Theme, text: []const u8, cols: usize) ![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
     var styler: markdown.MarkdownStyler = .{};
     var lines = std.mem.splitScalar(u8, text, '\n');
-    var first = true;
     while (lines.next()) |line| {
-        if (!first) try output.append(allocator, '\n');
-        first = false;
-        const styled = try styler.styleLine(allocator, th, line);
-        defer allocator.free(styled);
-        try output.appendSlice(allocator, styled);
+        if (try styler.pushLine(allocator, th, line, cols, true)) |styled| {
+            defer allocator.free(styled);
+            try output.appendSlice(allocator, styled);
+            try output.append(allocator, '\n');
+        }
     }
+    if (try styler.finish(allocator, th, cols, true)) |tail| {
+        defer allocator.free(tail);
+        try output.appendSlice(allocator, tail);
+        try output.append(allocator, '\n');
+    }
+    _ = output.pop();
     return output.toOwnedSlice(allocator);
 }
 
@@ -37,9 +42,7 @@ pub fn formatUserEchoAlloc(allocator: std.mem.Allocator, th: theme.Theme, text: 
 
     const expanded = try std.mem.replaceOwned(u8, allocator, safe, "\t", "    ");
     defer allocator.free(expanded);
-    const styled = try styleUserMarkdownAlloc(allocator, th, expanded);
-    defer allocator.free(styled);
-    const wrapped = try terminal.wrapAnsiAlloc(allocator, styled, width - 2);
+    const wrapped = try styleUserMarkdownAlloc(allocator, th, expanded, width - 2);
     defer allocator.free(wrapped);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
