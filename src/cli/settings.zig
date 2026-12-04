@@ -24,6 +24,12 @@ pub const ModelThinkingEntry = struct {
 pub const Settings = struct {
     default_provider: ?[]const u8 = null,
     default_model: ?[]const u8 = null,
+    collapse_thinking: ?bool = null,
+    collapse_tool_output: bool = true,
+    security_mode: zpi.security.Mode = .compatibility,
+    audit_log: ?[]const u8 = null,
+    security_policy: ?[]const u8 = null,
+    image_paste_max_bytes: usize = 2 * 1024 * 1024,
     default_thinking_level: ?zpi.model.ThinkingLevel = null,
     model_thinking_levels: []const ModelThinkingEntry = &.{},
     default_tools: ?[]const []const u8 = null,
@@ -35,9 +41,7 @@ pub const Settings = struct {
     hide_thinking_block: bool = false,
     tool_outputs_expanded: bool = false,
     quiet_startup: bool = false,
-    /// Project AGENTS.md/CLAUDE.md opt-in. It is honored only when the
-    /// settings file came from the project's own `.zpi/agent/settings.json`,
-    /// never from a user-level agent directory.
+    /// Opt in to project context. Project settings require explicit project trust.
     load_project_context: bool = false,
     /// True when load() read `<project>/.zpi/agent/settings.json`.
     project_scoped: bool = false,
@@ -71,7 +75,14 @@ pub const Settings = struct {
 };
 
 pub fn load(allocator: std.mem.Allocator, io: std.Io, launch_cwd: []const u8, env: *const std.process.Environ.Map) !Settings {
-    return readSettings(allocator, io, try settingsFilePath(allocator, launch_cwd, env));
+    const path = try settingsFilePath(allocator, launch_cwd, env);
+    var settings = try readSettings(allocator, io, path);
+    if (path) |settings_path| {
+        const base = std.fs.path.dirname(settings_path) orelse launch_cwd;
+        if (settings.audit_log) |value| settings.audit_log = try resolveSettingPath(allocator, base, env, value);
+        if (settings.security_policy) |value| settings.security_policy = try resolveSettingPath(allocator, base, env, value);
+    }
+    return settings;
 }
 
 /// Read only the project's own `.zpi/agent/settings.json`, relative to the
@@ -96,6 +107,14 @@ fn readSettings(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) !Se
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, normalized, .{ .parse_numbers = false }) catch return error.InvalidSettings;
     if (parsed.value != .object) return error.InvalidSettings;
     return parseObject(allocator, parsed.value);
+}
+
+fn resolveSettingPath(a: std.mem.Allocator, base: []const u8, env: *const std.process.Environ.Map, value: []const u8) ![]const u8 {
+    if (!std.unicode.utf8ValidateSlice(value) or std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidSettings;
+    if (std.mem.startsWith(u8, value, "~/")) {
+        return std.fs.path.resolveAlloc(a, &.{ env.get("HOME") orelse return error.MissingHome, value[2..] });
+    }
+    return std.fs.path.resolveAlloc(a, &.{ base, value });
 }
 
 fn settingsFilePath(allocator: std.mem.Allocator, launch_cwd: []const u8, env: *const std.process.Environ.Map) !?[]const u8 {
@@ -127,6 +146,31 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
     if (obj.get("defaultModel")) |v| {
         if (v != .string or v.string.len == 0) return error.InvalidSettings;
         out.default_model = v.string;
+    }
+    if (obj.get("collapseThinking")) |v| {
+        if (v != .bool) return error.InvalidSettings;
+        out.collapse_thinking = v.bool;
+    }
+    if (obj.get("securityMode")) |v| {
+        if (v != .string) return error.InvalidSettings;
+        out.security_mode = std.meta.stringToEnum(zpi.security.Mode, v.string) orelse return error.InvalidSettings;
+    }
+    if (obj.get("auditLog")) |v| {
+        if (v != .string or v.string.len == 0) return error.InvalidSettings;
+        out.audit_log = v.string;
+    }
+    if (obj.get("securityPolicy")) |v| {
+        if (v != .string or v.string.len == 0) return error.InvalidSettings;
+        out.security_policy = v.string;
+    }
+    if (obj.get("collapseToolOutput")) |v| {
+        if (v != .bool) return error.InvalidSettings;
+        out.collapse_tool_output = v.bool;
+    }
+    if (obj.get("imagePasteMaxBytes")) |v| {
+        const size = try parseNonNegativeInt(v);
+        if (size == 0 or size > 2 * 1024 * 1024) return error.InvalidSettings;
+        out.image_paste_max_bytes = @intCast(size);
     }
     if (obj.get("defaultThinkingLevel")) |v| {
         if (v != .string) return error.InvalidSettings;
@@ -248,6 +292,12 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
         \\{
         \\  "defaultProvider": "anthropic",
         \\  "defaultModel": "claude-sonnet-4-5",
+        \\  "securityMode": "secure",
+        \\  "auditLog": "~/zpi-audit.jsonl",
+        \\  "securityPolicy": "policy.json",
+        \\  "collapseThinking": false,
+        \\  "collapseToolOutput": false,
+        \\  "imagePasteMaxBytes": 1048576,
         \\  "defaultThinkingLevel": "medium",
         \\  "modelThinkingLevels": { "openai/gpt-5": "high" },
         \\  "defaultTools": ["-bash", "+grep"],
@@ -273,6 +323,7 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
     try env.put("PI_CODING_AGENT_DIR", dir);
+    try env.put("HOME", "/fixture-home");
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -280,6 +331,12 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
 
     try std.testing.expectEqualStrings("anthropic", s.default_provider.?);
     try std.testing.expectEqualStrings("claude-sonnet-4-5", s.default_model.?);
+    try std.testing.expectEqual(zpi.security.Mode.secure, s.security_mode);
+    try std.testing.expectEqualStrings("/fixture-home/zpi-audit.jsonl", s.audit_log.?);
+    try std.testing.expect(std.mem.endsWith(u8, s.security_policy.?, "/policy.json"));
+    try std.testing.expectEqual(@as(?bool, false), s.collapse_thinking);
+    try std.testing.expectEqual(@as(usize, 1_048_576), s.image_paste_max_bytes);
+    try std.testing.expect(!s.collapse_tool_output);
     try std.testing.expectEqual(zpi.model.ThinkingLevel.medium, s.default_thinking_level.?);
     try std.testing.expectEqual(zpi.model.ThinkingLevel.high, (try s.thinkingFor(arena.allocator(), "openai", "gpt-5")).?);
     try std.testing.expectEqual(zpi.model.ThinkingLevel.medium, (try s.thinkingFor(arena.allocator(), "anthropic", "claude-sonnet-4-5")).?);
@@ -294,6 +351,11 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
     try env.put("PI_CODING_AGENT_DIR", default_path[0 .. default_path.len - "settings.json".len]);
     const defaults = try load(arena.allocator(), std.testing.io, ".", &env);
     try std.testing.expect(defaults.max_turns == null);
+    try std.testing.expectEqual(zpi.security.Mode.compatibility, defaults.security_mode);
+    try std.testing.expect(defaults.audit_log == null);
+    try std.testing.expect(defaults.collapse_thinking == null);
+    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), defaults.image_paste_max_bytes);
+    try std.testing.expect(defaults.collapse_tool_output);
     try std.testing.expectEqualStrings("~/custom-sessions", s.session_dir.?);
     try std.testing.expect(s.hide_thinking_block);
     try std.testing.expect(s.tool_outputs_expanded);

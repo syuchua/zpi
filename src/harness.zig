@@ -19,6 +19,7 @@ pub const Api = config.Api;
 pub const ModelCost = config.ModelCost;
 pub const ModelChoice = config.ModelChoice;
 pub const Settings = settings_mod.Settings;
+pub const loadSettings = settings_mod.load;
 pub const Selection = config.Selection;
 pub const Skill = skills.Skill;
 pub const Template = prompt_templates.Template;
@@ -46,6 +47,8 @@ pub const McpServer = struct {
 pub const SubagentIsolation = enum { shared, worktree, auto };
 
 pub const Options = struct {
+    // Borrowed for the lifetime of the harness when supplied by the CLI.
+    settings: ?Settings = null,
     host_cwd: []const u8,
     cwd: ?[]const u8 = null,
     provider: ?[]const u8 = null,
@@ -445,7 +448,7 @@ pub const Harness = struct {
             text.* = try system_prompt.resolve(a, io, host_cwd, home, input);
         }
 
-        self.settings = try settings_mod.load(a, io, host_cwd, environ);
+        self.settings = options.settings orelse try settings_mod.load(a, io, host_cwd, environ);
         if (options.max_turns == null) self.max_turns_override = self.settings.max_turns;
         self.models_file = if (options.models_file) |p| try a.dupe(u8, p) else null;
         self.endpoint_override = if (options.endpoint) |p| try a.dupe(u8, p) else null;
@@ -1768,11 +1771,20 @@ pub const Harness = struct {
     }
 
     pub fn authorizeTarget(self: *Harness, capability: zpi.security.Capability, source: zpi.security.Source, target: zpi.security.TargetKind, target_value: ?[]const u8, parent_id: ?u64) !Authorization {
+        return self.authorizeImpl(.{ .capability = capability, .source = source, .target = .{ .kind = target, .value = target_value } }, parent_id, true);
+    }
+
+    /// Editor actions run on the thread that handles approval input; they must
+    /// not block waiting for an approval dialog on that same thread.
+    pub fn authorizeWithoutPrompt(self: *Harness, request: zpi.security.Request, parent_id: ?u64) !Authorization {
+        return self.authorizeImpl(request, parent_id, false);
+    }
+
+    fn authorizeImpl(self: *Harness, request: zpi.security.Request, parent_id: ?u64, allow_prompt: bool) !Authorization {
         self.authorization_mutex.lockUncancelable(self.io);
         defer self.authorization_mutex.unlock(self.io);
-        const request: zpi.security.Request = .{ .capability = capability, .source = source, .target = .{ .kind = target, .value = target_value } };
         var result = self.evaluateAuthorization(request);
-        if (std.mem.eql(u8, result.reason, "missing-grant")) {
+        if (allow_prompt and std.mem.eql(u8, result.reason, "missing-grant")) {
             if (self.approval) |approve| {
                 self.authorization_mutex.unlock(self.io);
                 const outcome = approve(self.approval_context, request) catch .denied;

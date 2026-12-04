@@ -54,7 +54,7 @@ pub const Options = struct {
     no_proxy: bool = false,
     no_tools: bool = false,
     allow_loopback_web_fetch: bool = false,
-    security_mode: zpi.security.Mode = .compatibility,
+    security_mode: ?zpi.security.Mode = null,
     audit_log: ?[]const u8 = null,
     allow_capabilities: std.ArrayList(zpi.security.Capability) = .empty,
     request_capabilities: std.ArrayList(zpi.security.Capability) = .empty,
@@ -574,7 +574,7 @@ test "security options are explicit and reject unknown capability ids" {
     defer options.allow_capabilities.deinit(a);
     defer options.request_capabilities.deinit(a);
     defer options.session_capabilities.deinit(a);
-    try std.testing.expectEqual(zpi.security.Mode.secure, options.security_mode);
+    try std.testing.expectEqual(@as(?zpi.security.Mode, .secure), options.security_mode);
     try std.testing.expectEqualStrings("audit.jsonl", options.audit_log.?);
     try std.testing.expectEqualStrings("policy.json", options.security_policy_file.?);
     try std.testing.expectEqual(@as(usize, 1), options.allow_capabilities.items.len);

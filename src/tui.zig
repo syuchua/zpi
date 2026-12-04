@@ -745,6 +745,10 @@ pub const Submit = struct {
     cost_info: ?*const fn (*anyopaque) anyerror!void = null,
     context_info: ?*const fn (*anyopaque) anyerror!void = null,
     auth_info: ?*const fn (*anyopaque) anyerror!void = null,
+    security_info: ?*const fn (*anyopaque) anyerror!void = null,
+    /// The clipboard callback transfers ownership of image.bytes to the TUI.
+    paste_image: ?*const fn (*anyopaque) anyerror!agent.model.Image = null,
+    run_with_images: ?*const fn (*anyopaque, []const u8, []const agent.model.Image) anyerror!void = null,
     auth_login: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     auth_logout: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     copy_last_reply: ?*const fn (*anyopaque) anyerror!void = null,
@@ -775,6 +779,7 @@ pub const Submit = struct {
     error_hint: ?*const fn (anyerror) ?[]const u8 = null,
     toggle_expand: ?*const fn (*anyopaque) bool = null,
     tool_outputs_expanded: bool = false,
+    thinking_expanded: ?bool = null,
     run_user_shell: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, ?agent.model.Cancel) anyerror!agent.ToolResult = null,
     record_user_shell: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     push_steering: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
@@ -999,6 +1004,7 @@ pub fn run(io: std.Io, options: Submit) !void {
     defer painter.deinit();
     if (submit.fullscreen) {
         fullscreen_view.tools_expanded = submit.tool_outputs_expanded;
+        fullscreen_view.thinking_expanded = submit.thinking_expanded;
         alternate_screen = true;
         try output.writeStreamingAll(io, "\x1b[?1049h");
     }
@@ -1042,8 +1048,11 @@ pub fn run(io: std.Io, options: Submit) !void {
     var pending_dialog: ?DialogKind = null;
     // `/search` arms the next prompt read to start in transcript search mode.
     var pending_search = false;
+    var pasted_images: PastedImages = .{};
+    defer pasted_images.deinit(submit.allocator);
 
     while (true) {
+        pasted_images.prune(submit.allocator, carried_draft orelse "", followups.items);
         if (submit.reset_cancel) |reset| reset(submit.context);
         if (followups.items.len == 0 and bg_queue.items.len == 0) {
             try collectBgNotifications(submit, io, tc.file, &bg_queue, false);
@@ -1088,7 +1097,7 @@ pub fn run(io: std.Io, options: Submit) !void {
             }
             const start_search = pending_search;
             pending_search = false;
-            const res = readPromptLine(submit.allocator, io, input.handle, tc.file, &queue, &history, submit, &bg_queue, use_sgr, color, th, initial, dlg, tc.painter, start_search) catch |err| switch (err) {
+            const res = readPromptLine(submit.allocator, io, input.handle, tc.file, &queue, &history, submit, &bg_queue, &pasted_images, use_sgr, color, th, initial, dlg, tc.painter, start_search) catch |err| switch (err) {
                 error.Canceled => {
                     try tc.write("\n");
                     continue;
@@ -1106,6 +1115,23 @@ pub fn run(io: std.Io, options: Submit) !void {
 
         const text = std.mem.trim(u8, raw, " \t\r\n");
         if (text.len == 0) continue;
+        var image_prompt = ImagePrompt{ .text = text };
+        defer image_prompt.deinit(submit.allocator);
+        if (!is_bg_wakeup and pasted_images.containsAttachment(text)) {
+            const command = text[0 .. std.mem.indexOfAny(u8, text, " \t\r\n") orelse text.len];
+            if (components.autocomplete.isBuiltin(command) or isBangMode(text)) {
+                try writeConversationText(io, output, submit.conversation_view, "zpi: remove image attachments before running a local command\n");
+                continue;
+            }
+            image_prompt = pasted_images.extract(submit.allocator, text) catch |err| switch (err) {
+                error.TooManyImages, error.ImageAttachmentsTooLarge => {
+                    try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
+                    if (carried_draft == null) carried_draft = try submit.allocator.dupe(u8, text);
+                    continue;
+                },
+                else => return err,
+            };
+        }
         // Bare `!` enters a visibly distinct shell-editing state; execution is
         // only triggered after the user enters a non-empty command.
         if (!is_bg_wakeup and (std.mem.eql(u8, text, "!") or std.mem.eql(u8, text, "!!"))) {
@@ -1130,7 +1156,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 if (submit.render_saved_session_on_exit) |render| try render(submit.context);
                 return;
             }
-            try history.push(text);
+            if (image_prompt.text.len > 0) try history.push(image_prompt.text);
         }
         if (!is_bg_wakeup and isBangMode(text) and submit.run_user_shell != null) {
             const excluded = std.mem.startsWith(u8, text, "!!");
@@ -1198,7 +1224,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 try tc.eraseSubmittedPromptLine();
                 pending_dialog = .hotkeys;
             } else {
-                try tc.write("Keyboard shortcuts\nEnter     Submit prompt (or queue follow-up while busy)\nCtrl-C    Cancel current turn or clear prompt\nCtrl-D    Exit on empty line / delete char\nUp/Down   Navigate history or lines\nLeft/Right Move cursor (Ctrl-A/E home/end)\nCtrl-W/U/K Delete word / to start / to end\nTab       Complete /command or @path\nAlt+Enter Insert newline (or trailing \\)\nAlt+Up    Edit queued follow-up messages\nCtrl-F    Search transcript (/search, or Esc on an empty prompt)\nCtrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\nEsc       Clear draft while busy / cancel selector / open search when empty\n/model    Fuzzy model picker (or /model [provider/id] | --list)\n/login    Interactive OAuth/provider login (/login [provider])\n/logout   Remove stored OAuth login (/logout [provider])\n/auth     Show provider credential & OAuth status\n/thinking Show or set thinking level (/thinking [off|minimal|low|medium|high|xhigh|max])\n/tree     Branch picker (/ filter, p prefill user msg, s summarize, Enter switch)\n/new      Start a fresh session\n/compact  Summarize older context (/compact [focus])\n/exit     Exit (/quit)\n/help     Show help\n/search   Search the fullscreen transcript (Ctrl-F)\n/session  Show current session summary\n/hotkeys  Show shortcuts\n");
+                try tc.write("Keyboard shortcuts\nEnter     Submit prompt (or queue follow-up while busy)\nCtrl-C    Cancel current turn or clear prompt\nCtrl-D    Exit on empty line / delete char\nCtrl-V    Attach an image from the clipboard\nUp/Down   Navigate history or lines\nLeft/Right Move cursor (Ctrl-A/E home/end)\nCtrl-W/U/K Delete word / to start / to end\nTab       Complete /command or @path\nAlt+Enter Insert newline (or trailing \\)\nAlt+Up    Edit queued follow-up messages\nCtrl-F    Search transcript (/search, or Esc on an empty prompt)\nCtrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\nEsc       Clear draft while busy / cancel selector / open search when empty\n/model    Fuzzy model picker (or /model [provider/id] | --list)\n/login    Interactive OAuth/provider login (/login [provider])\n/logout   Remove stored OAuth login (/logout [provider])\n/auth     Show provider credential & OAuth status\n/thinking Show or set thinking level (/thinking [off|minimal|low|medium|high|xhigh|max])\n/tree     Branch picker (/ filter, p prefill user msg, s summarize, Enter switch)\n/new      Start a fresh session\n/compact  Summarize older context (/compact [focus])\n/exit     Exit (/quit)\n/help     Show help\n/search   Search the fullscreen transcript (Ctrl-F)\n/session  Show current session summary\n/hotkeys  Show shortcuts\n");
             }
             continue;
         }
@@ -1308,7 +1334,7 @@ pub fn run(io: std.Io, options: Submit) !void {
             const focus = if (text.len > "/compact".len) std.mem.trim(u8, text["/compact".len..], " \t") else "";
             if (submit.compact) |run_compact| {
                 if (color and submit.set_live_writer != null) {
-                    try runTurnWithLiveEditor(io, input.handle, tc.file, &queue, &history, submit, run_compact, focus, .compacting, &followups, &bg_queue, &carried_draft, use_sgr, th, tc.painter);
+                    try runTurnWithLiveEditor(io, input.handle, tc.file, &queue, &history, submit, run_compact, focus, &.{}, .compacting, &followups, &bg_queue, &pasted_images, &carried_draft, use_sgr, th, tc.painter);
                     continue;
                 }
                 run_compact(submit.context, focus) catch |err| {
@@ -1344,6 +1370,17 @@ pub fn run(io: std.Io, options: Submit) !void {
                 tc.invalidate();
                 try show(submit.context);
             }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/security") or std.mem.startsWith(u8, text, "/security ")) {
+            if (!std.mem.eql(u8, text, "/security") and !std.mem.eql(u8, text, "/security status")) {
+                try writeConversationText(io, output, submit.conversation_view, "Usage: /security [status]. Change settings or CLI flags and restart Zpi to change the policy.\n");
+                continue;
+            }
+            if (submit.security_info) |show| {
+                tc.invalidate();
+                try show(submit.context);
+            } else try tc.writeStderr("zpi: /security unavailable\n");
             continue;
         }
         if (std.mem.eql(u8, text, "/auth") or std.mem.eql(u8, text, "/auth status")) {
@@ -1501,11 +1538,11 @@ pub fn run(io: std.Io, options: Submit) !void {
             continue;
         }
         if (color and submit.set_live_writer != null) {
-            try runTurnWithLiveEditor(io, input.handle, tc.file, &queue, &history, submit, submit.run, text, .streaming, &followups, &bg_queue, &carried_draft, use_sgr, th, tc.painter);
+            try runTurnWithLiveEditor(io, input.handle, tc.file, &queue, &history, submit, submit.run, image_prompt.text, image_prompt.images(), .streaming, &followups, &bg_queue, &pasted_images, &carried_draft, use_sgr, th, tc.painter);
         } else {
             submit.status_transport.report(io, output, .working);
             defer submit.status_transport.report(io, output, .idle);
-            submit.run(submit.context, text) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
+            runPrompt(submit, submit.run, image_prompt.text, image_prompt.images()) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
         }
     }
 }
@@ -2421,6 +2458,137 @@ const PromptInput = struct {
     is_bg_wakeup: bool = false,
 };
 
+const ImagePrompt = struct {
+    text: []const u8,
+    owned_text: ?[]u8 = null,
+    attachments: [agent.model.Image.max_message_images]agent.model.Image = undefined,
+    count: usize = 0,
+
+    fn images(self: *const ImagePrompt) []const agent.model.Image {
+        return self.attachments[0..self.count];
+    }
+
+    fn deinit(self: ImagePrompt, allocator: std.mem.Allocator) void {
+        if (self.owned_text) |text| allocator.free(text);
+    }
+};
+
+// The editor and its queue already carry text across turns and history edits.
+// Keep each attachment tied to its own marker, and release unreferenced bytes.
+const PastedImages = struct {
+    const Image = agent.model.Image;
+    const Entry = struct {
+        id: [8]u8,
+        image: Image,
+
+        fn marker(self: Entry, buffer: *[32]u8) []const u8 {
+            return std.fmt.bufPrint(buffer, "[Image {s}]", .{&std.fmt.bytesToHex(&self.id, .lower)}) catch unreachable;
+        }
+
+        fn inText(self: Entry, text: []const u8) bool {
+            var buffer: [32]u8 = undefined;
+            return std.mem.indexOf(u8, text, self.marker(&buffer)) != null;
+        }
+    };
+
+    entries: std.ArrayList(Entry) = .empty,
+    bytes: usize = 0,
+
+    fn deinit(self: *PastedImages, allocator: std.mem.Allocator) void {
+        for (self.entries.items) |entry| allocator.free(entry.image.bytes);
+        self.entries.deinit(allocator);
+    }
+
+    fn prune(self: *PastedImages, allocator: std.mem.Allocator, draft: []const u8, queued: []const []const u8) void {
+        var index: usize = 0;
+        while (index < self.entries.items.len) {
+            const entry = self.entries.items[index];
+            const referenced = blk: {
+                if (entry.inText(draft)) break :blk true;
+                for (queued) |text| if (entry.inText(text)) break :blk true;
+                break :blk false;
+            };
+            if (referenced) {
+                index += 1;
+            } else {
+                _ = self.entries.swapRemove(index);
+                self.bytes -= entry.image.bytes.len;
+                allocator.free(entry.image.bytes);
+            }
+        }
+    }
+
+    fn containsAttachment(self: *const PastedImages, text: []const u8) bool {
+        for (self.entries.items) |entry| if (entry.inText(text)) return true;
+        return false;
+    }
+
+    fn extract(self: *const PastedImages, allocator: std.mem.Allocator, text: []const u8) !ImagePrompt {
+        var result = ImagePrompt{ .text = text };
+        var plain: std.ArrayList(u8) = .empty;
+        defer plain.deinit(allocator);
+        var rest = text;
+        var total: usize = 0;
+        while (rest.len > 0) {
+            var first: ?struct { pos: usize, len: usize, image: Image } = null;
+            for (self.entries.items) |entry| {
+                var buffer: [32]u8 = undefined;
+                const marker = entry.marker(&buffer);
+                const pos = std.mem.indexOf(u8, rest, marker) orelse continue;
+                if (first == null or pos < first.?.pos) first = .{ .pos = pos, .len = marker.len, .image = entry.image };
+            }
+            const match = first orelse break;
+            if (result.count == result.attachments.len) return error.TooManyImages;
+            total += match.image.bytes.len;
+            if (total > Image.max_message_bytes) return error.ImageAttachmentsTooLarge;
+            result.attachments[result.count] = match.image;
+            result.count += 1;
+            try plain.appendSlice(allocator, rest[0..match.pos]);
+            rest = rest[match.pos + match.len ..];
+        }
+        if (result.count == 0) return result;
+        try plain.appendSlice(allocator, rest);
+        const owned = try plain.toOwnedSlice(allocator);
+        result.owned_text = owned;
+        result.text = std.mem.trim(u8, owned, " \t\r\n");
+        return result;
+    }
+
+    fn paste(self: *PastedImages, io: std.Io, submit: Submit, editor: *EditorState) !void {
+        const read = submit.paste_image orelse return error.ClipboardImageUnavailable;
+        if (submit.run_with_images == null) return error.ClipboardImageUnavailable;
+        var image_count: usize = 0;
+        var image_bytes: usize = 0;
+        for (self.entries.items) |entry| {
+            if (entry.inText(editor.buf.items)) {
+                image_count += 1;
+                image_bytes += entry.image.bytes.len;
+            }
+        }
+        if (image_count >= Image.max_message_images) return error.TooManyImages;
+        const image = try read(submit.context);
+        errdefer submit.allocator.free(image.bytes);
+        try image.validate();
+        if (image_bytes + image.bytes.len > Image.max_message_bytes or self.bytes + image.bytes.len > Image.max_request_bytes) return error.ImageAttachmentsTooLarge;
+        if (self.entries.items.len >= max_queued_followups * Image.max_message_images) return error.TooManyImages;
+        try self.entries.ensureUnusedCapacity(submit.allocator, 1);
+        // Avoid turning previously typed text into an attachment when a new
+        // image is pasted into a different draft.
+        var entry = Entry{ .id = undefined, .image = image };
+        try io.randomSecure(&entry.id);
+        var buffer: [32]u8 = undefined;
+        try editor.insertSlice(entry.marker(&buffer));
+        self.entries.appendAssumeCapacity(entry);
+        self.bytes += image.bytes.len;
+    }
+};
+
+fn runPrompt(submit: Submit, callback: *const fn (*anyopaque, []const u8) anyerror!void, text: []const u8, images: []const agent.model.Image) !void {
+    if (images.len == 0) return callback(submit.context, text);
+    const send = submit.run_with_images orelse return error.ClipboardImageUnavailable;
+    try send(submit.context, text, images);
+}
+
 fn collectBgNotifications(
     submit: Submit,
     io: std.Io,
@@ -2461,6 +2629,7 @@ fn readPromptLine(
     history: *const History,
     submit: Submit,
     bg_queue: *std.ArrayList([]u8),
+    pasted_images: *PastedImages,
     use_sgr: bool,
     term_ansi: bool,
     th: theme.Theme,
@@ -2660,6 +2829,14 @@ fn readPromptLine(
                     dialog_on_screen = false;
                 }
                 return error.Canceled;
+            },
+            0x16 => {
+                if (!in_paste) {
+                    pasted_images.paste(io, submit, &editor) catch |err| {
+                        try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
+                    };
+                    dirty = true;
+                }
             },
             0x04 => {
                 if (editor.buf.items.len == 0) {
@@ -3822,9 +3999,11 @@ fn runTurnWithLiveEditor(
     submit: Submit,
     run_worker: *const fn (*anyopaque, []const u8) anyerror!void,
     text: []const u8,
+    images: []const agent.model.Image,
     initial_phase: components.chrome.Phase,
     followups: *std.ArrayList([]u8),
     bg_queue: *std.ArrayList([]u8),
+    pasted_images: *PastedImages,
     carried_draft: *?[]u8,
     use_sgr: bool,
     th: theme.Theme,
@@ -3868,13 +4047,14 @@ fn runTurnWithLiveEditor(
     }
 
     const WorkerState = struct {
-        context: *anyopaque,
+        submit: Submit,
         callback: *const fn (*anyopaque, []const u8) anyerror!void,
         text: []const u8,
+        images: []const agent.model.Image,
         done: *agent.model.Interrupt,
         err: ?anyerror = null,
         fn run(state: *@This()) void {
-            state.callback(state.context, state.text) catch |e| {
+            runPrompt(state.submit, state.callback, state.text, state.images) catch |e| {
                 state.err = e;
             };
             state.done.trigger();
@@ -3888,7 +4068,7 @@ fn runTurnWithLiveEditor(
         if (submit.set_turn_active) |set_active| set_active(submit.context, false);
         if (submit.write_notice) |write_notice| write_notice(submit.context, "") catch {};
     }
-    var worker = WorkerState{ .context = submit.context, .callback = run_worker, .text = text, .done = &done };
+    var worker = WorkerState{ .submit = submit, .callback = run_worker, .text = text, .images = images, .done = &done };
     // Publish working before the worker can reach an approval or write output.
     submit.status_transport.report(io, output, .working);
     const thread = try std.Thread.spawn(.{}, WorkerState.run, .{&worker});
@@ -3981,6 +4161,18 @@ fn runTurnWithLiveEditor(
             0x03 => {
                 if (submit.trigger_cancel) |trig| trig(submit.context);
             },
+            0x16 => {
+                if (!in_paste and submit.paste_image != null) {
+                    pasted_images.paste(io, submit, &editor) catch |err| {
+                        if (submit.write_notice) |write| {
+                            const message = try submit.allocator.print("zpi: paste image failed: {s}\n", .{@errorName(err)});
+                            defer submit.allocator.free(message);
+                            try write(submit.context, message);
+                        }
+                    };
+                    dirty = true;
+                }
+            },
             0x04 => {
                 if (editor.buf.items.len > 0) {
                     editor.deleteAtCursor();
@@ -4007,7 +4199,7 @@ fn runTurnWithLiveEditor(
                 }
                 const trimmed = std.mem.trim(u8, editor.buf.items, " \t\r\n");
                 if (trimmed.len > 0 and followups.items.len < max_queued_followups) {
-                    try history.push(trimmed);
+                    if (!pasted_images.containsAttachment(trimmed)) try history.push(trimmed);
                     try followups.append(submit.allocator, try submit.allocator.dupe(u8, trimmed));
                     try editor.replaceBuffer("");
                     editor.history_idx = null;
@@ -4057,6 +4249,11 @@ fn runTurnWithLiveEditor(
             },
             0x13 => {
                 const trimmed = std.mem.trim(u8, editor.buf.items, " \t\r\n");
+                if (pasted_images.containsAttachment(trimmed)) {
+                    try LiveScreen.writeNoticeErased(&screen, "Use Enter to queue the prompt with images");
+                    dirty = true;
+                    continue;
+                }
                 if (trimmed.len > 0) {
                     const active = if (submit.turn_active) |is_active| is_active(submit.context) else false;
                     if (active) {

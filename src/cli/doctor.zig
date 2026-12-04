@@ -103,6 +103,11 @@ fn models(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Opt
         try writer.print("  settings: unavailable ({s})\n", .{@errorName(err)});
         break :blk settings_mod.Settings{};
     };
+    try writer.print("  security: {s} (settings default)\n", .{@tagName(settings.security_mode)});
+    if (settings.security_mode == .secure and settings.audit_log == null) {
+        try writer.writeAll("            hint: configure auditLog or pass --audit-log PATH\n");
+        warnings.* += 1;
+    }
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const config_result = config.loadWithSource(arena.allocator(), io, options.environ, .{
@@ -113,6 +118,7 @@ fn models(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Opt
         .models_file = options.models_file,
         .default_provider = settings.default_provider,
         .default_model = settings.default_model,
+        .allow_auth_refresh = false,
     });
     const selection = switch (config_result.selection) {
         .ok => |selection| selection,
@@ -267,6 +273,7 @@ fn contextReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, optio
     const project = options.cwd orelse options.host_cwd;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
+    const user_settings = settings_mod.load(arena.allocator(), io, options.host_cwd, options.environ) catch settings_mod.Settings{};
     const project_settings = if (options.trust_project)
         settings_mod.loadProjectScoped(arena.allocator(), io, project, options.environ) catch settings_mod.Settings{}
     else
@@ -274,7 +281,7 @@ fn contextReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, optio
     const opt_in: context_files.OptIn = .{
         .flag = options.enable_project_context,
         .suppress = options.no_context_files,
-        .setting = options.trust_project and project_settings.load_project_context,
+        .setting = user_settings.load_project_context or (options.trust_project and project_settings.load_project_context),
     };
     const report = context_files.probe(io, arena.allocator(), project) catch |err| {
         try writer.print("  context:  unavailable ({s})\n", .{@errorName(err)});

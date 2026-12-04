@@ -178,6 +178,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const clipboard_image = b.createModule(.{
+        .root_source_file = b.path("src/clipboard_image.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "model", .module = model }},
+    });
     const version_options = b.addOptions();
     version_options.addOption([]const u8, "VERSION", @import("build.zig.zon").version);
     const version = version_options.createModule();
@@ -340,6 +346,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "harness", .module = harness },
             .{ .name = "tui", .module = tui },
             .{ .name = "clipboard", .module = clipboard },
+            .{ .name = "clipboard_image", .module = clipboard_image },
             .{ .name = "tool_selection", .module = tool_selection },
             .{ .name = "pi_session", .module = pi_session },
             .{ .name = "doctor", .module = doctor },
@@ -352,6 +359,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zpi", .module = core },
             .{ .name = "harness", .module = harness },
             .{ .name = "clipboard", .module = clipboard },
+            .{ .name = "clipboard_image", .module = clipboard_image },
             .{ .name = "tool_selection", .module = tool_selection },
             .{ .name = "pi_session", .module = pi_session },
             .{ .name = "doctor", .module = doctor },
