@@ -1095,7 +1095,13 @@ const Server = struct {
                 .maxIterations = g.max_iterations,
                 .detail = if (g.detail.len > 0) g.detail else null,
             }),
-            .turn_error, .compaction_empty, .plugin_diagnostic => {},
+            .plugin_diagnostic => |d| if (self.caps.turn_events) try self.writeLocked(.{
+                .type = "plugin_diagnostic",
+                .pluginId = d.id,
+                .phase = d.phase,
+                .code = d.code,
+            }),
+            .turn_error, .compaction_empty => {},
         }
     }
 

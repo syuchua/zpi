@@ -56,7 +56,7 @@ pub const ToolSet = struct {
 
         const tool_count: usize = if (bg_mgr != null) 14 else 10;
         const definitions = try a.alloc(agent.Tool, tool_count);
-        definitions[0] = try definition(a, "read", "Read a text file. Output is truncated to 2000 lines or 50 KiB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},\"offset\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Line number to start reading from (1-indexed)\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Maximum number of lines to read\"}},\"required\":[\"path\"],\"additionalProperties\":false}", runtime_ctx, read);
+        definitions[0] = try definition(a, "read", "Read a text file or image (PNG, JPEG, GIF, WebP up to 2 MiB). Text output is truncated to 2000 lines or 50 KiB (whichever is hit first). Use offset/limit for large text files. When you need the full file, continue with offset until complete.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},\"offset\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Line number to start reading from (1-indexed)\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Maximum number of lines to read\"}},\"required\":[\"path\"],\"additionalProperties\":false}", runtime_ctx, read);
         definitions[1] = try definition(a, "write", "Create or overwrite a text file, creating parent directories.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}", runtime_ctx, write);
         definitions[2] = try definition(a, "edit", "Make precise unique exact replacements. All edits match the original file; overlapping edits, duplicates and no-ops are rejected.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"oldText\",\"newText\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1024}},\"required\":[\"path\"],\"additionalProperties\":false}", runtime_ctx, edit);
         definitions[3] = try definition(a, "bash", "Execute a shell command in the project directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optional timeout in seconds (default 60, maximum 3600).", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}},\"required\":[\"command\"],\"additionalProperties\":false}", runtime_ctx, bash);
@@ -97,7 +97,8 @@ fn definition(a: std.mem.Allocator, name: []const u8, description: []const u8, s
     const parsed = try std.json.parseFromSlice(std.json.Value, a, schema, .{});
     try agent.schema.validateDefinition(a, parsed.value);
     const capability: @import("agent").security.Capability = if (std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "ls") or std.mem.eql(u8, name, "get_content")) .filesystem_read else if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit")) .filesystem_write else if (std.mem.eql(u8, name, "bash") or std.mem.startsWith(u8, name, "bg_")) .process_exec else if (std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "web_search")) .network_connect else .process_exec;
-    return .{ .definition = .{ .name = name, .description = description, .parameters = parsed.value }, .capability = capability, .context = context, .execute = execute, .builtin = true };
+    const read_only_concurrent = std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "ls") or std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "get_content") or std.mem.eql(u8, name, "web_search");
+    return .{ .definition = .{ .name = name, .description = description, .parameters = parsed.value }, .capability = capability, .context = context, .execute = execute, .builtin = true, .read_only_concurrent = read_only_concurrent };
 }
 fn string(args: std.json.Value, key: []const u8) ![]const u8 {
     if (args != .object) return error.ExpectedObject;
@@ -141,7 +142,7 @@ fn validate(args: std.json.Value, keys: []const []const u8) !void {
 fn resolve(context: ?*anyopaque, ctx: agent.ToolContext, input: []const u8, write_access: bool) ![]u8 {
     return sandbox_mod.resolveToolPath(ctx.allocator, ctx.io, sandboxFromContext(context), ctx.cwd, input, write_access);
 }
-fn load(ctx: agent.ToolContext, path: []const u8) ![]u8 {
+fn loadRaw(ctx: agent.ToolContext, path: []const u8) ![]u8 {
     const stat = try std.Io.Dir.cwd().statFile(ctx.io, path, .{});
     if (stat.kind != .file) return error.NotRegularFile;
     if (stat.size > 8 * 1024 * 1024) return error.FileTooLarge;
@@ -150,14 +151,27 @@ fn load(ctx: agent.ToolContext, path: []const u8) ![]u8 {
         else => return err,
     };
     if (bytes.len > 8 * 1024 * 1024) return error.FileTooLarge;
+    return bytes;
+}
+fn load(ctx: agent.ToolContext, path: []const u8) ![]u8 {
+    const bytes = try loadRaw(ctx, path);
     if (!std.unicode.utf8ValidateSlice(bytes) or std.mem.indexOfScalar(u8, bytes, 0) != null) return error.NotUtf8Text;
     return bytes;
 }
 fn read(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     try validate(args, &.{ "path", "offset", "limit" });
-    const path = try resolve(context, ctx, try string(args, "path"), false);
+    const raw_path = try string(args, "path");
+    const path = try resolve(context, ctx, raw_path, false);
     defer ctx.allocator.free(path);
-    const bytes = try load(ctx, path);
+    const bytes = try loadRaw(ctx, path);
+    if (agent.model.Image.detectMime(bytes)) |mime| {
+        if (bytes.len > agent.model.Image.max_message_bytes) return error.ImageAttachmentsTooLarge;
+        const imgs = try ctx.allocator.alloc(agent.model.Image, 1);
+        imgs[0] = .{ .bytes = bytes, .mime_type = mime };
+        const label = try std.fmt.allocPrint(ctx.allocator, "[image {s}, {d} bytes: {s}]", .{ mime, bytes.len, raw_path });
+        return .{ .text = label, .images = imgs };
+    }
+    if (!std.unicode.utf8ValidateSlice(bytes) or std.mem.indexOfScalar(u8, bytes, 0) != null) return error.NotUtf8Text;
     const offset = try positive(args, "offset", 1);
     const limit = try nonnegative(args, "limit", std.math.maxInt(u32));
     return selectReadText(ctx.allocator, bytes, offset, limit);

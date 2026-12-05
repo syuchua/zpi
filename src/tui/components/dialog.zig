@@ -39,6 +39,7 @@ pub const hotkeys_lines = [_][]const u8{
     "/tree       Branch picker (/ filter, p prefill, s summary, Enter)",
     "/compact    Summarize older context (/compact [focus])",
     "/goal       Autonomous goal loop (/goal [--verify CMD] <objective> | status)",
+    "/rewind     Undo file edits from recent turns (/rewind [last|N|list] [--branch])",
     "/jobs       List background tasks (/jobs [id])",
     "/resume     Resume a previous session (/resume [path] | --list)",
     "/new        Start a fresh session without leaving Zpi",

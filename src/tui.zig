@@ -735,6 +735,7 @@ pub const StartupInfo = struct {
     extensions: []const []const u8 = &.{},
     mcp_servers: []const []const u8 = &.{},
     tools: []const []const u8 = &.{},
+    untrusted_project_context_count: usize = 0,
 };
 
 pub const Submit = struct {
@@ -743,7 +744,7 @@ pub const Submit = struct {
     new_session: ?*const fn (*anyopaque) anyerror!void = null,
     session_info: ?*const fn (*anyopaque) anyerror!void = null,
     cost_info: ?*const fn (*anyopaque) anyerror!void = null,
-    context_info: ?*const fn (*anyopaque) anyerror!void = null,
+    context_info: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     auth_info: ?*const fn (*anyopaque) anyerror!void = null,
     security_info: ?*const fn (*anyopaque) anyerror!void = null,
     /// The clipboard callback transfers ownership of image.bytes to the TUI.
@@ -757,6 +758,7 @@ pub const Submit = struct {
     render_fullscreen_history: ?*const fn (*anyopaque, *ConversationView) anyerror!bool = null,
     jobs_info: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     goal_info: ?*const fn (*anyopaque) anyerror!void = null,
+    rewind: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     cancel: ?agent.model.Cancel = null,
     reset_cancel: ?*const fn (*anyopaque) void = null,
     trigger_cancel: ?*const fn (*anyopaque) void = null,
@@ -938,6 +940,20 @@ fn renderStartupBanner(io: std.Io, output: std.Io.File, submit: Submit, th: them
         var sub_it = std.mem.splitScalar(u8, wrapped_sub, '\n');
         while (sub_it.next()) |sline| {
             try th.paint(&out, a, theme.Theme.muted, sline);
+            try out.append(a, '\n');
+            lines += 1;
+        }
+        try out.append(a, '\n');
+        lines += 1;
+    }
+    if (submit.startup_info.untrusted_project_context_count > 0) {
+        var ctx_buf: [160]u8 = undefined;
+        const ctx_msg = std.fmt.bufPrint(&ctx_buf, "[Context] detected {d} project context file(s) (AGENTS.md/CLAUDE.md) — run /context trust to load", .{submit.startup_info.untrusted_project_context_count}) catch "[Context] detected project context file(s) — run /context trust to load";
+        const wrapped_ctx = try terminal.wrapAnsiAlloc(a, ctx_msg, max_cols);
+        defer a.free(wrapped_ctx);
+        var ctx_it = std.mem.splitScalar(u8, wrapped_ctx, '\n');
+        while (ctx_it.next()) |cline| {
+            try th.paint(&out, a, theme.Theme.muted, cline);
             try out.append(a, '\n');
             lines += 1;
         }
@@ -1263,7 +1279,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 try tc.eraseSubmittedPromptLine();
                 pending_dialog = .hotkeys;
             } else {
-                try tc.write("Keyboard shortcuts\nEnter     Submit prompt (or queue follow-up while busy)\nCtrl-C    Cancel current turn or clear prompt\nCtrl-D    Exit on empty line / delete char\nCtrl-V    Attach an image from the clipboard\nUp/Down   Navigate history or lines\nLeft/Right Move cursor (Ctrl-A/E home/end)\nCtrl-W/U/K Delete word / to start / to end\nTab       Complete /command or @path\nAlt+Enter Insert newline (or trailing \\)\nAlt+Up    Edit queued follow-up messages\nCtrl-F    Search transcript (/search, or Esc on an empty prompt)\nCtrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\nEsc       Clear draft while busy / cancel selector / open search when empty\n/model    Fuzzy model picker (or /model [provider/id] | --list)\n/login    Interactive OAuth/provider login (/login [provider])\n/logout   Remove stored OAuth login (/logout [provider])\n/auth     Show provider credential & OAuth status\n/thinking Show or set thinking level (/thinking [off|minimal|low|medium|high|xhigh|max])\n/tree     Branch picker (/ filter, p prefill user msg, s summarize, Enter switch)\n/new      Start a fresh session\n/compact  Summarize older context (/compact [focus])\n/goal     Autonomous goal loop (/goal [--max-iterations N] [--verify CMD] <objective> | status)\n/exit     Exit (/quit)\n/help     Show help\n/search   Search the fullscreen transcript (Ctrl-F)\n/session  Show current session summary\n/hotkeys  Show shortcuts\n");
+                try tc.write("Keyboard shortcuts\nEnter     Submit prompt (or queue follow-up while busy)\nCtrl-C    Cancel current turn or clear prompt\nCtrl-D    Exit on empty line / delete char\nCtrl-V    Attach an image from the clipboard\nUp/Down   Navigate history or lines\nLeft/Right Move cursor (Ctrl-A/E home/end)\nCtrl-W/U/K Delete word / to start / to end\nTab       Complete /command or @path\nAlt+Enter Insert newline (or trailing \\)\nAlt+Up    Edit queued follow-up messages\nCtrl-F    Search transcript (/search, or Esc on an empty prompt)\nCtrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\nEsc       Clear draft while busy / cancel selector / open search when empty\n/model    Fuzzy model picker (or /model [provider/id] | --list)\n/login    Interactive OAuth/provider login (/login [provider])\n/logout   Remove stored OAuth login (/logout [provider])\n/auth     Show provider credential & OAuth status\n/thinking Show or set thinking level (/thinking [off|minimal|low|medium|high|xhigh|max])\n/tree     Branch picker (/ filter, p prefill user msg, s summarize, Enter switch)\n/new      Start a fresh session\n/compact  Summarize older context (/compact [focus])\n/goal     Autonomous goal loop (/goal [--max-iterations N] [--verify CMD] <objective> | status)\n/rewind   Undo file edits from recent turns (/rewind [last|N|list] [--branch])\n/exit     Exit (/quit)\n/help     Show help\n/search   Search the fullscreen transcript (Ctrl-F)\n/session  Show current session summary\n/hotkeys  Show shortcuts\n");
             }
             continue;
         }
@@ -1404,10 +1420,15 @@ pub fn run(io: std.Io, options: Submit) !void {
             }
             continue;
         }
-        if (std.mem.eql(u8, text, "/context")) {
+        if (std.mem.eql(u8, text, "/context") or std.mem.startsWith(u8, text, "/context ")) {
+            const arg = if (text.len > "/context".len) std.mem.trim(u8, text["/context".len..], " \t") else "";
             if (submit.context_info) |show| {
                 tc.invalidate();
-                try show(submit.context);
+                show(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
             }
             continue;
         }
@@ -1561,6 +1582,20 @@ pub fn run(io: std.Io, options: Submit) !void {
                 continue;
             }
             // `/goal <objective>` falls through to the live turn runner below.
+        }
+        if (std.mem.eql(u8, text, "/rewind") or std.mem.startsWith(u8, text, "/rewind ")) {
+            const arg = if (text.len > "/rewind".len) std.mem.trim(u8, text["/rewind".len..], " \t") else "";
+            if (submit.rewind) |run_rewind| {
+                tc.invalidate();
+                run_rewind(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else {
+                try tc.writeStderr("zpi: /rewind unavailable\n");
+            }
+            continue;
         }
         if (std.mem.eql(u8, text, "/resume") or std.mem.startsWith(u8, text, "/resume ")) {
             const raw_arg = if (text.len > "/resume".len) std.mem.trim(u8, text["/resume".len..], " \t") else "";

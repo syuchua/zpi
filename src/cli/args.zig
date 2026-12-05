@@ -500,7 +500,7 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         if (!std.unicode.utf8ValidateSlice(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidSessionDirectory;
     }
     if (result.branch != null and (result.session == null or result.no_session)) return error.BranchRequiresSession;
-    if (result.plugin_manifests.items.len > 0 and (result.mode == .rpc or result.mode == .acp or result.unattended)) return error.PluginUnsupportedMode;
+    if (result.plugin_manifests.items.len > 0 and (result.mode == .acp or result.unattended)) return error.PluginUnsupportedMode;
     if (result.plugin_manifests.items.len > 0 and (result.extensions.items.len > 0 or result.native_plugins.items.len > 0)) return error.PluginModeConflict;
     if (result.extensions.items.len > 0 and result.pi_sdk == null) return error.MissingPiSdk;
     if (result.extensions.items.len == 0 and (result.pi_sdk != null or result.extension_host != null)) return error.MissingExtensionPath;
@@ -759,7 +759,10 @@ test "CLI parses modes, overrides, positionals and conflicts" {
     defer plugins.prompt.deinit(std.testing.allocator);
     defer plugins.plugin_manifests.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), plugins.plugin_manifests.items.len);
-    try std.testing.expectError(error.PluginUnsupportedMode, parse(std.testing.allocator, &.{ "--mode", "rpc", "--plugin", "example", "hi" }, false, false));
+    var rpc_plugins = try parse(std.testing.allocator, &.{ "--mode", "rpc", "--plugin", "example" }, false, false);
+    defer rpc_plugins.plugin_manifests.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), rpc_plugins.plugin_manifests.items.len);
+    try std.testing.expectError(error.PluginUnsupportedMode, parse(std.testing.allocator, &.{ "--mode", "acp", "--plugin", "example" }, false, false));
     try std.testing.expectError(error.PluginModeConflict, parse(std.testing.allocator, &.{ "--pi-sdk", "/sdk", "-e", "x.ts", "--plugin", "example", "hi" }, false, false));
     var show_thinking = try parse(std.testing.allocator, &.{ "--show-thinking", "-p", "hi" }, false, false);
     defer show_thinking.prompt.deinit(std.testing.allocator);

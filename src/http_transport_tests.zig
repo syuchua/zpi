@@ -239,3 +239,64 @@ test "NO_PROXY and ProxyPolicy.none bypass configured proxy" {
     try std.testing.expectEqualStrings("ok", cap.text.items);
     try std.testing.expectEqual(std.http.Status.ok, status.?);
 }
+
+test "ConnectionPool reuses a single HTTP/1.1 keep-alive connection across sequential SSE requests" {
+    const KeepAliveOrigin = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+        served: usize = 0,
+        fn run(self: *@This()) !void {
+            // Only accept ONE TCP connection and serve 2 sequential requests on it.
+            const stream = try self.server.accept(self.io);
+            defer stream.close(self.io);
+            var in_buf: [8192]u8 = undefined;
+            var out_buf: [4096]u8 = undefined;
+            var in = stream.reader(self.io, &in_buf);
+            var out = stream.writer(self.io, &out_buf);
+            var srv = std.http.Server.init(&in.interface, &out.interface);
+            for (0..2) |_| {
+                var req = try srv.receiveHead();
+                var body_buf: [1024]u8 = undefined;
+                const br = req.readerExpectNone(&body_buf);
+                const body = try br.allocRemaining(std.testing.allocator, .limited(64 * 1024));
+                defer std.testing.allocator.free(body);
+                try req.respond("data: reused\n\ndata: [DONE]\n\n", .{
+                    .keep_alive = true,
+                    .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
+                });
+                self.served += 1;
+            }
+        }
+    };
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(std.testing.io, .{ .reuse_address = true });
+    defer server.deinit(std.testing.io);
+    const endpoint = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/v1/chat/completions", .{server.socket.address.getPort()});
+    defer std.testing.allocator.free(endpoint);
+    const uri = try std.Uri.parse(endpoint);
+
+    var pool = http_transport.ConnectionPool.init(std.testing.allocator, std.testing.io);
+    defer pool.deinit();
+
+    var origin = KeepAliveOrigin{ .io = std.testing.io, .server = &server };
+    var task = try std.Io.concurrent(std.testing.io, KeepAliveOrigin.run, .{&origin});
+    defer _ = task.cancel(std.testing.io) catch {};
+
+    for (0..2) |_| {
+        var cap: SseCapture = .{};
+        defer cap.deinit();
+        var status: ?std.http.Status = null;
+        var retry_after: ?u64 = null;
+        try http_transport.postSse(std.testing.allocator, std.testing.io, .{
+            .uri = uri,
+            .payload = "{}",
+            .proxy_policy = .none,
+            .pool = &pool,
+        }, cap.sink(), &cap.done, &status, &retry_after);
+        try std.testing.expectEqualStrings("reused", cap.text.items);
+        try std.testing.expectEqual(std.http.Status.ok, status.?);
+    }
+    try task.await(std.testing.io);
+    try std.testing.expectEqual(@as(usize, 2), origin.served);
+}

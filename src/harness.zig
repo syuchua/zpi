@@ -14,6 +14,7 @@ const prompt_templates = @import("prompt_templates");
 const agent = zpi.agent;
 const subagent = @import("subagent.zig");
 pub const goal = @import("goal.zig");
+pub const checkpoint = @import("checkpoint.zig");
 const worktree = @import("worktree");
 const plugins = @import("plugins");
 const plugin_manifest = @import("plugin_manifest");
@@ -281,6 +282,7 @@ pub const Harness = struct {
     responses_client: zpi.openai_responses.Client,
     anthropic_client: zpi.anthropic.Client,
     gemini_client: zpi.gemini.Client,
+    http_pool: zpi.openai.ConnectionPool,
     provider: zpi.model.Provider,
     store: zpi.session.Store,
     mcp_clients: []zpi.mcp.Client,
@@ -327,6 +329,11 @@ pub const Harness = struct {
     worktree_mutex: std.Io.Mutex = .init,
     goal_mutex: std.Io.Mutex = .init,
     goal_record: goal.Record = .{},
+    checkpoint_mutex: std.Io.Mutex = .init,
+    checkpoints: checkpoint.Store = .{},
+    subagent_usage_mutex: std.Io.Mutex = .init,
+    subagent_usage: zpi.model.Usage = .{},
+    subagent_requests: usize = 0,
     approval: ?*const fn (?*anyopaque, zpi.security.Request) anyerror!zpi.security.ApprovalOutcome = null,
     approval_context: ?*anyopaque = null,
 
@@ -365,6 +372,7 @@ pub const Harness = struct {
             .responses_client = undefined,
             .anthropic_client = undefined,
             .gemini_client = undefined,
+            .http_pool = zpi.openai.ConnectionPool.init(gpa, io),
             .provider = undefined,
             .store = zpi.session.Store.memory(gpa, io),
             .mcp_clients = &.{},
@@ -392,6 +400,7 @@ pub const Harness = struct {
             .approval_context = null,
         };
         var arena_active = true;
+        errdefer self.http_pool.deinit();
         errdefer if (arena_active) self.arena.deinit();
         const a = self.arena.allocator();
         if (options.plugin_paths.len > 0 and (options.extensions.len > 0 or options.native_plugins.len > 0)) return error.PluginModeConflict;
@@ -556,6 +565,7 @@ pub const Harness = struct {
             },
             .environ = environ,
             .proxy_policy = proxy_policy,
+            .http_pool = &self.http_pool,
             .cancel = options.cancel_token,
         };
         self.responses_client = .{
@@ -572,6 +582,7 @@ pub const Harness = struct {
             },
             .environ = environ,
             .proxy_policy = resp_proxy,
+            .http_pool = &self.http_pool,
             .cancel = options.cancel_token,
         };
         self.anthropic_client = .{
@@ -584,9 +595,11 @@ pub const Harness = struct {
                 .headers = self.selection.headers,
                 .max_tokens = self.selection.max_tokens,
                 .context_window = self.selection.context_window,
+                .thinking_level = self.thinking_level,
             },
             .environ = environ,
             .proxy_policy = anth_proxy,
+            .http_pool = &self.http_pool,
             .cancel = options.cancel_token,
         };
         self.gemini_client = .{
@@ -603,6 +616,7 @@ pub const Harness = struct {
             },
             .environ = environ,
             .proxy_policy = gem_proxy,
+            .http_pool = &self.http_pool,
             .cancel = options.cancel_token,
         };
         self.provider = switch (self.selection.api) {
@@ -669,7 +683,12 @@ pub const Harness = struct {
         }
 
         const delegation = try a.create(subagent.Context);
-        delegation.* = .{ .parent = self, .run_child = runChildErased, .fail_stop = self.unattended };
+        delegation.* = .{
+            .parent = self,
+            .run_child = runChildErased,
+            .record_usage = recordSubagentUsageErased,
+            .fail_stop = self.unattended,
+        };
         const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 1);
         @memcpy(builtins[0..self.tool_set.tools.len], self.tool_set.tools);
         builtins[self.tool_set.tools.len] = try subagent.definition(a, delegation);
@@ -928,6 +947,8 @@ pub const Harness = struct {
             .context = self,
             .pop_steering = popSteeringErased,
         };
+        self.runtime.before_tool_context = self;
+        self.runtime.before_tool_execute = beforeToolExecuteErased;
         errdefer self.runtime.deinit();
 
         if (self.extension_host) |*host| {
@@ -958,6 +979,7 @@ pub const Harness = struct {
     pub fn deinit(self: *Harness) void {
         self.closePlugins();
         self.goal_record.deinit(self.gpa);
+        self.checkpoints.deinit(self.gpa);
         for (self.steering_queue.items) |msg| self.gpa.free(msg);
         self.steering_queue.deinit(self.gpa);
         self.runtime.deinit();
@@ -976,6 +998,7 @@ pub const Harness = struct {
         skills.freeSkills(self.arena.allocator(), self.discovered_skills);
         for (self.mcp_clients[0..self.mcp_started]) |*client| client.deinit();
         self.store.deinit();
+        self.http_pool.deinit();
         self.arena.deinit();
         self.gpa.destroy(self);
     }
@@ -1301,6 +1324,8 @@ pub const Harness = struct {
         staged.retry = self.runtime.retry;
         staged.compaction_hook = self.runtime.compaction_hook;
         staged.steering_hook = self.runtime.steering_hook;
+        staged.before_tool_context = self;
+        staged.before_tool_execute = beforeToolExecuteErased;
         const history = try self.store.projectedActivePath(a);
         for (history) |entry| {
             if (entry.message.role != .system) continue;
@@ -1322,6 +1347,13 @@ pub const Harness = struct {
         self.goal_mutex.lockUncancelable(self.io);
         self.goal_record.deinit(self.gpa);
         self.goal_mutex.unlock(self.io);
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        self.checkpoints.clear(self.gpa);
+        self.checkpoint_mutex.unlock(self.io);
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        self.subagent_usage = .{};
+        self.subagent_requests = 0;
+        self.subagent_usage_mutex.unlock(self.io);
         return self.statusSummary();
     }
 
@@ -1377,6 +1409,8 @@ pub const Harness = struct {
         staged.retry = self.runtime.retry;
         staged.compaction_hook = self.runtime.compaction_hook;
         staged.steering_hook = self.runtime.steering_hook;
+        staged.before_tool_context = self;
+        staged.before_tool_execute = beforeToolExecuteErased;
 
         try loadStoredMessages(&staged, projected);
         if (staged.messages.items.len == 0) {
@@ -1610,6 +1644,7 @@ pub const Harness = struct {
         self.anthropic_client.config.headers = self.selection.headers;
         self.anthropic_client.config.max_tokens = self.selection.max_tokens;
         self.anthropic_client.config.context_window = self.selection.context_window;
+        self.anthropic_client.config.thinking_level = self.thinking_level;
 
         self.gemini_client.config.endpoint = self.selection.endpoint;
         self.gemini_client.config.model_id = self.selection.model;
@@ -1649,6 +1684,72 @@ pub const Harness = struct {
             .skills_tokens = skills_tok,
         };
     }
+
+    fn recordSubagentUsageErased(parent: *anyopaque, usage: subagent.Usage, requests: usize) void {
+        const self: *Harness = @ptrCast(@alignCast(parent));
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        defer self.subagent_usage_mutex.unlock(self.io);
+        self.subagent_usage.input_tokens +|= usage.inputTokens;
+        self.subagent_usage.output_tokens +|= usage.outputTokens;
+        self.subagent_usage.cache_read_tokens +|= usage.cacheReadTokens;
+        self.subagent_usage.cache_write_tokens +|= usage.cacheWriteTokens;
+        self.subagent_usage.total_tokens +|= usage.totalTokens;
+        self.subagent_requests +|= requests;
+    }
+
+    pub fn subagentUsageSummary(self: *Harness) struct { usage: zpi.model.Usage, requests: usize } {
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        defer self.subagent_usage_mutex.unlock(self.io);
+        return .{ .usage = self.subagent_usage, .requests = self.subagent_requests };
+    }
+
+    const ChildCompactor = struct {
+        allocator: std.mem.Allocator,
+        child: *agent.Agent,
+        defs: []const zpi.model.ToolDefinition,
+        context_window: u32,
+        settings: zpi.compaction.Settings,
+
+        fn beforeTurn(context: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.context_window == 0 or !self.settings.enabled) return;
+            if (!try zpi.compaction.shouldCompact(self.allocator, self.child.messages.items, self.defs, self.context_window, self.settings)) return;
+            _ = try self.compactInMemory();
+        }
+
+        fn recoverOverflow(context: *anyopaque) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return self.compactInMemory();
+        }
+
+        fn compactInMemory(self: *@This()) !bool {
+            const msgs = self.child.messages.items;
+            // Find first non-system index (must preserve leading system messages and initial task).
+            var first_non_sys: usize = 0;
+            while (first_non_sys < msgs.len and msgs[first_non_sys].role == .system) : (first_non_sys += 1) {}
+            if (msgs.len <= first_non_sys + 4) return false;
+            // Choose a safe cut boundary starting at an assistant or user turn (never splitting tool_call/tool_result).
+            const target = first_non_sys + 1 + (msgs.len - first_non_sys - 1) / 2;
+            var cut = target;
+            while (cut < msgs.len and msgs[cut].role == .tool_result) : (cut += 1) {}
+            if (cut <= first_non_sys + 1 or cut >= msgs.len) return false;
+
+            const dropped = cut - (first_non_sys + 1);
+            const summary = try std.fmt.allocPrint(
+                self.allocator,
+                "[Subagent auto-compaction: summarized {d} earlier intermediate messages to stay within context window. Continue from the remaining recent results.]",
+                .{dropped},
+            );
+            var kept: std.ArrayList(zpi.model.Message) = .empty;
+            defer kept.deinit(self.allocator);
+            for (msgs[0 .. first_non_sys + 1]) |m| try kept.append(self.allocator, m);
+            try kept.append(self.allocator, .{ .role = .user, .content = &.{.{ .text = summary }} });
+            for (msgs[cut..]) |m| try kept.append(self.allocator, m);
+            self.child.messages.clearRetainingCapacity();
+            for (kept.items) |m| try self.child.append(m);
+            return true;
+        }
+    };
 
     fn runChildErased(parent: *anyopaque, ctx: agent.ToolContext, request: subagent.Request, sink: agent.Sink) anyerror!subagent.ChildOutput {
         const self: *Harness = @ptrCast(@alignCast(parent));
@@ -1775,6 +1876,7 @@ pub const Harness = struct {
             anthropic.config.headers = child_selection.headers;
             anthropic.config.max_tokens = child_selection.max_tokens;
             anthropic.config.context_window = child_selection.context_window;
+            anthropic.config.thinking_level = child_thinking;
 
             gemini.config.endpoint = child_selection.endpoint;
             gemini.config.model_id = child_selection.model;
@@ -1797,6 +1899,20 @@ pub const Harness = struct {
         };
         var child = agent.Agent.init(ctx.allocator, ctx.io, provider, enabled.items, child_cwd);
         defer child.deinit();
+        const child_defs = try ctx.allocator.alloc(zpi.model.ToolDefinition, enabled.items.len);
+        for (enabled.items, child_defs) |tool, *dst| dst.* = tool.definition;
+        var child_compactor: ChildCompactor = .{
+            .allocator = ctx.allocator,
+            .child = &child,
+            .defs = child_defs,
+            .context_window = child_selection.context_window,
+            .settings = self.compaction_settings,
+        };
+        child.compaction_hook = .{
+            .context = &child_compactor,
+            .before_turn = ChildCompactor.beforeTurn,
+            .recover_overflow = ChildCompactor.recoverOverflow,
+        };
         self.configureSecurity(&child);
         if (active_wt) |wt| child.policy_root_override = wt.repo_root;
         child.cancel = ctx.cancel;
@@ -2390,9 +2506,87 @@ pub const Harness = struct {
         return self.submitPreparedWithImages(effective, &.{});
     }
 
+    fn beforeToolExecuteErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value) anyerror!void {
+        const self: *Harness = @ptrCast(@alignCast(context.?));
+        if (!tool.builtin) return;
+        if (!std.mem.eql(u8, tool.definition.name, "write") and !std.mem.eql(u8, tool.definition.name, "edit")) return;
+        if (arguments != .object) return;
+        const path_val = arguments.object.get("path") orelse return;
+        if (path_val != .string or path_val.string.len == 0) return;
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        try self.checkpoints.recordBeforeWrite(self.gpa, tool_ctx.io, tool_ctx.cwd, path_val.string);
+    }
+
+    pub fn rewind(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8) ![]u8 {
+        if (self.runtime.running) return error.AgentBusy;
+        const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
+        if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "list") or std.mem.eql(u8, trimmed, "--list")) {
+            self.checkpoint_mutex.lockUncancelable(self.io);
+            defer self.checkpoint_mutex.unlock(self.io);
+            return self.checkpoints.formatListAlloc(allocator);
+        }
+        var target_id: ?usize = null;
+        var also_branch = false;
+        var words = std.mem.tokenizeAny(u8, trimmed, " \t\r\n");
+        while (words.next()) |word| {
+            if (std.mem.eql(u8, word, "--branch")) {
+                also_branch = true;
+            } else if (std.mem.eql(u8, word, "last")) {
+                target_id = null;
+            } else {
+                const digits = if (word.len > 1 and word[0] == '#') word[1..] else word;
+                target_id = std.fmt.parseInt(usize, digits, 10) catch return error.InvalidRewindArguments;
+            }
+        }
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        var summary = self.checkpoints.rewindTo(self.gpa, self.io, target_id) catch |err| {
+            self.checkpoint_mutex.unlock(self.io);
+            return err;
+        };
+        self.checkpoint_mutex.unlock(self.io);
+        defer summary.deinit(self.gpa);
+
+        var branched = false;
+        if (also_branch) {
+            if (summary.target_leaf) |leaf_id| {
+                const tree_res = self.runTreeCommand(leaf_id) catch null;
+                if (tree_res) |res| switch (res) {
+                    .branched => branched = true,
+                    .already_active => {},
+                    .list => |*p| {
+                        var owned = p.*;
+                        owned.deinit();
+                    },
+                };
+            }
+        }
+        return std.fmt.allocPrint(
+            allocator,
+            "[rewind: undone {d} checkpoint(s) back to #{d} — restored {d} file(s), deleted {d} new file(s){s}]\n",
+            .{
+                summary.checkpoints_undone,
+                summary.target_id,
+                summary.restored_files,
+                summary.deleted_files,
+                if (branched) ", branched conversation" else "",
+            },
+        );
+    }
+
     fn submitPreparedMessage(self: *Harness, message: zpi.model.Message) !SubmitResult {
         if (self.runtime.running) return error.AgentBusy;
         try self.store.setSessionConfig(sessionConfig(self.selection, self.thinking_level, self.explicit_thinking));
+        {
+            self.checkpoint_mutex.lockUncancelable(self.io);
+            defer self.checkpoint_mutex.unlock(self.io);
+            self.checkpoints.beginTurn(self.gpa, firstMessageText(message), self.store.active_leaf) catch {};
+        }
+        defer {
+            self.checkpoint_mutex.lockUncancelable(self.io);
+            defer self.checkpoint_mutex.unlock(self.io);
+            self.checkpoints.commitTurn(self.gpa);
+        }
         try self.emitEvent(.turn_started);
         const preparation_started = zpi.model.Timing.start(self.runtime.timing, self.io);
         self.runtime.promptMessage(message, .{ .context = self, .emit = agentEmitErased }) catch |err| {
@@ -2463,6 +2657,7 @@ pub const Harness = struct {
         self.anthropic_client.config.headers = self.selection.headers;
         self.anthropic_client.config.max_tokens = self.selection.max_tokens;
         self.anthropic_client.config.context_window = self.selection.context_window;
+        self.anthropic_client.config.thinking_level = self.thinking_level;
 
         self.gemini_client.config.endpoint = self.selection.endpoint;
         self.gemini_client.config.model_id = self.selection.model;
@@ -2715,6 +2910,7 @@ pub const Harness = struct {
 test {
     _ = subagent;
     _ = goal;
+    _ = checkpoint;
     _ = config;
     _ = settings_mod;
     _ = tool_selection;
@@ -3162,4 +3358,8 @@ test "phase 1: target rules, one-time interactive approvals/denials, and headles
     try h.addSessionGrant(.filesystem_read);
     try std.testing.expect((try h.authorize(.filesystem_read, .builtin_tool, .path, null)).result.allowed());
     try std.testing.expect(!(try h.authorizeClipboard()).result.allowed());
+}
+
+test {
+    _ = checkpoint;
 }

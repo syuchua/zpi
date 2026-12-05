@@ -227,6 +227,27 @@ fn loadProjectContext(init: std.process.Init, a: std.mem.Allocator, h: *harness.
     try h.applyProjectContext();
 }
 
+fn saveProjectContextTrust(io: std.Io, a: std.mem.Allocator, project_dir: []const u8) !void {
+    const dir_path = try std.fs.path.join(a, &.{ project_dir, ".zpi", "agent" });
+    const file_path = try std.fs.path.join(a, &.{ dir_path, "settings.json" });
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+
+    var obj: std.json.ObjectMap = .empty;
+    const existing = std.Io.Dir.cwd().readFileAlloc(io, file_path, a, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (existing) |bytes| {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .parse_numbers = false }) catch return error.InvalidSettings;
+        if (parsed != .object) return error.InvalidSettings;
+        obj = parsed.object;
+    }
+    try obj.put(a, "loadProjectContext", .{ .bool = true });
+    const encoded = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = obj }, .{ .whitespace = .indent_2 });
+    const with_nl = try a.print("{s}\n", .{encoded});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = with_nl });
+}
+
 fn warnUnmatchedTools(io: std.Io, a: std.mem.Allocator, h: *harness.Harness, tools: ?[]const u8) !void {
     if (tools == null) return;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -319,9 +340,40 @@ fn run(init: std.process.Init) !void {
         audit_log == null and options.sandbox_mode == null and !options.unattended)
     {
         try validateLocalProviderConfig(a, init.io, init.environ_map, host_cwd, options);
+    } else if (options.mode == .interactive and input_tty and output_tty and
+        options.provider == null and options.endpoint == null and options.api_key == null and
+        options.models_file == null and options.session == null and !options.continue_session and
+        prompt.len == 0 and images.len == 0 and init.environ_map.get("ZPI_NO_ONBOARDING") == null)
+    {
+        validateLocalProviderConfig(a, init.io, init.environ_map, host_cwd, options) catch |err| {
+            if (err == error.MissingProviderCredential or err == error.ProviderNotConfigured) {
+                var ob_buf: [2048]u8 = undefined;
+                var ob_writer = std.Io.File.stdout().writerStreaming(init.io, &ob_buf);
+                const configured = try manage.runFirstRunOnboarding(init.io, a, host_cwd, init.environ_map, std.Io.File.stdin(), &ob_writer.interface);
+                if (!configured) return err;
+            }
+        };
     }
 
-    var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp or options.plugin_manifests.items.len > 0) try zpi.model.Interrupt.init() else null;
+    var merged_plugins: std.ArrayList([]const u8) = .empty;
+    if (settings.plugins.len > 0 and options.mode != .acp and !options.unattended and
+        options.extensions.items.len == 0 and options.native_plugins.items.len == 0)
+    {
+        for (settings.plugins) |p| try merged_plugins.append(a, p);
+    }
+    for (options.plugin_manifests.items) |p| {
+        var dup = false;
+        for (merged_plugins.items) |existing| {
+            if (std.mem.eql(u8, existing, p)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) try merged_plugins.append(a, p);
+    }
+    const effective_plugin_paths = merged_plugins.items;
+
+    var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp or effective_plugin_paths.len > 0) try zpi.model.Interrupt.init() else null;
     var old_sigint: ?std.posix.Sigaction = null;
     var old_sigterm: ?std.posix.Sigaction = null;
     var old_sigpipe: ?std.posix.Sigaction = null;
@@ -344,7 +396,7 @@ fn run(init: std.process.Init) !void {
         };
         std.posix.sigaction(.INT, &act, &old);
         old_sigint = old;
-        if (options.plugin_manifests.items.len > 0) {
+        if (effective_plugin_paths.len > 0) {
             shutdown_requested.store(false, .release);
             var old_term: std.posix.Sigaction = undefined;
             std.posix.sigaction(.TERM, &.{ .handler = .{ .handler = handleSigterm }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART }, &old_term);
@@ -448,7 +500,7 @@ fn run(init: std.process.Init) !void {
         .trust_project_prompts = options.trust_project_prompts,
         .mcp_servers = mcp_servers,
         .native_plugins = options.native_plugins.items,
-        .plugin_paths = options.plugin_manifests.items,
+        .plugin_paths = effective_plugin_paths,
         .extensions = options.extensions.items,
         .pi_sdk = options.pi_sdk,
         .extension_host = options.extension_host,
@@ -522,6 +574,10 @@ fn run(init: std.process.Init) !void {
                 h.approval = CliAdapter.approveOnceErased;
                 h.approval_context = &adapter;
             }
+            const untrusted_ctx_count: usize = if (h.project_context == null and !options.no_context_files) blk: {
+                const probe_rep = context_files.probe(init.io, a, h.cwd) catch break :blk 0;
+                break :blk probe_rep.present;
+            } else 0;
             try adapter.reportHerdrState("idle");
             try tui.run(init.io, .{
                 .context = &adapter,
@@ -543,6 +599,7 @@ fn run(init: std.process.Init) !void {
                 .render_saved_session_on_exit = CliAdapter.renderSavedSessionOnExitErased,
                 .jobs_info = CliAdapter.jobsErased,
                 .goal_info = CliAdapter.goalInfoErased,
+                .rewind = CliAdapter.rewindErased,
                 .cancel = cancel_token,
                 .reset_cancel = CliAdapter.resetCancelErased,
                 .trigger_cancel = CliAdapter.triggerCancelErased,
@@ -590,6 +647,7 @@ fn run(init: std.process.Init) !void {
                     .extensions = startup_res.extensions,
                     .mcp_servers = startup_res.mcp_servers,
                     .tools = startup_res.tools,
+                    .untrusted_project_context_count = untrusted_ctx_count,
                 },
             });
             try adapter.releaseHerdrAgent();
@@ -1338,6 +1396,18 @@ const CliAdapter = struct {
         try self.historyText(text, false);
     }
 
+    fn rewindErased(context: *anyopaque, arg: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const text = try h.rewind(self.allocator, arg);
+        defer self.allocator.free(text);
+        if (std.mem.indexOf(u8, text, "branched conversation") != null) {
+            self.resetLiveUsageAndRefresh();
+            if (self.fullscreen_view != null) _ = try self.renderSessionHistory();
+        }
+        try self.historyText(text, false);
+    }
+
     fn resetBgWakeErased(context: *anyopaque) void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (self.harness) |h| h.resetBgWake();
@@ -1390,12 +1460,18 @@ const CliAdapter = struct {
         const summary = h.statusSummary();
         const cost_cfg = h.modelCost();
         self.status_mutex.lockUncancelable(self.io);
-        const in_tok = self.committed_in_tokens +| self.req_in_tokens;
-        const out_tok = self.committed_out_tokens +| self.req_out_tokens;
-        const cache_r = self.committed_cache_read_tokens +| self.req_cache_read_tokens;
-        const cache_w = self.committed_cache_write_tokens +| self.req_cache_write_tokens;
-        const reqs = self.usage_requests;
+        const main_in = self.committed_in_tokens +| self.req_in_tokens;
+        const main_out = self.committed_out_tokens +| self.req_out_tokens;
+        const main_cr = self.committed_cache_read_tokens +| self.req_cache_read_tokens;
+        const main_cw = self.committed_cache_write_tokens +| self.req_cache_write_tokens;
+        const main_reqs = self.usage_requests;
         self.status_mutex.unlock(self.io);
+        const sub = h.subagentUsageSummary();
+        const in_tok = main_in +| sub.usage.input_tokens;
+        const out_tok = main_out +| sub.usage.output_tokens;
+        const cache_r = main_cr +| sub.usage.cache_read_tokens;
+        const cache_w = main_cw +| sub.usage.cache_write_tokens;
+        const reqs = main_reqs +| sub.requests;
         const total_tok = in_tok +| out_tok +| cache_r +| cache_w;
 
         var buf: std.ArrayList(u8) = .empty;
@@ -1403,6 +1479,9 @@ const CliAdapter = struct {
         try buf.print(self.allocator, "Usage & Cost\n\nModel: {s}/{s}\nRequests: {d}\nInput tokens: {d}\nOutput tokens: {d}\n", .{ summary.provider, summary.model, reqs, in_tok, out_tok });
         if (cache_r > 0 or cache_w > 0) {
             try buf.print(self.allocator, "Cache read: {d}\nCache write: {d}\n", .{ cache_r, cache_w });
+        }
+        if (sub.requests > 0) {
+            try buf.print(self.allocator, "Subagents: {d} request(s) ({d} in / {d} out tokens)\n", .{ sub.requests, sub.usage.input_tokens, sub.usage.output_tokens });
         }
         try buf.print(self.allocator, "Total tokens: {d}\n", .{total_tok});
         if (cost_cfg) |pricing| {
@@ -1414,9 +1493,38 @@ const CliAdapter = struct {
         try self.historyText(buf.items, false);
     }
 
-    fn contextInfoErased(context: *anyopaque) anyerror!void {
+    fn contextInfoErased(context: *anyopaque, arg: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
-        const ctx = try self.harness.?.contextSummary();
+        const h = self.harness.?;
+        if (std.mem.eql(u8, arg, "trust") or std.mem.eql(u8, arg, "trust --save")) {
+            const save = std.mem.eql(u8, arg, "trust --save");
+            var scratch = std.heap.ArenaAllocator.init(self.allocator);
+            defer scratch.deinit();
+            const doc = try context_files.load(self.io, h.arena.allocator(), scratch.allocator(), h.cwd, .{ .flag = true });
+            if (doc.files.len == 0) {
+                try self.historyText("No project context files (AGENTS.md/CLAUDE.md) found in workspace.\n", false);
+                return;
+            }
+            const formatted = try context_files.formatPrompt(h.arena.allocator(), doc);
+            h.setProjectContext(formatted);
+            try h.applyProjectContext();
+            if (save) {
+                try saveProjectContextTrust(self.io, scratch.allocator(), h.cwd);
+            }
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.allocator);
+            try out.print(self.allocator, "[context: loaded {d} project context file(s):", .{doc.files.len});
+            for (doc.files) |f| try out.print(self.allocator, " {s}", .{f.name});
+            if (save) try out.appendSlice(self.allocator, " (saved to .zpi/agent/settings.json)");
+            try out.appendSlice(self.allocator, "]\n");
+            try self.historyText(out.items, false);
+            return;
+        }
+        if (arg.len > 0) {
+            try self.historyText("Usage: /context | /context trust [--save]\n", false);
+            return;
+        }
+        const ctx = try h.contextSummary();
         const b = ctx.breakdown;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
@@ -1436,6 +1544,14 @@ const CliAdapter = struct {
             "\n  User messages:    ~{d} tok ({d})\n  Assistant msgs:   ~{d} tok ({d})\n  Tool results:     ~{d} tok ({d})\n  Tool definitions: ~{d} tok ({d} enabled)\n",
             .{ b.user_tokens, b.user_messages, b.assistant_tokens, b.assistant_messages, b.tool_result_tokens, b.tool_result_messages, b.tool_definition_tokens, b.tool_count },
         );
+        if (h.project_context == null) {
+            const probe_rep = context_files.probe(self.io, self.allocator, h.cwd) catch null;
+            if (probe_rep) |rep| {
+                if (rep.present > 0) {
+                    try buf.print(self.allocator, "\n  Project context:  {d} file(s) detected (not loaded; run `/context trust` or `/context trust --save`)\n", .{rep.present});
+                }
+            }
+        }
         try self.historyText(buf.items, false);
     }
 

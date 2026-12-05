@@ -730,3 +730,65 @@ test "agent mid-turn steering skips remaining tools and injects next user turn" 
     try std.testing.expectEqualStrings("steer now", rt.messages.items[4].content[0].text);
     try std.testing.expectEqualStrings("steered reply", rt.messages.items[5].content[0].text);
 }
+
+test "contiguous read-only tools execute concurrently and commit results in deterministic order" {
+    const State = struct {
+        active: std.atomic.Value(usize) = .init(0),
+        max_concurrent: std.atomic.Value(usize) = .init(0),
+        arrived: std.atomic.Value(usize) = .init(0),
+        turns: usize = 0,
+    };
+    const ParallelProvider = struct {
+        fn run(ctx: *anyopaque, a: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const st: *State = @ptrCast(@alignCast(ctx));
+            st.turns += 1;
+            try sink.emit(sink.context, .start);
+            if (st.turns == 1) {
+                const args1 = try std.json.parseFromSlice(std.json.Value, a, "{\"id\":\"first\"}", .{});
+                defer args1.deinit();
+                const args2 = try std.json.parseFromSlice(std.json.Value, a, "{\"id\":\"second\"}", .{});
+                defer args2.deinit();
+                try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "c1", .name = "ro_tool", .arguments = args1.value } } });
+                try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 1, .call = .{ .id = "c2", .name = "ro_tool", .arguments = args2.value } } });
+                try sink.emit(sink.context, .{ .done = .tool_use });
+            } else {
+                try sink.emit(sink.context, .{ .text_delta = "parallel done" });
+                try sink.emit(sink.context, .{ .done = .stop });
+            }
+        }
+    };
+    const RoTool = struct {
+        fn exec(ctx: ?*anyopaque, tool_ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
+            const st: *State = @ptrCast(@alignCast(ctx.?));
+            const cur = st.active.fetchAdd(1, .acq_rel) + 1;
+            defer _ = st.active.fetchSub(1, .acq_rel);
+            var prev = st.max_concurrent.load(.acquire);
+            while (cur > prev and st.max_concurrent.cmpxchgWeak(prev, cur, .acq_rel, .acquire) != null) {
+                prev = st.max_concurrent.load(.acquire);
+            }
+            _ = st.arrived.fetchAdd(1, .acq_rel);
+            // Spin-wait briefly for sibling worker to prove true concurrency.
+            var waited: usize = 0;
+            while (st.arrived.load(.acquire) < 2 and waited < 200) : (waited += 1) {
+                tool_ctx.io.sleep(.fromMilliseconds(5), .awake) catch break;
+            }
+            const label = args.object.get("id").?.string;
+            return .{ .text = try std.fmt.allocPrint(tool_ctx.allocator, "res:{s}", .{label}) };
+        }
+    };
+    var st = State{};
+    const tools = [_]agent.Tool{.{
+        .definition = .{ .name = "ro_tool", .description = "ro", .parameters = .null },
+        .read_only_concurrent = true,
+        .context = &st,
+        .execute = RoTool.exec,
+    }};
+    var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &st, .run_fn = ParallelProvider.run }, &tools, "/tmp");
+    defer rt.deinit();
+    var events = Events{};
+    try rt.prompt("go", .{ .context = &events, .emit = Events.emit });
+    try std.testing.expectEqual(@as(usize, 2), st.max_concurrent.load(.acquire));
+    try std.testing.expectEqualStrings("res:first", rt.messages.items[2].content[0].text);
+    try std.testing.expectEqualStrings("res:second", rt.messages.items[3].content[0].text);
+    try std.testing.expectEqualStrings("parallel done", rt.messages.items[4].content[0].text);
+}

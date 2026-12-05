@@ -65,6 +65,7 @@ pub const Request = struct {
 pub const Context = struct {
     parent: *anyopaque,
     run_child: *const fn (*anyopaque, agent.ToolContext, Request, agent.Sink) anyerror!ChildOutput,
+    record_usage: ?*const fn (*anyopaque, Usage, usize) void = null,
     fail_stop: bool = false,
 };
 
@@ -145,6 +146,11 @@ const Worker = struct {
         self.result.toolCalls = self.tool_calls;
         if (self.has_usage and self.committed_usage.totalTokens > 0) {
             self.result.usage = self.committed_usage;
+        }
+        if (self.batch.context.record_usage) |rec| {
+            if (self.turns > 0 or self.has_usage) {
+                rec(self.batch.context.parent, self.committed_usage, self.turns);
+            }
         }
     }
 

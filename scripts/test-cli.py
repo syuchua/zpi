@@ -353,7 +353,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == '/settings-switch/v1/chat/completions':
                 tools = {t['function']['name'] for t in request.get('tools', [])}
-                assert tools == {'read', 'edit', 'write', 'grep', 'web_fetch', 'get_content', 'web_search', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill'}, tools
+                assert tools == {'read', 'edit', 'write', 'grep', 'find', 'ls', 'web_fetch', 'get_content', 'web_search', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill'}, tools
                 user = [m['content'] for m in request['messages'] if m['role'] == 'user'][-1]
                 if user == 'settings-check':
                     assert request.get('reasoning_effort') == 'medium', request
@@ -1295,7 +1295,11 @@ class Handler(BaseHTTPRequestHandler):
             assert request['max_tokens'] == self.server.expected_budget, request
             assert self.headers['x-api-key'] == 'route-key'
             assert self.headers['anthropic-version'] == '2023-06-01'
-            assert request['system'] == '1234567'
+            sys_val = request['system']
+            if isinstance(sys_val, list):
+                assert sys_val[0]['text'] == '1234567' and sys_val[0]['cache_control'] == {'type': 'ephemeral'}, sys_val
+            else:
+                assert sys_val == '1234567', sys_val
             block = {'type': 'text', 'text': 'budget complete'}
             events = [('message_start', {'message': {'usage': {'input_tokens': 1, 'output_tokens': 0}}}),
                       ('content_block_start', {'index': 0, 'content_block': block}),
@@ -1323,7 +1327,12 @@ class Handler(BaseHTTPRequestHandler):
                    for b in m['content'] if b['type'] == 'text']
         events = [('message_start', {'message': {'usage': {'input_tokens': 3, 'output_tokens': 0}}})]
         if prompts[-1] in self.server.expected_system_prompts:
-            assert request['system'] == self.server.expected_system_prompts[prompts[-1]], request['system']
+            expected_sys = self.server.expected_system_prompts[prompts[-1]]
+            actual_sys = request['system']
+            if isinstance(actual_sys, list):
+                assert actual_sys == [{'type': 'text', 'text': expected_sys, 'cache_control': {'type': 'ephemeral'}}], actual_sys
+            else:
+                assert actual_sys == expected_sys, actual_sys
             block = {'type': 'text', 'text': 'system complete'}
             reason = 'end_turn'
         elif prompts[-1] == 'anthropic-resume':
@@ -2985,7 +2994,7 @@ def check_resume_picker(root, environment):
     # Exiting interactive mode without sending a prompt creates no .jsonl file.
     lazy_dir = root / 'lazy-sessions'
     lazy_dir.mkdir()
-    lazy_env = dict(env, PI_CODING_AGENT_SESSION_DIR=str(lazy_dir))
+    lazy_env = dict(env, PI_CODING_AGENT_SESSION_DIR=str(lazy_dir), ZPI_NO_ONBOARDING='1')
     lazy_args = [str(BINARY), '--no-proxy', '--cwd', str(resume_work), '--tui-mode', 'regular']
     m3, s3_fd = pty.openpty()
     p3 = subprocess.Popen(lazy_args, cwd=resume_work, env=lazy_env, stdin=s3_fd, stdout=s3_fd, stderr=s3_fd, close_fds=True)
@@ -5356,8 +5365,8 @@ for line in sys.stdin:
             for index, (flags, expected) in enumerate([
                 (['--tools', 'read,ls'], {'read', 'ls'}),
                 (['-t', 'r*,*sh', '-xt', '*sh'], {'read'}),
-                (['--tools=+write,-write,-bash,-web_fetch,-web_search,-get_content,-bg_run,-bg_status,-bg_logs,-bg_kill'], {'read', 'edit'}),
-                ([], {'read', 'write', 'edit', 'bash', 'web_fetch', 'web_search', 'get_content', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill'}),
+                (['--tools=+write,-write,-bash,-grep,-find,-ls,-web_fetch,-web_search,-get_content,-bg_run,-bg_status,-bg_logs,-bg_kill'], {'read', 'edit'}),
+                ([], {'read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'web_fetch', 'web_search', 'get_content', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill'}),
                 (['-nt', '-t', '+read,+ls', '--exclude-tools=ls'], {'read'}),
                 (['-nbt'], set()), (['--tools', ''], set()),
                 (['--tools', 'unknown'], set()),

@@ -37,7 +37,7 @@ pub const ToolCall = struct {
 };
 pub const Content = union(enum) {
     text: []const u8,
-    thinking: struct { text: []const u8, signature: ?[]const u8 = null },
+    thinking: struct { text: []const u8, signature: ?[]const u8 = null, redacted_data: ?[]const u8 = null },
     image: Image,
     tool_call: ToolCall,
 };
@@ -120,7 +120,7 @@ pub fn validateMessageImages(message: Message) !usize {
     var size: usize = 0;
     var count: usize = 0;
     for (message.content) |part| if (part == .image) {
-        if (message.role != .user) return error.InvalidImageRole;
+        if (message.role != .user and message.role != .tool_result) return error.InvalidImageRole;
         try part.image.validate();
         count += 1;
         size += part.image.bytes.len;
@@ -204,6 +204,8 @@ pub const Event = union(enum) {
     start,
     text_delta: []const u8,
     thinking_delta: []const u8,
+    /// Complete thinking block (signed or redacted) for provider replay.
+    thinking_block: struct { text: []const u8, signature: ?[]const u8 = null, redacted_data: ?[]const u8 = null },
     tool_call_start: struct { index: usize, id: []const u8, name: []const u8 },
     /// Emitted after tool_call_start; fragment is borrowed for this callback.
     tool_call_delta: struct { index: usize, arguments_fragment: []const u8 },

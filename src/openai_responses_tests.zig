@@ -27,6 +27,7 @@ const Capture = struct {
             .start => self.starts += 1,
             .text_delta => |t| try self.text.appendSlice(std.testing.allocator, t),
             .thinking_delta => |t| try self.thinking.appendSlice(std.testing.allocator, t),
+            .thinking_block => {},
             .tool_call_start => |tc| {
                 self.tool_starts += 1;
                 self.last_id.clearRetainingCapacity();
