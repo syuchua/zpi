@@ -735,6 +735,7 @@ pub fn build(b: *std.Build) void {
     test_binaries.dependOn(&b.addInstallArtifact(worktree_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(doctor_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(plugin_manifest_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(plugin_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(context_files_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(error_hint_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(audit_tests, .{}).step);
