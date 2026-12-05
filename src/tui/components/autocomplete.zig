@@ -39,6 +39,7 @@ pub const builtin_commands = [_]BuiltinCommandDesc{
     .{ .name = "/security", .description = "Show active security and sandbox settings" },
     .{ .name = "/thinking", .description = "Set thinking level" },
     .{ .name = "/compact", .description = "Compact conversation context" },
+    .{ .name = "/goal", .description = "Run autonomous goal loop until verified" },
     .{ .name = "/copy", .description = "Copy last assistant reply to clipboard" },
     .{ .name = "/jobs", .description = "List background tasks" },
     .{ .name = "/exit", .description = "Exit zpi" },

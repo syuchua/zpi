@@ -13,6 +13,7 @@ const skills = @import("skills");
 const prompt_templates = @import("prompt_templates");
 const agent = zpi.agent;
 const subagent = @import("subagent.zig");
+pub const goal = @import("goal.zig");
 const worktree = @import("worktree");
 const plugins = @import("plugins");
 const plugin_manifest = @import("plugin_manifest");
@@ -97,7 +98,7 @@ pub const Options = struct {
     sandbox_backend: zpi.sandbox.Backend = .auto,
     env_isolation: ?zpi.sandbox.EnvIsolation = null,
     env_allow: []const []const u8 = &.{},
-    subagent_isolation: SubagentIsolation = .shared,
+    subagent_isolation: ?SubagentIsolation = null,
     unattended: bool = false,
     /// Upper bound on agent turns per prompt; CLI overrides settings and agent defaults.
     max_turns: ?usize = null,
@@ -110,6 +111,7 @@ pub const Event = union(enum) {
     plugin_diagnostic: struct { id: []const u8, phase: []const u8, code: []const u8 },
     turn_error: anyerror,
     compaction_empty,
+    goal_update: goal.Update,
     performance: struct { phase: []const u8, elapsed_ns: u64 },
 };
 
@@ -323,6 +325,8 @@ pub const Harness = struct {
     /// Overrides `agent.Agent.max_turns` on every (re)staged runtime; null keeps the default.
     max_turns_override: ?usize = null,
     worktree_mutex: std.Io.Mutex = .init,
+    goal_mutex: std.Io.Mutex = .init,
+    goal_record: goal.Record = .{},
     approval: ?*const fn (?*anyopaque, zpi.security.Request) anyerror!zpi.security.ApprovalOutcome = null,
     approval_context: ?*anyopaque = null,
 
@@ -381,7 +385,7 @@ pub const Harness = struct {
             .request_grants = &.{},
             .audit_sink = undefined,
             .sandbox = .{},
-            .subagent_isolation = options.subagent_isolation,
+            .subagent_isolation = options.subagent_isolation orelse .shared,
             .unattended = options.unattended,
             .max_turns_override = options.max_turns,
             .approval = null,
@@ -466,6 +470,15 @@ pub const Harness = struct {
 
         self.settings = options.settings orelse try settings_mod.load(a, io, host_cwd, environ);
         if (options.max_turns == null) self.max_turns_override = self.settings.max_turns;
+        if (options.subagent_isolation == null) {
+            if (self.settings.subagent_isolation) |iso| {
+                self.subagent_isolation = switch (iso) {
+                    .shared => .shared,
+                    .worktree => .worktree,
+                    .auto => .auto,
+                };
+            }
+        }
         self.models_file = if (options.models_file) |p| try a.dupe(u8, p) else null;
         self.endpoint_override = if (options.endpoint) |p| try a.dupe(u8, p) else null;
         self.api_key_override = if (options.api_key) |p| try a.dupe(u8, p) else null;
@@ -944,6 +957,7 @@ pub const Harness = struct {
 
     pub fn deinit(self: *Harness) void {
         self.closePlugins();
+        self.goal_record.deinit(self.gpa);
         for (self.steering_queue.items) |msg| self.gpa.free(msg);
         self.steering_queue.deinit(self.gpa);
         self.runtime.deinit();
@@ -1305,6 +1319,9 @@ pub const Harness = struct {
         self.steering_queue.clearRetainingCapacity();
         self.steering_mutex.unlock(self.io);
         self.replacePluginScope("new");
+        self.goal_mutex.lockUncancelable(self.io);
+        self.goal_record.deinit(self.gpa);
+        self.goal_mutex.unlock(self.io);
         return self.statusSummary();
     }
 
@@ -1690,9 +1707,23 @@ pub const Harness = struct {
         defer tools.deinit();
         var enabled: std.ArrayList(agent.Tool) = .empty;
         defer enabled.deinit(ctx.allocator);
+        const tool_filter = request.toolFilter();
         // Only ordinary, enabled native tools are delegated. Matching executor
         // pointers also preserves extension gates and replacements on the parent.
+        // Optional readOnly / tools filters strictly narrow the child's tool set
+        // and can never grant a tool not already enabled on the parent.
         for (tools.tools) |tool| {
+            if (request.read_only and !subagent.isReadOnlyTool(tool.definition.name)) continue;
+            if (tool_filter) |allowed| {
+                var listed = false;
+                for (allowed) |name| {
+                    if (std.mem.eql(u8, name, tool.definition.name)) {
+                        listed = true;
+                        break;
+                    }
+                }
+                if (!listed) continue;
+            }
             for (self.enabled_tools) |parent_tool| {
                 if (parent_tool.execute == tool.execute and std.mem.eql(u8, parent_tool.definition.name, tool.definition.name)) {
                     try enabled.append(ctx.allocator, tool);
@@ -1700,15 +1731,65 @@ pub const Harness = struct {
                 }
             }
         }
+
+        const child_selection: Selection = if (request.model) |req_model| blk: {
+            break :blk config.load(ctx.allocator, ctx.io, self.environ, .{
+                .model = req_model,
+                .endpoint = self.endpoint_override,
+                .api_key = self.api_key_override,
+                .models_file = self.models_file,
+                .default_provider = self.selection.provider,
+            }) catch return error.InvalidSubagentModel;
+        } else self.selection;
+        const child_thinking: zpi.model.ThinkingLevel = request.thinking_level orelse
+            (if (request.model != null) child_selection.thinking_suffix else null) orelse
+            self.thinking_level;
+
         var chat = self.openai_client;
         var responses = self.responses_client;
         var anthropic = self.anthropic_client;
         var gemini = self.gemini_client;
+        if (request.model != null or request.thinking_level != null) {
+            chat.config.endpoint = child_selection.endpoint;
+            chat.config.model_id = child_selection.model;
+            chat.config.api_key = child_selection.api_key;
+            chat.config.headers = child_selection.headers;
+            chat.config.max_tokens = child_selection.max_tokens;
+            chat.config.context_window = child_selection.context_window;
+            chat.config.thinking_level = child_thinking;
+            chat.config.compat = child_selection.openai_compat;
+
+            responses.config.endpoint = child_selection.endpoint;
+            responses.config.model_id = child_selection.model;
+            responses.config.api_key = child_selection.api_key;
+            responses.config.headers = child_selection.headers;
+            responses.config.max_tokens = child_selection.max_tokens;
+            responses.config.context_window = child_selection.context_window;
+            responses.config.thinking_level = child_thinking;
+            responses.config.codex_backend = std.mem.eql(u8, child_selection.provider, "openai-codex");
+
+            anthropic.config.endpoint = child_selection.endpoint;
+            anthropic.config.model_id = child_selection.model;
+            anthropic.config.api_key = child_selection.api_key;
+            anthropic.config.use_oauth_bearer = child_selection.use_oauth_bearer;
+            anthropic.config.headers = child_selection.headers;
+            anthropic.config.max_tokens = child_selection.max_tokens;
+            anthropic.config.context_window = child_selection.context_window;
+
+            gemini.config.endpoint = child_selection.endpoint;
+            gemini.config.model_id = child_selection.model;
+            gemini.config.api_key = child_selection.api_key;
+            gemini.config.use_oauth_bearer = child_selection.use_oauth_bearer;
+            gemini.config.headers = child_selection.headers;
+            gemini.config.max_tokens = child_selection.max_tokens;
+            gemini.config.context_window = child_selection.context_window;
+            gemini.config.thinking_level = child_thinking;
+        }
         chat.cancel = ctx.cancel;
         responses.cancel = ctx.cancel;
         anthropic.cancel = ctx.cancel;
         gemini.cancel = ctx.cancel;
-        const provider = switch (self.selection.api) {
+        const provider = switch (child_selection.api) {
             .openai_completions => chat.provider(),
             .openai_responses => responses.provider(),
             .anthropic_messages => anthropic.provider(),
@@ -1724,14 +1805,27 @@ pub const Harness = struct {
         for (self.runtime.messages.items) |message| {
             if (message.role == .system) try child.append(message);
         }
-        try child.prompt(request.task, sink);
-        const last = child.messages.items[child.messages.items.len - 1];
+        if (request.system_prompt) |extra_sys| {
+            try child.append(.{ .role = .system, .content = &.{.{ .text = extra_sys }} });
+        }
+        const child_prompt: []const u8 = if (request.context) |handoff|
+            try ctx.allocator.print("Context:\n{s}\n\nTask:\n{s}", .{ handoff, request.task })
+        else
+            request.task;
+        try child.prompt(child_prompt, sink);
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(ctx.allocator);
-        for (last.content) |part| switch (part) {
-            .text => |value| try text.appendSlice(ctx.allocator, value),
-            else => {},
-        };
+        var idx = child.messages.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const msg = child.messages.items[idx];
+            if (msg.role != .assistant) continue;
+            for (msg.content) |part| switch (part) {
+                .text => |value| try text.appendSlice(ctx.allocator, value),
+                else => {},
+            };
+            if (text.items.len > 0) break;
+        }
 
         var wt_info: ?subagent.WorktreeInfo = null;
         if (active_wt) |wt| {
@@ -1752,9 +1846,14 @@ pub const Harness = struct {
             }
             wt_cleaned = true;
         }
+        const model_label = if (request.model != null)
+            try ctx.allocator.print("{s}/{s}", .{ child_selection.provider, child_selection.model })
+        else
+            null;
         return .{
             .text = try ctx.allocator.dupe(u8, text.items),
             .worktree = wt_info,
+            .model = model_label,
         };
     }
 
@@ -2035,8 +2134,248 @@ pub const Harness = struct {
         return self.submitPreparedWithImages(effective, images);
     }
 
+    pub fn hasSubagentEnabled(self: *const Harness) bool {
+        for (self.enabled_tools) |tool| {
+            if (std.mem.eql(u8, tool.definition.name, "subagent")) return true;
+        }
+        return false;
+    }
+
+    pub fn goalStatusText(self: *Harness, allocator: std.mem.Allocator) ![]u8 {
+        self.goal_mutex.lockUncancelable(self.io);
+        defer self.goal_mutex.unlock(self.io);
+        return self.goal_record.formatStatusAlloc(allocator);
+    }
+
+    pub fn runGoal(self: *Harness, spec: goal.Spec, images: []const zpi.model.Image) !SubmitResult {
+        if (self.runtime.running) return error.AgentBusy;
+        const started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+
+        self.goal_mutex.lockUncancelable(self.io);
+        self.goal_record.begin(self.gpa, spec) catch |err| {
+            self.goal_mutex.unlock(self.io);
+            return err;
+        };
+        self.goal_mutex.unlock(self.io);
+
+        try self.emitEvent(.{ .goal_update = .{
+            .phase = .started,
+            .iteration = 0,
+            .max_iterations = spec.max_iterations,
+            .detail = spec.objective,
+        } });
+
+        var pending_verify_failure: ?[]u8 = null;
+        defer if (pending_verify_failure) |v| self.gpa.free(v);
+
+        var last_result: SubmitResult = .{ .handled = false, .final_text = "" };
+        var iteration: usize = 1;
+        while (iteration <= spec.max_iterations) : (iteration += 1) {
+            if (self.runtime.cancel) |cancel| if (cancel.isCanceled()) {
+                self.finishGoalRecord(.canceled, iteration - 1, started_ms, null, null);
+                try self.emitEvent(.{ .goal_update = .{
+                    .phase = .canceled,
+                    .iteration = iteration - 1,
+                    .max_iterations = spec.max_iterations,
+                    .detail = "Canceled",
+                } });
+                return error.Canceled;
+            };
+
+            self.goal_mutex.lockUncancelable(self.io);
+            self.goal_record.iteration = iteration;
+            self.goal_mutex.unlock(self.io);
+
+            try self.emitEvent(.{ .goal_update = .{
+                .phase = .iteration_start,
+                .iteration = iteration,
+                .max_iterations = spec.max_iterations,
+            } });
+
+            var iter_arena = std.heap.ArenaAllocator.init(self.gpa);
+            defer iter_arena.deinit();
+            const iter_alloc = iter_arena.allocator();
+
+            const iter_prompt = if (iteration == 1)
+                try goal.buildInitialPrompt(iter_alloc, spec, self.hasSubagentEnabled())
+            else
+                try goal.buildContinuationPrompt(iter_alloc, spec, iteration - 1, pending_verify_failure);
+
+            if (pending_verify_failure) |v| {
+                self.gpa.free(v);
+                pending_verify_failure = null;
+            }
+
+            const turn_result = (if (iteration == 1 and images.len > 0)
+                self.submitTextAndImagesMessage(iter_prompt, images)
+            else
+                self.submitPreparedMessage(.{ .role = .user, .content = &.{.{ .text = iter_prompt }} })) catch |err| {
+                const status: goal.Status = if (err == error.Canceled) .canceled else .failed;
+                self.finishGoalRecord(status, iteration, started_ms, null, null);
+                self.emitEvent(.{ .goal_update = .{
+                    .phase = if (err == error.Canceled) .canceled else .failed,
+                    .iteration = iteration,
+                    .max_iterations = spec.max_iterations,
+                    .detail = @errorName(err),
+                } }) catch {};
+                return err;
+            };
+            last_result = turn_result;
+
+            switch (goal.inspectResponse(turn_result.final_text)) {
+                .blocked => |reason| {
+                    self.finishGoalRecord(.blocked, iteration, started_ms, null, reason);
+                    try self.emitEvent(.{ .goal_update = .{
+                        .phase = .blocked,
+                        .iteration = iteration,
+                        .max_iterations = spec.max_iterations,
+                        .detail = reason,
+                    } });
+                    return last_result;
+                },
+                .complete => {
+                    if (spec.verify_command) |verify_cmd| {
+                        try self.emitEvent(.{ .goal_update = .{
+                            .phase = .verifying,
+                            .iteration = iteration,
+                            .max_iterations = spec.max_iterations,
+                            .detail = verify_cmd,
+                        } });
+                        const vres = self.executeUserShell(iter_alloc, verify_cmd, self.runtime.cancel) catch |verr| {
+                            if (verr == error.Canceled or verr == error.CapabilityDenied or verr == error.PathOutsideWorkspace or verr == error.SandboxWriteDenied) {
+                                const st: goal.Status = if (verr == error.Canceled) .canceled else .failed;
+                                self.finishGoalRecord(st, iteration, started_ms, false, null);
+                                self.emitEvent(.{ .goal_update = .{
+                                    .phase = if (verr == error.Canceled) .canceled else .failed,
+                                    .iteration = iteration,
+                                    .max_iterations = spec.max_iterations,
+                                    .detail = @errorName(verr),
+                                } }) catch {};
+                                return verr;
+                            }
+                            const fail_text = try iter_alloc.print("Verification command error: {s}", .{@errorName(verr)});
+                            try self.emitEvent(.{ .goal_update = .{
+                                .phase = .verify_failed,
+                                .iteration = iteration,
+                                .max_iterations = spec.max_iterations,
+                                .detail = verify_cmd,
+                            } });
+                            if (iteration < spec.max_iterations) {
+                                pending_verify_failure = try self.gpa.dupe(u8, fail_text);
+                                continue;
+                            }
+                            self.finishGoalRecord(.verify_failed, iteration, started_ms, false, null);
+                            try self.emitEvent(.{ .goal_update = .{
+                                .phase = .incomplete,
+                                .iteration = iteration,
+                                .max_iterations = spec.max_iterations,
+                                .detail = "verification failed at max iterations",
+                            } });
+                            return last_result;
+                        };
+                        if (!vres.is_error) {
+                            self.finishGoalRecord(.achieved, iteration, started_ms, true, null);
+                            try self.emitEvent(.{ .goal_update = .{
+                                .phase = .verify_passed,
+                                .iteration = iteration,
+                                .max_iterations = spec.max_iterations,
+                                .detail = verify_cmd,
+                            } });
+                            try self.emitEvent(.{ .goal_update = .{
+                                .phase = .achieved,
+                                .iteration = iteration,
+                                .max_iterations = spec.max_iterations,
+                            } });
+                            return last_result;
+                        }
+                        try self.emitEvent(.{ .goal_update = .{
+                            .phase = .verify_failed,
+                            .iteration = iteration,
+                            .max_iterations = spec.max_iterations,
+                            .detail = verify_cmd,
+                        } });
+                        if (iteration < spec.max_iterations) {
+                            pending_verify_failure = try self.gpa.dupe(u8, vres.text);
+                            continue;
+                        }
+                        self.finishGoalRecord(.verify_failed, iteration, started_ms, false, null);
+                        try self.emitEvent(.{ .goal_update = .{
+                            .phase = .incomplete,
+                            .iteration = iteration,
+                            .max_iterations = spec.max_iterations,
+                            .detail = "verification failed at max iterations",
+                        } });
+                        return last_result;
+                    }
+                    self.finishGoalRecord(.achieved, iteration, started_ms, null, null);
+                    try self.emitEvent(.{ .goal_update = .{
+                        .phase = .achieved,
+                        .iteration = iteration,
+                        .max_iterations = spec.max_iterations,
+                    } });
+                    return last_result;
+                },
+                .incomplete => {
+                    if (iteration < spec.max_iterations) {
+                        try self.emitEvent(.{ .goal_update = .{
+                            .phase = .continuing,
+                            .iteration = iteration,
+                            .max_iterations = spec.max_iterations,
+                        } });
+                        continue;
+                    }
+                    self.finishGoalRecord(.max_iterations, iteration, started_ms, null, null);
+                    try self.emitEvent(.{ .goal_update = .{
+                        .phase = .incomplete,
+                        .iteration = iteration,
+                        .max_iterations = spec.max_iterations,
+                        .detail = "max iterations reached without <goal-complete/>",
+                    } });
+                    return last_result;
+                },
+            }
+        }
+        return last_result;
+    }
+
+    fn finishGoalRecord(
+        self: *Harness,
+        status: goal.Status,
+        iteration: usize,
+        started_ms: i64,
+        verify_passed: ?bool,
+        blocked_reason: ?[]const u8,
+    ) void {
+        const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        const elapsed: u64 = if (now_ms > started_ms) @intCast(now_ms - started_ms) else 0;
+        self.goal_mutex.lockUncancelable(self.io);
+        defer self.goal_mutex.unlock(self.io);
+        self.goal_record.status = status;
+        self.goal_record.iteration = iteration;
+        self.goal_record.elapsed_ms = elapsed;
+        if (verify_passed) |ok| self.goal_record.verify_passed = ok;
+        if (blocked_reason) |reason| self.goal_record.setBlockedReason(self.gpa, reason);
+    }
+
     pub fn submitPreparedWithImages(self: *Harness, effective: []const u8, images: []const zpi.model.Image) !SubmitResult {
-        if (images.len == 0) return self.submitPrepared(effective);
+        if (goal.isGoalCommand(effective)) {
+            var scratch = std.heap.ArenaAllocator.init(self.gpa);
+            defer scratch.deinit();
+            const parsed = try goal.parseCommand(scratch.allocator(), effective);
+            return switch (parsed) {
+                .usage => .{ .handled = false, .final_text = goal.usage_text },
+                .status => blk: {
+                    const text = try self.goalStatusText(self.arena.allocator());
+                    break :blk .{ .handled = false, .final_text = text };
+                },
+                .run => |spec| self.runGoal(spec, images),
+            };
+        }
+        return self.submitTextAndImagesMessage(effective, images);
+    }
+
+    fn submitTextAndImagesMessage(self: *Harness, effective: []const u8, images: []const zpi.model.Image) !SubmitResult {
+        if (images.len == 0) return self.submitPreparedMessage(.{ .role = .user, .content = &.{.{ .text = effective }} });
         if (images.len > zpi.model.Image.max_message_images) return error.TooManyImages;
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
@@ -2048,7 +2387,7 @@ pub const Harness = struct {
     }
 
     pub fn submitPrepared(self: *Harness, effective: []const u8) !SubmitResult {
-        return self.submitPreparedMessage(.{ .role = .user, .content = &.{.{ .text = effective }} });
+        return self.submitPreparedWithImages(effective, &.{});
     }
 
     fn submitPreparedMessage(self: *Harness, message: zpi.model.Message) !SubmitResult {
@@ -2375,6 +2714,7 @@ pub const Harness = struct {
 
 test {
     _ = subagent;
+    _ = goal;
     _ = config;
     _ = settings_mod;
     _ = tool_selection;

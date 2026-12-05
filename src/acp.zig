@@ -363,6 +363,10 @@ const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
         var commands: std.ArrayList(AvailableCommand) = .empty;
+        try commands.append(a, .{
+            .name = "goal",
+            .description = "Run autonomous goal loop until verified (/goal [--max-iterations N] [--verify CMD] <objective> | status)",
+        });
         for (self.h.discovered_skills) |skill| {
             if (skill.disable_model_invocation) continue;
             try commands.append(a, .{
@@ -427,6 +431,15 @@ const Server = struct {
         if (std.mem.eql(u8, token, "/compact")) {
             const compacted = self.h.compact(arg) catch return error.CompactionFailed;
             return try scratch.dupe(u8, if (compacted) "Context compacted." else "Nothing to compact.");
+        }
+        if (std.mem.eql(u8, token, "/goal")) {
+            if (arg.len == 0 or std.mem.eql(u8, arg, "help") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+                return try scratch.dupe(u8, harness.goal.usage_text);
+            }
+            if (std.mem.eql(u8, arg, "status") or std.mem.eql(u8, arg, "--status")) {
+                return try self.h.goalStatusText(scratch);
+            }
+            return null;
         }
         if (std.mem.eql(u8, token, "/cost") or std.mem.eql(u8, token, "/context") or
             std.mem.eql(u8, token, "/session") or std.mem.eql(u8, token, "/jobs") or
