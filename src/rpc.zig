@@ -1088,7 +1088,7 @@ const Server = struct {
                 .compacted => |c| try self.writeLocked(.{ .type = "compaction", .tokens_before = c.tokens_before, .first_kept_id = c.first_kept_id, .automatic = c.automatic }),
                 .settled => {}, // runPrompt emits the terminal event after the harness returns.
             },
-            .turn_error, .compaction_empty => {},
+            .turn_error, .compaction_empty, .plugin_diagnostic => {},
         }
     }
 

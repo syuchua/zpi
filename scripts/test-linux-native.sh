@@ -17,7 +17,7 @@ staging=$(mktemp -d "$root/zig-out/linux-native.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
 mkdir "$staging/toolchain" "$staging/source"
 cp "$archive" "$staging/toolchain/zig.tar.xz"
-cp -R build.zig build.zig.zon README.md .gitignore src scripts include docs "$staging/source/"
+cp -R build.zig build.zig.zon README.md .gitignore src scripts examples include docs "$staging/source/"
 colima status >/dev/null 2>&1 || colima start
 image=${ZPI_LINUX_NATIVE_IMAGE:-zpi-linux-native:0.17.0}
 docker --context colima build --platform linux/arm64 \

@@ -278,9 +278,14 @@ pub const Cancel = struct {
     is_canceled: *const fn (*anyopaque) bool,
     wait_fn: *const fn (*anyopaque, std.Io) std.Io.Cancelable!void,
     poll_fd: ?std.posix.fd_t = null,
+    shutdown: ?*const std.atomic.Value(bool) = null,
+
+    pub fn isShutdown(self: Cancel) bool {
+        return if (self.shutdown) |flag| flag.load(.acquire) else false;
+    }
 
     pub fn isCanceled(self: Cancel) bool {
-        return self.is_canceled(self.context);
+        return self.isShutdown() or self.is_canceled(self.context);
     }
     pub fn wait(self: Cancel, io: std.Io) std.Io.Cancelable!void {
         return self.wait_fn(self.context, io);

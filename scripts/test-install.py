@@ -14,10 +14,16 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def make_archive(directory, version, platform='macos-arm64'):
+def make_archive(directory, version, platform='macos-arm64', plugin_host=False):
     name = f'zpi-{version}-{platform}'
     package = directory / name
-    for relative in ('bin/zpi', 'LICENSE', 'include/zpi_plugin.h', 'include/zpi_plugin_runtime.h', 'share/zpi/pi-sdk.mjs', 'share/zpi/ts-host.mjs'):
+    members = ['bin/zpi', 'LICENSE', 'include/zpi_plugin.h', 'include/zpi_plugin_runtime.h',
+               'share/zpi/pi-sdk.mjs', 'share/zpi/ts-host.mjs']
+    if plugin_host:
+        members.append('share/zpi/zpi-plugin-host.mjs')
+        members.extend(f'share/zpi/examples/zpi-plugin/{name}' for name in (
+            'zpi-plugin.json', 'typescript.json', 'plugin.mjs', 'plugin.mts', 'zpi-plugin.d.ts'))
+    for relative in members:
         target = package / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         if relative == 'bin/zpi':
@@ -130,6 +136,8 @@ exec {shutil.which('mv')} "$@"
         assert link.is_symlink()
         assert subprocess.check_output([str(link), '--version'], text=True).strip() == 'zpi 9.8.7'
         old_target = link.resolve()
+        worker = 'share/zpi/zpi-plugin-host.mjs'
+        assert not (old_target.parents[1] / worker).exists()
         assert not log.exists(), 'skip option must not invoke package managers'
 
         headless = subprocess.run(['/bin/sh', str(installer)], env=env, text=True, capture_output=True, start_new_session=True, timeout=10)
@@ -149,7 +157,7 @@ exec {shutil.which('mv')} "$@"
 
         # Install a second version and ensure the active link changes while the
         # original target remains available for rollback.
-        new_name, new_archive = make_archive(fixture, '9.8.8')
+        new_name, new_archive = make_archive(fixture, '9.8.8', plugin_host=True)
         (server / new_name).write_bytes(new_archive)
         (server / f'{new_name}.sha256').write_text(f'{hashlib.sha256(new_archive).hexdigest()}  {new_name}\n')
         env['ZPI_VERSION'] = '9.8.8'
@@ -159,6 +167,10 @@ exec {shutil.which('mv')} "$@"
 
         assert old_target.is_file(), 'upgrades should preserve the prior installation'
         upgraded_target = link.resolve()
+        assert (upgraded_target.parents[1] / worker).read_text() == f'fixture {worker}\n'
+        for example in ('zpi-plugin.json', 'typescript.json', 'plugin.mjs', 'plugin.mts', 'zpi-plugin.d.ts'):
+            path = upgraded_target.parents[1] / 'share/zpi/examples/zpi-plugin' / example
+            assert path.read_text() == f'fixture share/zpi/examples/zpi-plugin/{example}\n', path
 
         # A corrupt checksum must leave the working link untouched.
         (server / f'{new_name}.sha256').write_text('0' * 64 + f'  {new_name}\n')

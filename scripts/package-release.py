@@ -17,6 +17,12 @@ FILES = {
     'LICENSE': 0o644,
     'share/zpi/pi-sdk.mjs': 0o644,
     'share/zpi/ts-host.mjs': 0o644,
+    'share/zpi/zpi-plugin-host.mjs': 0o644,
+    'share/zpi/examples/zpi-plugin/zpi-plugin.json': 0o644,
+    'share/zpi/examples/zpi-plugin/typescript.json': 0o644,
+    'share/zpi/examples/zpi-plugin/plugin.mjs': 0o644,
+    'share/zpi/examples/zpi-plugin/plugin.mts': 0o644,
+    'share/zpi/examples/zpi-plugin/zpi-plugin.d.ts': 0o644,
 }
 
 

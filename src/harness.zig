@@ -14,6 +14,8 @@ const prompt_templates = @import("prompt_templates");
 const agent = zpi.agent;
 const subagent = @import("subagent.zig");
 const worktree = @import("worktree");
+const plugins = @import("plugins");
+const plugin_manifest = @import("plugin_manifest");
 
 pub const Api = config.Api;
 pub const ModelCost = config.ModelCost;
@@ -74,6 +76,7 @@ pub const Options = struct {
     trust_project_prompts: bool = false,
     mcp_servers: []const McpServer = &.{},
     native_plugins: []const []const u8 = &.{},
+    plugin_paths: []const []const u8 = &.{},
     extensions: []const []const u8 = &.{},
     pi_sdk: ?[]const u8 = null,
     extension_host: ?[]const u8 = null,
@@ -104,6 +107,7 @@ pub const Event = union(enum) {
     agent: agent.Event,
     turn_started,
     extension_event: std.json.Value,
+    plugin_diagnostic: struct { id: []const u8, phase: []const u8, code: []const u8 },
     turn_error: anyerror,
     compaction_empty,
     performance: struct { phase: []const u8, elapsed_ns: u64 },
@@ -290,6 +294,13 @@ pub const Harness = struct {
     extension_names: []const []const u8 = &.{},
     mcp_server_names: []const []const u8 = &.{},
     extension_host: ?zpi.extensions.Host,
+    plugin_workers: []plugins.Worker = &.{},
+    plugin_count: usize = 0,
+    plugin_epoch: u64 = 0,
+    plugin_scope: plugins.Session = .{ .id = "", .cwd = "" },
+    plugin_scope_id: [32]u8 = undefined,
+    plugin_commands: std.ArrayList(plugins.Command) = .empty,
+    plugin_tools: []const agent.Tool = &.{},
     enabled_tools: []agent.Tool,
     /// Set when the subagent definition was registered; it can match `--tools`.
     subagent_tool: ?agent.Tool = null,
@@ -379,6 +390,9 @@ pub const Harness = struct {
         var arena_active = true;
         errdefer if (arena_active) self.arena.deinit();
         const a = self.arena.allocator();
+        if (options.plugin_paths.len > 0 and (options.extensions.len > 0 or options.native_plugins.len > 0)) return error.PluginModeConflict;
+        if (options.plugin_paths.len > 0 and options.unattended) return error.PluginUnsupportedMode;
+        const manifests = try plugin_manifest.loadAll(a, io, options.host_cwd, options.plugin_paths);
         if (options.unattended and options.security_mode != .secure) return error.UnattendedRequiresSecureMode;
         if (options.security_mode == .secure and options.audit_log == null) return error.SecureModeRequiresAuditLog;
         if (options.unattended and options.security_policy_file == null) return error.UnattendedRequiresSecurityPolicy;
@@ -388,6 +402,8 @@ pub const Harness = struct {
         if (options.unattended and effective_sandbox_mode == .off) return error.UnattendedRequiresSandbox;
         const effective_env_isolation: zpi.sandbox.EnvIsolation = options.env_isolation orelse if (options.security_mode == .secure or effective_sandbox_mode != .off or options.unattended) .strict else .inherit;
         if (options.unattended and effective_env_isolation != .strict) return error.UnattendedRequiresEnvIsolation;
+        if (manifests.len > 0 and options.security_mode == .secure and
+            (effective_sandbox_mode == .off or effective_env_isolation != .strict)) return error.PluginRequiresConfinement;
         if (effective_sandbox_mode != .off) {
             _ = try zpi.sandbox.detectBackend(io, options.sandbox_backend);
         }
@@ -837,6 +853,40 @@ pub const Harness = struct {
             registered_tools = try zpi.extension_tools.combine(a, &self.extension_host.?, ready.value(), registered_tools);
         }
 
+        errdefer self.closePlugins();
+        if (manifests.len > 0) {
+            const first_plugin_tool = registered_tools.len;
+            const exe_dir = try std.process.executableDirPathAlloc(io, a);
+            const script = try std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", "zpi-plugin-host.mjs" });
+            if ((std.Io.Dir.cwd().statFile(io, script, .{}) catch return error.PluginHostMissing).kind != .file) return error.PluginHostMissing;
+            self.plugin_workers = try a.alloc(plugins.Worker, manifests.len);
+            const authorizations = try a.alloc(struct { load: Authorization, process: Authorization }, manifests.len);
+            for (manifests, authorizations) |manifest, *auth| {
+                auth.load = try self.authorizeTarget(.extension_load, .typescript, .plugin, manifest.id, null);
+                if (!auth.load.result.allowed()) return error.CapabilityDenied;
+                auth.process = try self.authorizeTarget(.process_exec, .typescript, .command, "node", auth.load.event_id);
+                if (!auth.process.result.allowed()) return error.CapabilityDenied;
+            }
+            for (manifests, authorizations, self.plugin_workers) |manifest, auth, *worker| {
+                worker.* = plugins.Worker.start(gpa, io, "node", script, self.cwd, self.sandbox, manifest, auth.process, auth.load, options.cancel_token) catch |err| {
+                    try self.auditOutcome(.failed, auth.process);
+                    return if (err == error.FileNotFound) error.PluginNodeMissing else err;
+                };
+                self.plugin_count += 1;
+                try self.auditOutcome(.allowed, auth.process);
+                const reply = worker.setup(manifest, options.cancel_token) catch |err| {
+                    try self.auditOutcome(.unknown, auth.load);
+                    return err;
+                };
+                defer reply.deinit();
+                registered_tools = plugins.combine(a, worker, &self.plugin_scope, manifest, reply.result(), registered_tools, &self.plugin_commands) catch |err| {
+                    try self.auditOutcome(.failed, auth.load);
+                    return err;
+                };
+                try self.auditOutcome(.allowed, auth.load);
+            }
+            self.plugin_tools = registered_tools[first_plugin_tool..];
+        }
         const candidates = try a.alloc(tool_selection.Candidate, registered_tools.len);
         for (registered_tools, candidates) |tool, *candidate| {
             candidate.* = .{ .name = tool.definition.name, .builtin = tool.builtin };
@@ -886,11 +936,14 @@ pub const Harness = struct {
         }
         try self.attachSkills(&self.runtime);
 
+        if (options.cancel_token) |token| if (token.isShutdown()) return error.Canceled;
+        self.openPluginScope("startup");
         arena_active = false;
         return self;
     }
 
     pub fn deinit(self: *Harness) void {
+        self.closePlugins();
         for (self.steering_queue.items) |msg| self.gpa.free(msg);
         self.steering_queue.deinit(self.gpa);
         self.runtime.deinit();
@@ -911,6 +964,70 @@ pub const Harness = struct {
         self.store.deinit();
         self.arena.deinit();
         self.gpa.destroy(self);
+    }
+
+    fn pluginDiagnostic(self: *Harness, worker: *const plugins.Worker, phase: []const u8, err: anyerror) void {
+        self.emitEvent(.{ .plugin_diagnostic = .{ .id = worker.id, .phase = phase, .code = @errorName(err) } }) catch {};
+    }
+
+    fn openPluginScope(self: *Harness, reason: []const u8) void {
+        if (self.plugin_count == 0) return;
+        var entropy: [16]u8 = undefined;
+        self.io.random(&entropy);
+        self.plugin_scope_id = std.fmt.bytesToHex(entropy, .lower);
+        self.plugin_scope = .{ .id = &self.plugin_scope_id, .cwd = self.cwd };
+        self.plugin_epoch += 1;
+        for (self.plugin_workers[0..self.plugin_count]) |*worker| {
+            if (worker.faulted) continue;
+            worker.session(.session_open, self.plugin_scope, reason) catch |err| self.pluginDiagnostic(worker, "session_open", err);
+        }
+    }
+
+    fn closePluginScope(self: *Harness, reason: []const u8) void {
+        if (self.plugin_scope.id.len == 0) return;
+        var i = self.plugin_count;
+        while (i > 0) {
+            i -= 1;
+            const worker = &self.plugin_workers[i];
+            if (worker.faulted) continue;
+            worker.session(.session_close, self.plugin_scope, reason) catch |err| self.pluginDiagnostic(worker, "session_close", err);
+        }
+        self.plugin_scope = .{ .id = "", .cwd = "" };
+    }
+
+    fn replacePluginScope(self: *Harness, reason: []const u8) void {
+        self.closePluginScope(reason);
+        self.openPluginScope(reason);
+    }
+
+    fn closePlugins(self: *Harness) void {
+        self.closePluginScope("exit");
+        while (self.plugin_count > 0) {
+            self.plugin_count -= 1;
+            const worker = &self.plugin_workers[self.plugin_count];
+            worker.dispose() catch |err| self.pluginDiagnostic(worker, "dispose", err);
+            worker.deinit();
+        }
+    }
+
+    pub fn runPluginCommand(self: *Harness, a: std.mem.Allocator, name: []const u8, args: []const u8, cancel: ?zpi.model.Cancel, progress: ?plugins.Worker.Progress) !agent.ToolResult {
+        for (self.plugin_commands.items) |command| {
+            if (!std.mem.eql(u8, command.name, name)) continue;
+            if (command.worker.faulted) return error.PluginUnavailable;
+            const auth = try self.authorizeWithoutPrompt(.{ .capability = .extension_load, .source = .typescript, .target = .{ .kind = .plugin, .value = command.worker.id } }, null);
+            if (!auth.result.allowed()) return error.CapabilityDenied;
+            const result = command.run(a, self.plugin_scope, args, cancel, progress) catch |err| {
+                try self.auditOutcome(switch (err) {
+                    error.Canceled => .cancelled,
+                    error.PluginTimeout, error.PluginProtocolFault => .unknown,
+                    else => .failed,
+                }, auth);
+                return err;
+            };
+            try self.auditOutcome(.allowed, auth);
+            return result;
+        }
+        return error.UnknownPluginCommand;
     }
 
     fn bgWakeErased(context: *anyopaque) void {
@@ -949,6 +1066,7 @@ pub const Harness = struct {
         defer candidates.deinit(allocator);
         for (self.tool_set.tools) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = true });
         if (self.subagent_tool) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = true });
+        for (self.plugin_tools) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = false });
         for (self.native_modules[0..self.native_loaded]) |*module| {
             const count = module.toolCount() catch continue;
             var index: u32 = 0;
@@ -1016,8 +1134,10 @@ pub const Harness = struct {
         errdefer allocator.free(tmpl_names);
         for (self.discovered_templates, tmpl_names) |t, *dst| dst.* = t.name;
 
-        const plugins = try allocator.dupe([]const u8, self.native_plugin_names);
-        errdefer allocator.free(plugins);
+        const plugin_names = try allocator.alloc([]const u8, self.native_plugin_names.len + self.plugin_count);
+        errdefer allocator.free(plugin_names);
+        @memcpy(plugin_names[0..self.native_plugin_names.len], self.native_plugin_names);
+        for (self.plugin_workers[0..self.plugin_count], plugin_names[self.native_plugin_names.len..]) |worker, *name| name.* = worker.id;
         const exts = try allocator.dupe([]const u8, self.extension_names);
         errdefer allocator.free(exts);
         const mcps = try allocator.dupe([]const u8, self.mcp_server_names);
@@ -1032,7 +1152,7 @@ pub const Harness = struct {
             .version = zpi.VERSION,
             .skills = skill_names,
             .templates = tmpl_names,
-            .plugins = plugins,
+            .plugins = plugin_names,
             .extensions = exts,
             .mcp_servers = mcps,
             .tools = tool_names,
@@ -1053,6 +1173,9 @@ pub const Harness = struct {
         }
         for (self.discovered_mcp_prompts) |p| {
             try list.append(allocator, try std.fmt.allocPrint(allocator, "/{s}", .{p.command_name}));
+        }
+        for (self.plugin_commands.items) |command| {
+            if (!command.worker.faulted) try list.append(allocator, try allocator.dupe(u8, command.name));
         }
         return list.toOwnedSlice(allocator);
     }
@@ -1137,7 +1260,8 @@ pub const Harness = struct {
 
     pub fn newSession(self: *Harness) !StatusSummary {
         if (self.runtime.running) return error.AgentBusy;
-        if (self.store.pending_create and self.store.entries.items.len == 0) {
+        // A deferred plugin session may already have in-memory system entries.
+        if (self.store.pending_create and (self.plugin_count > 0 or self.store.entries.items.len == 0)) {
             self.expireSessionGrants();
             return self.statusSummary();
         }
@@ -1180,6 +1304,7 @@ pub const Harness = struct {
         for (self.steering_queue.items) |item| self.gpa.free(item);
         self.steering_queue.clearRetainingCapacity();
         self.steering_mutex.unlock(self.io);
+        self.replacePluginScope("new");
         return self.statusSummary();
     }
 
@@ -1256,6 +1381,7 @@ pub const Harness = struct {
         }
         self.expireSessionGrants();
         installed = true;
+        self.replacePluginScope("resume");
         try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
         return self.statusSummary();
     }

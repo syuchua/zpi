@@ -27,6 +27,7 @@ pub const Options = struct {
     cwd: ?[]const u8 = null,
     extensions: std.ArrayList([]const u8) = .empty,
     native_plugins: std.ArrayList([]const u8) = .empty,
+    plugin_manifests: std.ArrayList([]const u8) = .empty,
     mcp_servers: std.ArrayList(McpServer) = .empty,
     pi_sdk: ?[]const u8 = null,
     extension_host: ?[]const u8 = null,
@@ -130,6 +131,7 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
     errdefer result.prompt.deinit(allocator);
     errdefer result.extensions.deinit(allocator);
     errdefer result.native_plugins.deinit(allocator);
+    errdefer result.plugin_manifests.deinit(allocator);
     errdefer result.include_files.deinit(allocator);
     errdefer result.image_files.deinit(allocator);
     errdefer result.append_system_prompt.deinit(allocator);
@@ -434,6 +436,12 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
             selected_mode = mode;
             continue;
         }
+        if (!positional_only and (std.mem.eql(u8, arg, "--plugin") or std.mem.startsWith(u8, arg, "--plugin="))) {
+            const value = if (std.mem.startsWith(u8, arg, "--plugin=")) arg[9..] else try takeValue(args, &i);
+            if (value.len == 0) return error.EmptyPluginManifestPath;
+            try result.plugin_manifests.append(allocator, value);
+            continue;
+        }
         if (!positional_only and (std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--extension") or std.mem.startsWith(u8, arg, "--extension="))) {
             const value = if (std.mem.startsWith(u8, arg, "--extension=")) arg[12..] else try takeValue(args, &i);
             if (value.len == 0) return error.EmptyExtensionPath;
@@ -492,6 +500,8 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         if (!std.unicode.utf8ValidateSlice(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidSessionDirectory;
     }
     if (result.branch != null and (result.session == null or result.no_session)) return error.BranchRequiresSession;
+    if (result.plugin_manifests.items.len > 0 and (result.mode == .rpc or result.mode == .acp or result.unattended)) return error.PluginUnsupportedMode;
+    if (result.plugin_manifests.items.len > 0 and (result.extensions.items.len > 0 or result.native_plugins.items.len > 0)) return error.PluginModeConflict;
     if (result.extensions.items.len > 0 and result.pi_sdk == null) return error.MissingPiSdk;
     if (result.extensions.items.len == 0 and (result.pi_sdk != null or result.extension_host != null)) return error.MissingExtensionPath;
     if (result.extensions.items.len > 64) return error.TooManyExtensions;
@@ -745,6 +755,12 @@ test "CLI parses modes, overrides, positionals and conflicts" {
     try std.testing.expectEqual(@as(usize, 2), native.native_plugins.items.len);
     try std.testing.expectEqualStrings("/tmp/one.so", native.native_plugins.items[0]);
     try std.testing.expectError(error.EmptyPluginPath, parse(std.testing.allocator, &.{ "--native-plugin=", "hi" }, false, false));
+    var plugins = try parse(std.testing.allocator, &.{ "--plugin", "example", "hi" }, false, false);
+    defer plugins.prompt.deinit(std.testing.allocator);
+    defer plugins.plugin_manifests.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), plugins.plugin_manifests.items.len);
+    try std.testing.expectError(error.PluginUnsupportedMode, parse(std.testing.allocator, &.{ "--mode", "rpc", "--plugin", "example", "hi" }, false, false));
+    try std.testing.expectError(error.PluginModeConflict, parse(std.testing.allocator, &.{ "--pi-sdk", "/sdk", "-e", "x.ts", "--plugin", "example", "hi" }, false, false));
     var show_thinking = try parse(std.testing.allocator, &.{ "--show-thinking", "-p", "hi" }, false, false);
     defer show_thinking.prompt.deinit(std.testing.allocator);
     try std.testing.expect(show_thinking.show_thinking);

@@ -75,6 +75,9 @@ if [ -n "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ]; then
 else
     sh scripts/smoke-release.sh "$binary" "${ZPI_RELEASE_VERSION:-}"
 fi
+if [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ]; then
+    ZPI_TEST_BINARY="$binary" python3 scripts/test-zpi-plugin-cli.py --examples-only
+fi
 
 python3 - "$stage/$name" "$out/$name" <<'PY'
 import os

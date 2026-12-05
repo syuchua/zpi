@@ -109,6 +109,20 @@ for member in bin/zpi LICENSE include/zpi_plugin.h include/zpi_plugin_runtime.h 
         fail 'Release archive has an unexpected layout.'
     [ -s "$package/$member" ] || fail 'Release archive contains an empty runtime file.'
 done
+# Older releases omit the Zpi plugin worker.
+plugin_host=share/zpi/zpi-plugin-host.mjs
+if tar -tf "$tmp/$archive" "$release/$plugin_host" >/dev/null 2>&1; then
+    tar -xOzf "$tmp/$archive" "$release/$plugin_host" > "$package/$plugin_host" ||
+        fail 'Could not extract the Zpi plugin worker.'
+    [ -s "$package/$plugin_host" ] || fail 'Release archive contains an empty plugin worker.'
+    example_dir=share/zpi/examples/zpi-plugin
+    mkdir -p "$package/$example_dir"
+    for example in zpi-plugin.json typescript.json plugin.mjs plugin.mts zpi-plugin.d.ts; do
+        tar -xOzf "$tmp/$archive" "$release/$example_dir/$example" > "$package/$example_dir/$example" ||
+            fail 'Release archive is missing a Zpi plugin example file.'
+        [ -s "$package/$example_dir/$example" ] || fail 'Release archive contains an empty plugin example file.'
+    done
+fi
 chmod 700 "$package/bin/zpi"
 [ "$("$package/bin/zpi" --version)" = "zpi $version" ] || fail 'Release binary version mismatch.'
 
