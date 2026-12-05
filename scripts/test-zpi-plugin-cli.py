@@ -104,6 +104,13 @@ class Handler(BaseHTTPRequestHandler):
         if prompt == 'without plugins':
             assert not any(t['function']['name'].startswith('zpi_') for t in request.get('tools', []))
             return {'content': 'core verified'}, 'stop'
+        if prompt == 'selected peer tool':
+            assert {t['function']['name'] for t in request['tools']} == {SECOND_TOOL}, request['tools']
+            if not results:
+                return {'tool_calls': [tool_call(0, 'peer-selected', {'text': 'selected'}, SECOND_TOOL)]}, 'tool_calls'
+            assert [(item['tool_call_id'], item['content']) for item in results] == [
+                ('peer-selected', 'plugin says: selected')], results
+            return {'content': 'peer selection verified'}, 'stop'
         if prompt == 'secure plugin':
             assert TOOL in {t['function']['name'] for t in request['tools']}, request['tools']
             if not results:
@@ -373,6 +380,16 @@ def test_fault_isolation(command, root, env):
         assert_reaped(trace, 2)
 
 
+def test_selected_peer_tool(command, root, env, alpha):
+    before = len(read_trace(root))
+    result = run_print(command + plugin_args(alpha) + ['--no-tools', '--tools', '+' + SECOND_TOOL],
+                       root, env, 'selected peer tool')
+    assert result.returncode == 0 and result.stdout == 'peer selection verified\n', result
+    trace = read_trace(root)[before:]
+    assert ['tool', ['alpha', 'selected']] in trace, trace
+    assert trace[-1] == ['dispose', 'alpha'], trace
+
+
 def test_tools(command, root, env):
     cases = [
         (['-p'], 'call plugin tool', True),
@@ -618,12 +635,13 @@ def main():
             test_registry(command, root, env, server, demo, alpha)
             test_secure_plugin(command, root, env, server, demo)
             test_tools(command + plugin_args(demo), root, env)
+            test_selected_peer_tool(command, root, env, alpha)
             test_fault_isolation(command + plugin_args(demo, alpha), root, env)
             for mode in ('regular', 'fullscreen'):
                 test_tui(command + plugin_args(demo, alpha), root, env, server, mode)
             for stop in ('idle', 'active', 'blocked', 'deadline'):
                 test_tui(command + plugin_args(demo, alpha), root, env, server, 'regular', stop=stop)
-            assert len(server.requests) == 31 and not server.failures, (len(server.requests), server.failures)
+            assert len(server.requests) == 33 and not server.failures, (len(server.requests), server.failures)
         finally:
             server.shutdown()
             thread.join(timeout=5)
