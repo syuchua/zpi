@@ -119,6 +119,7 @@ jobs:
           node --check scripts/ts-host.mjs
           node --check scripts/pi-sdk.mjs
           node --check scripts/zpi-plugin-host.mjs
+          node --check scripts/zpi-worker-fixture.mjs
           node --check scripts/test-pi-session-parity.mjs
           node --check scripts/test-rpc-client.mjs
           node --check scripts/probe-ts-installed.mjs

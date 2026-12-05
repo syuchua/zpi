@@ -54,6 +54,10 @@ export default function setup(api) {
       ctx.progress('blocked forever');
       await new Promise(() => {});
     }
+    if (args === 'ignore-cancel') {
+      ctx.progress('ignoring cancellation');
+      await new Promise(() => {});
+    }
     return { text: `local result [${args}]\x1b]777;fixture-control\x07` };
   }});
   api.on('session_open', ({ reason }, ctx) => trace('open', [pluginId, reason, ctx.session.id]));
@@ -100,6 +104,18 @@ class Handler(BaseHTTPRequestHandler):
         if prompt == 'without plugins':
             assert not any(t['function']['name'].startswith('zpi_') for t in request.get('tools', []))
             return {'content': 'core verified'}, 'stop'
+        if prompt == 'secure plugin':
+            assert TOOL in {t['function']['name'] for t in request['tools']}, request['tools']
+            if not results:
+                return {'tool_calls': [tool_call(0, 'secure', {'text': 'secure'}, TOOL)]}, 'tool_calls'
+            assert [(r['tool_call_id'], r['content']) for r in results] == [('secure', 'plugin says: secure')], results
+            return {'content': 'secure plugin verified'}, 'stop'
+        if prompt == 'secure plugin denied dispatch':
+            assert TOOL in {t['function']['name'] for t in request['tools']}, request['tools']
+            if not results:
+                return {'tool_calls': [tool_call(0, 'secure-denied', {'text': 'must not run'}, TOOL)]}, 'tool_calls'
+            assert len(results) == 1 and 'Capability denied by security policy.' in results[0]['content'], results
+            return {'content': 'secure denial verified'}, 'stop'
         if prompt == 'greet with example':
             assert 'zpi_hello__greet' in {t['function']['name'] for t in request['tools']}, request['tools']
             if not results:
@@ -255,6 +271,72 @@ def assert_lifecycle(trace, opens, closes):
     assert lifecycle == expected + [['dispose', 'alpha'], ['dispose', 'demo']], trace
 
 
+def test_secure_plugin(command, root, env, server, demo):
+    audit = root / 'secure-plugin-audit.jsonl'
+    policy = root / 'secure-plugin-policy.json'
+    launch_grants = [
+        {'capability': 'extension.load', 'effect': 'allow'},
+        {'capability': 'process.exec', 'effect': 'allow',
+         'target': {'kind': 'command', 'value': 'node', 'match': 'exact'}},
+    ]
+    process_deny = root / 'secure-plugin-process-deny.json'
+    process_deny.write_text(json.dumps({'version': 1, 'grants': [
+        {'capability': 'extension.load', 'effect': 'allow'},
+        {'capability': 'process.exec', 'effect': 'deny',
+         'target': {'kind': 'command', 'value': 'node', 'match': 'exact'}},
+    ]}))
+    process_deny.chmod(0o600)
+    base = command + ['--security=secure', '--audit-log', str(audit)]
+
+    for extra, expected in (([], 'CapabilityDenied'),
+                            (['--security-policy', str(process_deny)], 'CapabilityDenied')):
+        before_trace, before_requests = len(read_trace(root)), len(server.requests)
+        result = run_print(base + extra + plugin_args(demo), root, env, 'must not call provider')
+        assert result.returncode != 0 and expected in result.stderr, result
+        assert not any(kind == 'setup' for kind, _ in read_trace(root)[before_trace:]), read_trace(root)[before_trace:]
+        assert len(server.requests) == before_requests, server.requests[before_requests:]
+
+    policy.write_text(json.dumps({'version': 1, 'grants': launch_grants}))
+    policy.chmod(0o600)
+    before_trace = len(read_trace(root))
+    result = run_print(base + ['--security-policy', str(policy)] + plugin_args(demo),
+                       root, env, 'secure plugin')
+    assert result.returncode == 0 and result.stdout == 'secure plugin verified\n', result
+    trace = read_trace(root)[before_trace:]
+    assert ['tool', ['demo', 'secure']] in trace, trace
+    audit_text = audit.read_text()
+    assert str(demo) not in audit_text and 'fixture-secret' not in audit_text, audit_text
+    assert ['setup', 'demo'] in trace and ['dispose', 'demo'] in trace, trace
+    assert 'extension.load' in audit_text and 'process.exec' in audit_text
+    denied_dispatch_policy = root / 'secure-denied-dispatch-policy.json'
+    denied_dispatch_policy.write_text(json.dumps({'version': 1, 'grants': [
+        {'capability': 'process.exec', 'effect': 'allow'},
+    ]}))
+    denied_dispatch_policy.chmod(0o600)
+    before = len(read_trace(root))
+    denied = run_print(base + ['--security-policy', str(denied_dispatch_policy),
+        '--allow-capability-once', 'extension.load'] + plugin_args(demo),
+                       root, env, 'secure plugin denied dispatch')
+    assert denied.returncode == 0 and denied.stdout == 'secure denial verified\n', denied
+    trace = read_trace(root)[before:]
+    assert ['setup', 'demo'] in trace and not any(value == ['demo', 'must not run'] for kind, value in trace if kind == 'tool'), trace
+    denied_audit = (root / 'secure-plugin-audit.jsonl').read_text()
+    assert 'extension.load' in denied_audit and 'process.exec' in denied_audit, denied_audit
+
+    project = root / 'trusted-project'
+    project.mkdir()
+    (project / '.zpi').mkdir()
+    (project / '.zpi/plugins').mkdir()
+    (project / '.zpi/plugins/plugin.mjs').write_text(PLUGIN.replace("'demo'", "'secure'"))
+    (project / '.zpi/plugins/zpi-plugin.json').write_text(json.dumps({
+        'manifestVersion': 1, 'apiMajor': 1, 'id': 'secure', 'version': '1.0.0', 'entry': './plugin.mjs',
+    }))
+    before = len(read_trace(root))
+    trust_result = run_print(command + ['--cwd', str(project), '--trust-project'], root, env, 'without plugins')
+    assert trust_result.returncode == 0 and trust_result.stdout == 'core verified\n', trust_result
+    assert not any(kind == 'setup' for kind, _ in read_trace(root)[before:]), read_trace(root)[before:]
+
+
 def test_examples(command, root, env, server):
     example_root = BINARY.parents[1] / 'share/zpi/examples/zpi-plugin'
     for filename in ('zpi-plugin.json', 'typescript.json'):
@@ -400,25 +482,27 @@ def test_tui(command, root, env, server, mode, stop=None):
     try:
         expect_prompt()
         if stop:
-            if stop in ('active', 'blocked'):
-                args = b'wait' if stop == 'active' else b'hang'
+            if stop in ('active', 'blocked', 'deadline'):
+                args = {'active': b'wait', 'blocked': b'hang', 'deadline': b'ignore-cancel'}[stop]
                 send(b'/plugin:alpha:say ' + args + b'\r')
-                expect(b'waiting for cancel' if stop == 'active' else b'blocked forever')
-                send(b'/plugin:demo:say queued-after-signal\r')
-                expect(b'[queued 1]')
+                expect({'active': b'waiting for cancel', 'blocked': b'blocked forever',
+                        'deadline': b'ignoring cancellation'}[stop])
+                if stop != 'deadline':
+                    send(b'/plugin:demo:say queued-after-signal\r')
+                    expect(b'[queued 1]')
             started = time.monotonic()
             proc.send_signal(signal.SIGTERM)
             expect_exit(143)
             assert time.monotonic() - started < 8, ('SIGTERM cleanup exceeded deadline', stop)
             trace = read_trace(root)[trace_start:]
             assert_reaped(trace, 2)
-            if stop == 'blocked':
+            if stop in ('blocked', 'deadline'):
                 scope, = [value[2] for kind, value in trace if kind == 'open' and value[0] == 'demo']
                 lifecycle = [event for event in trace if event[0] in ('setup', 'open', 'close', 'dispose')]
                 assert lifecycle == [['setup', 'demo'], ['setup', 'alpha'],
                                      ['open', ['demo', 'startup', scope]], ['open', ['alpha', 'startup', scope]],
                                      ['close', ['demo', 'exit', scope]], ['dispose', 'demo']], lifecycle
-                assert [value for kind, value in trace if kind == 'command'] == [['alpha', 'hang']], trace
+                assert [value for kind, value in trace if kind == 'command'] == ([['alpha', 'hang']] if stop == 'blocked' else [['alpha', 'ignore-cancel']]), trace
                 assert not any(kind == 'aborted' for kind, _ in trace), trace
             else:
                 assert_lifecycle(trace, ['startup'], ['exit'])
@@ -455,6 +539,14 @@ def test_tui(command, root, env, server, mode, stop=None):
         expect(b'waiting for cancel')
         send(b'\x03')
         expect_command_done(b'zpi: Canceled')
+        send(b'/plugin:alpha:say ignore-cancel\r')
+        expect(b'ignoring cancellation')
+        send(b'\x03')
+        expect_command_done(b'zpi: Canceled')
+        send(b'/plugin:alpha:say after-quarantine\r')
+        expect_command_done(b'PluginUnavailable')
+        send(b'/plugin:demo:say peer-survives\r')
+        expect_command_done(b'local result [peer-survives]')
         send(b'/resume missing-fixture-session.jsonl\r')
         expect_command_done(b'FileNotFound')
         send(f'/resume {session.name}\r'.encode())
@@ -464,9 +556,22 @@ def test_tui(command, root, env, server, mode, stop=None):
         assert b'\x1b]777;fixture-control' not in transcript and b']777;fixture-control' in transcript
         trace = read_trace(root)[trace_start:]
         assert [value for kind, value in trace if kind == 'command'] == [
-            ['demo', 'queued  '], ['demo', ''], ['alpha', 'peer'], ['demo', 'wait']], trace
+            ['demo', 'queued  '], ['demo', ''], ['alpha', 'peer'], ['demo', 'wait'],
+            ['alpha', 'ignore-cancel'], ['demo', 'peer-survives']], trace
         assert len([value for kind, value in trace if kind == 'aborted']) == 1, trace
-        assert_lifecycle(trace, ['startup', 'new', 'resume'], ['new', 'resume', 'exit'])
+        lifecycle = [event for event in trace if event[0] in ('setup', 'open', 'close', 'dispose')]
+        by_transition = {reason: scope for kind, value in trace if kind == 'open' and value[0] == 'demo'
+                         for reason, scope in [(value[1], value[2])]}
+        startup, new_scope, resumed = (by_transition[reason] for reason in ('startup', 'new', 'resume'))
+        expected = [
+            ['setup', 'demo'], ['setup', 'alpha'],
+            ['open', ['demo', 'startup', startup]], ['open', ['alpha', 'startup', startup]],
+            ['close', ['alpha', 'new', startup]], ['close', ['demo', 'new', startup]],
+            ['open', ['demo', 'new', new_scope]], ['open', ['alpha', 'new', new_scope]],
+            ['close', ['demo', 'resume', new_scope]], ['open', ['demo', 'resume', resumed]],
+            ['close', ['demo', 'exit', resumed]], ['dispose', 'demo'],
+        ]
+        assert lifecycle == expected, lifecycle
         assert_reaped(trace, 2)
         saved = session.read_text()
         assert '/plugin:' not in saved and 'local result' not in saved
@@ -511,13 +616,14 @@ def main():
                 print('Shipped JS and TS plugin examples and Node-absent CLI passed')
                 return
             test_registry(command, root, env, server, demo, alpha)
+            test_secure_plugin(command, root, env, server, demo)
             test_tools(command + plugin_args(demo), root, env)
             test_fault_isolation(command + plugin_args(demo, alpha), root, env)
             for mode in ('regular', 'fullscreen'):
                 test_tui(command + plugin_args(demo, alpha), root, env, server, mode)
-            for stop in ('idle', 'active', 'blocked'):
+            for stop in ('idle', 'active', 'blocked', 'deadline'):
                 test_tui(command + plugin_args(demo, alpha), root, env, server, 'regular', stop=stop)
-            assert len(server.requests) == 26 and not server.failures, (len(server.requests), server.failures)
+            assert len(server.requests) == 31 and not server.failures, (len(server.requests), server.failures)
         finally:
             server.shutdown()
             thread.join(timeout=5)

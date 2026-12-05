@@ -47,6 +47,7 @@ pub const Worker = struct {
             .child = try sandbox.spawn(a, io, config, .{
                 .argv = &.{ node, script, "--worker", manifest.id },
                 .cwd = cwd,
+                .pgid = 0,
                 .stdin = .pipe,
                 .stdout = .pipe,
                 // Discard raw diagnostics, without a pipe that could block the child.
@@ -130,7 +131,12 @@ pub const Worker = struct {
 
     pub fn request(self: *Worker, op: []const u8, payload: anytype, ms: i64, cancel: ?agent.model.Cancel, progress: ?Progress) !Reply {
         if (isCanceled(cancel)) return error.Canceled;
-        if (self.faulted) return error.PluginUnavailable;
+        if (self.faulted or self.stopped_cleanly) return error.PluginUnavailable;
+        // An idle worker must not emit a second terminal response or progress.
+        self.checkIdle() catch |err| {
+            self.quarantine();
+            return err;
+        };
         if (self.next_id > max_id) return error.PluginProtocolFault;
         const id = self.next_id;
         const encoded = try encode(self.a, .{ .type = "request", .id = id, .op = op, .payload = payload });
@@ -158,6 +164,12 @@ pub const Worker = struct {
                 break :blk err;
             },
         };
+    }
+
+    fn checkIdle(self: *Worker) !void {
+        if (self.pending.items.len != 0) return error.PluginProtocolFault;
+        var fds = [_]std.posix.pollfd{.{ .fd = self.child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, 0) != 0) return error.PluginProtocolFault;
     }
 
     fn drain(self: *Worker, id: u64, reason: []const u8, budget: *ProgressBudget) bool {
@@ -489,4 +501,62 @@ test "worker frame parser rejects duplicate keys and unsafe numbers" {
     try std.testing.expectError(error.PluginProtocolFault, parseFrame(a, "{\"a\":\"\\ud800\"}"));
     const parsed = try parseFrame(a, "{\"a\":9007199254740991}");
     defer parsed.deinit();
+}
+
+test "worker deadline drains a late response and quarantines duplicates or missing responses" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const path = std.testing.environ.getPosix("PATH") orelse return error.SkipZigTest;
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    try env.put("PATH", path);
+    const host = try std.Io.Dir.cwd().realPathFileAlloc(io, "scripts/zpi-worker-fixture.mjs", a);
+    defer a.free(host);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+    const manifest: Manifest = .{ .id = "deadline-fixture", .version = "1.0.0", .directory = cwd, .entry = host };
+    const load_auth: agent.security.Authorization = .{
+        .request = .{ .capability = .extension_load, .source = .typescript, .target = .{ .kind = .plugin, .value = manifest.id } },
+        .result = .{ .decision = .allow, .policy_source = .invocation, .reason = "fixture" },
+        .event_id = null,
+    };
+    var process_auth = load_auth;
+    process_auth.request = .{ .capability = .process_exec, .source = .typescript, .target = .{ .kind = .command, .value = "node" } };
+    const payload: std.json.Value = .{ .object = .empty };
+
+    const ops = [_][]const u8{ "late", "duplicate", "blocked" };
+    for (ops) |op| {
+        var worker = Worker.start(a, io, "node", host, cwd, .{ .parent_environ = &env }, manifest, process_auth, load_auth, null) catch |err| switch (err) {
+            error.FileNotFound => return error.SkipZigTest,
+            else => return err,
+        };
+        defer worker.deinit();
+        const pid = worker.child.id.?;
+        try expectWorkerError(error.PluginTimeout, worker.request(op, payload, 100, null, null));
+        if (eql(op, "late")) {
+            const reply = try worker.request("probe", payload, 2000, null, null);
+            defer reply.deinit();
+            try std.testing.expectEqualStrings("reused", reply.result().string);
+            try std.testing.expect(!worker.faulted);
+        } else {
+            if (eql(op, "duplicate")) {
+                // The second response is queued with the first in one pipe write.
+                try std.testing.expectEqual(@as(u64, 2), worker.next_id);
+                try expectWorkerError(error.PluginProtocolFault, worker.request("probe", payload, 2000, null, null));
+                try std.testing.expectEqual(@as(u64, 2), worker.next_id);
+            }
+            try std.testing.expect(worker.faulted);
+            try std.testing.expect(worker.child.id == null);
+            const reaped = std.c.waitpid(pid, null, std.posix.W.NOHANG);
+            try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(reaped));
+            try expectWorkerError(error.PluginUnavailable, worker.request("probe", payload, 2000, null, null));
+        }
+    }
+}
+
+fn expectWorkerError(expected: anyerror, outcome: anyerror!Reply) !void {
+    if (outcome) |reply| reply.deinit() else |err| return std.testing.expectEqual(expected, err);
+    return error.TestExpectedError;
 }
