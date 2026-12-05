@@ -277,6 +277,16 @@
         },
         {
           "type": "object",
+          "required": ["type", "pluginId", "phase", "code"],
+          "properties": {
+            "type": { "const": "plugin_diagnostic" },
+            "pluginId": { "type": "string" },
+            "phase": { "type": "string" },
+            "code": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
           "required": ["type", "event"],
           "properties": {
             "type": { "const": "provider_event" },

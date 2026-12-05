@@ -8,6 +8,7 @@ const http_transport = @import("http_transport");
 const context_budget = @import("context_budget");
 
 pub const ProxyPolicy = http_transport.ProxyPolicy;
+pub const ConnectionPool = http_transport.ConnectionPool;
 
 pub const Config = struct {
     endpoint: []const u8,
@@ -39,6 +40,7 @@ pub const Client = struct {
     config: Config,
     environ: ?*const std.process.Environ.Map = null,
     proxy_policy: ProxyPolicy = .system,
+    http_pool: ?*ConnectionPool = null,
     cancel: ?model.Cancel = null,
     timing: ?model.Timing = null,
     status: ?std.http.Status = null,
@@ -134,6 +136,7 @@ pub const Client = struct {
             .payload = payload,
             .environ = self.environ,
             .proxy_policy = self.proxy_policy,
+            .pool = self.http_pool,
             .cancel_socket = cancel_socket,
             .timing = self.timing,
         }, decoder.sseSink(), &decoder.done, &self.status, &self.retry_after_ms);
@@ -180,7 +183,14 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
     try json.objectField("messages");
     try json.beginArray();
     var previous_role: ?model.Role = null;
+    var pending_tool_images: std.ArrayList(model.Image) = .empty;
+    defer pending_tool_images.deinit(allocator);
     for (projected) |message| {
+        if (pending_tool_images.items.len > 0 and message.role != .tool_result) {
+            try writeToolImagesUserMessage(&json, pending_tool_images.items);
+            pending_tool_images.clearRetainingCapacity();
+            previous_role = .user;
+        }
         if (config.compat.requires_assistant_after_tool_result and previous_role == .tool_result and message.role == .user) {
             try writeAssistantBridge(&json);
         }
@@ -211,9 +221,9 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
             .image => has_image = true,
             .thinking => return error.UnsupportedContent,
         };
-        if (has_image and message.role != .user) return error.InvalidImageRole;
+        if (has_image and message.role != .user and message.role != .tool_result) return error.InvalidImageRole;
         try json.objectField("content");
-        if (has_image) {
+        if (has_image and message.role == .user) {
             try json.beginArray();
             if (text.items.len > 0) {
                 try json.beginObject();
@@ -250,7 +260,13 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
             try json.endArray();
         }
         try json.endObject();
+        if (has_image and message.role == .tool_result) {
+            for (message.content) |content| if (content == .image) try pending_tool_images.append(allocator, content.image);
+        }
         previous_role = message.role;
+    }
+    if (pending_tool_images.items.len > 0) {
+        try writeToolImagesUserMessage(&json, pending_tool_images.items);
     }
     try json.endArray();
     if (tools.len > 0 or (config.compat.requires_tools_with_tool_history and hasToolHistory(projected))) {
@@ -275,6 +291,23 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
     }
     try json.endObject();
     return out.toOwnedSlice();
+}
+
+fn writeToolImagesUserMessage(json: *std.json.Stringify, images: []const model.Image) !void {
+    try json.beginObject();
+    try json.objectField("role");
+    try json.write("user");
+    try json.objectField("content");
+    try json.beginArray();
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write("text");
+    try json.objectField("text");
+    try json.write("Attached image(s) returned by tool call:");
+    try json.endObject();
+    for (images) |img| try writeImagePart(json, img);
+    try json.endArray();
+    try json.endObject();
 }
 
 fn writeImagePart(json: *std.json.Stringify, image: anytype) !void {

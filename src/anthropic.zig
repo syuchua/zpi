@@ -7,12 +7,68 @@ const http_transport = @import("http_transport");
 const context_budget = @import("context_budget");
 
 pub const ProxyPolicy = http_transport.ProxyPolicy;
-pub const Config = struct { endpoint: []const u8, model_id: []const u8, api_key: []const u8, use_oauth_bearer: bool = false, headers: []const std.http.Header = &.{}, max_tokens: u32 = 1024, context_window: u32 = 0, timeout_ms: i64 = http_transport.default_request_timeout_ms };
+pub const Config = struct {
+    endpoint: []const u8,
+    model_id: []const u8,
+    api_key: []const u8,
+    use_oauth_bearer: bool = false,
+    headers: []const std.http.Header = &.{},
+    max_tokens: u32 = 1024,
+    context_window: u32 = 0,
+    thinking_level: model.ThinkingLevel = .off,
+    prompt_cache: bool = true,
+    timeout_ms: i64 = http_transport.default_request_timeout_ms,
+};
+
+fn thinkingBudget(level: model.ThinkingLevel) ?u32 {
+    return switch (level) {
+        .off => null,
+        .minimal => 1024,
+        .low => 2048,
+        .medium => 8192,
+        .high => 16384,
+        .xhigh => 24576,
+        .max => 32768,
+    };
+}
+
+fn writeCacheControl(json: *std.json.Stringify) !void {
+    try json.objectField("cache_control");
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write("ephemeral");
+    try json.endObject();
+}
+
+fn lastCacheableContentIndex(content: []const model.Content) ?usize {
+    var i = content.len;
+    while (i > 0) {
+        i -= 1;
+        switch (content[i]) {
+            .text, .image, .tool_call => return i,
+            .thinking => {},
+        }
+    }
+    return null;
+}
+
+fn findLastCacheableMessage(projected: []const model.Message) ?usize {
+    var i = projected.len;
+    while (i > 0) {
+        i -= 1;
+        const msg = projected[i];
+        if (msg.role == .system) continue;
+        if (msg.role == .tool_result) return i;
+        if (lastCacheableContentIndex(msg.content) != null) return i;
+    }
+    return null;
+}
 pub const Client = struct {
     io: std.Io,
     config: Config,
     environ: ?*const std.process.Environ.Map = null,
     proxy_policy: ProxyPolicy = .system,
+    http_pool: ?*http_transport.ConnectionPool = null,
     cancel: ?model.Cancel = null,
     timing: ?model.Timing = null,
     status: ?std.http.Status = null,
@@ -142,6 +198,7 @@ pub const Client = struct {
             .payload = payload,
             .environ = self.environ,
             .proxy_policy = self.proxy_policy,
+            .pool = self.http_pool,
             .cancel_socket = cancel_socket,
             .timing = self.timing,
         }, decoder.sseSink(), &decoder.done, &self.status, &self.retry_after_ms);
@@ -160,8 +217,30 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
     try json.beginObject();
     try json.objectField("model");
     try json.write(config.model_id);
+    const clamped_max = try context_budget.clampMaxTokens(a, projected, tools, config.context_window, config.max_tokens);
+    var effective_max_tokens = clamped_max;
+    var active_thinking_budget: ?u32 = null;
+    if (thinkingBudget(config.thinking_level)) |desired| {
+        if (config.context_window == 0 and effective_max_tokens <= desired) {
+            effective_max_tokens = desired + 1024;
+            active_thinking_budget = desired;
+        } else if (effective_max_tokens > 1024) {
+            active_thinking_budget = @min(desired, effective_max_tokens - 1);
+        }
+    }
+    const cache_msg_idx: ?usize = if (config.prompt_cache) findLastCacheableMessage(projected) else null;
+
     try json.objectField("max_tokens");
-    try json.write(try context_budget.clampMaxTokens(a, projected, tools, config.context_window, config.max_tokens));
+    try json.write(effective_max_tokens);
+    if (active_thinking_budget) |budget| {
+        try json.objectField("thinking");
+        try json.beginObject();
+        try json.objectField("type");
+        try json.write("enabled");
+        try json.objectField("budget_tokens");
+        try json.write(budget);
+        try json.endObject();
+    }
     try json.objectField("stream");
     try json.write(true);
     var system: std.ArrayList(u8) = .empty;
@@ -172,7 +251,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
     defer pending_tool_uses.deinit(a);
     var tool_result_count: usize = 0;
     var conversation_started = false;
-    for (projected) |message| {
+    for (projected, 0..) |message, msg_idx| {
         if (message.role == .tool_result) {
             if (!conversation_started) return error.OrphanToolResult;
             conversation_started = true;
@@ -201,6 +280,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
             try json.write(message.is_error);
             try json.objectField("content");
             try writeTextContent(&json, message.content);
+            if (cache_msg_idx != null and cache_msg_idx.? == msg_idx) try writeCacheControl(&json);
             try json.endObject();
             tool_result_count += 1;
             continue;
@@ -231,39 +311,69 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
                 try pending_tool_uses.append(a, tool_id);
             };
         }
+        const cache_part_idx: ?usize = if (cache_msg_idx != null and cache_msg_idx.? == msg_idx)
+            lastCacheableContentIndex(message.content)
+        else
+            null;
         try json.beginObject();
         try json.objectField("role");
         try json.write(if (message.role == .assistant) "assistant" else "user");
         try json.objectField("content");
         try json.beginArray();
-        for (message.content) |part| switch (part) {
-            .text => |text| {
-                try json.beginObject();
-                try json.objectField("type");
-                try json.write("text");
-                try json.objectField("text");
-                try json.write(text);
-                try json.endObject();
-            },
-            .thinking => return error.UnsupportedThinkingReplay,
-            .image => |image| {
-                if (message.role != .user) return error.InvalidImageRole;
-                try writeImageBlock(&json, image);
-            },
-            .tool_call => |call| {
-                if (message.role != .assistant or call.arguments != .object) return error.InvalidToolArguments;
-                try json.beginObject();
-                try json.objectField("type");
-                try json.write("tool_use");
-                try json.objectField("id");
-                try json.write(try checkedId(call.id));
-                try json.objectField("name");
-                try json.write(call.name);
-                try json.objectField("input");
-                try json.write(call.arguments);
-                try json.endObject();
-            },
-        };
+        for (message.content, 0..) |part, part_idx| {
+            const mark_cache = cache_part_idx != null and cache_part_idx.? == part_idx;
+            switch (part) {
+                .text => |text| {
+                    try json.beginObject();
+                    try json.objectField("type");
+                    try json.write("text");
+                    try json.objectField("text");
+                    try json.write(text);
+                    if (mark_cache) try writeCacheControl(&json);
+                    try json.endObject();
+                },
+                .thinking => |thk| {
+                    if (message.role != .assistant) return error.UnsupportedContent;
+                    if (thk.redacted_data) |data| {
+                        try json.beginObject();
+                        try json.objectField("type");
+                        try json.write("redacted_thinking");
+                        try json.objectField("data");
+                        try json.write(data);
+                        try json.endObject();
+                    } else if (thk.signature) |sig| {
+                        if (sig.len > 0) {
+                            try json.beginObject();
+                            try json.objectField("type");
+                            try json.write("thinking");
+                            try json.objectField("thinking");
+                            try json.write(thk.text);
+                            try json.objectField("signature");
+                            try json.write(sig);
+                            try json.endObject();
+                        }
+                    }
+                },
+                .image => |image| {
+                    if (message.role != .user) return error.InvalidImageRole;
+                    try writeImageBlock(&json, image, mark_cache);
+                },
+                .tool_call => |call| {
+                    if (message.role != .assistant or call.arguments != .object) return error.InvalidToolArguments;
+                    try json.beginObject();
+                    try json.objectField("type");
+                    try json.write("tool_use");
+                    try json.objectField("id");
+                    try json.write(try checkedId(call.id));
+                    try json.objectField("name");
+                    try json.write(call.name);
+                    try json.objectField("input");
+                    try json.write(call.arguments);
+                    if (mark_cache) try writeCacheControl(&json);
+                    try json.endObject();
+                },
+            }
+        }
         try json.endArray();
         try json.endObject();
     }
@@ -276,12 +386,24 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
     try json.endArray();
     if (system.items.len > 0) {
         try json.objectField("system");
-        try json.write(system.items);
+        if (config.prompt_cache) {
+            try json.beginArray();
+            try json.beginObject();
+            try json.objectField("type");
+            try json.write("text");
+            try json.objectField("text");
+            try json.write(system.items);
+            try writeCacheControl(&json);
+            try json.endObject();
+            try json.endArray();
+        } else {
+            try json.write(system.items);
+        }
     }
     if (tools.len > 0) {
         try json.objectField("tools");
         try json.beginArray();
-        for (tools) |tool| {
+        for (tools, 0..) |tool, tool_idx| {
             try json.beginObject();
             try json.objectField("name");
             try json.write(tool.name);
@@ -289,6 +411,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
             try json.write(tool.description);
             try json.objectField("input_schema");
             try json.write(tool.parameters);
+            if (config.prompt_cache and tool_idx + 1 == tools.len) try writeCacheControl(&json);
             try json.endObject();
         }
         try json.endArray();
@@ -296,7 +419,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
     try json.endObject();
     return out.toOwnedSlice();
 }
-fn writeImageBlock(json: *std.json.Stringify, image: model.Image) !void {
+fn writeImageBlock(json: *std.json.Stringify, image: model.Image, mark_cache: bool) !void {
     try json.beginObject();
     try json.objectField("type");
     try json.write("image");
@@ -309,6 +432,7 @@ fn writeImageBlock(json: *std.json.Stringify, image: model.Image) !void {
     try json.objectField("data");
     try image.writeBase64(json, false);
     try json.endObject();
+    if (mark_cache) try writeCacheControl(json);
     try json.endObject();
 }
 
@@ -323,6 +447,7 @@ fn writeTextContent(json: *std.json.Stringify, content: []const model.Content) !
             try json.write(text);
             try json.endObject();
         },
+        .image => |image| try writeImageBlock(json, image, false),
         else => return error.UnsupportedContent,
     };
     try json.endArray();
@@ -352,7 +477,12 @@ fn blockIndex(value: std.json.Value) !usize {
     if (index >= 256) return error.InvalidBlockIndex;
     return @intCast(index);
 }
-const Block = union(enum) { text, tool: struct { id: []u8, name: []u8, args: std.ArrayList(u8), initial: []u8 } };
+const Block = union(enum) {
+    text,
+    thinking: struct { text: std.ArrayList(u8), signature: std.ArrayList(u8) },
+    redacted_thinking: struct { data: []u8 },
+    tool: struct { id: []u8, name: []u8, args: std.ArrayList(u8), initial: []u8 },
+};
 pub const Decoder = struct {
     allocator: std.mem.Allocator,
     sink: model.EventSink,
@@ -373,6 +503,11 @@ pub const Decoder = struct {
     pub fn deinit(self: *Decoder) void {
         for (self.blocks.items) |*maybe| if (maybe.*) |*b| switch (b.*) {
             .text => {},
+            .thinking => |*t| {
+                t.text.deinit(self.allocator);
+                t.signature.deinit(self.allocator);
+            },
+            .redacted_thinking => |r| self.allocator.free(r.data),
             .tool => |*x| {
                 self.allocator.free(x.id);
                 self.allocator.free(x.name);
@@ -431,9 +566,28 @@ pub const Decoder = struct {
                 const text = try str(try field(block, "text"));
                 self.blocks.items[idx] = .text;
                 if (text.len > 0) try self.emit(.{ .text_delta = text });
-            } else if (std.mem.eql(u8, block_type, "thinking") or std.mem.eql(u8, block_type, "redacted_thinking")) {
-                // The agent cannot yet retain signed/provider-bound reasoning.
-                return error.ThinkingUnsupported;
+            } else if (std.mem.eql(u8, block_type, "thinking")) {
+                var thk_text: std.ArrayList(u8) = .empty;
+                errdefer thk_text.deinit(self.allocator);
+                var thk_sig: std.ArrayList(u8) = .empty;
+                errdefer thk_sig.deinit(self.allocator);
+                if (block.object.get("thinking")) |tv| {
+                    const initial = try str(tv);
+                    if (initial.len > 0) try appendBounded(self.allocator, &thk_text, initial);
+                }
+                if (block.object.get("signature")) |sv| {
+                    const initial_sig = try str(sv);
+                    if (initial_sig.len > 0) try appendBounded(self.allocator, &thk_sig, initial_sig);
+                }
+                self.blocks.items[idx] = .{ .thinking = .{ .text = thk_text, .signature = thk_sig } };
+                if (self.blocks.items[idx].?.thinking.text.items.len > 0) {
+                    try self.emit(.{ .thinking_delta = self.blocks.items[idx].?.thinking.text.items });
+                }
+            } else if (std.mem.eql(u8, block_type, "redacted_thinking")) {
+                const data_str = try str(try field(block, "data"));
+                if (data_str.len > 1024 * 1024) return error.ResponseTooLarge;
+                const duped = try self.allocator.dupe(u8, data_str);
+                self.blocks.items[idx] = .{ .redacted_thinking = .{ .data = duped } };
             } else if (std.mem.eql(u8, block_type, "tool_use")) {
                 const raw_id = try str(try field(block, "id"));
                 const raw_name = try str(try field(block, "name"));
@@ -460,6 +614,17 @@ pub const Decoder = struct {
                     if (!std.mem.eql(u8, delta_type, "text_delta")) return error.InvalidBlockDelta;
                     try self.emit(.{ .text_delta = try str(try field(delta, "text")) });
                 },
+                .thinking => |*t| {
+                    if (std.mem.eql(u8, delta_type, "thinking_delta")) {
+                        const fragment = try str(try field(delta, "thinking"));
+                        try appendBounded(self.allocator, &t.text, fragment);
+                        if (fragment.len > 0) try self.emit(.{ .thinking_delta = fragment });
+                    } else if (std.mem.eql(u8, delta_type, "signature_delta")) {
+                        const sig_frag = try str(try field(delta, "signature"));
+                        try appendBounded(self.allocator, &t.signature, sig_frag);
+                    } else return error.InvalidBlockDelta;
+                },
+                .redacted_thinking => return error.InvalidBlockDelta,
                 .tool => |*b| {
                     if (!std.mem.eql(u8, delta_type, "input_json_delta")) return error.InvalidBlockDelta;
                     if (b.args.items.len == 0 and !std.mem.eql(u8, b.initial, "{}")) return error.ConflictingToolInput;
@@ -497,11 +662,24 @@ pub const Decoder = struct {
                         const pending: model.ToolCall = .{ .id = tool.id, .name = tool.name, .arguments = .null };
                         try calls.append(a, try pending.parseArguments(a, arguments));
                     },
-                    .text => if (!self.ended_blocks[block_index]) return error.UnclosedBlock,
+                    .text, .thinking, .redacted_thinking => if (!self.ended_blocks[block_index]) return error.UnclosedBlock,
                 };
             }
             if (reason == .tool_use and calls.items.len == 0) return error.MissingToolCalls;
             if (calls.items.len > 0 and reason != .tool_use) return error.InvalidStopReason;
+            for (self.blocks.items) |maybe| {
+                if (maybe) |block| switch (block) {
+                    .thinking => |t| try self.emit(.{ .thinking_block = .{
+                        .text = t.text.items,
+                        .signature = if (t.signature.items.len > 0) t.signature.items else null,
+                    } }),
+                    .redacted_thinking => |r| try self.emit(.{ .thinking_block = .{
+                        .text = "",
+                        .redacted_data = r.data,
+                    } }),
+                    else => {},
+                };
+            }
             var call_index: usize = 0;
             for (self.blocks.items, 0..) |maybe, block_index| {
                 if (maybe) |block| if (block == .tool) {

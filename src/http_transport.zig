@@ -15,6 +15,53 @@ test "provider request timeout default is five minutes" {
 
 pub const ProxyPolicy = enum { system, none };
 
+/// Reusable thread-safe HTTP/HTTPS keep-alive connection pool and CA cache.
+/// Owned by a long-lived session/harness and shared across turns and subagents.
+pub const ConnectionPool = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    client: std.http.Client,
+    ca_mutex: std.Io.Mutex = .init,
+    custom_ca_path: ?[]u8 = null,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io) ConnectionPool {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .client = .{ .allocator = allocator, .io = io },
+        };
+    }
+
+    pub fn deinit(self: *ConnectionPool) void {
+        self.client.deinit();
+        if (self.custom_ca_path) |p| self.allocator.free(p);
+        self.* = undefined;
+    }
+
+    fn ensureCustomCa(self: *ConnectionPool, cert_file: []const u8) !void {
+        self.ca_mutex.lockUncancelable(self.io);
+        defer self.ca_mutex.unlock(self.io);
+        if (self.custom_ca_path) |existing| {
+            if (std.mem.eql(u8, existing, cert_file)) return;
+        }
+        const now = std.Io.Clock.real.now(self.io);
+        var custom: std.crypto.Certificate.Bundle = .empty;
+        errdefer custom.deinit(self.allocator);
+        try loadCertFile(&custom, self.allocator, self.io, now, cert_file);
+        const duped = try self.allocator.dupe(u8, cert_file);
+        self.client.ca_bundle_lock.lock(self.io) catch {
+            self.allocator.free(duped);
+            return error.Canceled;
+        };
+        defer self.client.ca_bundle_lock.unlock(self.io);
+        self.client.ca_bundle.deinit(self.allocator);
+        self.client.ca_bundle = custom;
+        self.client.now = now;
+        if (self.custom_ca_path) |old| self.allocator.free(old);
+        self.custom_ca_path = duped;
+    }
+};
+
 pub fn retryHint(err: anyerror, status: ?std.http.Status, retry_after_ms: ?u64) model.RetryHint {
     return switch (err) {
         error.HttpRequestFailed => if (status) |code| .{
@@ -57,6 +104,8 @@ pub const Request = struct {
     /// Optional caller-supplied CA bundle (primarily for tests). When null,
     /// loads `SSL_CERT_FILE` (if set) or rescans OS root certificates.
     ca_bundle: ?*std.crypto.Certificate.Bundle = null,
+    /// Optional reusable keep-alive connection pool for direct HTTP/HTTPS calls.
+    pool: ?*ConnectionPool = null,
     timing: ?model.Timing = null,
 };
 
@@ -83,21 +132,22 @@ pub fn postSse(
     };
     const origin_port: u16 = uri.port orelse if (is_https) 443 else 80;
 
-    var http: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer http.deinit();
     var proxy_arena = std.heap.ArenaAllocator.init(allocator);
     defer proxy_arena.deinit();
+
+    var probe_client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer probe_client.deinit();
 
     if (req_opts.proxy_policy == .system) {
         if (req_opts.environ) |env| {
             if (!shouldBypassProxy(env, origin_host.bytes, origin_port)) {
-                try http.initDefaultProxies(proxy_arena.allocator(), env);
+                try probe_client.initDefaultProxies(proxy_arena.allocator(), env);
             }
         }
     }
 
     if (is_https) {
-        if (http.https_proxy) |proxy| {
+        if (probe_client.https_proxy) |proxy| {
             if (!(proxy.host.eql(origin_host) and proxy.port == origin_port and proxy.protocol == .tls)) {
                 return runTunneledPost(
                     allocator,
@@ -115,64 +165,123 @@ pub fn postSse(
         }
     }
 
+    const has_proxy = (is_https and probe_client.https_proxy != null) or (!is_https and probe_client.http_proxy != null);
+    const use_pool = req_opts.pool != null and !has_proxy and req_opts.ca_bundle == null;
+    const http_client: *std.http.Client = if (use_pool) &req_opts.pool.?.client else &probe_client;
+
     // If SSL_CERT_FILE was supplied for direct HTTPS, load it into std.http.Client's
     // bundle so custom roots work identically with and without a proxy.
     if (is_https) {
         if (req_opts.environ) |env| {
             if (env.get("SSL_CERT_FILE")) |cert_file| {
                 if (cert_file.len > 0) {
-                    const now = std.Io.Clock.real.now(io);
-                    var custom: std.crypto.Certificate.Bundle = .empty;
-                    errdefer custom.deinit(allocator);
-                    try loadCertFile(&custom, allocator, io, now, cert_file);
-                    http.now = now;
-                    http.ca_bundle = custom;
+                    if (use_pool) {
+                        try req_opts.pool.?.ensureCustomCa(cert_file);
+                    } else {
+                        const now = std.Io.Clock.real.now(io);
+                        var custom: std.crypto.Certificate.Bundle = .empty;
+                        errdefer custom.deinit(allocator);
+                        try loadCertFile(&custom, allocator, io, now, cert_file);
+                        probe_client.now = now;
+                        probe_client.ca_bundle = custom;
+                    }
                 }
             }
         }
     }
 
-    var req = try http.request(.POST, uri, .{
-        .redirect_behavior = .unhandled,
-        .keep_alive = false,
-        .headers = .{
-            .authorization = if (req_opts.authorization) |value| .{ .override = value } else .omit,
-            .content_type = .{ .override = "application/json" },
-            .accept_encoding = .{ .override = "identity" },
-        },
-        .extra_headers = req_opts.extra_headers,
-    });
-    defer req.deinit();
-    if (req.connection) |conn| {
-        if (req_opts.cancel_socket) |cs| cs.set(io, conn.stream_reader.stream);
-    }
-    defer if (req_opts.cancel_socket) |cs| cs.clear(io);
-
     const body_copy = try allocator.dupe(u8, req_opts.payload);
     defer allocator.free(body_copy);
-    try req.sendBodyComplete(body_copy);
-    model.Timing.finish(req_opts.timing, io, request_started, "http_connect_and_send");
-    const response_started = model.Timing.start(req_opts.timing, io);
-    var response = req.receiveHead(&.{}) catch |err| switch (err) {
-        error.ReadFailed => return if (req.connection) |conn| conn.getReadError() orelse error.ResponseReadFailed else error.ResponseReadFailed,
-        else => |e| return e,
-    };
-    model.Timing.finish(req_opts.timing, io, response_started, "http_wait_for_response_headers");
-    out_status.* = response.head.status;
-    if (response.head.status != .ok) {
-        out_retry_after_ms.* = http_headers.parseRetryAfterMs(response.head);
-        return error.HttpRequestFailed;
-    }
-    if (response.head.content_encoding != .identity) return error.UnsupportedContentEncoding;
-    const content_type = response.head.content_type orelse return error.InvalidContentType;
-    const delimiter = std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len;
-    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, content_type[0..delimiter], " \t"), "text/event-stream")) {
-        return error.InvalidContentType;
-    }
 
-    var transfer_buffer: [8192]u8 = undefined;
-    const body_reader = response.reader(&transfer_buffer);
-    try timedDrainSseStream(allocator, io, req_opts.timing, body_reader, sse_sink, done_flag);
+    const max_attempts: usize = if (use_pool) 2 else 1;
+    var attempt: usize = 0;
+    while (attempt < max_attempts) : (attempt += 1) {
+        var req = try http_client.request(.POST, uri, .{
+            .redirect_behavior = .unhandled,
+            .keep_alive = use_pool,
+            .headers = .{
+                .authorization = if (req_opts.authorization) |value| .{ .override = value } else .omit,
+                .content_type = .{ .override = "application/json" },
+                .accept_encoding = .{ .override = "identity" },
+            },
+            .extra_headers = req_opts.extra_headers,
+        });
+        defer req.deinit();
+        if (req.connection) |conn| {
+            if (req_opts.cancel_socket) |cs| cs.set(io, conn.stream_reader.stream);
+        }
+        defer if (req_opts.cancel_socket) |cs| cs.clear(io);
+
+        req.sendBodyComplete(body_copy) catch |err| {
+            if (use_pool and attempt == 0 and isStalePoolError(err)) {
+                if (req.connection) |conn| conn.closing = true;
+                continue;
+            }
+            return err;
+        };
+        model.Timing.finish(req_opts.timing, io, request_started, "http_connect_and_send");
+        const response_started = model.Timing.start(req_opts.timing, io);
+        var response = req.receiveHead(&.{}) catch |err| {
+            const mapped = switch (err) {
+                error.ReadFailed => if (req.connection) |conn| conn.getReadError() orelse error.ResponseReadFailed else error.ResponseReadFailed,
+                else => err,
+            };
+            if (use_pool and attempt == 0 and isStalePoolError(mapped)) {
+                if (req.connection) |conn| conn.closing = true;
+                continue;
+            }
+            return mapped;
+        };
+        model.Timing.finish(req_opts.timing, io, response_started, "http_wait_for_response_headers");
+        out_status.* = response.head.status;
+        if (response.head.status != .ok) {
+            out_retry_after_ms.* = http_headers.parseRetryAfterMs(response.head);
+            return error.HttpRequestFailed;
+        }
+        if (response.head.content_encoding != .identity) return error.UnsupportedContentEncoding;
+        const content_type = response.head.content_type orelse return error.InvalidContentType;
+        const delimiter = std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, content_type[0..delimiter], " \t"), "text/event-stream")) {
+            return error.InvalidContentType;
+        }
+
+        var transfer_buffer: [8192]u8 = undefined;
+        const body_reader = response.reader(&transfer_buffer);
+        try timedDrainSseStream(allocator, io, req_opts.timing, body_reader, sse_sink, done_flag);
+        if (use_pool) drainTrailingEof(body_reader);
+        return;
+    }
+}
+
+fn isStalePoolError(err: anyerror) bool {
+    return switch (err) {
+        error.HttpConnectionClosing,
+        error.ConnectionResetByPeer,
+        error.BrokenPipe,
+        error.WriteFailed,
+        error.EndOfStream,
+        error.ResponseReadFailed,
+        error.TlsConnectionTruncated,
+        => true,
+        else => false,
+    };
+}
+
+fn drainTrailingEof(body_reader: *std.Io.Reader) void {
+    var discard: [1024]u8 = undefined;
+    var drained: usize = 0;
+    while (drained < 4096) {
+        const buffered = body_reader.buffered();
+        if (buffered.len > 0) {
+            body_reader.toss(buffered.len);
+            drained += buffered.len;
+            continue;
+        }
+        var vec = [_][]u8{&discard};
+        const n = body_reader.readVec(&vec) catch return;
+        if (n == 0) return;
+        drained += n;
+    }
 }
 
 fn runTunneledPost(

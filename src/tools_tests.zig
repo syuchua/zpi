@@ -327,3 +327,23 @@ test "bash streams incremental tool_update chunks via on_update" {
     defer a.free(joined);
     try std.testing.expectEqualStrings("tick1\ntick2", joined);
 }
+
+test "read tool returns multimodal Image payload for PNG files while still rejecting arbitrary binary" {
+    const a = std.testing.allocator;
+    var set = try tools_mod.ToolSet.init(a);
+    defer set.deinit();
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    const png_bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake";
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "screen.png", .data = png_bytes });
+    const img_res = try Fixture.run(set.tools[0], fixture.context(), "{\"path\":\"screen.png\"}");
+    try std.testing.expect(!img_res.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, img_res.text, "[image image/png") != null);
+    try std.testing.expectEqual(@as(usize, 1), img_res.images.len);
+    try std.testing.expectEqualStrings("image/png", img_res.images[0].mime_type);
+    try std.testing.expectEqualSlices(u8, png_bytes, img_res.images[0].bytes);
+
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "raw.bin", .data = "\x00\x01\x02\x03" });
+    try std.testing.expectError(error.NotUtf8Text, Fixture.run(set.tools[0], fixture.context(), "{\"path\":\"raw.bin\"}"));
+}

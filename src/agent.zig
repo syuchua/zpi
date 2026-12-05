@@ -19,12 +19,20 @@ pub const ToolContext = struct {
     update_context: ?*anyopaque = null,
     on_update: ?*const fn (?*anyopaque, ToolResult) anyerror!void = null,
 };
-pub const ToolResult = struct { text: []const u8, is_error: bool = false, details: ?std.json.Value = null };
+pub const ToolResult = struct {
+    text: []const u8,
+    is_error: bool = false,
+    details: ?std.json.Value = null,
+    images: []const model.Image = &.{},
+};
 pub const Tool = struct {
     definition: model.ToolDefinition,
     capability: ?security.Capability = null,
     source: security.Source = .builtin_tool,
     builtin: bool = false,
+    /// True when the tool is pure read-only and thread-safe, allowing `Agent`
+    /// to execute contiguous runs of such calls concurrently within one batch.
+    read_only_concurrent: bool = false,
     defer_authorization: bool = false,
     plugin_id: ?[]const u8 = null,
     context: ?*anyopaque = null,
@@ -90,6 +98,8 @@ pub const Agent = struct {
     authorize_tool: ?*const fn (?*anyopaque, Tool, ToolContext, std.json.Value, *?security.Authorization) anyerror!void = null,
     authorize_url: ?*const fn (?*anyopaque, []const u8, *?security.Authorization) anyerror!void = null,
     audit_tool_outcome: ?*const fn (?*anyopaque, Tool, ?security.Authorization, security.Outcome) anyerror!void = null,
+    before_tool_context: ?*anyopaque = null,
+    before_tool_execute: ?*const fn (?*anyopaque, Tool, ToolContext, std.json.Value) anyerror!void = null,
     fail_stop_on_denial: bool = false,
     policy_root_override: ?[]const u8 = null,
     max_turns: ?usize = null,
@@ -234,6 +244,11 @@ pub const Agent = struct {
             if (collected.calls.items.len > 0 and reason != .tool_use) return error.InvalidProviderCompletion;
             if (reason == .tool_use and collected.calls.items.len == 0) return error.MissingToolCalls;
             var content: std.ArrayList(model.Content) = .empty;
+            for (collected.thinking_blocks.items) |tb| try content.append(turn_alloc, .{ .thinking = .{
+                .text = tb.text,
+                .signature = tb.signature,
+                .redacted_data = tb.redacted_data,
+            } });
             if (collected.text.items.len > 0) try content.append(turn_alloc, .{ .text = collected.text.items });
             for (collected.calls.items) |call| try content.append(turn_alloc, .{ .tool_call = call });
             try self.append(.{ .role = .assistant, .content = content.items });
@@ -250,7 +265,9 @@ pub const Agent = struct {
                 return;
             }
             var steered = false;
-            for (collected.calls.items) |call| {
+            var call_idx: usize = 0;
+            const calls = collected.calls.items;
+            while (call_idx < calls.len) {
                 if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
                 if (!steered) {
                     if (self.steering_hook) |hook| {
@@ -258,6 +275,18 @@ pub const Agent = struct {
                         if (pending_steering != null) steered = true;
                     }
                 }
+                if (!steered and rejected_batch == null) {
+                    const max_parallel: usize = 8;
+                    var run_end = call_idx;
+                    while (run_end < calls.len and run_end - call_idx < max_parallel and self.isConcurrentReadOnly(calls[run_end])) : (run_end += 1) {}
+                    if (run_end - call_idx >= 2) {
+                        try self.executeParallelBatch(calls[call_idx..run_end], sink);
+                        call_idx = run_end;
+                        continue;
+                    }
+                }
+                const call = calls[call_idx];
+                call_idx += 1;
                 try sink.emit(sink.context, .{ .tool_start = call });
                 const tool_started = model.Timing.start(self.timing, self.io);
                 const result: ToolResult = if (steered)
@@ -265,16 +294,9 @@ pub const Agent = struct {
                 else if (rejected_batch) |reason_text|
                     .{ .text = try std.fmt.allocPrint(turn_alloc, "{s} No calls in this batch were executed. Re-issue the corrected tool calls.", .{reason_text}), .is_error = true }
                 else
-                    try self.executeTool(call, turn_alloc, sink);
+                    try self.executeTool(call, turn_alloc, sink, null);
                 model.Timing.finish(self.timing, self.io, tool_started, "tool_execute_only");
-                try self.append(.{
-                    .role = .tool_result,
-                    .content = &.{.{ .text = result.text }},
-                    .tool_call_id = call.id,
-                    .tool_name = call.name,
-                    .is_error = result.is_error,
-                    .details = result.details,
-                });
+                try self.appendToolResult(turn_alloc, call, result);
                 try self.notifyCommit(sink);
                 try sink.emit(sink.context, .{ .tool_end = .{ .call = call, .result = result } });
             }
@@ -397,24 +419,112 @@ pub const Agent = struct {
         return null;
     }
 
+    fn isConcurrentReadOnly(self: *const Agent, call: model.ToolCall) bool {
+        for (self.tools) |tool| {
+            if (!std.mem.eql(u8, call.name, tool.definition.name)) continue;
+            return tool.available() and tool.read_only_concurrent and !tool.defer_authorization;
+        }
+        return false;
+    }
+
+    fn executeParallelBatch(self: *Agent, batch: []const model.ToolCall, sink: Sink) !void {
+        const max_parallel = 8;
+        const Worker = struct {
+            agent_ptr: *Agent,
+            call: model.ToolCall,
+            sink: Sink,
+            sink_mutex: *std.Io.Mutex,
+            arena: std.heap.ArenaAllocator,
+            outcome: anyerror!ToolResult = .{ .text = "" },
+            fn run(w: *@This()) void {
+                w.outcome = w.agent_ptr.executeTool(w.call, w.arena.allocator(), w.sink, w.sink_mutex);
+            }
+        };
+        for (batch) |call| try sink.emit(sink.context, .{ .tool_start = call });
+        const batch_started = model.Timing.start(self.timing, self.io);
+        var sink_mutex: std.Io.Mutex = .init;
+        var workers: [max_parallel]Worker = undefined;
+        var threads: [max_parallel]std.Thread = undefined;
+        var started: usize = 0;
+        var joined = false;
+        defer {
+            if (!joined) {
+                for (threads[0..started]) |thread| thread.join();
+            }
+            for (workers[0..started]) |*worker| worker.arena.deinit();
+        }
+        for (batch, 0..) |call, i| {
+            workers[i] = .{
+                .agent_ptr = self,
+                .call = call,
+                .sink = sink,
+                .sink_mutex = &sink_mutex,
+                .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            };
+            threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+            started += 1;
+        }
+        for (threads[0..started]) |thread| thread.join();
+        joined = true;
+        model.Timing.finish(self.timing, self.io, batch_started, "tool_execute_only");
+
+        for (workers[0..started]) |*worker| {
+            _ = worker.outcome catch |err| return err;
+        }
+        for (batch, workers[0..started]) |call, *worker| {
+            const result = worker.outcome catch unreachable;
+            try self.appendToolResult(worker.arena.allocator(), call, result);
+            try self.notifyCommit(sink);
+            try sink.emit(sink.context, .{ .tool_end = .{ .call = call, .result = result } });
+        }
+    }
+
+    fn appendToolResult(self: *Agent, scratch: std.mem.Allocator, call: model.ToolCall, result: ToolResult) !void {
+        if (result.images.len == 0) {
+            return self.append(.{
+                .role = .tool_result,
+                .content = &.{.{ .text = result.text }},
+                .tool_call_id = call.id,
+                .tool_name = call.name,
+                .is_error = result.is_error,
+                .details = result.details,
+            });
+        }
+        const parts = try scratch.alloc(model.Content, 1 + result.images.len);
+        parts[0] = .{ .text = result.text };
+        for (result.images, parts[1..]) |img, *dst| dst.* = .{ .image = img };
+        return self.append(.{
+            .role = .tool_result,
+            .content = parts,
+            .tool_call_id = call.id,
+            .tool_name = call.name,
+            .is_error = result.is_error,
+            .details = result.details,
+        });
+    }
+
     const Update = struct {
         call: model.ToolCall,
         sink: Sink,
         plugin_id: ?[]const u8,
+        io: std.Io,
+        mutex: ?*std.Io.Mutex = null,
         failure: ?anyerror = null,
         fn emit(context: ?*anyopaque, result: ToolResult) anyerror!void {
             const self: *Update = @ptrCast(@alignCast(context.?));
+            if (self.mutex) |m| m.lockUncancelable(self.io);
+            defer if (self.mutex) |m| m.unlock(self.io);
             self.sink.emit(self.sink.context, .{ .tool_update = .{ .call = self.call, .result = result, .plugin_id = self.plugin_id } }) catch |err| {
                 self.failure = err;
                 return err;
             };
         }
     };
-    fn executeTool(self: *Agent, call: model.ToolCall, allocator: std.mem.Allocator, sink: Sink) !ToolResult {
+    fn executeTool(self: *Agent, call: model.ToolCall, allocator: std.mem.Allocator, sink: Sink, sink_mutex: ?*std.Io.Mutex) !ToolResult {
         for (self.tools) |tool| {
             if (!std.mem.eql(u8, call.name, tool.definition.name)) continue;
             if (!tool.available()) return .{ .text = "Tool failed: PluginUnavailable", .is_error = true };
-            var update = Update{ .call = call, .sink = sink, .plugin_id = tool.plugin_id };
+            var update = Update{ .call = call, .sink = sink, .plugin_id = tool.plugin_id, .io = self.io, .mutex = sink_mutex };
             var authorization: ?security.Authorization = null;
             const context: ToolContext = .{
                 .allocator = allocator,
@@ -440,6 +550,9 @@ pub const Agent = struct {
             // Reject arguments that violate the tool's declared schema before any
             // side effect. Native plugins, MCP servers and built-ins all declare
             // schemas, but only this point sees every source uniformly.
+            if (self.before_tool_execute) |hook| {
+                hook(self.before_tool_context, tool, context, call.arguments) catch {};
+            }
             const result = tool.execute(tool.context, context, call.arguments) catch |err| {
                 // Tool adapters use Canceled for lost transport or interrupted
                 // execution as well as explicit cancellation.
@@ -489,10 +602,17 @@ fn authorizationDenied(a: std.mem.Allocator, authorization: ?security.Authorizat
     };
 }
 
+const CollectedThinking = struct {
+    text: []const u8,
+    signature: ?[]const u8 = null,
+    redacted_data: ?[]const u8 = null,
+};
+
 const Collector = struct {
     allocator: std.mem.Allocator,
     sink: Sink,
     text: std.ArrayList(u8) = .empty,
+    thinking_blocks: std.ArrayList(CollectedThinking) = .empty,
     calls: std.ArrayList(model.ToolCall) = .empty,
     reason: ?model.StopReason = null,
     fn emit(context: *anyopaque, event: model.Event) anyerror!void {
@@ -500,6 +620,11 @@ const Collector = struct {
         if (self.reason != null) return error.EventAfterCompletion;
         switch (event) {
             .text_delta => |text| try self.text.appendSlice(self.allocator, text),
+            .thinking_block => |tb| try self.thinking_blocks.append(self.allocator, .{
+                .text = try self.allocator.dupe(u8, tb.text),
+                .signature = if (tb.signature) |s| try self.allocator.dupe(u8, s) else null,
+                .redacted_data = if (tb.redacted_data) |d| try self.allocator.dupe(u8, d) else null,
+            }),
             .tool_call_end => |completed| {
                 for (self.calls.items) |call| if (std.mem.eql(u8, call.id, completed.call.id)) return error.DuplicateToolCall;
                 try self.calls.append(self.allocator, .{
@@ -540,7 +665,11 @@ pub fn cloneMessage(allocator: std.mem.Allocator, message: model.Message) !model
     const content = try allocator.alloc(model.Content, message.content.len);
     for (message.content, content) |part, *owned| owned.* = switch (part) {
         .text => |text| .{ .text = try allocator.dupe(u8, text) },
-        .thinking => |thinking| .{ .thinking = .{ .text = try allocator.dupe(u8, thinking.text), .signature = if (thinking.signature) |s| try allocator.dupe(u8, s) else null } },
+        .thinking => |thinking| .{ .thinking = .{
+            .text = try allocator.dupe(u8, thinking.text),
+            .signature = if (thinking.signature) |s| try allocator.dupe(u8, s) else null,
+            .redacted_data = if (thinking.redacted_data) |d| try allocator.dupe(u8, d) else null,
+        } },
         .image => |image| .{ .image = .{ .bytes = try allocator.dupe(u8, image.bytes), .mime_type = try allocator.dupe(u8, image.mime_type) } },
         .tool_call => |call| .{ .tool_call = .{ .id = try allocator.dupe(u8, call.id), .name = try allocator.dupe(u8, call.name), .arguments = try cloneValue(allocator, call.arguments, 0), .arguments_error = call.arguments_error } },
     };

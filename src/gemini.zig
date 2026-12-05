@@ -27,6 +27,7 @@ pub const Client = struct {
     config: Config,
     environ: ?*const std.process.Environ.Map = null,
     proxy_policy: ProxyPolicy = .system,
+    http_pool: ?*http_transport.ConnectionPool = null,
     cancel: ?model.Cancel = null,
     timing: ?model.Timing = null,
     status: ?std.http.Status = null,
@@ -138,6 +139,7 @@ pub const Client = struct {
             .payload = payload,
             .environ = self.environ,
             .proxy_policy = self.proxy_policy,
+            .pool = self.http_pool,
             .cancel_socket = cancel_socket,
             .timing = self.timing,
         }, decoder.sseSink(), &decoder.done, &self.status, &self.retry_after_ms);
@@ -205,12 +207,15 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
             try json.objectField("response");
             try json.beginObject();
             try json.objectField(if (message.is_error) "error" else "result");
-            const joined = try collectText(a, message.content);
+            const joined = try collectToolResultText(a, message.content);
             defer a.free(joined);
             try json.write(joined);
             try json.endObject();
             try json.endObject();
             try json.endObject();
+            for (message.content) |part| {
+                if (part == .image) try writeInlineImagePart(&json, part.image);
+            }
 
             tool_result_count += 1;
             continue;
@@ -264,15 +269,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
             },
             .image => |image| {
                 if (message.role != .user) return error.InvalidImageRole;
-                try json.beginObject();
-                try json.objectField("inlineData");
-                try json.beginObject();
-                try json.objectField("mimeType");
-                try json.write(image.mime_type);
-                try json.objectField("data");
-                try image.writeBase64(&json, false);
-                try json.endObject();
-                try json.endObject();
+                try writeInlineImagePart(&json, image);
                 emitted_parts += 1;
             },
             .tool_call => |call| {
@@ -410,6 +407,29 @@ fn collectText(a: std.mem.Allocator, content: []const model.Content) ![]u8 {
         else => return error.UnsupportedContent,
     };
     return out.toOwnedSlice(a);
+}
+
+fn collectToolResultText(a: std.mem.Allocator, content: []const model.Content) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (content) |part| switch (part) {
+        .text => |text| try out.appendSlice(a, text),
+        .image => {},
+        else => return error.UnsupportedContent,
+    };
+    return out.toOwnedSlice(a);
+}
+
+fn writeInlineImagePart(json: *std.json.Stringify, image: model.Image) !void {
+    try json.beginObject();
+    try json.objectField("inlineData");
+    try json.beginObject();
+    try json.objectField("mimeType");
+    try json.write(image.mime_type);
+    try json.objectField("data");
+    try image.writeBase64(json, false);
+    try json.endObject();
+    try json.endObject();
 }
 
 pub const Decoder = struct {

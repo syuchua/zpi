@@ -35,6 +35,7 @@ pub const Settings = struct {
     default_thinking_level: ?zpi.model.ThinkingLevel = null,
     model_thinking_levels: []const ModelThinkingEntry = &.{},
     default_tools: ?[]const []const u8 = null,
+    plugins: []const []const u8 = &.{},
     subagent_isolation: ?SubagentIsolation = null,
     compaction: zpi.compaction.Settings = .{},
     compaction_overrides: []const ModelCompactionEntry = &.{},
@@ -84,6 +85,13 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, launch_cwd: []const u8, en
         const base = std.fs.path.dirname(settings_path) orelse launch_cwd;
         if (settings.audit_log) |value| settings.audit_log = try resolveSettingPath(allocator, base, env, value);
         if (settings.security_policy) |value| settings.security_policy = try resolveSettingPath(allocator, base, env, value);
+        if (settings.plugins.len > 0) {
+            const resolved_plugins = try allocator.alloc([]const u8, settings.plugins.len);
+            for (settings.plugins, resolved_plugins) |value, *dst| {
+                dst.* = try resolveSettingPath(allocator, base, env, value);
+            }
+            settings.plugins = resolved_plugins;
+        }
     }
     return settings;
 }
@@ -199,6 +207,15 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
         }
         out.default_tools = list;
     }
+    if (obj.get("plugins")) |v| {
+        if (v != .array or v.array.items.len > 8) return error.InvalidSettings;
+        var list = try allocator.alloc([]const u8, v.array.items.len);
+        for (v.array.items, 0..) |item, i| {
+            if (item != .string or item.string.len == 0 or std.mem.indexOfScalar(u8, item.string, 0) != null or !std.unicode.utf8ValidateSlice(item.string)) return error.InvalidSettings;
+            list[i] = item.string;
+        }
+        out.plugins = list;
+    }
     if (obj.get("subagentIsolation")) |v| {
         if (v != .string) return error.InvalidSettings;
         out.subagent_isolation = std.meta.stringToEnum(SubagentIsolation, v.string) orelse return error.InvalidSettings;
@@ -308,6 +325,7 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
         \\  "defaultThinkingLevel": "medium",
         \\  "modelThinkingLevels": { "openai/gpt-5": "high" },
         \\  "defaultTools": ["-bash", "+grep"],
+        \\  "plugins": ["./my-plugin"],
         \\  "subagentIsolation": "auto",
         \\  "maxTurns": 80,
         \\  "sessionDir": "~/custom-sessions",
@@ -350,6 +368,8 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
     try std.testing.expectEqual(zpi.model.ThinkingLevel.medium, (try s.thinkingFor(arena.allocator(), "anthropic", "claude-sonnet-4-5")).?);
     try std.testing.expectEqual(@as(usize, 2), s.default_tools.?.len);
     try std.testing.expectEqualStrings("-bash", s.default_tools.?[0]);
+    try std.testing.expectEqual(@as(usize, 1), s.plugins.len);
+    try std.testing.expect(std.mem.endsWith(u8, s.plugins[0], "/my-plugin"));
     try std.testing.expectEqual(SubagentIsolation.auto, s.subagent_isolation.?);
     try std.testing.expectEqual(@as(?usize, 80), s.max_turns);
     var default_dir = std.testing.tmpDir(.{});

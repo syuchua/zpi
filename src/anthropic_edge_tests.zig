@@ -82,7 +82,7 @@ test "Anthropic propagates sink failures and ignores unknown SSE extensions" {
     try framing.feed("event: ping\ndata: {}\n\nevent: future_event\ndata: not-json\n\nevent: message_start\ndata: " ++ start ++ "\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\nevent: future_event\ndata: not-json\n\n", other.sseSink());
     try std.testing.expect(capture.done);
 }
-test "Anthropic request rejects missing or intervening tool results and signed replay" {
+test "Anthropic request rejects missing or intervening tool results and replays signed thinking" {
     const config: anthropic.Config = .{ .endpoint = "unused", .api_key = "", .model_id = "fixture" };
     const call: model.Message = .{ .role = .assistant, .content = &.{.{ .tool_call = .{ .id = "call", .name = "read", .arguments = .{ .object = .empty } } }} };
     const user: model.Message = .{ .role = .user, .content = &.{.{ .text = "intervening" }} };
@@ -90,5 +90,7 @@ test "Anthropic request rejects missing or intervening tool results and signed r
     try std.testing.expectError(error.MissingToolResult, anthropic.encodeRequest(a, config, &.{call}, &.{}));
     try std.testing.expectError(error.MissingToolResult, anthropic.encodeRequest(a, config, &.{ call, user, result }, &.{}));
     try std.testing.expectError(error.OrphanToolResult, anthropic.encodeRequest(a, config, &.{result}, &.{}));
-    try std.testing.expectError(error.UnsupportedThinkingReplay, anthropic.encodeRequest(a, config, &.{.{ .role = .assistant, .content = &.{.{ .thinking = .{ .text = "reason", .signature = "signature" } }} }}, &.{}));
+    const replayed = try anthropic.encodeRequest(a, config, &.{.{ .role = .assistant, .content = &.{.{ .thinking = .{ .text = "reason", .signature = "signature" } }} }}, &.{});
+    defer a.free(replayed);
+    try std.testing.expect(std.mem.indexOf(u8, replayed, "\"signature\":\"signature\"") != null);
 }

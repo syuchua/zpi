@@ -605,6 +605,135 @@ pub fn runMcp(
     return error.InvalidMcpArguments;
 }
 
+/// Interactive first-run onboarding when launched in a TTY with no configured
+/// provider credentials. Saves credentials (mode 0600) and defaultProvider/Model.
+/// Returns true if setup completed, false if the user chose to cancel.
+pub fn runFirstRunOnboarding(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    input_file: std.Io.File,
+    writer: *std.Io.Writer,
+) !bool {
+    const Choice = struct {
+        key: []const u8,
+        provider: [:0]const u8,
+        default_model: []const u8,
+        label: []const u8,
+        oauth_only: bool = false,
+        supports_oauth: bool = false,
+    };
+    const choices = [_]Choice{
+        .{ .key = "1", .provider = "openai", .default_model = "gpt-5.2", .label = "OpenAI (API key)" },
+        .{ .key = "2", .provider = "anthropic", .default_model = "claude-sonnet-4-5", .label = "Anthropic (API key or OAuth)", .supports_oauth = true },
+        .{ .key = "3", .provider = "gemini", .default_model = "gemini-2.5-pro", .label = "Google Gemini (API key or OAuth)", .supports_oauth = true },
+        .{ .key = "4", .provider = "openai-codex", .default_model = "gpt-5.3-codex", .label = "OpenAI Codex / ChatGPT Plus (OAuth)", .oauth_only = true, .supports_oauth = true },
+        .{ .key = "5", .provider = "github-copilot", .default_model = "gpt-4.1", .label = "GitHub Copilot (OAuth)", .oauth_only = true, .supports_oauth = true },
+        .{ .key = "6", .provider = "openrouter", .default_model = "anthropic/claude-sonnet-4.5", .label = "OpenRouter (API key)" },
+    };
+
+    try writer.writeAll("\nWelcome to Zpi — no provider credentials are configured yet.\n\nChoose a provider to set up:\n");
+    for (choices) |c| {
+        try writer.print("  {s}) {s}\n", .{ c.key, c.label });
+    }
+    try writer.writeAll("  q) Cancel\n\nSelection [1-6/q]: ");
+    try writer.flush();
+
+    const sel_raw = (try readOnboardingLine(a, io, input_file, false)) orelse return false;
+    const sel = std.mem.trim(u8, sel_raw, " \t\r\n");
+    if (sel.len == 0 or std.ascii.eqlIgnoreCase(sel, "q") or std.ascii.eqlIgnoreCase(sel, "quit")) return false;
+
+    const chosen: Choice = for (choices) |c| {
+        if (std.mem.eql(u8, sel, c.key) or std.ascii.eqlIgnoreCase(sel, c.provider)) break c;
+    } else {
+        try writer.writeAll("Invalid selection. Run `zpi auth login <provider>` or `zpi auth set <provider> --stdin` anytime.\n");
+        try writer.flush();
+        return false;
+    };
+
+    var use_oauth = chosen.oauth_only;
+    if (chosen.supports_oauth and !chosen.oauth_only) {
+        try writer.print("Use [1] API key or [2] OAuth login for {s}? [1]: ", .{chosen.provider});
+        try writer.flush();
+        const mode_raw = (try readOnboardingLine(a, io, input_file, false)) orelse return false;
+        const mode = std.mem.trim(u8, mode_raw, " \t\r\n");
+        if (std.mem.eql(u8, mode, "2") or std.ascii.eqlIgnoreCase(mode, "oauth")) use_oauth = true;
+    }
+
+    if (use_oauth) {
+        const login_args = [_][:0]const u8{ "login", chosen.provider };
+        try runAuth(io, a, launch_cwd, env, &login_args, null, writer);
+    } else {
+        // Disable terminal echo BEFORE printing the prompt so fast paste /
+        // automated PTY input cannot echo the secret before tcsetattr runs.
+        var saved_termios: ?std.posix.termios = null;
+        if (input_file.isTty(io) catch false) {
+            if (std.posix.tcgetattr(input_file.handle)) |orig| {
+                var no_echo = orig;
+                no_echo.lflag.ECHO = false;
+                std.posix.tcsetattr(input_file.handle, .NOW, no_echo) catch {};
+                saved_termios = orig;
+            } else |_| {}
+        }
+        defer if (saved_termios) |orig| {
+            std.posix.tcsetattr(input_file.handle, .NOW, orig) catch {};
+        };
+
+        try writer.print("Paste {s} API key (input hidden): ", .{chosen.provider});
+        try writer.flush();
+        const secret_raw = (try readOnboardingLine(a, io, input_file, false)) orelse return false;
+        try writer.writeByte('\n');
+        const secret = std.mem.trim(u8, secret_raw, " \t\r\n");
+        if (secret.len == 0) return false;
+        const saved_path = try oauth.save(a, io, env, chosen.provider, .{
+            .kind = .api_key,
+            .access = secret,
+        });
+        defer a.free(saved_path);
+        try writer.print("Saved {s} API key to {s} (mode 0600).\n", .{ chosen.provider, saved_path });
+    }
+
+    const default_spec = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ chosen.provider, chosen.default_model }, 0);
+    defer a.free(default_spec);
+    const set_default_args = [_][:0]const u8{ "set-default", default_spec };
+    runModels(io, a, launch_cwd, env, &set_default_args, writer) catch {};
+    try writer.writeAll("Setup complete — starting Zpi...\n\n");
+    try writer.flush();
+    return true;
+}
+
+fn readOnboardingLine(a: std.mem.Allocator, io: std.Io, file: std.Io.File, hide_echo: bool) !?[]u8 {
+    var saved_termios: ?std.posix.termios = null;
+    if (hide_echo and (file.isTty(io) catch false)) {
+        if (std.posix.tcgetattr(file.handle)) |orig| {
+            var no_echo = orig;
+            no_echo.lflag.ECHO = false;
+            std.posix.tcsetattr(file.handle, .NOW, no_echo) catch {};
+            saved_termios = orig;
+        } else |_| {}
+    }
+    defer if (saved_termios) |orig| {
+        std.posix.tcsetattr(file.handle, .NOW, orig) catch {};
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var byte: [1]u8 = undefined;
+    while (out.items.len < 4096) {
+        const n = file.readStreaming(io, &.{&byte}) catch return null;
+        if (n == 0) {
+            if (out.items.len == 0) return null;
+            break;
+        }
+        if (byte[0] == '\n') break;
+        if (byte[0] == '\r') continue;
+        if (byte[0] == 0x03 or byte[0] == 0x04) return null;
+        try out.append(a, byte[0]);
+    }
+    return try out.toOwnedSlice(a);
+}
+
 fn collectSyncTargets(
     a: std.mem.Allocator,
     io: std.Io,

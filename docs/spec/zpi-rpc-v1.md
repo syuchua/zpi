@@ -217,6 +217,7 @@ All commands below require the server to be idle (`AgentBusy` otherwise):
 | `error` | `error_code` | Turn-level failure emitted before settlement. |
 | `turn_end` | `turnId`, `aborted`, `elapsedMs`, optional `stopReason`, `usage` | Emitted right before `agent_settled` when `capabilities.turnEvents` is negotiated `true`. |
 | `goal_update` | `phase`, `iteration`, `maxIterations`, optional `detail` | Emitted during `/goal` autonomous loops when `capabilities.turnEvents` is negotiated `true`. |
+| `plugin_diagnostic` | `pluginId`, `phase`, `code` | Emitted for first-party JS/TS plugin lifecycle diagnostics when `capabilities.turnEvents` is negotiated `true`. |
 | `agent_settled` | `aborted` | Settlement barrier for every started turn. |
 
 ## Lifecycle and security

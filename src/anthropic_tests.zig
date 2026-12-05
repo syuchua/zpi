@@ -5,6 +5,10 @@ const sse = @import("sse");
 const a = std.testing.allocator;
 const Capture = struct {
     text: std.ArrayList(u8) = .empty,
+    thinking: std.ArrayList(u8) = .empty,
+    thinking_blocks: usize = 0,
+    last_signature: ?[]u8 = null,
+    last_redacted: ?[]u8 = null,
     calls: usize = 0,
     rejected_calls: usize = 0,
     starts: usize = 0,
@@ -17,6 +21,14 @@ const Capture = struct {
         const self: *Capture = @ptrCast(@alignCast(ctx));
         switch (event) {
             .text_delta => |t| try self.text.appendSlice(a, t),
+            .thinking_delta => |t| try self.thinking.appendSlice(a, t),
+            .thinking_block => |tb| {
+                self.thinking_blocks += 1;
+                if (self.last_signature) |old| a.free(old);
+                self.last_signature = if (tb.signature) |s| try a.dupe(u8, s) else null;
+                if (self.last_redacted) |old| a.free(old);
+                self.last_redacted = if (tb.redacted_data) |d| try a.dupe(u8, d) else null;
+            },
             .tool_call_start => self.starts += 1,
             .tool_call_end => |t| {
                 try std.testing.expect(t.call.arguments == .object);
@@ -30,6 +42,9 @@ const Capture = struct {
     }
     fn deinit(self: *Capture) void {
         self.text.deinit(a);
+        self.thinking.deinit(a);
+        if (self.last_signature) |old| a.free(old);
+        if (self.last_redacted) |old| a.free(old);
     }
 };
 const start = "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":0,\"cache_read_input_tokens\":7}}}";
@@ -89,14 +104,27 @@ test "Anthropic marks malformed arguments and rejects duplicate IDs before emitt
         }
     }
 }
-test "Anthropic rejects unsupported thinking and closed block deltas" {
+test "Anthropic decodes thinking with signature and redacted_thinking and rejects closed block deltas" {
     var capture: Capture = .{};
     defer capture.deinit();
     var decoder = anthropic.Decoder.init(a, capture.sink());
     defer decoder.deinit();
     try feed(&decoder, start);
-    try std.testing.expectError(error.ThinkingUnsupported, feed(&decoder, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"x\"}}"));
-    try std.testing.expectError(error.DecoderFailed, feed(&decoder, start));
+    try feed(&decoder, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"step 1\"}}");
+    try feed(&decoder, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\" -> step 2\"}}");
+    try feed(&decoder, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc\"}}");
+    try feed(&decoder, "{\"type\":\"content_block_stop\",\"index\":0}");
+    try feed(&decoder, "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"enc_blob\"}}");
+    try feed(&decoder, "{\"type\":\"content_block_stop\",\"index\":1}");
+    try feed(&decoder, "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"done\"}}");
+    try feed(&decoder, "{\"type\":\"content_block_stop\",\"index\":2}");
+    try feed(&decoder, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}");
+    try feed(&decoder, "{\"type\":\"message_stop\"}");
+    try std.testing.expectEqualStrings("step 1 -> step 2", capture.thinking.items);
+    try std.testing.expectEqual(@as(usize, 2), capture.thinking_blocks);
+    try std.testing.expectEqualStrings("enc_blob", capture.last_redacted.?);
+    try std.testing.expectEqualStrings("done", capture.text.items);
+
     var other = anthropic.Decoder.init(a, capture.sink());
     defer other.deinit();
     try feed(&other, start);
@@ -133,13 +161,17 @@ test "Anthropic request lifts leading system and groups consecutive tool results
     defer a.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
     defer parsed.deinit();
-    try std.testing.expectEqualStrings("instructions", parsed.value.object.get("system").?.string);
+    const sys_blocks = parsed.value.object.get("system").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sys_blocks.len);
+    try std.testing.expectEqualStrings("instructions", sys_blocks[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("ephemeral", sys_blocks[0].object.get("cache_control").?.object.get("type").?.string);
     const wire = parsed.value.object.get("messages").?.array.items;
     try std.testing.expectEqual(@as(usize, 3), wire.len);
     try std.testing.expectEqualStrings("user", wire[2].object.get("role").?.string);
     const results = wire[2].object.get("content").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), results.len);
     try std.testing.expect(results[1].object.get("is_error").?.bool);
+    try std.testing.expectEqualStrings("ephemeral", results[1].object.get("cache_control").?.object.get("type").?.string);
     try std.testing.expectEqual(@as(usize, 2), results[0].object.get("content").?.array.items.len);
     const bad = [_]model.Message{.{ .role = .assistant, .content = &.{.{ .tool_call = .{ .id = "bad/id", .name = "read", .arguments = .{ .object = .empty } } }} }};
     try std.testing.expectError(error.InvalidToolCallId, anthropic.encodeRequest(a, .{ .endpoint = "unused", .api_key = "", .model_id = "fixture" }, &bad, &.{}));
@@ -159,8 +191,50 @@ test "Anthropic clips output from the projected context and leaves defaults unch
         const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
         try std.testing.expectEqual(case.expected, parsed.value.object.get("max_tokens").?.integer);
-        try std.testing.expectEqualStrings("1234567", parsed.value.object.get("system").?.string);
+        try std.testing.expectEqualStrings("1234567", parsed.value.object.get("system").?.array.items[0].object.get("text").?.string);
     }
+}
+
+test "Anthropic encodes extended thinking budget, prompt caching on tools, and replays signed thinking" {
+    const tool_defs = [_]model.ToolDefinition{
+        .{ .name = "read", .description = "Read file", .parameters = .{ .object = .empty } },
+        .{ .name = "write", .description = "Write file", .parameters = .{ .object = .empty } },
+    };
+    const msgs = [_]model.Message{
+        .{ .role = .system, .content = &.{.{ .text = "sys" }} },
+        .{ .role = .user, .content = &.{.{ .text = "hi" }} },
+        .{ .role = .assistant, .content = &.{
+            .{ .thinking = .{ .text = "plan", .signature = "sig_123" } },
+            .{ .thinking = .{ .text = "", .redacted_data = "red_456" } },
+            .{ .thinking = .{ .text = "unsigned_ignored" } },
+            .{ .text = "answer" },
+        } },
+        .{ .role = .user, .content = &.{.{ .text = "next" }} },
+    };
+    const body = try anthropic.encodeRequest(a, .{
+        .endpoint = "unused",
+        .model_id = "claude-sonnet-4-5",
+        .api_key = "",
+        .max_tokens = 2048,
+        .thinking_level = .medium,
+    }, &msgs, &tool_defs);
+    defer a.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 9216), parsed.value.object.get("max_tokens").?.integer);
+    const thk = parsed.value.object.get("thinking").?.object;
+    try std.testing.expectEqualStrings("enabled", thk.get("type").?.string);
+    try std.testing.expectEqual(@as(i64, 8192), thk.get("budget_tokens").?.integer);
+    const wire_tools = parsed.value.object.get("tools").?.array.items;
+    try std.testing.expect(wire_tools[0].object.get("cache_control") == null);
+    try std.testing.expectEqualStrings("ephemeral", wire_tools[1].object.get("cache_control").?.object.get("type").?.string);
+    const asst = parsed.value.object.get("messages").?.array.items[1].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), asst.len);
+    try std.testing.expectEqualStrings("thinking", asst[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("sig_123", asst[0].object.get("signature").?.string);
+    try std.testing.expectEqualStrings("redacted_thinking", asst[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("red_456", asst[1].object.get("data").?.string);
+    try std.testing.expectEqualStrings("text", asst[2].object.get("type").?.string);
 }
 
 const FakeServer = struct {

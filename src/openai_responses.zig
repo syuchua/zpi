@@ -32,6 +32,7 @@ pub const Client = struct {
     config: Config,
     environ: ?*const std.process.Environ.Map = null,
     proxy_policy: ProxyPolicy = .system,
+    http_pool: ?*http_transport.ConnectionPool = null,
     cancel: ?model.Cancel = null,
     timing: ?model.Timing = null,
     status: ?std.http.Status = null,
@@ -126,6 +127,7 @@ pub const Client = struct {
             .payload = payload,
             .environ = self.environ,
             .proxy_policy = self.proxy_policy,
+            .pool = self.http_pool,
             .cancel_socket = cancel_socket,
             .timing = self.timing,
         }, decoder.sseSink(), &decoder.done, &self.status, &self.retry_after_ms);
@@ -314,13 +316,15 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
                 if (call_id.len == 0) return error.MissingToolCallId;
                 var text = std.ArrayList(u8).empty;
                 defer text.deinit(allocator);
+                var has_image = false;
                 for (message.content) |part| switch (part) {
                     .text => |value| {
                         if (text.items.len > 0) try text.append(allocator, '\n');
                         try text.appendSlice(allocator, value);
                     },
+                    .image => has_image = true,
                     .tool_call => return error.InvalidToolCallRole,
-                    .image, .thinking => return error.UnsupportedContent,
+                    .thinking => return error.UnsupportedContent,
                 };
                 const output_text = if (text.items.len == 0) "(no tool output)" else text.items;
                 try json.beginObject();
@@ -329,7 +333,19 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
                 try json.objectField("call_id");
                 try json.write(call_id);
                 try json.objectField("output");
-                try json.write(output_text);
+                if (has_image) {
+                    try json.beginArray();
+                    try json.beginObject();
+                    try json.objectField("type");
+                    try json.write("input_text");
+                    try json.objectField("text");
+                    try json.write(output_text);
+                    try json.endObject();
+                    for (message.content) |part| if (part == .image) try writeImagePart(&json, part.image);
+                    try json.endArray();
+                } else {
+                    try json.write(output_text);
+                }
                 try json.endObject();
                 msg_index += 1;
             },
