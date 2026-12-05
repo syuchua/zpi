@@ -40,10 +40,12 @@ pub const ConversationView = struct {
     body_height: usize = 1,
     tool_layout_width: usize = 0,
     tool_layout_end: usize = 0,
+    max_lines_cap: usize = default_max_lines,
 
     pub const compact_tool_rows = 2;
+    pub const default_max_lines: usize = 32_768;
     const max_tool_lines = 512;
-    const FoldRow = enum { always, output_title, body, hint, expanded_limit, diff_row, diff_columns, diff_hint, thinking_body, thinking_hint };
+    const FoldRow = enum { always, output_title, body, hint, expanded_limit, diff_row, diff_columns, diff_hint, thinking_body, thinking_hint, table_block };
 
     pub const PinnedUser = struct {
         text: []u8,
@@ -59,6 +61,7 @@ pub const ConversationView = struct {
         diff_right: ?[]u8 = null,
         diff_kind: diff_view.Kind = .text,
         diff_emphasize: bool = false,
+        table_source: ?[]u8 = null,
 
         fn diffRow(self: Line) diff_view.Row {
             return .{ .left = self.text, .right = self.diff_right, .kind = self.diff_kind, .emphasize = self.diff_emphasize };
@@ -68,14 +71,22 @@ pub const ConversationView = struct {
             allocator.free(self.text);
             if (self.tool_id) |id| allocator.free(id);
             if (self.diff_right) |right| allocator.free(right);
+            if (self.table_source) |src| allocator.free(src);
         }
     };
 
-    pub const max_lines = 8192;
+    pub const max_lines = default_max_lines;
     const max_line_bytes = 8192;
 
     pub fn init(allocator: std.mem.Allocator) ConversationView {
         return .{ .allocator = allocator };
+    }
+
+    pub fn setMaxLines(self: *ConversationView, cap: usize) void {
+        const clamped = @max(@as(usize, 1024), @min(cap, 262_144));
+        if (self.lines.items.len == 0) {
+            self.max_lines_cap = clamped;
+        }
     }
 
     pub fn deinit(self: *ConversationView) void {
@@ -216,13 +227,24 @@ pub const ConversationView = struct {
             const right = if (row.right) |value| try diff_view.safeLine(self.allocator, value) else null;
             errdefer if (right) |value| self.allocator.free(value);
             try self.appendLine(left, id, .diff_row);
-            const line = &self.lines.items[(self.first + self.lines.items.len - 1) % max_lines];
+            const line = &self.lines.items[(self.first + self.lines.items.len - 1) % self.max_lines_cap];
             line.diff_right = right;
             line.diff_kind = row.kind;
             line.diff_emphasize = row.emphasize;
         }
         if (parsed.truncated) try self.appendLine("… diff truncated", id, .diff_row);
         try self.appendLine("", id, .diff_hint);
+    }
+
+    /// Store a raw Markdown pipe table block as a single logical row so terminal
+    /// resize dynamically re-renders its columns at the new viewport width.
+    pub fn appendMarkdownTable(self: *ConversationView, raw_source: []const u8) !void {
+        if (self.pending.items.len > 0) try self.flush();
+        const owned = try self.allocator.dupe(u8, raw_source);
+        errdefer self.allocator.free(owned);
+        try self.appendLine("", null, .table_block);
+        const line = &self.lines.items[(self.first + self.lines.items.len - 1) % self.max_lines_cap];
+        line.table_source = owned;
     }
 
     /// Recompute previews on resize. New results are appended as whole blocks.
@@ -233,9 +255,9 @@ pub const ConversationView = struct {
         var diff_remaining: usize = diff_view.compact_rows;
         var diff_overflow = false;
         for (start..self.end()) |id| {
-            const line = &self.lines.items[(self.first + id - self.first_id) % max_lines];
+            const line = &self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap];
             switch (line.fold) {
-                .always, .output_title, .thinking_body, .thinking_hint => {},
+                .always, .output_title, .thinking_body, .thinking_hint, .table_block => {},
                 .body => {
                     line.compact_rows = 0;
                     if (remaining == 0) {
@@ -308,10 +330,10 @@ pub const ConversationView = struct {
         const id = if (tool_id) |value| try self.allocator.dupe(u8, value) else null;
         errdefer if (id) |value| self.allocator.free(value);
         const line: Line = .{ .text = owned, .tool_id = id, .fold = fold };
-        if (self.lines.items.len == max_lines) {
+        if (self.lines.items.len == self.max_lines_cap) {
             self.lines.items[self.first].deinit(self.allocator);
             self.lines.items[self.first] = line;
-            self.first = (self.first + 1) % max_lines;
+            self.first = (self.first + 1) % self.max_lines_cap;
             self.first_id += 1;
             while (self.pinned_users.front()) |user| {
                 if (user.row >= self.first_id) break;
@@ -505,6 +527,14 @@ pub const ConversationView = struct {
                         break;
                     }
                 }
+            } else if (self.tableSourceAt(id)) |src| {
+                var lines = std.mem.splitScalar(u8, src, '\n');
+                while (lines.next()) |line| {
+                    if (search.findBytes(line, query) != null) {
+                        try out.append(self.allocator, id);
+                        break;
+                    }
+                }
             } else if (search.findBytes(text, query) != null) try out.append(self.allocator, id);
         }
     }
@@ -547,9 +577,9 @@ pub const ConversationView = struct {
     }
 
     pub fn lineAt(self: *const ConversationView, id: usize) ?[]const u8 {
-        const line = self.lines.items[(self.first + id - self.first_id) % max_lines];
+        const line = self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap];
         return switch (line.fold) {
-            .always, .output_title => line.text,
+            .always, .output_title, .table_block => line.text,
             .body => if (line.compact_rows > 0 or self.expanded(line)) line.text else null,
             .expanded_limit => if (self.expanded(line)) line.text else null,
             .thinking_body => if (self.thinking_expanded orelse self.tools_expanded) line.text else null,
@@ -561,9 +591,15 @@ pub const ConversationView = struct {
         };
     }
 
+    pub fn tableSourceAt(self: *const ConversationView, id: usize) ?[]const u8 {
+        const line = self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap];
+        if (line.fold != .table_block) return null;
+        return line.table_source;
+    }
+
     /// Null for non-body rows. Expanded bodies have no per-line display limit.
     pub fn toolBodyRowLimit(self: *const ConversationView, id: usize) ?usize {
-        const line = self.lines.items[(self.first + id - self.first_id) % max_lines];
+        const line = self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap];
         if (line.fold != .body) return null;
         return if (self.expanded(line)) std.math.maxInt(usize) else line.compact_rows;
     }
@@ -571,7 +607,7 @@ pub const ConversationView = struct {
     pub const ToolRowKind = enum { text, output_title, hint };
 
     pub fn toolRowKind(self: *const ConversationView, id: usize) ?ToolRowKind {
-        const line = self.lines.items[(self.first + id - self.first_id) % max_lines];
+        const line = self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap];
         if (line.tool_id == null) return null;
         return switch (line.fold) {
             .output_title => .output_title,
@@ -581,7 +617,7 @@ pub const ConversationView = struct {
     }
 
     pub fn diffAt(self: *const ConversationView, id: usize) ?diff_view.Row {
-        const line = self.lines.items[(self.first + id - self.first_id) % max_lines];
+        const line = self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap];
         if (line.fold == .diff_columns) return diff_view.columns;
         if (line.fold != .diff_row or line.compact_rows == 0 and !self.expanded(line)) return null;
         return line.diffRow();
@@ -592,7 +628,7 @@ pub const ConversationView = struct {
         const hit = self.hit_rows.items[row - 1] orelse return null;
         const id = hit.id orelse return null;
         if (id < self.first_id or id >= self.end()) return null;
-        return self.lines.items[(self.first + id - self.first_id) % max_lines].tool_id;
+        return self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap].tool_id;
     }
 
     pub fn scrollUp(self: *ConversationView, amount: usize) void {

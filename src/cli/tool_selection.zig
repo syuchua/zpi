@@ -139,7 +139,7 @@ pub fn unmatchedPatterns(out: *std.ArrayList([]const u8), a: std.mem.Allocator, 
 }
 
 fn isDefaultBuiltin(name: []const u8) bool {
-    inline for (.{ "read", "bash", "edit", "write", "grep", "find", "ls", "web_fetch", "get_content", "web_search", "bg_run", "bg_status", "bg_logs", "bg_kill" }) |default_name| {
+    inline for (.{ "read", "bash", "edit", "write", "grep", "find", "ls", "web_fetch", "get_content", "web_search", "bg_run", "bg_status", "bg_logs", "bg_kill", "todo", "ask_user" }) |default_name| {
         if (std.mem.eql(u8, name, default_name)) return true;
     }
     return false;

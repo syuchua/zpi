@@ -23,6 +23,22 @@ pub const ModelThinkingEntry = struct {
 
 pub const SubagentIsolation = enum { shared, worktree, auto };
 
+pub const ShellHookRule = struct {
+    matcher: []const u8 = "*",
+    command: []const u8,
+    timeout_ms: u32 = 10_000,
+};
+
+pub const ShellHooks = struct {
+    pre_tool_use: []const ShellHookRule = &.{},
+    post_tool_use: []const ShellHookRule = &.{},
+    stop: []const ShellHookRule = &.{},
+
+    pub fn isEmpty(self: ShellHooks) bool {
+        return self.pre_tool_use.len == 0 and self.post_tool_use.len == 0 and self.stop.len == 0;
+    }
+};
+
 pub const Settings = struct {
     default_provider: ?[]const u8 = null,
     default_model: ?[]const u8 = null,
@@ -36,6 +52,8 @@ pub const Settings = struct {
     model_thinking_levels: []const ModelThinkingEntry = &.{},
     default_tools: ?[]const []const u8 = null,
     plugins: []const []const u8 = &.{},
+    hooks: ShellHooks = .{},
+    transcript_max_lines: usize = 32_768,
     subagent_isolation: ?SubagentIsolation = null,
     compaction: zpi.compaction.Settings = .{},
     compaction_overrides: []const ModelCompactionEntry = &.{},
@@ -216,6 +234,17 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
         }
         out.plugins = list;
     }
+    if (obj.get("hooks")) |v| {
+        if (v != .object) return error.InvalidSettings;
+        if (v.object.get("preToolUse")) |arr| out.hooks.pre_tool_use = try parseHookRules(allocator, arr);
+        if (v.object.get("postToolUse")) |arr| out.hooks.post_tool_use = try parseHookRules(allocator, arr);
+        if (v.object.get("stop")) |arr| out.hooks.stop = try parseHookRules(allocator, arr);
+    }
+    if (obj.get("transcriptMaxLines")) |v| {
+        const lines = try parseNonNegativeInt(v);
+        if (lines < 1024 or lines > 262_144) return error.InvalidSettings;
+        out.transcript_max_lines = @intCast(lines);
+    }
     if (obj.get("subagentIsolation")) |v| {
         if (v != .string) return error.InvalidSettings;
         out.subagent_isolation = std.meta.stringToEnum(SubagentIsolation, v.string) orelse return error.InvalidSettings;
@@ -293,6 +322,33 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
         if (robj.get("maxAgentDelayMs")) |v| out.retry.max_delay_ms = try parseNonNegativeInt(v);
     }
     return out;
+}
+
+fn parseHookRules(allocator: std.mem.Allocator, value: std.json.Value) ![]const ShellHookRule {
+    if (value != .array or value.array.items.len > 16) return error.InvalidSettings;
+    var list = try allocator.alloc(ShellHookRule, value.array.items.len);
+    for (value.array.items, 0..) |item, i| {
+        if (item != .object) return error.InvalidSettings;
+        const cmd_val = item.object.get("command") orelse return error.InvalidSettings;
+        if (cmd_val != .string or cmd_val.string.len == 0 or std.mem.indexOfScalar(u8, cmd_val.string, 0) != null or !std.unicode.utf8ValidateSlice(cmd_val.string)) return error.InvalidSettings;
+        var matcher: []const u8 = "*";
+        if (item.object.get("matcher")) |m| {
+            if (m != .string or m.string.len == 0 or std.mem.indexOfScalar(u8, m.string, 0) != null or !std.unicode.utf8ValidateSlice(m.string)) return error.InvalidSettings;
+            matcher = m.string;
+        }
+        var timeout_ms: u32 = 10_000;
+        if (item.object.get("timeoutMs")) |t| {
+            const raw = try parseNonNegativeInt(t);
+            if (raw < 100 or raw > 60_000) return error.InvalidSettings;
+            timeout_ms = @intCast(raw);
+        }
+        list[i] = .{
+            .matcher = matcher,
+            .command = cmd_val.string,
+            .timeout_ms = timeout_ms,
+        };
+    }
+    return list;
 }
 
 fn parseNonNegativeInt(v: std.json.Value) !u64 {
@@ -403,4 +459,37 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
     try std.testing.expectEqual(@as(u8, 5), s.retry.max_retries);
     try std.testing.expectEqual(@as(u64, 500), s.retry.base_delay_ms);
     try std.testing.expectEqual(@as(u64, 15000), s.retry.max_delay_ms);
+}
+
+test "settings parses shell hooks and transcriptMaxLines without exposing them to project settings" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "settings.json",
+        .data =
+        \\{
+        \\  "transcriptMaxLines": 65536,
+        \\  "hooks": {
+        \\    "preToolUse": [{ "matcher": "bash", "command": "echo pre", "timeoutMs": 5000 }],
+        \\    "postToolUse": [{ "matcher": "write|edit", "command": "echo post" }],
+        \\    "stop": [{ "command": "echo stop" }]
+        \\  }
+        \\}
+        ,
+    });
+    const dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(dir);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", dir);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try load(arena.allocator(), std.testing.io, ".", &env);
+    try std.testing.expectEqual(@as(usize, 65536), s.transcript_max_lines);
+    try std.testing.expectEqual(@as(usize, 1), s.hooks.pre_tool_use.len);
+    try std.testing.expectEqualStrings("bash", s.hooks.pre_tool_use[0].matcher);
+    try std.testing.expectEqual(@as(u32, 5000), s.hooks.pre_tool_use[0].timeout_ms);
+    try std.testing.expectEqual(@as(usize, 1), s.hooks.post_tool_use.len);
+    try std.testing.expectEqual(@as(usize, 1), s.hooks.stop.len);
+    try std.testing.expectEqualStrings("*", s.hooks.stop[0].matcher);
 }

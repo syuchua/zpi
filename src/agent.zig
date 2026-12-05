@@ -39,6 +39,9 @@ pub const Tool = struct {
     /// A faulted runtime keeps its routing entry for stale calls, but is no
     /// longer advertised to the provider.
     is_available: ?*const fn (?*anyopaque) bool = null,
+    /// Optional diagnostic formatter called when `execute` returns a tool error
+    /// (e.g. `edit` closest-match line hints), while preserving raw Zig errors for direct callers.
+    format_error: ?*const fn (?*anyopaque, ToolContext, std.json.Value, anyerror) anyerror!?[]const u8 = null,
     execute: *const fn (?*anyopaque, ToolContext, std.json.Value) anyerror!ToolResult,
 
     pub fn available(self: Tool) bool {
@@ -100,6 +103,12 @@ pub const Agent = struct {
     audit_tool_outcome: ?*const fn (?*anyopaque, Tool, ?security.Authorization, security.Outcome) anyerror!void = null,
     before_tool_context: ?*anyopaque = null,
     before_tool_execute: ?*const fn (?*anyopaque, Tool, ToolContext, std.json.Value) anyerror!void = null,
+    /// Optional pre-tool hook gate (e.g. shell hooks). Returning a ToolResult blocks execution and returns it to the model.
+    before_tool_gate: ?*const fn (?*anyopaque, Tool, ToolContext, std.json.Value) anyerror!?ToolResult = null,
+    /// Optional post-tool hook (e.g. shell hooks). Returning non-null text appends feedback to the tool result.
+    after_tool_execute: ?*const fn (?*anyopaque, Tool, ToolContext, std.json.Value, ToolResult) anyerror!?[]const u8 = null,
+    /// Optional turn-stop hook invoked when a prompt finishes without pending tool calls.
+    on_turn_stop: ?*const fn (?*anyopaque) anyerror!void = null,
     fail_stop_on_denial: bool = false,
     policy_root_override: ?[]const u8 = null,
     max_turns: ?usize = null,
@@ -248,6 +257,8 @@ pub const Agent = struct {
                 .text = tb.text,
                 .signature = tb.signature,
                 .redacted_data = tb.redacted_data,
+                .item_id = tb.item_id,
+                .encrypted_content = tb.encrypted_content,
             } });
             if (collected.text.items.len > 0) try content.append(turn_alloc, .{ .text = collected.text.items });
             for (collected.calls.items) |call| try content.append(turn_alloc, .{ .tool_call = call });
@@ -261,6 +272,9 @@ pub const Agent = struct {
                     }
                 }
                 if (pending_steering != null) continue;
+                if (self.on_turn_stop) |stop_hook| {
+                    stop_hook(self.before_tool_context) catch {};
+                }
                 try sink.emit(sink.context, .settled);
                 return;
             }
@@ -550,10 +564,16 @@ pub const Agent = struct {
             // Reject arguments that violate the tool's declared schema before any
             // side effect. Native plugins, MCP servers and built-ins all declare
             // schemas, but only this point sees every source uniformly.
+            if (self.before_tool_gate) |gate| {
+                if (gate(self.before_tool_context, tool, context, call.arguments) catch null) |blocked| {
+                    if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .failed);
+                    return blocked;
+                }
+            }
             if (self.before_tool_execute) |hook| {
                 hook(self.before_tool_context, tool, context, call.arguments) catch {};
             }
-            const result = tool.execute(tool.context, context, call.arguments) catch |err| {
+            var result = tool.execute(tool.context, context, call.arguments) catch |err| {
                 // Tool adapters use Canceled for lost transport or interrupted
                 // execution as well as explicit cancellation.
                 const outcome: security.Outcome = if (update.failure != null or err == error.OutOfMemory or err == error.Timeout)
@@ -572,11 +592,26 @@ pub const Agent = struct {
                 if (self.fail_stop_on_denial and (err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)) {
                     return err;
                 }
+                if (tool.format_error) |fmt_err| {
+                    if (fmt_err(tool.context, context, call.arguments, err) catch null) |custom_msg| {
+                        return .{ .text = custom_msg, .is_error = true };
+                    }
+                }
                 return .{ .text = try std.fmt.allocPrint(allocator, "Tool failed: {s}", .{@errorName(err)}), .is_error = true };
             };
             if (update.failure) |failure| {
                 if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .unknown);
                 return failure;
+            }
+            if (self.after_tool_execute) |after_hook| {
+                if (after_hook(self.before_tool_context, tool, context, call.arguments, result) catch null) |extra| {
+                    if (extra.len > 0) {
+                        result.text = if (result.text.len == 0)
+                            extra
+                        else
+                            try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ result.text, extra });
+                    }
+                }
             }
             if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (result.is_error) .failed else .allowed);
             return result;
@@ -606,6 +641,8 @@ const CollectedThinking = struct {
     text: []const u8,
     signature: ?[]const u8 = null,
     redacted_data: ?[]const u8 = null,
+    item_id: ?[]const u8 = null,
+    encrypted_content: ?[]const u8 = null,
 };
 
 const Collector = struct {
@@ -624,6 +661,8 @@ const Collector = struct {
                 .text = try self.allocator.dupe(u8, tb.text),
                 .signature = if (tb.signature) |s| try self.allocator.dupe(u8, s) else null,
                 .redacted_data = if (tb.redacted_data) |d| try self.allocator.dupe(u8, d) else null,
+                .item_id = if (tb.item_id) |id| try self.allocator.dupe(u8, id) else null,
+                .encrypted_content = if (tb.encrypted_content) |enc| try self.allocator.dupe(u8, enc) else null,
             }),
             .tool_call_end => |completed| {
                 for (self.calls.items) |call| if (std.mem.eql(u8, call.id, completed.call.id)) return error.DuplicateToolCall;
@@ -632,6 +671,7 @@ const Collector = struct {
                     .name = try self.allocator.dupe(u8, completed.call.name),
                     .arguments = try cloneValue(self.allocator, completed.call.arguments, 0),
                     .arguments_error = completed.call.arguments_error,
+                    .thought_signature = if (completed.call.thought_signature) |sig| try self.allocator.dupe(u8, sig) else null,
                 });
             },
             .done => |reason| self.reason = reason,
@@ -669,9 +709,17 @@ pub fn cloneMessage(allocator: std.mem.Allocator, message: model.Message) !model
             .text = try allocator.dupe(u8, thinking.text),
             .signature = if (thinking.signature) |s| try allocator.dupe(u8, s) else null,
             .redacted_data = if (thinking.redacted_data) |d| try allocator.dupe(u8, d) else null,
+            .item_id = if (thinking.item_id) |id| try allocator.dupe(u8, id) else null,
+            .encrypted_content = if (thinking.encrypted_content) |enc| try allocator.dupe(u8, enc) else null,
         } },
         .image => |image| .{ .image = .{ .bytes = try allocator.dupe(u8, image.bytes), .mime_type = try allocator.dupe(u8, image.mime_type) } },
-        .tool_call => |call| .{ .tool_call = .{ .id = try allocator.dupe(u8, call.id), .name = try allocator.dupe(u8, call.name), .arguments = try cloneValue(allocator, call.arguments, 0), .arguments_error = call.arguments_error } },
+        .tool_call => |call| .{ .tool_call = .{
+            .id = try allocator.dupe(u8, call.id),
+            .name = try allocator.dupe(u8, call.name),
+            .arguments = try cloneValue(allocator, call.arguments, 0),
+            .arguments_error = call.arguments_error,
+            .thought_signature = if (call.thought_signature) |sig| try allocator.dupe(u8, sig) else null,
+        } },
     };
     return .{
         .role = message.role,

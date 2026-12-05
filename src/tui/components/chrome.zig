@@ -152,9 +152,22 @@ pub const FooterInfo = struct {
     bg_running_count: usize = 0,
     mcp_count: usize = 0,
     secure_mode: bool = false,
+    plan_mode: bool = false,
     expanded: bool = false,
+    todo_buf: [96]u8 = undefined,
+    todo_len: usize = 0,
     /// At very narrow widths keep only provider/model and context occupancy.
     responsive_min_cols: usize = 46,
+
+    pub fn todoSummary(self: *const FooterInfo) []const u8 {
+        return self.todo_buf[0..self.todo_len];
+    }
+
+    pub fn setTodoSummary(self: *FooterInfo, summary: []const u8) void {
+        const take = @min(summary.len, self.todo_buf.len);
+        @memcpy(self.todo_buf[0..take], summary[0..take]);
+        self.todo_len = take;
+    }
 
     pub fn branch(self: *const FooterInfo) []const u8 {
         if (self.git_branch.len > 0) return self.git_branch;
@@ -291,7 +304,20 @@ pub const Footer = struct {
         var right: std.ArrayList(u8) = .empty;
         defer right.deinit(allocator);
         var has_badge = false;
+        if (info.plan_mode) {
+            try th.paint(&right, allocator, theme.Theme.warn, "PLAN");
+            has_badge = true;
+        }
+        const todo_text = info.todoSummary();
+        if (todo_text.len > 0) {
+            if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
+            try th.appendOpen(&right, allocator, theme.Theme.accent);
+            _ = try terminal.appendClippedText(&right, allocator, todo_text, 40);
+            try th.appendClose(&right, allocator);
+            has_badge = true;
+        }
         if (info.queued_count > 0) {
+            if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
             try th.appendOpen(&right, allocator, theme.Theme.accent);
             try right.print(allocator, "{d} queued", .{info.queued_count});
             try th.appendClose(&right, allocator);

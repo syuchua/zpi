@@ -38,6 +38,7 @@ pub const ChildOutput = struct {
     text: []const u8,
     worktree: ?WorktreeInfo = null,
     model: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
 };
 
 pub const Request = struct {
@@ -55,6 +56,10 @@ pub const Request = struct {
     thinking_level: ?agent.model.ThinkingLevel = null,
     system_prompt: ?[]const u8 = null,
     context: ?[]const u8 = null,
+    include_mcp: bool = true,
+    include_skills: bool = true,
+    persist_session: bool = false,
+    session_id: ?[]const u8 = null,
 
     pub fn toolFilter(self: *const Request) ?[]const []const u8 {
         if (!self.has_tools_filter) return null;
@@ -62,16 +67,383 @@ pub const Request = struct {
     }
 };
 
+pub const BgNotification = struct {
+    name: []u8,
+    status: []const u8,
+    text: []u8,
+};
+
+pub const BgJobStatus = enum { running, completed, failed, canceled };
+
+pub const AsyncManager = struct {
+    pub const max_jobs = 16;
+
+    mutex: std.Io.Mutex = .init,
+    next_id: usize = 1,
+    running_count: std.atomic.Value(usize) = .init(0),
+    jobs: std.ArrayList(*BgJob) = .empty,
+    notifications: std.ArrayList(BgNotification) = .empty,
+    wake_ctx: ?*anyopaque = null,
+    wake_fn: ?*const fn (?*anyopaque) void = null,
+
+    pub const BgJob = struct {
+        manager: *AsyncManager,
+        context: *Context,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        arena: std.heap.ArenaAllocator,
+        id: []u8,
+        name: []u8,
+        cwd: []u8,
+        request: Request,
+        cancel: agent.model.Interrupt,
+        done: agent.model.Interrupt,
+        thread: ?std.Thread = null,
+        status: BgJobStatus = .running,
+        turns: usize = 0,
+        tool_calls: usize = 0,
+        duration_ms: u64 = 0,
+        committed_usage: Usage = .{},
+        req_usage: Usage = .{},
+        has_usage: bool = false,
+        output_text: []u8 = &.{},
+        truncated: bool = false,
+        error_code: ?[]const u8 = null,
+        model: ?[]u8 = null,
+        session_id: ?[]u8 = null,
+        worktree_json: ?[]u8 = null,
+
+        fn commitReqUsage(self: *BgJob) void {
+            if (self.req_usage.totalTokens == 0 and self.req_usage.inputTokens == 0 and self.req_usage.outputTokens == 0) return;
+            self.committed_usage.inputTokens +|= self.req_usage.inputTokens;
+            self.committed_usage.outputTokens +|= self.req_usage.outputTokens;
+            self.committed_usage.cacheReadTokens +|= self.req_usage.cacheReadTokens;
+            self.committed_usage.cacheWriteTokens +|= self.req_usage.cacheWriteTokens;
+            const tot = if (self.req_usage.totalTokens > 0) self.req_usage.totalTokens else self.req_usage.inputTokens +| self.req_usage.outputTokens;
+            self.committed_usage.totalTokens +|= tot;
+            self.req_usage = .{};
+            self.has_usage = true;
+        }
+
+        fn emit(raw: *anyopaque, event: agent.Event) anyerror!void {
+            const self: *BgJob = @ptrCast(@alignCast(raw));
+            if (self.cancel.isCanceled()) return error.Canceled;
+            self.manager.mutex.lockUncancelable(self.io);
+            defer self.manager.mutex.unlock(self.io);
+            switch (event) {
+                .provider => |ev| switch (ev) {
+                    .start => {
+                        self.commitReqUsage();
+                        self.turns += 1;
+                    },
+                    .usage => |u| {
+                        self.req_usage = .{
+                            .inputTokens = u.input_tokens,
+                            .outputTokens = u.output_tokens,
+                            .cacheReadTokens = u.cache_read_tokens,
+                            .cacheWriteTokens = u.cache_write_tokens,
+                            .totalTokens = u.total_tokens,
+                        };
+                    },
+                    else => {},
+                },
+                .tool_start => self.tool_calls += 1,
+                else => {},
+            }
+        }
+
+        fn run(self: *BgJob) void {
+            const started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+            const ctx = agent.ToolContext{
+                .allocator = self.arena.allocator(),
+                .io = self.io,
+                .cwd = self.cwd,
+                .cancel = self.cancel.cancel(),
+            };
+            const res = self.context.run_child(self.context.parent, ctx, self.request, .{
+                .context = self,
+                .emit = emit,
+            });
+            const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+            const elapsed: u64 = if (now_ms > started_ms) @intCast(now_ms - started_ms) else 0;
+
+            self.manager.mutex.lockUncancelable(self.io);
+            self.commitReqUsage();
+            self.duration_ms = elapsed;
+            var notify_status: []const u8 = "completed";
+            var notify_text: ?[]u8 = null;
+            if (res) |out| {
+                const len = clippedLength(out.text, max_output_bytes);
+                self.output_text = self.gpa.dupe(u8, out.text[0..len]) catch &.{};
+                self.truncated = len < out.text.len;
+                if (out.model) |m| self.model = self.gpa.dupe(u8, m) catch null;
+                if (out.session_id) |sid| {
+                    if (self.session_id) |old| self.gpa.free(old);
+                    self.session_id = self.gpa.dupe(u8, sid) catch null;
+                }
+                if (out.worktree) |wt| {
+                    self.worktree_json = std.json.Stringify.valueAlloc(self.gpa, wt, .{ .emit_null_optional_fields = false }) catch null;
+                }
+                self.status = .completed;
+                notify_status = "completed";
+                notify_text = std.fmt.allocPrint(self.gpa, "Background subagent {s} ({s}) completed ({d} turns)", .{ self.id, self.name, self.turns }) catch null;
+            } else |err| {
+                self.error_code = @errorName(err);
+                self.status = if (err == error.Canceled and self.cancel.isCanceled()) .canceled else .failed;
+                notify_status = @tagName(self.status);
+                notify_text = std.fmt.allocPrint(self.gpa, "Background subagent {s} ({s}) {s}: {s}", .{ self.id, self.name, notify_status, @errorName(err) }) catch null;
+            }
+            if (self.context.record_usage) |rec| {
+                if (self.turns > 0 or self.has_usage) rec(self.context.parent, self.committed_usage, self.turns);
+            }
+            if (notify_text) |nt| {
+                const nname = self.gpa.dupe(u8, self.name) catch null;
+                if (nname) |nn| {
+                    self.manager.notifications.append(self.gpa, .{ .name = nn, .status = notify_status, .text = nt }) catch {
+                        self.gpa.free(nn);
+                        self.gpa.free(nt);
+                    };
+                } else self.gpa.free(nt);
+            }
+            const wake_fn = self.manager.wake_fn;
+            const wake_ctx = self.manager.wake_ctx;
+            _ = self.manager.running_count.fetchSub(1, .acq_rel);
+            self.done.trigger();
+            self.manager.mutex.unlock(self.io);
+            if (wake_fn) |w| w(wake_ctx);
+        }
+
+        fn deinit(self: *BgJob) void {
+            self.cancel.trigger();
+            if (self.thread) |t| t.join();
+            self.cancel.deinit(self.io);
+            self.done.deinit(self.io);
+            self.arena.deinit();
+            self.gpa.free(self.id);
+            self.gpa.free(self.name);
+            self.gpa.free(self.cwd);
+            if (self.output_text.len > 0) self.gpa.free(self.output_text);
+            if (self.model) |m| self.gpa.free(m);
+            if (self.session_id) |s| self.gpa.free(s);
+            if (self.worktree_json) |w| self.gpa.free(w);
+            self.gpa.destroy(self);
+        }
+    };
+
+    pub fn deinit(self: *AsyncManager, gpa: std.mem.Allocator, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        for (self.jobs.items) |job| job.cancel.trigger();
+        self.mutex.unlock(io);
+        for (self.jobs.items) |job| job.deinit();
+        self.jobs.deinit(gpa);
+        for (self.notifications.items) |n| {
+            gpa.free(n.name);
+            gpa.free(n.text);
+        }
+        self.notifications.deinit(gpa);
+    }
+
+    pub fn runningCount(self: *const AsyncManager) usize {
+        return self.running_count.load(.acquire);
+    }
+
+    pub fn popNotifications(self: *AsyncManager, gpa: std.mem.Allocator, io: std.Io) ![]BgNotification {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.notifications.items.len == 0) return gpa.alloc(BgNotification, 0);
+        const out = try gpa.alloc(BgNotification, self.notifications.items.len);
+        @memcpy(out, self.notifications.items);
+        self.notifications.clearRetainingCapacity();
+        return out;
+    }
+
+    pub fn spawn(self: *AsyncManager, gpa: std.mem.Allocator, context: *Context, io: std.Io, cwd: []const u8, req_in: Request) !*BgJob {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.jobs.items.len >= max_jobs) return error.TooManySubagentJobs;
+        const job = try gpa.create(BgJob);
+        errdefer gpa.destroy(job);
+        const id_num = self.next_id;
+        self.next_id += 1;
+        const id_str = try std.fmt.allocPrint(gpa, "sa_{d}", .{id_num});
+        errdefer gpa.free(id_str);
+        const name_str = try gpa.dupe(u8, req_in.name);
+        errdefer gpa.free(name_str);
+        const cwd_str = try gpa.dupe(u8, cwd);
+        errdefer gpa.free(cwd_str);
+
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+        var owned_req = req_in;
+        owned_req.name = try aa.dupe(u8, req_in.name);
+        owned_req.task = try aa.dupe(u8, req_in.task);
+        if (req_in.model) |m| owned_req.model = try aa.dupe(u8, m);
+        if (req_in.system_prompt) |s| owned_req.system_prompt = try aa.dupe(u8, s);
+        if (req_in.context) |c| owned_req.context = try aa.dupe(u8, c);
+        owned_req.persist_session = true;
+        const sid = if (req_in.session_id) |s| try aa.dupe(u8, s) else try aa.dupe(u8, id_str);
+        owned_req.session_id = sid;
+        for (0..req_in.tools_len) |i| owned_req.tools_buf[i] = try aa.dupe(u8, req_in.tools_buf[i]);
+
+        const cancel_int = try agent.model.Interrupt.init();
+        errdefer {
+            var c = cancel_int;
+            c.deinit(io);
+        }
+        const done_int = try agent.model.Interrupt.init();
+        errdefer {
+            var d = done_int;
+            d.deinit(io);
+        }
+
+        job.* = .{
+            .manager = self,
+            .context = context,
+            .io = io,
+            .gpa = gpa,
+            .arena = arena,
+            .id = id_str,
+            .name = name_str,
+            .cwd = cwd_str,
+            .request = owned_req,
+            .cancel = cancel_int,
+            .done = done_int,
+            .session_id = try gpa.dupe(u8, sid),
+        };
+        try self.jobs.append(gpa, job);
+        _ = self.running_count.fetchAdd(1, .acq_rel);
+        job.thread = std.Thread.spawn(.{}, BgJob.run, .{job}) catch |err| {
+            _ = self.running_count.fetchSub(1, .acq_rel);
+            _ = self.jobs.pop();
+            return err;
+        };
+        return job;
+    }
+
+    fn findLocked(self: *AsyncManager, agent_id: []const u8) ?*BgJob {
+        for (self.jobs.items) |job| {
+            if (std.mem.eql(u8, job.id, agent_id)) return job;
+        }
+        return null;
+    }
+
+    fn formatJobJsonLocked(a: std.mem.Allocator, job: *const BgJob) ![]u8 {
+        var wt_val: ?std.json.Value = null;
+        if (job.worktree_json) |wj| {
+            wt_val = std.json.parseFromSliceLeaky(std.json.Value, a, wj, .{}) catch null;
+        }
+        return std.json.Stringify.valueAlloc(a, .{
+            .agentId = job.id,
+            .name = job.name,
+            .sessionId = job.session_id,
+            .status = @tagName(job.status),
+            .turns = job.turns,
+            .toolCalls = job.tool_calls,
+            .durationMs = job.duration_ms,
+            .model = job.model,
+            .text = if (job.status != .running) job.output_text else null,
+            .truncated = if (job.status != .running and job.truncated) true else null,
+            .error_code = job.error_code,
+            .usage = if (job.has_usage and job.committed_usage.totalTokens > 0) job.committed_usage else null,
+            .worktree = wt_val,
+        }, .{ .emit_null_optional_fields = false });
+    }
+
+    pub fn formatStatus(self: *AsyncManager, a: std.mem.Allocator, io: std.Io, agent_id: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const job = self.findLocked(agent_id) orelse return error.UnknownSubagentId;
+        return formatJobJsonLocked(a, job);
+    }
+
+    pub fn formatList(self: *AsyncManager, a: std.mem.Allocator, io: std.Io) ![]u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const Entry = struct {
+            agentId: []const u8,
+            name: []const u8,
+            sessionId: ?[]const u8,
+            status: []const u8,
+            turns: usize,
+            toolCalls: usize,
+            durationMs: u64,
+        };
+        const entries = try a.alloc(Entry, self.jobs.items.len);
+        defer a.free(entries);
+        for (self.jobs.items, entries) |job, *dst| {
+            dst.* = .{
+                .agentId = job.id,
+                .name = job.name,
+                .sessionId = job.session_id,
+                .status = @tagName(job.status),
+                .turns = job.turns,
+                .toolCalls = job.tool_calls,
+                .durationMs = job.duration_ms,
+            };
+        }
+        return std.json.Stringify.valueAlloc(a, .{ .agents = entries }, .{ .emit_null_optional_fields = false });
+    }
+
+    pub fn cancelJob(self: *AsyncManager, a: std.mem.Allocator, io: std.Io, agent_id: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const job = self.findLocked(agent_id) orelse return error.UnknownSubagentId;
+        job.cancel.trigger();
+        return std.json.Stringify.valueAlloc(a, .{
+            .agentId = job.id,
+            .name = job.name,
+            .status = if (job.status == .running) "canceling" else @tagName(job.status),
+        }, .{});
+    }
+
+    pub fn waitJob(self: *AsyncManager, a: std.mem.Allocator, io: std.Io, agent_id: []const u8, timeout_seconds: usize, parent_cancel: ?agent.model.Cancel) ![]u8 {
+        self.mutex.lockUncancelable(io);
+        const job = self.findLocked(agent_id) orelse {
+            self.mutex.unlock(io);
+            return error.UnknownSubagentId;
+        };
+        const done_cancel = job.done.cancel();
+        if (job.status != .running) {
+            const text = try formatJobJsonLocked(a, job);
+            self.mutex.unlock(io);
+            return text;
+        }
+        self.mutex.unlock(io);
+
+        const Completion = union(enum) { done: std.Io.Cancelable!void, parent: std.Io.Cancelable!void, timer: std.Io.Cancelable!void };
+        var storage: [3]Completion = undefined;
+        var sel = std.Io.Select(Completion).init(io, &storage);
+        defer sel.cancelDiscard();
+        try sel.concurrent(.done, wait, .{ done_cancel, io });
+        if (parent_cancel) |pc| try sel.concurrent(.parent, wait, .{ pc, io });
+        try sel.concurrent(.timer, timer, .{ io, timeout_seconds });
+        switch (try sel.await()) {
+            .done => |r| try r,
+            .parent => |r| {
+                try r;
+                return error.Canceled;
+            },
+            .timer => |r| try r,
+        }
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return formatJobJsonLocked(a, job);
+    }
+};
+
 pub const Context = struct {
     parent: *anyopaque,
     run_child: *const fn (*anyopaque, agent.ToolContext, Request, agent.Sink) anyerror!ChildOutput,
     record_usage: ?*const fn (*anyopaque, Usage, usize) void = null,
+    async_manager: ?*AsyncManager = null,
+    gpa: std.mem.Allocator = std.heap.page_allocator,
     fail_stop: bool = false,
 };
 
 pub fn definition(a: std.mem.Allocator, context: *Context) !agent.Tool {
     const schema =
-        \\{"type":"object","properties":{"task":{"type":"string","description":"Self-contained task for one child"},"name":{"type":"string"},"tasks":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"name":{"type":"string"},"task":{"type":"string"},"isolation":{"type":"string","enum":["shared","worktree"]},"keepWorktree":{"type":"boolean"},"readOnly":{"type":"boolean"},"tools":{"type":"array","maxItems":16,"items":{"type":"string"}},"model":{"type":"string"},"thinkingLevel":{"type":"string","enum":["off","minimal","low","medium","high","xhigh","max"]},"systemPrompt":{"type":"string"},"context":{"type":"string"},"maxTurns":{"type":"integer","minimum":1,"maximum":64}},"required":["task"],"additionalProperties":false}},"isolation":{"type":"string","enum":["shared","worktree"]},"keepWorktree":{"type":"boolean"},"readOnly":{"type":"boolean","description":"Restrict child(ren) to read-only native tools (read/grep/find/ls/web)"},"tools":{"type":"array","maxItems":16,"items":{"type":"string"},"description":"Subset of parent-enabled native tools exposed to child(ren)"},"model":{"type":"string","description":"Optional model override (provider/id or id) for child(ren)"},"thinkingLevel":{"type":"string","enum":["off","minimal","low","medium","high","xhigh","max"],"description":"Optional thinking level override for child(ren)"},"systemPrompt":{"type":"string","description":"Optional role or instructions appended to child system prompt"},"context":{"type":"string","description":"Optional handoff context prepended to child task"},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":3600},"maxTurns":{"type":"integer","minimum":1,"maximum":64}},"additionalProperties":false}
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["run","status","wait","list","cancel"],"description":"Subagent operation (default: run)"},"agentId":{"type":"string","description":"Background subagent ID for status/wait/cancel"},"background":{"type":"boolean","description":"Run a single task asynchronously in the background and return agentId immediately"},"persistSession":{"type":"boolean","description":"Persist child conversation to disk and return sessionId for later resume"},"resume":{"type":"string","description":"Resume a persisted child session by sessionId"},"includeMcp":{"type":"boolean","description":"Inherit parent-enabled MCP tools when not readOnly (default true)"},"includeSkills":{"type":"boolean","description":"Inherit parent-enabled Skill tools when not readOnly (default true)"},"task":{"type":"string","description":"Self-contained task for one child"},"name":{"type":"string"},"tasks":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"name":{"type":"string"},"task":{"type":"string"},"isolation":{"type":"string","enum":["shared","worktree"]},"keepWorktree":{"type":"boolean"},"readOnly":{"type":"boolean"},"tools":{"type":"array","maxItems":16,"items":{"type":"string"}},"model":{"type":"string"},"thinkingLevel":{"type":"string","enum":["off","minimal","low","medium","high","xhigh","max"]},"systemPrompt":{"type":"string"},"context":{"type":"string"},"maxTurns":{"type":"integer","minimum":1,"maximum":64},"persistSession":{"type":"boolean"},"resume":{"type":"string"},"includeMcp":{"type":"boolean"},"includeSkills":{"type":"boolean"}},"required":["task"],"additionalProperties":false}},"isolation":{"type":"string","enum":["shared","worktree"]},"keepWorktree":{"type":"boolean"},"readOnly":{"type":"boolean","description":"Restrict child(ren) to read-only native tools (read/grep/find/ls/web)"},"tools":{"type":"array","maxItems":16,"items":{"type":"string"},"description":"Subset of parent-enabled tools exposed to child(ren)"},"model":{"type":"string","description":"Optional model override (provider/id or id) for child(ren)"},"thinkingLevel":{"type":"string","enum":["off","minimal","low","medium","high","xhigh","max"],"description":"Optional thinking level override for child(ren)"},"systemPrompt":{"type":"string","description":"Optional role or instructions appended to child system prompt"},"context":{"type":"string","description":"Optional handoff context prepended to child task"},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":3600},"maxTurns":{"type":"integer","minimum":1,"maximum":64}},"additionalProperties":false}
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, a, schema, .{});
     try agent.schema.validateDefinition(a, parsed.value);
@@ -81,7 +453,7 @@ pub fn definition(a: std.mem.Allocator, context: *Context) !agent.Tool {
         .context = context,
         .definition = .{
             .name = "subagent",
-            .description = "Run a self-contained task, or up to 8 independent tasks concurrently, in native child agents. Children inherit current model and system instructions by default, start fresh in-memory conversations, and use eligible parent-enabled native tools. Supports per-child or batch readOnly mode, tool subset filtering (tools), model/thinkingLevel overrides, custom systemPrompt/context, per-task maxTurns, and detached git worktree isolation (isolation=\"worktree\" or --subagent-isolation worktree) returning changedFiles and unified diff (including newly created files) without modifying the parent working tree. By default (isolation=\"shared\") children share the parent working directory and process permissions. Provide task or tasks. Returns bounded named results with turns, toolCalls, durationMs, usage, and live progress. timeoutSeconds applies to the whole batch.",
+            .description = "Run a self-contained task, up to 8 parallel tasks, or background async subagents (`background: true` + `action: status|wait|list|cancel`). Children inherit parent native, MCP, and Skill tools (narrowable via `readOnly` / `tools` / `includeMcp` / `includeSkills`), support `model`/`thinkingLevel`/`systemPrompt`/`context`/`maxTurns` overrides, detached git worktree isolation, and resumable child sessions (`persistSession: true` + `resume: sessionId`).",
             .parameters = parsed.value,
         },
         .execute = execute,
@@ -95,6 +467,7 @@ const Result = struct {
     error_code: ?[]const u8 = null,
     truncated: bool = false,
     model: ?[]const u8 = null,
+    sessionId: ?[]const u8 = null,
     turns: usize = 0,
     toolCalls: usize = 0,
     durationMs: u64 = 0,
@@ -180,6 +553,7 @@ const Worker = struct {
         self.result.text = self.output[0..len];
         self.result.truncated = len < child_out.text.len;
         self.result.model = child_out.model;
+        self.result.sessionId = child_out.session_id;
         self.result.worktree = child_out.worktree;
         self.result.status = .completed;
         self.batch.noteCompletion(self.request.name, true, null, self.turns, self.result.durationMs);
@@ -409,6 +783,13 @@ fn timer(io: std.Io, seconds: usize) std.Io.Cancelable!void {
 fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     const context: *Context = @ptrCast(@alignCast(raw.?));
     try keys(args, &.{
+        "action",
+        "agentId",
+        "background",
+        "persistSession",
+        "resume",
+        "includeMcp",
+        "includeSkills",
         "task",
         "tasks",
         "name",
@@ -423,11 +804,35 @@ fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyer
         "timeoutSeconds",
         "maxTurns",
     });
-    const default_max_turns_val = try number(args, "maxTurns", default_max_turns, max_allowed_turns);
+    const action = (try parseOptionalString(args, "action", 16, error.InvalidSubagentAction)) orelse "run";
     const timeout_seconds = try number(args, "timeoutSeconds", 300, 3600);
+    if (!std.mem.eql(u8, action, "run")) {
+        const mgr = context.async_manager orelse return error.SubagentAsyncUnavailable;
+        if (std.mem.eql(u8, action, "list")) {
+            const text = try mgr.formatList(ctx.allocator, ctx.io);
+            return .{ .text = text, .details = try std.json.parseFromSliceLeaky(std.json.Value, ctx.allocator, text, .{ .allocate = .alloc_always }) };
+        }
+        const agent_id = (try parseOptionalString(args, "agentId", 64, error.InvalidSubagentId)) orelse return error.MissingArgument;
+        const text = if (std.mem.eql(u8, action, "status"))
+            try mgr.formatStatus(ctx.allocator, ctx.io, agent_id)
+        else if (std.mem.eql(u8, action, "wait"))
+            try mgr.waitJob(ctx.allocator, ctx.io, agent_id, timeout_seconds, ctx.cancel)
+        else if (std.mem.eql(u8, action, "cancel"))
+            try mgr.cancelJob(ctx.allocator, ctx.io, agent_id)
+        else
+            return error.InvalidSubagentAction;
+        return .{ .text = text, .details = try std.json.parseFromSliceLeaky(std.json.Value, ctx.allocator, text, .{ .allocate = .alloc_always }) };
+    }
+
+    const default_max_turns_val = try number(args, "maxTurns", default_max_turns, max_allowed_turns);
     const default_isolation = try parseIsolation(args);
     const default_keep_worktree = try parseBool(args, "keepWorktree", false);
     const default_read_only = try parseBool(args, "readOnly", false);
+    const default_background = try parseBool(args, "background", false);
+    const default_persist = try parseBool(args, "persistSession", false);
+    const default_resume = try parseSessionId(args, "resume");
+    const default_include_mcp = try parseBool(args, "includeMcp", true);
+    const default_include_skills = try parseBool(args, "includeSkills", true);
     const default_model = try parseOptionalString(args, "model", max_model_bytes, error.InvalidSubagentModel);
     const default_thinking = try parseThinkingLevel(args);
     const default_system_prompt = try parseOptionalString(args, "systemPrompt", max_system_prompt_bytes, error.InvalidSubagentTask);
@@ -438,6 +843,7 @@ fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyer
     var requests: [max_tasks]Request = undefined;
     var count: usize = 0;
     if (args.object.get("tasks")) |tasks| {
+        if (default_background) return error.BackgroundRequiresSingleTask;
         if (args.object.get("task") != null or args.object.get("name") != null) return error.ConflictingSubagentTasks;
         if (tasks != .array or tasks.array.items.len == 0 or tasks.array.items.len > max_tasks) return error.InvalidSubagentTasks;
         for (tasks.array.items) |item| {
@@ -453,6 +859,10 @@ fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyer
                 "systemPrompt",
                 "context",
                 "maxTurns",
+                "persistSession",
+                "resume",
+                "includeMcp",
+                "includeSkills",
             });
             const item_max_turns = try number(item, "maxTurns", default_max_turns_val, max_allowed_turns);
             var req = try request(item, item_max_turns);
@@ -460,6 +870,10 @@ fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyer
             req.isolation = if (item_iso != .inherit) item_iso else default_isolation;
             req.keep_worktree = try parseBool(item, "keepWorktree", default_keep_worktree);
             req.read_only = try parseBool(item, "readOnly", default_read_only);
+            req.include_mcp = try parseBool(item, "includeMcp", default_include_mcp);
+            req.include_skills = try parseBool(item, "includeSkills", default_include_skills);
+            req.session_id = (try parseSessionId(item, "resume")) orelse default_resume;
+            req.persist_session = (try parseBool(item, "persistSession", default_persist)) or req.session_id != null;
             req.model = (try parseOptionalString(item, "model", max_model_bytes, error.InvalidSubagentModel)) orelse default_model;
             req.thinking_level = (try parseThinkingLevel(item)) orelse default_thinking;
             req.system_prompt = (try parseOptionalString(item, "systemPrompt", max_system_prompt_bytes, error.InvalidSubagentTask)) orelse default_system_prompt;
@@ -482,6 +896,10 @@ fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyer
         req.isolation = default_isolation;
         req.keep_worktree = default_keep_worktree;
         req.read_only = default_read_only;
+        req.include_mcp = default_include_mcp;
+        req.include_skills = default_include_skills;
+        req.session_id = default_resume;
+        req.persist_session = default_persist or req.session_id != null;
         req.model = default_model;
         req.thinking_level = default_thinking;
         req.system_prompt = default_system_prompt;
@@ -492,6 +910,17 @@ fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyer
             @memcpy(req.tools_buf[0..default_tools.len], default_tools_buf[0..default_tools.len]);
         }
         req.parallel_count = 1;
+        if (default_background) {
+            const mgr = context.async_manager orelse return error.SubagentAsyncUnavailable;
+            const job = try mgr.spawn(context.gpa, context, ctx.io, ctx.cwd, req);
+            const text = try std.json.Stringify.valueAlloc(ctx.allocator, .{
+                .agentId = job.id,
+                .sessionId = job.session_id,
+                .name = job.name,
+                .status = "running",
+            }, .{ .emit_null_optional_fields = false });
+            return .{ .text = text, .details = try std.json.parseFromSliceLeaky(std.json.Value, ctx.allocator, text, .{ .allocate = .alloc_always }) };
+        }
         requests[0] = req;
         count = 1;
     }
@@ -594,6 +1023,14 @@ fn parseOptionalString(args: std.json.Value, key: []const u8, max_len: usize, er
     if (trimmed.len == 0 or val.string.len > max_len) return err_val;
     if (!std.unicode.utf8ValidateSlice(val.string) or std.mem.indexOfScalar(u8, val.string, 0) != null) return err_val;
     return trimmed;
+}
+
+fn parseSessionId(args: std.json.Value, key: []const u8) !?[]const u8 {
+    const val = (try parseOptionalString(args, key, 64, error.InvalidSubagentSessionId)) orelse return null;
+    for (val) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return error.InvalidSubagentSessionId;
+    }
+    return val;
 }
 
 fn parseThinkingLevel(args: std.json.Value) !?agent.model.ThinkingLevel {

@@ -308,6 +308,48 @@ pub const MarkdownStyler = struct {
         }
         return if (out.items.len == 0) null else try out.toOwnedSlice(a);
     }
+
+    pub fn isPipeTableCandidate(line: []const u8) bool {
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (Fence.scan(line) != null or headingLevel(trimmed) != null or orderedListPrefixLen(trimmed) != null or
+            std.mem.startsWith(u8, trimmed, "> ") or std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* "))
+        {
+            return false;
+        }
+        return Cells.parse(line) != null;
+    }
+
+    pub fn isPipeTableSeparator(header_line: []const u8, sep_line: []const u8) bool {
+        const h = Cells.parse(header_line) orelse return false;
+        const s = Cells.parse(sep_line) orelse return false;
+        if (h.len != s.len or h.len == 0) return false;
+        for (s.items[0..s.len]) |cell| {
+            if (Table.alignment(cell) == null) return false;
+        }
+        return true;
+    }
+
+    /// Re-render a captured raw Markdown pipe table block at an arbitrary column width.
+    pub fn renderTableAlloc(a: std.mem.Allocator, th: theme.Theme, raw_source: []const u8, cols: usize) ![]u8 {
+        var styler: MarkdownStyler = .{};
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        var it = std.mem.splitScalar(u8, raw_source, '\n');
+        while (it.next()) |line| {
+            if (line.len == 0 and it.index == null) break;
+            if (try styler.pushLine(a, th, line, cols, true)) |styled| {
+                defer a.free(styled);
+                if (out.items.len > 0) try out.append(a, '\n');
+                try out.appendSlice(a, styled);
+            }
+        }
+        if (try styler.finish(a, th, cols, true)) |tail| {
+            defer a.free(tail);
+            if (out.items.len > 0) try out.append(a, '\n');
+            try out.appendSlice(a, tail);
+        }
+        return out.toOwnedSlice(a);
+    }
 };
 
 fn wrapProse(a: std.mem.Allocator, text: []const u8, cols: usize, wrap: bool) ![]u8 {

@@ -171,6 +171,15 @@ fn topVisibleLineId(a: std.mem.Allocator, view: *const ConversationView, width: 
             top_id = line;
             continue;
         };
+        if (line_id) |line| if (view.tableSourceAt(line)) |table_src| {
+            const rendered = try components.markdown.MarkdownStyler.renderTableAlloc(a, theme.Theme.init(.none), table_src, width);
+            defer a.free(rendered);
+            const height = 1 + std.mem.countScalar(u8, rendered, '\n');
+            if (used_rows + height > body_rows) break;
+            used_rows += height;
+            top_id = line;
+            continue;
+        };
         const row_limit = if (line_id) |line| view.toolBodyRowLimit(line) else null;
         const wrap_width = if (row_limit != null) ConversationView.toolBodyWidth(width) else @max(1, width);
         const wrapped_full = try terminal.wrapAnsiAlloc(a, text, wrap_width);
@@ -309,6 +318,23 @@ fn renderFullscreenConversation(
                         .text = part,
                         .hit = .{ .id = line, .wrap_from_end = wrap_from_end, .prefix = if (width >= 3) 2 else 0, .selectable = diff.kind != .columns },
                         .kind = .text,
+                    });
+                }
+                continue;
+            };
+            if (line_id) |line| if (view.tableSourceAt(line)) |table_src| {
+                const formatted = try components.markdown.MarkdownStyler.renderTableAlloc(a, th, table_src, width);
+                var parts = std.mem.splitBackwardsScalar(u8, formatted, '\n');
+                var wrap_from_end: usize = 0;
+                while (body.items.len < body_rows) : (wrap_from_end += 1) {
+                    var part = parts.next() orelse break;
+                    if (search_query) |query| if (view.search_hit_row == line) {
+                        part = try components.search.highlightAlloc(a, th, part, query);
+                    };
+                    try body.append(a, .{
+                        .text = part,
+                        .hit = .{ .id = line, .wrap_from_end = wrap_from_end, .prefix = 0, .selectable = true },
+                        .kind = null,
                     });
                 }
                 continue;
@@ -652,6 +678,12 @@ fn isBangMode(text: []const u8) bool {
     return std.mem.startsWith(u8, text, "!");
 }
 
+pub const AskPrompt = struct {
+    question: []const u8,
+    options: []const []const u8 = &.{},
+    allow_other: bool = true,
+};
+
 pub const LiveWriter = struct {
     context: *anyopaque,
     write_segment: *const fn (*anyopaque, []const u8, []const u8, []const u8) anyerror!void,
@@ -665,6 +697,7 @@ pub const LiveWriter = struct {
     write_tool_diff: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
     write_notice: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     approve_once: ?*const fn (*anyopaque, agent.security.Request, ?agent.model.Cancel) anyerror!agent.security.ApprovalOutcome = null,
+    ask_user: ?*const fn (*anyopaque, AskPrompt, std.mem.Allocator, ?agent.model.Cancel) anyerror!?[]u8 = null,
 };
 
 pub const TreeItem = struct {
@@ -759,6 +792,11 @@ pub const Submit = struct {
     jobs_info: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     goal_info: ?*const fn (*anyopaque) anyerror!void = null,
     rewind: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    plan_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    todo_cmd: ?*const fn (*anyopaque) anyerror!void = null,
+    diff_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    export_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    history_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     cancel: ?agent.model.Cancel = null,
     reset_cancel: ?*const fn (*anyopaque) void = null,
     trigger_cancel: ?*const fn (*anyopaque) void = null,
@@ -766,6 +804,7 @@ pub const Submit = struct {
     conversation_view: ?*ConversationView = null,
     allocator: std.mem.Allocator = std.heap.page_allocator,
     fullscreen: bool = false,
+    transcript_max_lines: usize = ConversationView.default_max_lines,
     render_saved_session_on_exit: ?*const fn (*anyopaque) anyerror!void = null,
     cwd: ?[]const u8 = null,
     commands: []const []const u8 = &.{},
@@ -1019,6 +1058,7 @@ pub fn run(io: std.Io, options: Submit) !void {
     if (!color or submit.set_live_writer == null) submit.fullscreen = false;
     var fullscreen_view = ConversationView.init(submit.allocator);
     defer fullscreen_view.deinit();
+    fullscreen_view.setMaxLines(submit.transcript_max_lines);
     if (submit.fullscreen) submit.conversation_view = &fullscreen_view;
     var alternate_screen = false;
     defer if (alternate_screen) output.writeStreamingAll(io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l") catch {};
@@ -1418,6 +1458,61 @@ pub fn run(io: std.Io, options: Submit) !void {
                 tc.invalidate();
                 try show(submit.context);
             }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/plan") or std.mem.startsWith(u8, text, "/plan ")) {
+            const arg = if (text.len > "/plan".len) std.mem.trim(u8, text["/plan".len..], " \t") else "";
+            if (submit.plan_cmd) |run_plan| {
+                tc.invalidate();
+                run_plan(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else try tc.writeStderr("zpi: /plan unavailable\n");
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/todo")) {
+            if (submit.todo_cmd) |show_todo| {
+                tc.invalidate();
+                try show_todo(submit.context);
+            } else try tc.writeStderr("zpi: /todo unavailable\n");
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/diff") or std.mem.startsWith(u8, text, "/diff ")) {
+            const arg = if (text.len > "/diff".len) std.mem.trim(u8, text["/diff".len..], " \t") else "";
+            if (submit.diff_cmd) |run_diff| {
+                tc.invalidate();
+                run_diff(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else try tc.writeStderr("zpi: /diff unavailable\n");
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/export") or std.mem.startsWith(u8, text, "/export ")) {
+            const arg = if (text.len > "/export".len) std.mem.trim(u8, text["/export".len..], " \t") else "";
+            if (submit.export_cmd) |run_export| {
+                tc.invalidate();
+                run_export(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else try tc.writeStderr("zpi: /export unavailable\n");
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/history") or std.mem.startsWith(u8, text, "/history ")) {
+            const arg = if (text.len > "/history".len) std.mem.trim(u8, text["/history".len..], " \t") else "";
+            if (submit.history_cmd) |run_history| {
+                tc.invalidate();
+                run_history(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else try tc.writeStderr("zpi: /history unavailable\n");
             continue;
         }
         if (std.mem.eql(u8, text, "/context") or std.mem.startsWith(u8, text, "/context ")) {
@@ -3410,8 +3505,20 @@ const LiveScreen = struct {
     status_transport: program_status.Transport = .disabled,
     authorization_waiting: bool = false,
     authorization_visible: bool = false,
-    authorization_decision: ?bool = null,
+    authorization_decision: ?agent.security.ApprovalOutcome = null,
     authorization_label: std.ArrayList(u8) = .empty,
+    ask_condition: std.Io.Condition = .init,
+    ask_waiting: bool = false,
+    ask_done: bool = false,
+    ask_typing_other: bool = false,
+    ask_allow_other: bool = true,
+    ask_question: std.ArrayList(u8) = .empty,
+    ask_options: std.ArrayList([]u8) = .empty,
+    ask_input: std.ArrayList(u8) = .empty,
+    ask_answer: ?[]u8 = null,
+    raw_table_header: std.ArrayList(u8) = .empty,
+    raw_table_buf: std.ArrayList(u8) = .empty,
+    in_raw_table: bool = false,
     notice: [128]u8 = undefined,
     notice_len: usize = 0,
     notice_until_ms: i64 = 0,
@@ -3455,6 +3562,13 @@ const LiveScreen = struct {
         self.pending_line.deinit(self.allocator);
         self.overlay_bytes.deinit(self.allocator);
         self.authorization_label.deinit(self.allocator);
+        self.ask_question.deinit(self.allocator);
+        for (self.ask_options.items) |opt| self.allocator.free(opt);
+        self.ask_options.deinit(self.allocator);
+        self.ask_input.deinit(self.allocator);
+        if (self.ask_answer) |ans| self.allocator.free(ans);
+        self.raw_table_header.deinit(self.allocator);
+        self.raw_table_buf.deinit(self.allocator);
     }
 
     fn writer(self: *LiveScreen) LiveWriter {
@@ -3471,7 +3585,64 @@ const LiveScreen = struct {
             .write_tool_diff = if (self.conversation_view != null) writeToolDiffErased else null,
             .write_notice = writeNoticeErased,
             .approve_once = approveOnceErased,
+            .ask_user = askUserErased,
         };
+    }
+
+    fn askUserErased(context: *anyopaque, prompt: AskPrompt, a: std.mem.Allocator, cancel: ?agent.model.Cancel) anyerror!?[]u8 {
+        const self: *LiveScreen = @ptrCast(@alignCast(context));
+        return self.askUser(prompt, a, cancel);
+    }
+
+    fn askUser(self: *LiveScreen, prompt: AskPrompt, a: std.mem.Allocator, cancel: ?agent.model.Cancel) !?[]u8 {
+        const token = cancel orelse return null;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.ask_waiting or self.authorization_waiting or token.isCanceled()) return null;
+
+        self.ask_question.clearRetainingCapacity();
+        const safe_q = try terminal.safeUtf8Alloc(self.allocator, prompt.question);
+        defer self.allocator.free(safe_q);
+        try self.ask_question.appendSlice(self.allocator, safe_q);
+        for (self.ask_options.items) |opt| self.allocator.free(opt);
+        self.ask_options.clearRetainingCapacity();
+        for (prompt.options) |opt| {
+            const safe_opt = try terminal.safeUtf8Alloc(self.allocator, opt);
+            try self.ask_options.append(self.allocator, safe_opt);
+        }
+        self.ask_allow_other = prompt.allow_other or self.ask_options.items.len == 0;
+        self.ask_typing_other = self.ask_options.items.len == 0;
+        self.ask_input.clearRetainingCapacity();
+        if (self.ask_answer) |old| self.allocator.free(old);
+        self.ask_answer = null;
+        self.ask_done = false;
+        self.ask_waiting = true;
+        self.status_transport.report(self.io, self.output, .permission);
+        defer {
+            self.ask_waiting = false;
+            self.ask_done = false;
+            self.ask_typing_other = false;
+            self.ask_question.clearRetainingCapacity();
+            for (self.ask_options.items) |opt| self.allocator.free(opt);
+            self.ask_options.clearRetainingCapacity();
+            self.ask_input.clearRetainingCapacity();
+            if (self.ask_answer) |old| {
+                self.allocator.free(old);
+                self.ask_answer = null;
+            }
+            if (!token.isCanceled()) self.status_transport.report(self.io, self.output, .working);
+            self.notifyLocked();
+        }
+        self.notifyLocked();
+        while (!self.ask_done and !token.isCanceled()) {
+            self.ask_condition.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return null,
+            };
+        }
+        if (token.isCanceled()) return null;
+        const ans = self.ask_answer orelse return null;
+        return try a.dupe(u8, ans);
     }
 
     fn approveOnceErased(context: *anyopaque, request: agent.security.Request, cancel: ?agent.model.Cancel) anyerror!agent.security.ApprovalOutcome {
@@ -3479,10 +3650,22 @@ const LiveScreen = struct {
         return self.approveOnce(request, cancel);
     }
 
+    fn isSafeApprovalTarget(target: []const u8) bool {
+        if (target.len > 4096) return false;
+        if (!std.unicode.utf8ValidateSlice(target)) return false;
+        const view = std.unicode.Utf8View.initUnchecked(target);
+        var it = view.iterator();
+        while (it.nextCodepoint()) |cp| {
+            // Reject C0/DEL/C1 control characters and Unicode BiDi override/isolate controls.
+            if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) return false;
+            if ((cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069)) return false;
+        }
+        return true;
+    }
+
     fn approveOnce(self: *LiveScreen, request: agent.security.Request, cancel: ?agent.model.Cancel) !agent.security.ApprovalOutcome {
         const target = request.target.value orelse @tagName(request.target.kind);
-        if (target.len > 4096) return .denied;
-        for (target) |byte| if (byte < 0x20 or byte > 0x7e) return .denied;
+        if (!isSafeApprovalTarget(target)) return .denied;
         const token = cancel orelse return .unavailable;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -3506,7 +3689,7 @@ const LiveScreen = struct {
             };
         }
         if (token.isCanceled()) return .denied;
-        return if (self.authorization_decision orelse false) .approved else .denied;
+        return self.authorization_decision orelse .denied;
     }
 
     fn writeSegmentErased(context: *anyopaque, prefix: []const u8, safe: []const u8, suffix: []const u8) anyerror!void {
@@ -3536,6 +3719,9 @@ const LiveScreen = struct {
         const has_pending = if (self.conversation_view) |view| view.pending.items.len > 0 else self.pending_line.items.len > 0 or self.markdown_open_line;
         if (has_pending) try self.writeMarkdownLocked("\n");
         const cols = self.markdownWidth();
+        if (self.conversation_view) |view| {
+            try self.flushPendingRawTableLocked(view, cols);
+        }
         if (try self.md.finish(self.allocator, self.th, cols, self.conversation_view == null)) |tail| {
             defer self.allocator.free(tail);
             if (self.conversation_view) |view| {
@@ -3672,6 +3858,25 @@ const LiveScreen = struct {
         return @max(1, cols -| 1);
     }
 
+    fn flushPendingRawTableLocked(self: *LiveScreen, view: *ConversationView, cols: usize) !void {
+        if (self.in_raw_table) {
+            if (self.raw_table_buf.items.len > 0) {
+                try view.appendMarkdownTable(self.raw_table_buf.items);
+            }
+            self.raw_table_buf.clearRetainingCapacity();
+            self.in_raw_table = false;
+        }
+        if (self.raw_table_header.items.len > 0) {
+            const styled = try self.md.pushLine(self.allocator, self.th, self.raw_table_header.items, cols, false);
+            self.raw_table_header.clearRetainingCapacity();
+            if (styled) |text| {
+                defer self.allocator.free(text);
+                try view.appendText(text);
+                try view.flush();
+            }
+        }
+    }
+
     fn writeMarkdownLocked(self: *LiveScreen, delta: []const u8) !void {
         if (delta.len == 0) return;
         self.markdown_active = true;
@@ -3684,6 +3889,7 @@ const LiveScreen = struct {
             while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
                 try view.appendText(rest[0..nl]);
                 if (view.pending_clipped and self.md.fence == null) {
+                    try self.flushPendingRawTableLocked(view, cols);
                     // Keep the clipped preview out of table detection and emit it
                     // after any deferred header / table border.
                     const tail = try self.md.finish(self.allocator, self.th, cols, false);
@@ -3699,9 +3905,41 @@ const LiveScreen = struct {
                     }
                     try view.flush();
                 } else {
-                    const styled = try self.md.pushLine(self.allocator, self.th, view.pending.items, cols, false);
+                    const line_owned = try self.allocator.dupe(u8, view.pending.items);
+                    defer self.allocator.free(line_owned);
                     view.pending.clearRetainingCapacity();
                     view.pending_clipped = false;
+
+                    // Capture pipe tables raw in fullscreen mode so terminal resize reflows columns dynamically.
+                    if (self.md.fence == null) {
+                        if (self.in_raw_table) {
+                            if (components.markdown.MarkdownStyler.isPipeTableCandidate(line_owned) and self.raw_table_buf.items.len + line_owned.len + 1 <= 64 * 1024) {
+                                try self.raw_table_buf.append(self.allocator, '\n');
+                                try self.raw_table_buf.appendSlice(self.allocator, line_owned);
+                                rest = rest[nl + 1 ..];
+                                continue;
+                            }
+                            try self.flushPendingRawTableLocked(view, cols);
+                        } else if (self.raw_table_header.items.len > 0) {
+                            if (components.markdown.MarkdownStyler.isPipeTableSeparator(self.raw_table_header.items, line_owned)) {
+                                self.raw_table_buf.clearRetainingCapacity();
+                                try self.raw_table_buf.appendSlice(self.allocator, self.raw_table_header.items);
+                                try self.raw_table_buf.append(self.allocator, '\n');
+                                try self.raw_table_buf.appendSlice(self.allocator, line_owned);
+                                self.raw_table_header.clearRetainingCapacity();
+                                self.in_raw_table = true;
+                                rest = rest[nl + 1 ..];
+                                continue;
+                            }
+                            try self.flushPendingRawTableLocked(view, cols);
+                        } else if (components.markdown.MarkdownStyler.isPipeTableCandidate(line_owned)) {
+                            try self.raw_table_header.appendSlice(self.allocator, line_owned);
+                            rest = rest[nl + 1 ..];
+                            continue;
+                        }
+                    }
+
+                    const styled = try self.md.pushLine(self.allocator, self.th, line_owned, cols, false);
                     if (styled) |text| {
                         defer self.allocator.free(text);
                         try view.appendText(text);
@@ -3801,7 +4039,7 @@ const LiveScreen = struct {
         self.authorization_visible = false;
         if (self.authorization_waiting and self.authorization_decision == null) {
             const label = self.authorization_label.items;
-            const question = "Allow once? [y/N]";
+            const question = "Allow once? [y/N]  ([s] session · [a] always)";
             const size = terminalSize(self.output);
             const max_label_lines: usize = if (size.row >= 9) @min(@as(usize, 6), size.row - 6) else 0;
             var wrapped: std.ArrayList([]const u8) = .empty;
@@ -3815,7 +4053,9 @@ const LiveScreen = struct {
                         fits = false;
                         break;
                     }
-                    const end = @min(label.len, offset + max_cols);
+                    var end = @min(label.len, offset + max_cols);
+                    while (end > offset and end < label.len and (label[end] & 0xc0) == 0x80) : (end -= 1) {}
+                    if (end == offset) end = @min(label.len, offset + 1);
                     try wrapped.append(self.allocator, label[offset..end]);
                     offset = end;
                 }
@@ -3829,6 +4069,32 @@ const LiveScreen = struct {
                 try self.updateOverlayLocked(frame, lines.len - 1, cols);
             }
             self.authorization_visible = fits;
+            return;
+        }
+
+        if (self.ask_waiting and !self.ask_done) {
+            var ask_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer ask_arena.deinit();
+            const aa = ask_arena.allocator();
+            var lines: std.ArrayList([]const u8) = .empty;
+            try lines.append(aa, try std.fmt.allocPrint(aa, "Question: {s}", .{self.ask_question.items}));
+            for (self.ask_options.items, 0..) |opt, idx| {
+                try lines.append(aa, try std.fmt.allocPrint(aa, "  {d}) {s}", .{ idx + 1, opt }));
+            }
+            if (self.ask_typing_other) {
+                try lines.append(aa, try std.fmt.allocPrint(aa, "Answer> {s}", .{self.ask_input.items}));
+                try lines.append(aa, "Enter to submit · Esc to cancel");
+            } else if (self.ask_allow_other) {
+                try lines.append(aa, "  0) Other (type custom answer)  ·  Press 1-6, 0, or Esc");
+            } else {
+                try lines.append(aa, "Press 1-6 to select, or Esc to cancel");
+            }
+            if (self.conversation_view) |view| {
+                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", lines.items, &.{}, &.{}, &.{}, self.th, null, null);
+            } else {
+                const frame = try std.mem.join(aa, "\r\n", lines.items);
+                try self.updateOverlayLocked(frame, lines.items.len - 1, cols);
+            }
             return;
         }
 
@@ -4304,9 +4570,15 @@ fn runTurnWithLiveEditor(
             if (screen.authorization_decision == null and !in_paste) {
                 switch (b) {
                     'y', 'Y' => if (screen.authorization_visible) {
-                        screen.authorization_decision = true;
+                        screen.authorization_decision = .approved;
                     },
-                    'n', 'N', '\r', '\n' => screen.authorization_decision = false,
+                    's', 'S' => if (screen.authorization_visible) {
+                        screen.authorization_decision = .approved_session;
+                    },
+                    'a', 'A' => if (screen.authorization_visible) {
+                        screen.authorization_decision = .approved_always;
+                    },
+                    'n', 'N', '\r', '\n', 0x1b => screen.authorization_decision = .denied,
                     else => {},
                 }
                 if (screen.authorization_decision != null) {
@@ -4319,6 +4591,59 @@ fn runTurnWithLiveEditor(
         // Escape sequences still go through the normal parser so bracketed paste
         // stays tracked. Printable bytes never reach the editor during approval.
         if (approval_pending and b != 0x1b and b != 0x03) continue;
+        const ask_pending = blk: {
+            screen.mutex.lockUncancelable(io);
+            defer screen.mutex.unlock(io);
+            if (!screen.ask_waiting) break :blk false;
+            if (!screen.ask_done and !in_paste) {
+                if (!screen.ask_typing_other) {
+                    if (b >= '1' and b <= '6') {
+                        const idx = b - '1';
+                        if (idx < screen.ask_options.items.len) {
+                            screen.ask_answer = screen.allocator.dupe(u8, screen.ask_options.items[idx]) catch null;
+                            screen.ask_done = true;
+                            dirty = true;
+                            screen.ask_condition.signal(io);
+                        }
+                    } else if ((b == '0' or b == 'o' or b == 'O') and screen.ask_allow_other) {
+                        screen.ask_typing_other = true;
+                        dirty = true;
+                    } else if (b == 0x1b) {
+                        screen.ask_answer = null;
+                        screen.ask_done = true;
+                        dirty = true;
+                        screen.ask_condition.signal(io);
+                    }
+                } else {
+                    if (b == '\r' or b == '\n') {
+                        const trimmed_ans = std.mem.trim(u8, screen.ask_input.items, " \t\r\n");
+                        if (trimmed_ans.len > 0) {
+                            screen.ask_answer = screen.allocator.dupe(u8, trimmed_ans) catch null;
+                            screen.ask_done = true;
+                            dirty = true;
+                            screen.ask_condition.signal(io);
+                        }
+                    } else if (b == 0x1b) {
+                        screen.ask_answer = null;
+                        screen.ask_done = true;
+                        dirty = true;
+                        screen.ask_condition.signal(io);
+                    } else if (b == 0x7f or b == 0x08) {
+                        if (screen.ask_input.items.len > 0) {
+                            var new_len = screen.ask_input.items.len - 1;
+                            while (new_len > 0 and (screen.ask_input.items[new_len] & 0xc0) == 0x80) : (new_len -= 1) {}
+                            screen.ask_input.items.len = new_len;
+                            dirty = true;
+                        }
+                    } else if (b >= 0x20 and screen.ask_input.items.len < 1024) {
+                        screen.ask_input.append(screen.allocator, b) catch {};
+                        dirty = true;
+                    }
+                }
+            }
+            break :blk true;
+        };
+        if (ask_pending and b != 0x03) continue;
         if (b != 0x1b) if (submit.conversation_view) |view| view.clearMouseGesture();
         if (submit.conversation_view) |view| view.clearCopiedNotice();
 

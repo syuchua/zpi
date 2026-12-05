@@ -59,6 +59,7 @@ pub const ToolSet = struct {
         definitions[0] = try definition(a, "read", "Read a text file or image (PNG, JPEG, GIF, WebP up to 2 MiB). Text output is truncated to 2000 lines or 50 KiB (whichever is hit first). Use offset/limit for large text files. When you need the full file, continue with offset until complete.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},\"offset\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Line number to start reading from (1-indexed)\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Maximum number of lines to read\"}},\"required\":[\"path\"],\"additionalProperties\":false}", runtime_ctx, read);
         definitions[1] = try definition(a, "write", "Create or overwrite a text file, creating parent directories.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}", runtime_ctx, write);
         definitions[2] = try definition(a, "edit", "Make precise unique exact replacements. All edits match the original file; overlapping edits, duplicates and no-ops are rejected.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"oldText\",\"newText\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1024}},\"required\":[\"path\"],\"additionalProperties\":false}", runtime_ctx, edit);
+        definitions[2].format_error = editFormatError;
         definitions[3] = try definition(a, "bash", "Execute a shell command in the project directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optional timeout in seconds (default 60, maximum 3600).", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}},\"required\":[\"command\"],\"additionalProperties\":false}", runtime_ctx, bash);
         definitions[4] = try definition(a, "grep", "Search with installed ripgrep, respecting gitignore. Returns paths and line numbers; bounded to 50 KiB and an optional match limit.", "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"ignoreCase\":{\"type\":\"boolean\"},\"literal\":{\"type\":\"boolean\"},\"context\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100000}},\"required\":[\"pattern\"],\"additionalProperties\":false}", runtime_ctx, grep);
         definitions[5] = try definition(a, "find", "Find paths with installed fd/fdfind using glob patterns and gitignore rules. Results are relative to the search directory.", "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100000}},\"required\":[\"pattern\"],\"additionalProperties\":false}", runtime_ctx, find);
@@ -321,6 +322,40 @@ fn edit(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
         .text = try std.fmt.allocPrint(ctx.allocator, "Edited {d} block(s) in {s}", .{ entries.items.len, path }),
         .details = try std.json.parseFromSliceLeaky(std.json.Value, ctx.allocator, encoded, .{ .allocate = .alloc_always }),
     };
+}
+fn editFormatError(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value, err: anyerror) anyerror!?[]const u8 {
+    if (err != error.MatchNotFound and err != error.AmbiguousMatch) return null;
+    if (args != .object) return null;
+    const raw_path = string(args, "path") catch return null;
+    const path = resolve(context, ctx, raw_path, false) catch return null;
+    defer ctx.allocator.free(path);
+    const content = load(ctx, path) catch return null;
+    var probe_old: ?[]const u8 = null;
+    if (args.object.get("oldText")) |v| {
+        if (v == .string and v.string.len > 0) probe_old = v.string;
+    }
+    if (probe_old == null) {
+        if (args.object.get("edits")) |list| {
+            if (list == .array) {
+                for (list.array.items) |item| {
+                    if (item != .object) continue;
+                    const ot = item.object.get("oldText") orelse continue;
+                    if (ot != .string or ot.string.len == 0) continue;
+                    const found = std.mem.indexOf(u8, content, ot.string);
+                    if (err == error.MatchNotFound and found == null) {
+                        probe_old = ot.string;
+                        break;
+                    }
+                    if (err == error.AmbiguousMatch and found != null and std.mem.indexOf(u8, content[found.? + 1 ..], ot.string) != null) {
+                        probe_old = ot.string;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const old_text = probe_old orelse return null;
+    return try replacements.diagnoseFailure(ctx.allocator, content, raw_path, old_text, err);
 }
 fn grep(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     try validate(args, &.{ "pattern", "path", "glob", "ignoreCase", "literal", "context", "limit" });
