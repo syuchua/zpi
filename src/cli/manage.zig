@@ -10,6 +10,7 @@
 //! - Writes `auth.json`, `models.json`, `models-cache.json`, `settings.json`, and `mcp.json`
 //!   atomically with `0600` owner-only permissions.
 const std = @import("std");
+const termios = @import("termios");
 const config = @import("config");
 const catalog = @import("catalog");
 const oauth = @import("oauth");
@@ -669,15 +670,15 @@ pub fn runFirstRunOnboarding(
         // automated PTY input cannot echo the secret before tcsetattr runs.
         var saved_termios: ?std.posix.termios = null;
         if (input_file.isTty(io) catch false) {
-            if (std.posix.tcgetattr(input_file.handle)) |orig| {
+            if (termios.get(input_file.handle)) |orig| {
                 var no_echo = orig;
                 no_echo.lflag.ECHO = false;
-                std.posix.tcsetattr(input_file.handle, .NOW, no_echo) catch {};
+                termios.setNow(input_file.handle, no_echo) catch {};
                 saved_termios = orig;
             } else |_| {}
         }
         defer if (saved_termios) |orig| {
-            std.posix.tcsetattr(input_file.handle, .NOW, orig) catch {};
+            termios.setNow(input_file.handle, orig) catch {};
         };
 
         try writer.print("Paste {s} API key (input hidden): ", .{chosen.provider});
@@ -706,15 +707,15 @@ pub fn runFirstRunOnboarding(
 fn readOnboardingLine(a: std.mem.Allocator, io: std.Io, file: std.Io.File, hide_echo: bool) !?[]u8 {
     var saved_termios: ?std.posix.termios = null;
     if (hide_echo and (file.isTty(io) catch false)) {
-        if (std.posix.tcgetattr(file.handle)) |orig| {
+        if (termios.get(file.handle)) |orig| {
             var no_echo = orig;
             no_echo.lflag.ECHO = false;
-            std.posix.tcsetattr(file.handle, .NOW, no_echo) catch {};
+            termios.setNow(file.handle, no_echo) catch {};
             saved_termios = orig;
         } else |_| {}
     }
     defer if (saved_termios) |orig| {
-        std.posix.tcsetattr(file.handle, .NOW, orig) catch {};
+        termios.setNow(file.handle, orig) catch {};
     };
 
     var out: std.ArrayList(u8) = .empty;

@@ -21,7 +21,7 @@ class Handler(BaseHTTPRequestHandler):
             assert body['stream'] is True
             assert body['model'] == 'budget-model'
             if self.server.api == 'anthropic-messages':
-                assert body['system'] == '1234567'
+                assert body['system'] == [{'type': 'text', 'text': '1234567', 'cache_control': {'type': 'ephemeral'}}]
                 wire_messages = body['messages']
                 user = next(block['text'] for block in wire_messages[-1]['content'] if block['type'] == 'text')
                 events = [
