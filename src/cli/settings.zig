@@ -21,6 +21,8 @@ pub const ModelThinkingEntry = struct {
     level: zpi.model.ThinkingLevel,
 };
 
+pub const SubagentIsolation = enum { shared, worktree, auto };
+
 pub const Settings = struct {
     default_provider: ?[]const u8 = null,
     default_model: ?[]const u8 = null,
@@ -33,6 +35,7 @@ pub const Settings = struct {
     default_thinking_level: ?zpi.model.ThinkingLevel = null,
     model_thinking_levels: []const ModelThinkingEntry = &.{},
     default_tools: ?[]const []const u8 = null,
+    subagent_isolation: ?SubagentIsolation = null,
     compaction: zpi.compaction.Settings = .{},
     compaction_overrides: []const ModelCompactionEntry = &.{},
     retry: zpi.agent.RetryPolicy = .{},
@@ -196,6 +199,10 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
         }
         out.default_tools = list;
     }
+    if (obj.get("subagentIsolation")) |v| {
+        if (v != .string) return error.InvalidSettings;
+        out.subagent_isolation = std.meta.stringToEnum(SubagentIsolation, v.string) orelse return error.InvalidSettings;
+    }
     if (obj.get("maxTurns")) |v| {
         if (v == .null) {
             out.max_turns = null;
@@ -301,6 +308,7 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
         \\  "defaultThinkingLevel": "medium",
         \\  "modelThinkingLevels": { "openai/gpt-5": "high" },
         \\  "defaultTools": ["-bash", "+grep"],
+        \\  "subagentIsolation": "auto",
         \\  "maxTurns": 80,
         \\  "sessionDir": "~/custom-sessions",
         \\  "hideThinkingBlock": true,
@@ -342,6 +350,7 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
     try std.testing.expectEqual(zpi.model.ThinkingLevel.medium, (try s.thinkingFor(arena.allocator(), "anthropic", "claude-sonnet-4-5")).?);
     try std.testing.expectEqual(@as(usize, 2), s.default_tools.?.len);
     try std.testing.expectEqualStrings("-bash", s.default_tools.?[0]);
+    try std.testing.expectEqual(SubagentIsolation.auto, s.subagent_isolation.?);
     try std.testing.expectEqual(@as(?usize, 80), s.max_turns);
     var default_dir = std.testing.tmpDir(.{});
     defer default_dir.cleanup();

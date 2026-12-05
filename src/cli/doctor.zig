@@ -385,10 +385,11 @@ fn subagentReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, opti
     defer arena.deinit();
     const settings = settings_mod.load(arena.allocator(), io, options.host_cwd, options.environ) catch settings_mod.Settings{};
     const enabled = subagentInDefaultTools(settings.default_tools);
+    const iso_label: []const u8 = if (settings.subagent_isolation) |iso| @tagName(iso) else "shared";
     if (enabled) {
-        try writer.writeAll("  subagent: enabled via settings defaultTools (supports --subagent-isolation shared|worktree|auto)\n");
+        try writer.print("  subagent: enabled via settings defaultTools (isolation: {s}; supports --subagent-isolation shared|worktree|auto)\n", .{iso_label});
     } else {
-        try writer.writeAll("  subagent: opt-in (enable with --tools +subagent; supports --subagent-isolation shared|worktree|auto)\n");
+        try writer.print("  subagent: opt-in (enable with --tools +subagent; isolation: {s}; supports --subagent-isolation shared|worktree|auto)\n", .{iso_label});
     }
 }
 

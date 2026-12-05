@@ -1088,6 +1088,13 @@ const Server = struct {
                 .compacted => |c| try self.writeLocked(.{ .type = "compaction", .tokens_before = c.tokens_before, .first_kept_id = c.first_kept_id, .automatic = c.automatic }),
                 .settled => {}, // runPrompt emits the terminal event after the harness returns.
             },
+            .goal_update => |g| if (self.caps.turn_events) try self.writeLocked(.{
+                .type = "goal_update",
+                .phase = @tagName(g.phase),
+                .iteration = g.iteration,
+                .maxIterations = g.max_iterations,
+                .detail = if (g.detail.len > 0) g.detail else null,
+            }),
             .turn_error, .compaction_empty, .plugin_diagnostic => {},
         }
     }

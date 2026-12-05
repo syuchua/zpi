@@ -216,6 +216,7 @@ All commands below require the server to be idle (`AgentBusy` otherwise):
 | `zpi_performance` | `phase`, `elapsed_ns` | Timing probe emitted when timings are enabled. |
 | `error` | `error_code` | Turn-level failure emitted before settlement. |
 | `turn_end` | `turnId`, `aborted`, `elapsedMs`, optional `stopReason`, `usage` | Emitted right before `agent_settled` when `capabilities.turnEvents` is negotiated `true`. |
+| `goal_update` | `phase`, `iteration`, `maxIterations`, optional `detail` | Emitted during `/goal` autonomous loops when `capabilities.turnEvents` is negotiated `true`. |
 | `agent_settled` | `aborted` | Settlement barrier for every started turn. |
 
 ## Lifecycle and security

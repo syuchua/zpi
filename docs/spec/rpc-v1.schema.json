@@ -263,6 +263,20 @@
         },
         {
           "type": "object",
+          "required": ["type", "phase", "iteration", "maxIterations"],
+          "properties": {
+            "type": { "const": "goal_update" },
+            "phase": {
+              "type": "string",
+              "enum": ["started", "iteration_start", "verifying", "verify_passed", "verify_failed", "continuing", "achieved", "blocked", "incomplete", "canceled", "failed"]
+            },
+            "iteration": { "type": "integer", "minimum": 0 },
+            "maxIterations": { "type": "integer", "minimum": 0 },
+            "detail": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
           "required": ["type", "event"],
           "properties": {
             "type": { "const": "provider_event" },

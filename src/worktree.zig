@@ -175,7 +175,8 @@ pub fn create(
     };
 }
 
-/// Inspect changed files and bounded unified diff inside `wt`.
+/// Inspect changed files and bounded unified diff inside `wt`, including
+/// newly created untracked files so their contents are not lost on cleanup.
 /// Allocations are owned by `a` (typically a child arena).
 pub fn inspect(a: std.mem.Allocator, io: std.Io, wt: Worktree, preserved: bool) !Summary {
     const status = try runGit(a, io, wt.path, &.{ "status", "--porcelain=v1", "-uall" });
@@ -184,35 +185,102 @@ pub fn inspect(a: std.mem.Allocator, io: std.Io, wt: Worktree, preserved: bool) 
         a.free(status.stderr);
     }
     var files: std.ArrayList([]const u8) = .empty;
+    var untracked: std.ArrayList([]const u8) = .empty;
+    defer untracked.deinit(a);
     var lines = std.mem.splitScalar(u8, status.stdout, '\n');
     while (lines.next()) |line| {
         if (line.len <= 3) continue;
-        if (files.items.len >= max_changed_files) break;
-        const entry = std.mem.trim(u8, line[3..], " \t\r");
-        if (entry.len == 0) continue;
-        try files.append(a, try a.dupe(u8, entry));
+        const is_untracked = std.mem.startsWith(u8, line, "?? ");
+        const raw_entry = std.mem.trim(u8, line[3..], " \t\r");
+        if (raw_entry.len == 0) continue;
+        // Handle git porcelain rename format "old -> new" for changedFiles.
+        const entry = if (!is_untracked) blk: {
+            if (std.mem.lastIndexOf(u8, raw_entry, " -> ")) |idx| break :blk raw_entry[idx + 4 ..];
+            break :blk raw_entry;
+        } else raw_entry;
+        if (files.items.len < max_changed_files and !containsPath(files.items, entry)) {
+            const duped = try a.dupe(u8, entry);
+            try files.append(a, duped);
+            if (is_untracked) try untracked.append(a, duped);
+        } else if (is_untracked and !containsPath(untracked.items, entry)) {
+            try untracked.append(a, try a.dupe(u8, entry));
+        }
     }
+
+    // Include files committed inside the detached worktree relative to the base HEAD.
+    if (runGit(a, io, wt.path, &.{ "diff", "--name-only", wt.head_commit })) |committed| {
+        defer {
+            a.free(committed.stdout);
+            a.free(committed.stderr);
+        }
+        if (committed.term.success()) {
+            var name_lines = std.mem.splitScalar(u8, committed.stdout, '\n');
+            while (name_lines.next()) |raw| {
+                if (files.items.len >= max_changed_files) break;
+                const entry = std.mem.trim(u8, raw, " \t\r");
+                if (entry.len == 0 or containsPath(files.items, entry)) continue;
+                try files.append(a, try a.dupe(u8, entry));
+            }
+        }
+    } else |_| {}
+
+    var diff_buf: std.ArrayList(u8) = .empty;
+    defer diff_buf.deinit(a);
+    var truncated = false;
 
     const diff_res = try runGit(a, io, wt.path, &.{ "diff", "--no-color", wt.head_commit });
     defer {
         a.free(diff_res.stdout);
         a.free(diff_res.stderr);
     }
-    var diff_len = @min(diff_res.stdout.len, max_diff_bytes);
-    while (diff_len > 0 and diff_len < diff_res.stdout.len and (diff_res.stdout[diff_len] & 0xc0) == 0x80) {
-        diff_len -= 1;
+    try appendBoundedDiff(a, &diff_buf, diff_res.stdout, &truncated);
+
+    // Append diffs for newly created untracked files without mutating git index.
+    for (untracked.items) |rel_path| {
+        if (truncated) break;
+        if (runGit(a, io, wt.path, &.{ "diff", "--no-index", "--no-color", "--", "/dev/null", rel_path })) |u_res| {
+            defer {
+                a.free(u_res.stdout);
+                a.free(u_res.stderr);
+            }
+            if (u_res.stdout.len > 0) {
+                if (diff_buf.items.len > 0 and diff_buf.items[diff_buf.items.len - 1] != '\n') {
+                    try appendBoundedDiff(a, &diff_buf, "\n", &truncated);
+                }
+                try appendBoundedDiff(a, &diff_buf, u_res.stdout, &truncated);
+            }
+        } else |_| {}
     }
-    const truncated = diff_len < diff_res.stdout.len;
 
     return .{
         .isolated = true,
         .head = try a.dupe(u8, wt.head_commit),
         .changed_files = try files.toOwnedSlice(a),
-        .diff = try a.dupe(u8, diff_res.stdout[0..diff_len]),
+        .diff = try a.dupe(u8, diff_buf.items),
         .diff_truncated = truncated,
         .preserved = preserved,
         .path = if (preserved) try a.dupe(u8, wt.path) else null,
     };
+}
+
+fn containsPath(list: []const []const u8, candidate: []const u8) bool {
+    for (list) |item| if (std.mem.eql(u8, item, candidate)) return true;
+    return false;
+}
+
+fn appendBoundedDiff(a: std.mem.Allocator, out: *std.ArrayList(u8), chunk: []const u8, truncated: *bool) !void {
+    if (chunk.len == 0) return;
+    const remaining = max_diff_bytes -| out.items.len;
+    if (remaining == 0) {
+        truncated.* = true;
+        return;
+    }
+    var take = @min(chunk.len, remaining);
+    while (take > 0 and take < chunk.len and (chunk[take] & 0xc0) == 0x80) {
+        take -= 1;
+    }
+    if (take < chunk.len) truncated.* = true;
+    if (take > 0) try out.appendSlice(a, chunk[0..take]);
 }
 
 /// Remove a worktree cleanly and prune stale administrative metadata.
@@ -281,9 +349,12 @@ test "worktree lifecycle isolates concurrent edits without modifying parent repo
 
     const f1 = try std.fs.path.join(a, &.{ wt1.path, "shared.txt" });
     defer a.free(f1);
+    const f1_new = try std.fs.path.join(a, &.{ wt1.path, "brand-new.txt" });
+    defer a.free(f1_new);
     const f2 = try std.fs.path.join(a, &.{ wt2.path, "shared.txt" });
     defer a.free(f2);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f1, .data = "edit-a\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f1_new, .data = "created-in-worktree\n" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f2, .data = "edit-b\n" });
 
     // Parent working tree remains untouched.
@@ -295,8 +366,10 @@ test "worktree lifecycle isolates concurrent edits without modifying parent repo
     defer arena.deinit();
     const s1 = try inspect(arena.allocator(), io, wt1, false);
     const s2 = try inspect(arena.allocator(), io, wt2, false);
-    try std.testing.expectEqual(@as(usize, 1), s1.changed_files.len);
-    try std.testing.expectEqualStrings("shared.txt", s1.changed_files[0]);
+    try std.testing.expectEqual(@as(usize, 2), s1.changed_files.len);
+    try std.testing.expect(containsPath(s1.changed_files, "shared.txt"));
+    try std.testing.expect(containsPath(s1.changed_files, "brand-new.txt"));
     try std.testing.expect(std.mem.indexOf(u8, s1.diff, "+edit-a") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s1.diff, "+created-in-worktree") != null);
     try std.testing.expect(std.mem.indexOf(u8, s2.diff, "+edit-b") != null);
 }

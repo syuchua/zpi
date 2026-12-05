@@ -468,11 +468,11 @@ fn run(init: std.process.Init) !void {
         .sandbox_backend = options.sandbox_backend,
         .env_isolation = options.env_isolation,
         .env_allow = options.env_allow.items,
-        .subagent_isolation = switch (options.subagent_isolation) {
+        .subagent_isolation = if (options.subagent_isolation) |iso| switch (iso) {
             .shared => .shared,
             .worktree => .worktree,
             .auto => .auto,
-        },
+        } else null,
         .unattended = options.unattended,
         .max_turns = options.max_turns,
         .cancel_token = cancel_token,
@@ -542,6 +542,7 @@ fn run(init: std.process.Init) !void {
                 .render_fullscreen_history = CliAdapter.renderFullscreenHistoryErased,
                 .render_saved_session_on_exit = CliAdapter.renderSavedSessionOnExitErased,
                 .jobs_info = CliAdapter.jobsErased,
+                .goal_info = CliAdapter.goalInfoErased,
                 .cancel = cancel_token,
                 .reset_cancel = CliAdapter.resetCancelErased,
                 .trigger_cancel = CliAdapter.triggerCancelErased,
@@ -621,6 +622,7 @@ const CliAdapter = struct {
     expanded_details: bool = false,
     thinking_expanded: ?bool = null,
     active_turn: bool = false,
+    in_goal: bool = false,
     has_live_usage: bool = false,
     status_mutex: std.Io.Mutex = .init,
     cached_tokens: u64 = 0,
@@ -833,6 +835,122 @@ const CliAdapter = struct {
         return info;
     }
 
+    fn formatToolArgSummary(buf: []u8, call: zpi.model.ToolCall) []const u8 {
+        if (std.mem.eql(u8, call.name, "subagent") and call.arguments == .object) {
+            const obj = call.arguments.object;
+            if (obj.get("tasks")) |tasks| {
+                if (tasks == .array and tasks.array.items.len > 0) {
+                    var stream = std.Io.Writer.fixed(buf);
+                    stream.print("{d} tasks", .{tasks.array.items.len}) catch return "";
+                    var named: usize = 0;
+                    for (tasks.array.items) |item| {
+                        if (item != .object) continue;
+                        if (item.object.get("name")) |n| {
+                            if (n == .string and n.string.len > 0) {
+                                stream.writeAll(if (named == 0) ": " else ", ") catch break;
+                                stream.writeAll(n.string) catch break;
+                                named += 1;
+                                if (named >= 4) break;
+                            }
+                        }
+                    }
+                    return stream.buffered();
+                }
+            }
+            if (obj.get("name")) |n| {
+                if (n == .string and n.string.len > 0) return n.string;
+            }
+            if (obj.get("task")) |t| {
+                if (t == .string) {
+                    const trimmed = std.mem.trim(u8, t.string, " \t\r\n");
+                    const nl = std.mem.indexOfAny(u8, trimmed, "\r\n") orelse trimmed.len;
+                    return trimmed[0..@min(nl, 80)];
+                }
+            }
+        }
+        return extractToolArgSummary(call);
+    }
+
+    fn formatSubagentSummaryAlloc(allocator: std.mem.Allocator, details: ?std.json.Value) !?[]u8 {
+        const d = details orelse return null;
+        if (d != .object) return null;
+        const results = d.object.get("results") orelse return null;
+        if (results != .array or results.array.items.len == 0) return null;
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (results.array.items, 0..) |entry, idx| {
+            if (entry != .object) continue;
+            if (idx > 0) try out.append(allocator, '\n');
+            const name = if (entry.object.get("name")) |v| (if (v == .string) v.string else "child") else "child";
+            const status = if (entry.object.get("status")) |v| (if (v == .string) v.string else "failed") else "failed";
+            const ok = std.mem.eql(u8, status, "completed");
+            try out.print(allocator, "{s} {s}", .{ if (ok) "✓" else "✗", name });
+
+            if (entry.object.get("model")) |m| {
+                if (m == .string and m.string.len > 0) try out.print(allocator, " [{s}]", .{m.string});
+            }
+            const turns: i64 = if (entry.object.get("turns")) |v| (if (v == .integer) v.integer else 0) else 0;
+            const tool_calls: i64 = if (entry.object.get("toolCalls")) |v| (if (v == .integer) v.integer else 0) else 0;
+            const dur_ms: i64 = if (entry.object.get("durationMs")) |v| (if (v == .integer) v.integer else 0) else 0;
+            if (turns > 0 or tool_calls > 0 or dur_ms >= 100) {
+                try out.appendSlice(allocator, " (");
+                var need_sep = false;
+                if (turns > 0) {
+                    try out.print(allocator, "{d}t", .{turns});
+                    need_sep = true;
+                }
+                if (tool_calls > 0) {
+                    if (need_sep) try out.appendSlice(allocator, ", ");
+                    try out.print(allocator, "{d} tools", .{tool_calls});
+                    need_sep = true;
+                }
+                if (dur_ms >= 100) {
+                    if (need_sep) try out.appendSlice(allocator, ", ");
+                    const tenths: u64 = @intCast(@divTrunc(dur_ms, 100));
+                    try out.print(allocator, "{d}.{d}s", .{ tenths / 10, tenths % 10 });
+                }
+                try out.append(allocator, ')');
+            }
+            if (entry.object.get("worktree")) |wt| {
+                if (wt == .object) {
+                    if (wt.object.get("changedFiles")) |cf| {
+                        if (cf == .array) {
+                            try out.print(allocator, " [worktree: {d} file(s)]", .{cf.array.items.len});
+                        }
+                    }
+                }
+            }
+            if (!ok) {
+                if (entry.object.get("error_code")) |ec| {
+                    if (ec == .string and ec.string.len > 0) try out.print(allocator, ": {s}", .{ec.string});
+                }
+            } else if (entry.object.get("text")) |tv| {
+                if (tv == .string) {
+                    const trimmed = std.mem.trim(u8, tv.string, " \t\r\n");
+                    if (trimmed.len > 0) {
+                        var preview_len = @min(trimmed.len, 240);
+                        while (preview_len > 0 and preview_len < trimmed.len and (trimmed[preview_len] & 0xc0) == 0x80) preview_len -= 1;
+                        try out.appendSlice(allocator, "\n  ");
+                        var lines_it = std.mem.splitScalar(u8, trimmed[0..preview_len], '\n');
+                        var line_count: usize = 0;
+                        while (lines_it.next()) |line| {
+                            if (line_count >= 3) {
+                                try out.appendSlice(allocator, " ...");
+                                break;
+                            }
+                            if (line_count > 0) try out.appendSlice(allocator, "\n  ");
+                            try out.appendSlice(allocator, std.mem.trimEnd(u8, line, "\r"));
+                            line_count += 1;
+                        }
+                        if (preview_len < trimmed.len and line_count < 3) try out.appendSlice(allocator, "...");
+                    }
+                }
+            }
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+
     fn extractToolArgSummary(call: zpi.model.ToolCall) []const u8 {
         if (call.arguments != .object) return "";
         const obj = call.arguments.object;
@@ -975,6 +1093,8 @@ const CliAdapter = struct {
 
     fn submitWithImages(self: *CliAdapter, prompt: []const u8, images: []const zpi.model.Image) !void {
         self.turn_user_committed = false;
+        self.in_goal = false;
+        defer self.in_goal = false;
         self.status_mutex.lockUncancelable(self.io);
         self.has_live_usage = false;
         self.status_mutex.unlock(self.io);
@@ -1208,6 +1328,14 @@ const CliAdapter = struct {
         defer self.allocator.free(text);
         try self.historyText(text, false);
         try self.historyText("\n", false);
+    }
+
+    fn goalInfoErased(context: *anyopaque) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const text = try h.goalStatusText(self.allocator);
+        defer self.allocator.free(text);
+        try self.historyText(text, false);
     }
 
     fn resetBgWakeErased(context: *anyopaque) void {
@@ -1608,7 +1736,8 @@ const CliAdapter = struct {
                         },
                         .tool_call => |call| {
                             if (comptime build_options.enable_tui) {
-                                const arg_summary = extractToolArgSummary(call);
+                                var arg_buf: [160]u8 = undefined;
+                                const arg_summary = formatToolArgSummary(&arg_buf, call);
                                 if (self.fullscreen_view) |view| {
                                     const input = try tui.components.tool_card.formatInputAlloc(self.allocator, self.tui_theme, call.name, arg_summary, cols);
                                     defer self.allocator.free(input);
@@ -1652,7 +1781,12 @@ const CliAdapter = struct {
                             tui.components.tool_card.splitFailure(entry.message.tool_name orelse "", result_text.items)
                         else
                             null;
-                        const body_text = if (failure) |parts| parts.body else result_text.items;
+                        const subagent_pretty = if (entry.message.tool_name != null and std.mem.eql(u8, entry.message.tool_name.?, "subagent"))
+                            try formatSubagentSummaryAlloc(self.allocator, entry.message.details)
+                        else
+                            null;
+                        defer if (subagent_pretty) |s| self.allocator.free(s);
+                        const body_text = if (subagent_pretty) |s| s else if (failure) |parts| parts.body else result_text.items;
                         if (body_text.len > 0) {
                             if (self.fullscreen_view) |view| {
                                 try view.appendToolBody(body_text, id);
@@ -1809,6 +1943,73 @@ const CliAdapter = struct {
                     try self.errSegment("", diagnostic.code, "\n");
                 }
             },
+            .goal_update => |g| {
+                const is_terminal = switch (g.phase) {
+                    .achieved, .blocked, .incomplete, .canceled, .failed => true,
+                    else => false,
+                };
+                if (g.phase == .started) self.in_goal = true;
+                if (is_terminal) self.in_goal = false;
+                if (self.mode == .json) {
+                    try self.json(.{
+                        .type = "goal_update",
+                        .phase = @tagName(g.phase),
+                        .iteration = g.iteration,
+                        .maxIterations = g.max_iterations,
+                        .detail = if (g.detail.len > 0) g.detail else null,
+                    });
+                    if (is_terminal) try self.json(.{ .type = "agent_settled" });
+                } else if (self.mode == .interactive) {
+                    try self.finishThinking();
+                    try self.finishMarkdown();
+                    if (comptime build_options.enable_tui) {
+                        if (self.live_writer) |writer| {
+                            var prog_buf: [64]u8 = undefined;
+                            switch (g.phase) {
+                                .iteration_start => {
+                                    if (writer.set_phase) |set_phase| {
+                                        const d = std.fmt.bufPrint(&prog_buf, "goal {d}/{d}", .{ g.iteration, g.max_iterations }) catch "";
+                                        set_phase(writer.context, .streaming, d);
+                                    }
+                                    if (writer.set_progress) |set_progress| {
+                                        const pct: u8 = if (g.max_iterations > 0) @intCast(@min(@as(usize, 99), (g.iteration -| 1) * 100 / g.max_iterations)) else 0;
+                                        const msg = std.fmt.bufPrint(&prog_buf, "goal {d}/{d}", .{ g.iteration, g.max_iterations }) catch "";
+                                        set_progress(writer.context, pct, msg);
+                                    }
+                                },
+                                .verifying => {
+                                    if (writer.set_phase) |set_phase| set_phase(writer.context, .tool, "goal verify");
+                                },
+                                .achieved => {
+                                    if (writer.set_progress) |set_progress| set_progress(writer.context, 100, "goal achieved");
+                                },
+                                else => {},
+                            }
+                        }
+                    }
+                    var msg_buf: [256]u8 = undefined;
+                    const notice: ?[]const u8 = switch (g.phase) {
+                        .started => std.fmt.bufPrint(&msg_buf, "\n[goal: started (max {d} iterations)]\n", .{g.max_iterations}) catch null,
+                        .iteration_start => if (g.iteration > 1) std.fmt.bufPrint(&msg_buf, "\n[goal: iteration {d}/{d}]\n", .{ g.iteration, g.max_iterations }) catch null else null,
+                        .verifying => std.fmt.bufPrint(&msg_buf, "\n[goal: verifying `{s}`...]\n", .{g.detail[0..@min(g.detail.len, 120)]}) catch null,
+                        .verify_passed => "[goal: verification passed]\n",
+                        .verify_failed => std.fmt.bufPrint(&msg_buf, "[goal: verification failed ({d}/{d})]\n", .{ g.iteration, g.max_iterations }) catch null,
+                        .continuing => std.fmt.bufPrint(&msg_buf, "\n[goal: continuing to iteration {d}/{d}...]\n", .{ g.iteration + 1, g.max_iterations }) catch null,
+                        .achieved => std.fmt.bufPrint(&msg_buf, "\n[goal: achieved in {d}/{d} iterations]\n", .{ g.iteration, g.max_iterations }) catch null,
+                        .blocked => std.fmt.bufPrint(&msg_buf, "\n[goal: blocked ({d}/{d}) — {s}]\n", .{ g.iteration, g.max_iterations, g.detail[0..@min(g.detail.len, 140)] }) catch null,
+                        .incomplete => std.fmt.bufPrint(&msg_buf, "\n[goal: incomplete ({d}/{d}) — {s}]\n", .{ g.iteration, g.max_iterations, g.detail[0..@min(g.detail.len, 140)] }) catch null,
+                        .canceled => "\n[goal: canceled]\n",
+                        .failed => std.fmt.bufPrint(&msg_buf, "\n[goal: failed — {s}]\n", .{g.detail[0..@min(g.detail.len, 120)]}) catch null,
+                    };
+                    if (notice) |line| try self.errSegment(line, "", "");
+                    if (is_terminal) {
+                        self.status_mutex.lockUncancelable(self.io);
+                        self.active_turn = false;
+                        self.status_mutex.unlock(self.io);
+                        self.reportHerdrState("idle") catch {};
+                    }
+                }
+            },
             .extension_event => |ext| {
                 if (self.mode == .json) {
                     try self.json(.{ .type = "extension_event", .event = ext });
@@ -1821,7 +2022,7 @@ const CliAdapter = struct {
                 .message_appended => |message| {
                     if (self.mode == .json) try self.json(.{ .type = "message_end", .message = message });
                     if (self.mode == .interactive and message.role == .user) {
-                        if (!self.turn_user_committed) {
+                        if (!self.turn_user_committed or self.in_goal) {
                             self.turn_user_committed = true;
                         } else if (comptime build_options.enable_tui) {
                             for (message.content) |part| switch (part) {
@@ -1933,7 +2134,8 @@ const CliAdapter = struct {
                                 if (writer.set_phase) |set_phase| set_phase(writer.context, .tool, call.name);
                             }
                             const cols = tui.terminal.terminalColumns(.stdout());
-                            const arg_summary = extractToolArgSummary(call);
+                            var arg_buf: [160]u8 = undefined;
+                            const arg_summary = formatToolArgSummary(&arg_buf, call);
                             const header = if (self.fullscreen_view != null)
                                 try tui.components.tool_card.formatInputAlloc(self.allocator, self.tui_theme, call.name, arg_summary, cols)
                             else
@@ -1973,6 +2175,25 @@ const CliAdapter = struct {
                                                     else
                                                         "";
                                                     set_progress(writer.context, pct, msg);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (details_val.object.get("subagentProgress")) |sub_val| {
+                                        if (sub_val == .object) {
+                                            if (self.live_writer) |writer| {
+                                                if (writer.set_progress) |set_progress| {
+                                                    const completed: usize = if (sub_val.object.get("completed")) |cv| (if (cv == .integer and cv.integer >= 0) @intCast(cv.integer) else 0) else 0;
+                                                    const total: usize = if (sub_val.object.get("total")) |tv| (if (tv == .integer and tv.integer > 0) @intCast(tv.integer) else 1) else 1;
+                                                    const name = if (sub_val.object.get("name")) |nv| (if (nv == .string) nv.string else "child") else "child";
+                                                    const phase_str = if (sub_val.object.get("tool")) |tlv| (if (tlv == .string) tlv.string else "") else if (sub_val.object.get("phase")) |pv| (if (pv == .string) pv.string else "") else "";
+                                                    const pct: u8 = @intCast(@min(@as(usize, 100), completed * 100 / total));
+                                                    var pbuf: [48]u8 = undefined;
+                                                    const pmsg = if (phase_str.len > 0)
+                                                        std.fmt.bufPrint(&pbuf, "{d}/{d} · {s}: {s}", .{ completed, total, name, phase_str }) catch name
+                                                    else
+                                                        std.fmt.bufPrint(&pbuf, "{d}/{d} · {s}", .{ completed, total, name }) catch name;
+                                                    set_progress(writer.context, pct, pmsg);
                                                 }
                                             }
                                         }
@@ -2017,11 +2238,16 @@ const CliAdapter = struct {
                                 tui.components.tool_card.splitFailure(ended.call.name, ended.result.text)
                             else
                                 null;
-                            const body_text = if (failure) |parts| parts.body else ended.result.text;
+                            const subagent_pretty = if (std.mem.eql(u8, ended.call.name, "subagent"))
+                                try formatSubagentSummaryAlloc(self.allocator, ended.result.details)
+                            else
+                                null;
+                            defer if (subagent_pretty) |s| self.allocator.free(s);
+                            const body_text = if (subagent_pretty) |s| s else if (failure) |parts| parts.body else ended.result.text;
                             const write_body = if (self.live_writer) |writer| writer.write_tool_body else null;
                             if (write_body) |write| {
                                 if (body_text.len > 0) try write(self.live_writer.?.context, body_text, ended.call.id);
-                            } else if (failure != null and body_text.len > 0 and self.live_tool_lines == 0) {
+                            } else if ((failure != null or subagent_pretty != null) and body_text.len > 0 and self.live_tool_lines == 0) {
                                 const expanded = self.isExpanded();
                                 const preview = try tui.components.tool_card.formatBodyPreviewAlloc(
                                     self.allocator,
@@ -2138,11 +2364,13 @@ const CliAdapter = struct {
                     self.refreshCachedStats();
                 },
                 .settled => {
-                    self.status_mutex.lockUncancelable(self.io);
-                    self.active_turn = false;
-                    self.status_mutex.unlock(self.io);
-                    if (self.mode == .json) try self.json(.{ .type = "agent_settled" });
-                    if (self.mode == .interactive) self.reportHerdrState("idle") catch {};
+                    if (!self.in_goal) {
+                        self.status_mutex.lockUncancelable(self.io);
+                        self.active_turn = false;
+                        self.status_mutex.unlock(self.io);
+                        if (self.mode == .json) try self.json(.{ .type = "agent_settled" });
+                        if (self.mode == .interactive) self.reportHerdrState("idle") catch {};
+                    }
                 },
             },
         }

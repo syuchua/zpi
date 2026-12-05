@@ -756,6 +756,7 @@ pub const Submit = struct {
     render_initial_history: ?*const fn (*anyopaque) anyerror!bool = null,
     render_fullscreen_history: ?*const fn (*anyopaque, *ConversationView) anyerror!bool = null,
     jobs_info: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    goal_info: ?*const fn (*anyopaque) anyerror!void = null,
     cancel: ?agent.model.Cancel = null,
     reset_cancel: ?*const fn (*anyopaque) void = null,
     trigger_cancel: ?*const fn (*anyopaque) void = null,
@@ -1262,7 +1263,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 try tc.eraseSubmittedPromptLine();
                 pending_dialog = .hotkeys;
             } else {
-                try tc.write("Keyboard shortcuts\nEnter     Submit prompt (or queue follow-up while busy)\nCtrl-C    Cancel current turn or clear prompt\nCtrl-D    Exit on empty line / delete char\nCtrl-V    Attach an image from the clipboard\nUp/Down   Navigate history or lines\nLeft/Right Move cursor (Ctrl-A/E home/end)\nCtrl-W/U/K Delete word / to start / to end\nTab       Complete /command or @path\nAlt+Enter Insert newline (or trailing \\)\nAlt+Up    Edit queued follow-up messages\nCtrl-F    Search transcript (/search, or Esc on an empty prompt)\nCtrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\nEsc       Clear draft while busy / cancel selector / open search when empty\n/model    Fuzzy model picker (or /model [provider/id] | --list)\n/login    Interactive OAuth/provider login (/login [provider])\n/logout   Remove stored OAuth login (/logout [provider])\n/auth     Show provider credential & OAuth status\n/thinking Show or set thinking level (/thinking [off|minimal|low|medium|high|xhigh|max])\n/tree     Branch picker (/ filter, p prefill user msg, s summarize, Enter switch)\n/new      Start a fresh session\n/compact  Summarize older context (/compact [focus])\n/exit     Exit (/quit)\n/help     Show help\n/search   Search the fullscreen transcript (Ctrl-F)\n/session  Show current session summary\n/hotkeys  Show shortcuts\n");
+                try tc.write("Keyboard shortcuts\nEnter     Submit prompt (or queue follow-up while busy)\nCtrl-C    Cancel current turn or clear prompt\nCtrl-D    Exit on empty line / delete char\nCtrl-V    Attach an image from the clipboard\nUp/Down   Navigate history or lines\nLeft/Right Move cursor (Ctrl-A/E home/end)\nCtrl-W/U/K Delete word / to start / to end\nTab       Complete /command or @path\nAlt+Enter Insert newline (or trailing \\)\nAlt+Up    Edit queued follow-up messages\nCtrl-F    Search transcript (/search, or Esc on an empty prompt)\nCtrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\nEsc       Clear draft while busy / cancel selector / open search when empty\n/model    Fuzzy model picker (or /model [provider/id] | --list)\n/login    Interactive OAuth/provider login (/login [provider])\n/logout   Remove stored OAuth login (/logout [provider])\n/auth     Show provider credential & OAuth status\n/thinking Show or set thinking level (/thinking [off|minimal|low|medium|high|xhigh|max])\n/tree     Branch picker (/ filter, p prefill user msg, s summarize, Enter switch)\n/new      Start a fresh session\n/compact  Summarize older context (/compact [focus])\n/goal     Autonomous goal loop (/goal [--max-iterations N] [--verify CMD] <objective> | status)\n/exit     Exit (/quit)\n/help     Show help\n/search   Search the fullscreen transcript (Ctrl-F)\n/session  Show current session summary\n/hotkeys  Show shortcuts\n");
             }
             continue;
         }
@@ -1539,6 +1540,27 @@ pub fn run(io: std.Io, options: Submit) !void {
                 try tc.writeStderr("zpi: /jobs unavailable\n");
             }
             continue;
+        }
+        if (std.mem.eql(u8, text, "/goal") or std.mem.startsWith(u8, text, "/goal ")) {
+            const arg = if (text.len > "/goal".len) std.mem.trim(u8, text["/goal".len..], " \t") else "";
+            if (arg.len == 0 or std.mem.eql(u8, arg, "help") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+                try writeConversationText(io, output, submit.conversation_view, "Usage: /goal [--max-iterations N] [--verify \"<cmd>\"] <objective>\n       /goal status\nRuns an autonomous multi-iteration loop until the agent emits <goal-complete/> (and optional --verify passes) or reaches max iterations (default 5, max 20).\n");
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "status") or std.mem.eql(u8, arg, "--status")) {
+                if (submit.goal_info) |show_goal| {
+                    tc.invalidate();
+                    show_goal(submit.context) catch |err| {
+                        var msg: [256]u8 = undefined;
+                        const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                        try tc.writeStderr(line);
+                    };
+                } else {
+                    try tc.writeStderr("zpi: /goal unavailable\n");
+                }
+                continue;
+            }
+            // `/goal <objective>` falls through to the live turn runner below.
         }
         if (std.mem.eql(u8, text, "/resume") or std.mem.startsWith(u8, text, "/resume ")) {
             const raw_arg = if (text.len > "/resume".len) std.mem.trim(u8, text["/resume".len..], " \t") else "";
