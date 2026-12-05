@@ -231,7 +231,7 @@ pub const Popup = struct {
         }
         for (extra_commands) |cmd| {
             const score = rankCommand(query, cmd, has_prefix) orelse continue;
-            const desc: []const u8 = if (std.mem.startsWith(u8, cmd, "/skill:")) "Skill" else "Template";
+            const desc: []const u8 = if (std.mem.startsWith(u8, cmd, "/plugin:")) "Plugin command" else if (std.mem.startsWith(u8, cmd, "/skill:")) "Skill" else "Template";
             try self.appendUniqueCommand(cmd, desc, score);
         }
         std.mem.sort(Candidate, self.items.items, {}, struct {

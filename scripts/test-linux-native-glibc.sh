@@ -20,7 +20,7 @@ mkdir "$staging/compiler" "$staging/source"
 # Extract on the host so the Ubuntu VM does not need xz-utils.
 tar -xf "$archive" --strip-components=1 -C "$staging/compiler"
 cd "$root"
-cp -R build.zig build.zig.zon README.md .gitignore src scripts include docs "$staging/source/"
+cp -R build.zig build.zig.zon README.md .gitignore src scripts examples include docs "$staging/source/"
 colima status >/dev/null 2>&1 || colima start
 
 colima ssh -- sh -s -- "$staging" <<'GUEST'

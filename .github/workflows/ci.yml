@@ -118,11 +118,12 @@ jobs:
           for script in scripts/*.sh; do sh -n "$script"; done
           node --check scripts/ts-host.mjs
           node --check scripts/pi-sdk.mjs
+          node --check scripts/zpi-plugin-host.mjs
           node --check scripts/test-pi-session-parity.mjs
           node --check scripts/test-rpc-client.mjs
           node --check scripts/probe-ts-installed.mjs
           sh -n install.sh
-          python3 -m py_compile scripts/test-install.py
+          python3 scripts/test-package-release.py
           python3 scripts/test-install.py
           rg --version
           if command -v fd >/dev/null; then fd --version; else fdfind --version; fi
@@ -143,6 +144,9 @@ jobs:
           ZPI_BIN="$(pwd)/zig-out/bin/zpi" python3 scripts/test-connectivity-extensibility.py
           python3 scripts/test-ts-host.py "$ZPI_PI_SDK"
           python3 scripts/test-context-budget.py
+          python3 scripts/test-zpi-plugin-host.py
+          python3 scripts/test-zpi-plugin-cli.py
+          python3 scripts/test-zpi-plugin-cli.py --examples-only
 
   release-init:
     name: Prepare GitHub release
@@ -173,7 +177,7 @@ jobs:
           if [ "$IS_REFRESH" = false ]; then
             test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
           fi
-          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- src include build.zig build.zig.zon LICENSE scripts/pi-sdk.mjs scripts/ts-host.mjs
+          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- src include examples build.zig build.zig.zon LICENSE scripts/pi-sdk.mjs scripts/ts-host.mjs scripts/zpi-plugin-host.mjs
           if [ "$IS_REFRESH" = true ]; then
             gh release view "$RELEASE_TAG" --json tagName --jq .tagName
           elif ! gh release view "$RELEASE_TAG" --json tagName >/dev/null 2>&1; then
@@ -275,12 +279,13 @@ jobs:
           ZPI_RELEASE_CONTAINER_IMAGE: ${{ matrix.container_image }}
           ZPI_RELEASE_CONTAINER_PLATFORM: ${{ matrix.container_platform }}
           ZPI_RELEASE_MACOS_MIN: ${{ matrix.macos_min }}
+          ZPI_RELEASE_TEST_PLUGIN_EXAMPLES: '1'
         run: |
           if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
             printf 'Expected a version tag, got %s\n' "$RELEASE_TAG" >&2
             exit 1
           fi
-          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- src include build.zig build.zig.zon LICENSE scripts/pi-sdk.mjs scripts/ts-host.mjs
+          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- src include examples build.zig build.zig.zon LICENSE scripts/pi-sdk.mjs scripts/ts-host.mjs scripts/zpi-plugin-host.mjs
           export ZPI_RELEASE_VERSION="${RELEASE_TAG#v}"
           archive="zpi-$ZPI_RELEASE_VERSION-$RELEASE_PLATFORM.tar.gz"
           sh scripts/build-release.sh "$archive" "$RELEASE_OUTPUT"

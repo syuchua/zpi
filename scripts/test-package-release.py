@@ -10,6 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGER = ROOT / 'scripts/package-release.py'
+EXAMPLE_DIR = ROOT / 'examples/zpi-plugin'
 
 
 def main():
@@ -24,7 +25,10 @@ def main():
             ('LICENSE', b'license\n'),
             ('share/zpi/pi-sdk.mjs', b'helper\n'),
             ('share/zpi/ts-host.mjs', b'host\n'),
+            ('share/zpi/zpi-plugin-host.mjs', b'plugin host\n'),
         ]
+        fixture_files.extend((f'share/zpi/examples/zpi-plugin/{name}', (EXAMPLE_DIR / name).read_bytes())
+                             for name in ('zpi-plugin.json', 'typescript.json', 'plugin.mjs', 'plugin.mts', 'zpi-plugin.d.ts'))
         for relative, data in fixture_files:
             path = prefix / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -55,15 +59,27 @@ def main():
                 'zpi/LICENSE',
                 'zpi/share/zpi/pi-sdk.mjs',
                 'zpi/share/zpi/ts-host.mjs',
+                'zpi/share/zpi/zpi-plugin-host.mjs',
+                'zpi/share/zpi/examples/zpi-plugin/zpi-plugin.json',
+                'zpi/share/zpi/examples/zpi-plugin/typescript.json',
+                'zpi/share/zpi/examples/zpi-plugin/plugin.mjs',
+                'zpi/share/zpi/examples/zpi-plugin/plugin.mts',
+                'zpi/share/zpi/examples/zpi-plugin/zpi-plugin.d.ts',
             ], names
-            assert [member.mode for member in archive.getmembers()] == [0o755, 0o644, 0o644, 0o644, 0o644, 0o644]
+            assert [member.mode for member in archive.getmembers()] == [0o755] + [0o644] * (len(fixture_files) - 1)
             for relative in ('bin/zpi', 'include/zpi_plugin.h', 'include/zpi_plugin_runtime.h',
-                             'LICENSE', 'share/zpi/pi-sdk.mjs', 'share/zpi/ts-host.mjs'):
+                             'LICENSE', 'share/zpi/pi-sdk.mjs', 'share/zpi/ts-host.mjs', 'share/zpi/zpi-plugin-host.mjs',
+                             'share/zpi/examples/zpi-plugin/zpi-plugin.json', 'share/zpi/examples/zpi-plugin/typescript.json',
+                             'share/zpi/examples/zpi-plugin/plugin.mjs', 'share/zpi/examples/zpi-plugin/plugin.mts',
+                             'share/zpi/examples/zpi-plugin/zpi-plugin.d.ts'):
                 assert archive.extractfile(f'zpi/{relative}').read() == (prefix / relative).read_bytes()
         with tarfile.open(release_output, 'r:gz') as archive:
             assert [m.name for m in archive.getmembers()] == [f'{release_root}/{name}' for name in (
                 'bin/zpi', 'include/zpi_plugin.h', 'include/zpi_plugin_runtime.h', 'LICENSE',
-                'share/zpi/pi-sdk.mjs', 'share/zpi/ts-host.mjs')]
+                'share/zpi/pi-sdk.mjs', 'share/zpi/ts-host.mjs', 'share/zpi/zpi-plugin-host.mjs',
+                'share/zpi/examples/zpi-plugin/zpi-plugin.json', 'share/zpi/examples/zpi-plugin/typescript.json',
+                'share/zpi/examples/zpi-plugin/plugin.mjs', 'share/zpi/examples/zpi-plugin/plugin.mts',
+                'share/zpi/examples/zpi-plugin/zpi-plugin.d.ts')]
         bad_root = subprocess.run([sys.executable, str(PACKAGER), str(prefix), str(root / 'bad-root.tar.gz'),
                                    '--root-name', '../escape'], text=True, capture_output=True)
         assert bad_root.returncode == 2 and not (root / 'bad-root.tar.gz').exists(), bad_root

@@ -781,6 +781,9 @@ pub const Submit = struct {
     tool_outputs_expanded: bool = false,
     thinking_expanded: ?bool = null,
     run_user_shell: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, ?agent.model.Cancel) anyerror!agent.ToolResult = null,
+    run_plugin_command: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, ?agent.model.Cancel) anyerror!agent.ToolResult = null,
+    plugin_epoch: ?*const fn (*anyopaque) u64 = null,
+    show_plugin_command: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     record_user_shell: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     push_steering: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     write_notice: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
@@ -949,7 +952,7 @@ fn renderStartupBanner(io: std.Io, output: std.Io.File, submit: Submit, th: them
     return lines;
 }
 
-fn runLocalShell(io: std.Io, input_fd: std.posix.fd_t, queue: *InputQueue, submit: Submit, allocator: std.mem.Allocator, command: []const u8) !agent.ToolResult {
+fn runLocalCommand(io: std.Io, input_fd: std.posix.fd_t, queue: *InputQueue, submit: Submit, allocator: std.mem.Allocator, plugin_name: ?[]const u8, command: []const u8) !agent.ToolResult {
     const original = try enterRawMode(input_fd);
     defer terminal.setTermiosNow(input_fd, original) catch {};
     var done = try agent.model.Interrupt.init();
@@ -958,15 +961,19 @@ fn runLocalShell(io: std.Io, input_fd: std.posix.fd_t, queue: *InputQueue, submi
         submit: Submit,
         allocator: std.mem.Allocator,
         command: []const u8,
+        plugin_name: ?[]const u8,
         done: *agent.model.Interrupt,
         result: anyerror!agent.ToolResult = error.Canceled,
 
         fn run(self: *@This()) void {
-            self.result = self.submit.run_user_shell.?(self.submit.context, self.allocator, self.command, self.submit.cancel);
+            self.result = if (self.plugin_name) |name|
+                self.submit.run_plugin_command.?(self.submit.context, self.allocator, name, self.command, self.submit.cancel)
+            else
+                self.submit.run_user_shell.?(self.submit.context, self.allocator, self.command, self.submit.cancel);
             self.done.trigger();
         }
     };
-    var worker: Worker = .{ .submit = submit, .allocator = allocator, .command = command, .done = &done };
+    var worker: Worker = .{ .submit = submit, .allocator = allocator, .command = command, .plugin_name = plugin_name, .done = &done };
     const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
     errdefer {
         if (submit.trigger_cancel) |trigger| trigger(submit.context);
@@ -1033,9 +1040,9 @@ pub fn run(io: std.Io, options: Submit) !void {
     var queue = InputQueue{};
     var history = History{ .allocator = submit.allocator };
     defer history.deinit();
-    var followups: std.ArrayList([]u8) = .empty;
+    var followups: Followups = .empty;
     defer {
-        for (followups.items) |item| submit.allocator.free(item);
+        for (followups.items(.text)) |item| submit.allocator.free(item);
         followups.deinit(submit.allocator);
     }
     var bg_queue: std.ArrayList([]u8) = .empty;
@@ -1052,17 +1059,28 @@ pub fn run(io: std.Io, options: Submit) !void {
     defer pasted_images.deinit(submit.allocator);
 
     while (true) {
-        pasted_images.prune(submit.allocator, carried_draft orelse "", followups.items);
+        if (submit.cancel) |token| if (token.isShutdown()) return;
+        pasted_images.prune(submit.allocator, carried_draft orelse "", followups.items(.text));
         if (submit.reset_cancel) |reset| reset(submit.context);
-        if (followups.items.len == 0 and bg_queue.items.len == 0) {
+        if (followups.len == 0 and bg_queue.items.len == 0) {
             try collectBgNotifications(submit, io, tc.file, &bg_queue, false);
         }
         var is_bg_wakeup = false;
-        const raw = if (followups.items.len > 0) blk: {
+        const raw = if (followups.len > 0) blk: {
             pending_dialog = null;
-            const next = followups.orderedRemove(0);
+            const entry = followups.get(0);
+            followups.orderedRemove(0);
+            const next = entry.text;
+            errdefer submit.allocator.free(next);
+            if (entry.plugin_epoch) |epoch| {
+                if (epoch != currentPluginEpoch(submit)) {
+                    try reportTurnError(io, submit.conversation_view, use_sgr, error.PluginSessionClosed, null);
+                    submit.allocator.free(next);
+                    continue;
+                }
+            }
             const command = next[0 .. std.mem.indexOfAny(u8, next, " \t\r\n") orelse next.len];
-            if (components.autocomplete.isBuiltin(command)) {
+            if (components.autocomplete.isBuiltin(command) or entry.plugin_epoch != null) {
                 if (!submit.fullscreen) {
                     const safe = try terminal.safeUtf8Alloc(submit.allocator, next);
                     defer submit.allocator.free(safe);
@@ -1112,6 +1130,7 @@ pub fn run(io: std.Io, options: Submit) !void {
             break :blk res.text;
         };
         defer submit.allocator.free(raw);
+        if (submit.cancel) |token| if (token.isShutdown()) return;
 
         const text = std.mem.trim(u8, raw, " \t\r\n");
         if (text.len == 0) continue;
@@ -1119,7 +1138,7 @@ pub fn run(io: std.Io, options: Submit) !void {
         defer image_prompt.deinit(submit.allocator);
         if (!is_bg_wakeup and pasted_images.containsAttachment(text)) {
             const command = text[0 .. std.mem.indexOfAny(u8, text, " \t\r\n") orelse text.len];
-            if (components.autocomplete.isBuiltin(command) or isBangMode(text)) {
+            if (components.autocomplete.isBuiltin(command) or isBangMode(text) or isPluginCommand(text)) {
                 try writeConversationText(io, output, submit.conversation_view, "zpi: remove image attachments before running a local command\n");
                 continue;
             }
@@ -1137,6 +1156,25 @@ pub fn run(io: std.Io, options: Submit) !void {
         if (!is_bg_wakeup and (std.mem.eql(u8, text, "!") or std.mem.eql(u8, text, "!!"))) {
             if (carried_draft) |old| submit.allocator.free(old);
             carried_draft = try submit.allocator.dupe(u8, text);
+            continue;
+        }
+        if (!is_bg_wakeup and isPluginCommand(text)) {
+            const command = splitPluginCommand(raw);
+            if (submit.run_plugin_command == null) {
+                try reportTurnError(io, submit.conversation_view, use_sgr, error.UnknownPluginCommand, null);
+            } else if (color and submit.set_live_writer != null and submit.show_plugin_command != null) {
+                try runTurnWithLiveEditor(io, input.handle, tc.file, &queue, &history, submit, submit.show_plugin_command.?, raw, &.{}, .tool, &followups, &bg_queue, &pasted_images, &carried_draft, use_sgr, th, tc.painter);
+            } else {
+                var scratch = std.heap.ArenaAllocator.init(submit.allocator);
+                defer scratch.deinit();
+                const result = runLocalCommand(io, input.handle, &queue, submit, scratch.allocator(), command.name, command.arguments) catch |err| {
+                    try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
+                    continue;
+                };
+                const safe = try terminal.safeUtf8Alloc(scratch.allocator(), result.text);
+                try tc.write(safe);
+                if (!std.mem.endsWith(u8, safe, "\n")) try tc.write("\n");
+            }
             continue;
         }
         if (!is_bg_wakeup) {
@@ -1179,7 +1217,7 @@ pub fn run(io: std.Io, options: Submit) !void {
             try writeConversationText(tc.io, tc.file, view, "\n");
             var scratch = std.heap.ArenaAllocator.init(submit.allocator);
             defer scratch.deinit();
-            const result = runLocalShell(io, input.handle, &queue, submit, scratch.allocator(), command) catch |err| {
+            const result = runLocalCommand(io, input.handle, &queue, submit, scratch.allocator(), null, command) catch |err| {
                 var error_buf: [160]u8 = undefined;
                 const line = std.fmt.bufPrint(&error_buf, "Shell command failed: {s}\n", .{@errorName(err)}) catch "Shell command failed.\n";
                 try writeConversationText(io, .stderr(), view, line);
@@ -3991,38 +4029,71 @@ fn renderLiveOverlayFrameWithChrome(
     return .{ .bytes = try out.toOwnedSlice(allocator), .cursor_row = 0 };
 }
 
-fn restoreFollowupsToEditor(editor: *EditorState, followups: *std.ArrayList([]u8), allocator: std.mem.Allocator) !void {
-    if (followups.items.len == 0) return;
-    var combined: std.ArrayList(u8) = .empty;
-    defer combined.deinit(allocator);
-    for (followups.items, 0..) |item, i| {
-        if (i > 0) try combined.appendSlice(allocator, "\n\n");
-        try combined.appendSlice(allocator, item);
-    }
-    if (editor.buf.items.len > 0) {
-        try combined.appendSlice(allocator, "\n\n");
-        try combined.appendSlice(allocator, editor.buf.items);
-    }
-    if (combined.items.len > max_prompt_bytes) return error.StreamTooLong;
-    try editor.replaceBuffer(combined.items);
-    for (followups.items) |item| allocator.free(item);
-    followups.clearRetainingCapacity();
+const Followups = std.MultiArrayList(struct { text: []u8, plugin_epoch: ?u64 = null });
+
+fn isPluginCommand(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "/plugin:");
 }
 
-fn buildCarriedDraft(allocator: std.mem.Allocator, followups: *std.ArrayList([]u8), draft: []const u8) !?[]u8 {
-    if (followups.items.len == 0 and draft.len == 0) return null;
+pub fn splitPluginCommand(raw: []const u8) struct { name: []const u8, arguments: []const u8 } {
+    const text = std.mem.trimStart(u8, raw, " \t\r\n");
+    const end = std.mem.indexOfAny(u8, text, " \t\r\n") orelse text.len;
+    return .{ .name = text[0..end], .arguments = std.mem.trimStart(u8, text[end..], " \t\r\n") };
+}
+
+test "splitPluginCommand keeps raw argument tail and never shell-splits" {
+    const parsed = splitPluginCommand("/plugin:example:about  hello world; $(echo no)");
+    try std.testing.expectEqualStrings("/plugin:example:about", parsed.name);
+    try std.testing.expectEqualStrings("hello world; $(echo no)", parsed.arguments);
+    const empty = splitPluginCommand("/plugin:example:about");
+    try std.testing.expectEqualStrings("", empty.arguments);
+}
+
+fn currentPluginEpoch(submit: Submit) u64 {
+    return if (submit.plugin_epoch) |get| get(submit.context) else 0;
+}
+
+fn collectFollowupDraft(allocator: std.mem.Allocator, followups: Followups, draft: []const u8) !std.ArrayList(u8) {
     var combined: std.ArrayList(u8) = .empty;
-    defer combined.deinit(allocator);
-    for (followups.items, 0..) |item, i| {
-        if (i > 0) try combined.appendSlice(allocator, "\n\n");
+    errdefer combined.deinit(allocator);
+    for (followups.items(.text), followups.items(.plugin_epoch)) |item, epoch| {
+        // Queued local commands retain their session stamp and cannot become model input.
+        if (epoch != null) continue;
+        if (combined.items.len > 0) try combined.appendSlice(allocator, "\n\n");
         try combined.appendSlice(allocator, item);
     }
     if (draft.len > 0) {
         if (combined.items.len > 0) try combined.appendSlice(allocator, "\n\n");
         try combined.appendSlice(allocator, draft);
     }
-    for (followups.items) |item| allocator.free(item);
-    followups.clearRetainingCapacity();
+    return combined;
+}
+
+fn clearPromptFollowups(allocator: std.mem.Allocator, followups: *Followups) void {
+    var keep: usize = 0;
+    for (0..followups.len) |i| {
+        const item = followups.get(i);
+        if (item.plugin_epoch != null) {
+            if (keep != i) followups.set(keep, item);
+            keep += 1;
+        } else allocator.free(item.text);
+    }
+    followups.len = keep;
+}
+
+fn restoreFollowupsToEditor(editor: *EditorState, followups: *Followups, allocator: std.mem.Allocator) !void {
+    if (followups.len == 0) return;
+    var combined = try collectFollowupDraft(allocator, followups.*, editor.buf.items);
+    defer combined.deinit(allocator);
+    if (combined.items.len > max_prompt_bytes) return error.StreamTooLong;
+    try editor.replaceBuffer(combined.items);
+    clearPromptFollowups(allocator, followups);
+}
+
+fn buildCarriedDraft(allocator: std.mem.Allocator, followups: *Followups, draft: []const u8) !?[]u8 {
+    var combined = try collectFollowupDraft(allocator, followups.*, draft);
+    defer combined.deinit(allocator);
+    clearPromptFollowups(allocator, followups);
     if (combined.items.len == 0) return null;
     if (combined.items.len > max_prompt_bytes) combined.items.len = max_prompt_bytes;
     return try combined.toOwnedSlice(allocator);
@@ -4039,7 +4110,7 @@ fn runTurnWithLiveEditor(
     text: []const u8,
     images: []const agent.model.Image,
     initial_phase: components.chrome.Phase,
-    followups: *std.ArrayList([]u8),
+    followups: *Followups,
     bg_queue: *std.ArrayList([]u8),
     pasted_images: *PastedImages,
     carried_draft: *?[]u8,
@@ -4056,7 +4127,6 @@ fn runTurnWithLiveEditor(
 
     var done = try agent.model.Interrupt.init();
     defer done.deinit(io);
-
     var cols = terminalColumns(output);
     var last_size = terminalSize(output);
     var screen = LiveScreen.init(submit.allocator, io, output, use_sgr, th, submit.conversation_view, painter, submit.status_transport);
@@ -4067,7 +4137,7 @@ fn runTurnWithLiveEditor(
     defer event_wake.deinit(io);
     screen.event_wake = &event_wake;
     screen.started_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
-    screen.loader.phase = initial_phase;
+    _ = screen.loader.setPhase(initial_phase, if (initial_phase == .tool) "plugin command" else "", 0);
     screen.overlay_cols = cols;
     defer screen.deinit();
 
@@ -4100,15 +4170,14 @@ fn runTurnWithLiveEditor(
     };
     errdefer screen.clearOverlay() catch {};
     if (th.mode != .none) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
-    try screen.renderLive(&editor, followups.items, submit, cols, &popup);
-    if (submit.set_turn_active) |set_active| set_active(submit.context, true);
+    try screen.renderLive(&editor, followups.items(.text), submit, cols, &popup);
+    submit.status_transport.report(io, output, .working);
+    if (initial_phase != .tool) if (submit.set_turn_active) |set_active| set_active(submit.context, true);
     defer {
-        if (submit.set_turn_active) |set_active| set_active(submit.context, false);
+        if (initial_phase != .tool) if (submit.set_turn_active) |set_active| set_active(submit.context, false);
         if (submit.write_notice) |write_notice| write_notice(submit.context, "") catch {};
     }
     var worker = WorkerState{ .submit = submit, .callback = run_worker, .text = text, .images = images, .done = &done };
-    // Publish working before the worker can reach an approval or write output.
-    submit.status_transport.report(io, output, .working);
     const thread = try std.Thread.spawn(.{}, WorkerState.run, .{&worker});
     var joined = false;
     errdefer if (!joined) {
@@ -4124,6 +4193,7 @@ fn runTurnWithLiveEditor(
     var last_paint_ms = screen.elapsedMs();
 
     while (!done.isCanceled()) {
+        if (submit.cancel) |token| if (token.isShutdown()) break;
         const now = screen.elapsedMs();
         const transient_notice_expired = blk: {
             screen.mutex.lockUncancelable(io);
@@ -4150,7 +4220,7 @@ fn runTurnWithLiveEditor(
                 cols = current_size.col;
                 last_size = current_size;
                 if (editor.collapsed_paste) popup.clear() else if (th.mode != .none and !in_paste and dirty) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
-                try screen.renderLive(&editor, followups.items, submit, cols, &popup);
+                try screen.renderLive(&editor, followups.items(.text), submit, cols, &popup);
                 last_paint_ms = now;
                 dirty = false;
                 continue;
@@ -4236,9 +4306,19 @@ fn runTurnWithLiveEditor(
                     if (try completeWithEnter(&editor, &popup, io, submit)) continue;
                 }
                 const trimmed = std.mem.trim(u8, editor.buf.items, " \t\r\n");
-                if (trimmed.len > 0 and followups.items.len < max_queued_followups) {
-                    if (!pasted_images.containsAttachment(trimmed)) try history.push(trimmed);
-                    try followups.append(submit.allocator, try submit.allocator.dupe(u8, trimmed));
+                if (trimmed.len > 0 and followups.len < max_queued_followups) {
+                    const plugin = isPluginCommand(trimmed);
+                    if (plugin and pasted_images.containsAttachment(trimmed)) {
+                        try LiveScreen.writeNoticeErased(&screen, "Remove images before running a plugin command");
+                        dirty = true;
+                        continue;
+                    }
+                    if (!plugin and !pasted_images.containsAttachment(trimmed)) try history.push(trimmed);
+                    try followups.ensureUnusedCapacity(submit.allocator, 1);
+                    followups.appendAssumeCapacity(.{
+                        .text = try submit.allocator.dupe(u8, if (plugin) editor.buf.items else trimmed),
+                        .plugin_epoch = if (plugin) currentPluginEpoch(submit) else null,
+                    });
                     try editor.replaceBuffer("");
                     editor.history_idx = null;
                     if (editor.draft) |d| {
@@ -4287,6 +4367,11 @@ fn runTurnWithLiveEditor(
             },
             0x13 => {
                 const trimmed = std.mem.trim(u8, editor.buf.items, " \t\r\n");
+                if (isPluginCommand(trimmed)) {
+                    try LiveScreen.writeNoticeErased(&screen, "Use Enter to queue a plugin command");
+                    dirty = true;
+                    continue;
+                }
                 if (pasted_images.containsAttachment(trimmed)) {
                     try LiveScreen.writeNoticeErased(&screen, "Use Enter to queue the prompt with images");
                     dirty = true;
@@ -4549,6 +4634,7 @@ fn runTurnWithLiveEditor(
     joined = true;
     submit.status_transport.report(io, output, .idle);
     try screen.clearOverlay();
+    if (submit.cancel) |token| if (token.isShutdown()) return;
 
     if (submit.drain_steering) |drain| {
         const leftover = drain(submit.context, submit.allocator) catch &.{};
@@ -4557,14 +4643,18 @@ fn runTurnWithLiveEditor(
                 for (leftover) |item| submit.allocator.free(item);
                 submit.allocator.free(leftover);
             }
-            try followups.insertSlice(submit.allocator, 0, leftover);
+            try followups.ensureUnusedCapacity(submit.allocator, leftover.len);
+            for (leftover, 0..) |item, i| followups.insertAssumeCapacity(i, .{ .text = item });
             submit.allocator.free(leftover);
         }
     }
 
     if (worker.err) |err| {
         try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
-        carried_draft.* = try buildCarriedDraft(submit.allocator, followups, editor.buf.items);
+        carried_draft.* = if (initial_phase == .tool)
+            (if (editor.buf.items.len > 0) try submit.allocator.dupe(u8, editor.buf.items) else null)
+        else
+            try buildCarriedDraft(submit.allocator, followups, editor.buf.items);
     } else {
         try collectBgNotifications(submit, io, output, bg_queue, false);
         if (editor.buf.items.len > 0) {
@@ -4582,26 +4672,26 @@ test "pendingLineRows tracks wrapped text and ignores CSI SGR sequences" {
 
 test "restoreFollowupsToEditor and buildCarriedDraft preserve queued items and draft" {
     const a = std.testing.allocator;
-    var followups: std.ArrayList([]u8) = .empty;
+    var followups: Followups = .empty;
     defer {
-        for (followups.items) |item| a.free(item);
+        for (followups.items(.text)) |item| a.free(item);
         followups.deinit(a);
     }
-    try followups.append(a, try a.dupe(u8, "first"));
-    try followups.append(a, try a.dupe(u8, "second"));
+    try followups.append(a, .{ .text = try a.dupe(u8, "first") });
+    try followups.append(a, .{ .text = try a.dupe(u8, "second") });
 
     var editor = EditorState{ .allocator = a };
     defer editor.deinit();
     try editor.insertSlice("draft");
 
     try restoreFollowupsToEditor(&editor, &followups, a);
-    try std.testing.expectEqual(@as(usize, 0), followups.items.len);
+    try std.testing.expectEqual(@as(usize, 0), followups.len);
     try std.testing.expectEqualStrings("first\n\nsecond\n\ndraft", editor.buf.items);
 
-    try followups.append(a, try a.dupe(u8, "queued"));
+    try followups.append(a, .{ .text = try a.dupe(u8, "queued") });
     const carried = (try buildCarriedDraft(a, &followups, "wip")).?;
     defer a.free(carried);
-    try std.testing.expectEqual(@as(usize, 0), followups.items.len);
+    try std.testing.expectEqual(@as(usize, 0), followups.len);
     try std.testing.expectEqualStrings("queued\n\nwip", carried);
 }
 

@@ -26,8 +26,16 @@ pub const Tool = struct {
     source: security.Source = .builtin_tool,
     builtin: bool = false,
     defer_authorization: bool = false,
+    plugin_id: ?[]const u8 = null,
     context: ?*anyopaque = null,
+    /// A faulted runtime keeps its routing entry for stale calls, but is no
+    /// longer advertised to the provider.
+    is_available: ?*const fn (?*anyopaque) bool = null,
     execute: *const fn (?*anyopaque, ToolContext, std.json.Value) anyerror!ToolResult,
+
+    pub fn available(self: Tool) bool {
+        return if (self.is_available) |check| check(self.context) else true;
+    }
 };
 pub const RetryPolicy = struct {
     enabled: bool = true,
@@ -50,7 +58,7 @@ pub const SteeringHook = struct {
 pub const Event = union(enum) {
     provider: model.Event,
     tool_start: model.ToolCall,
-    tool_update: struct { call: model.ToolCall, result: ToolResult },
+    tool_update: struct { call: model.ToolCall, result: ToolResult, plugin_id: ?[]const u8 = null },
     tool_end: struct { call: model.ToolCall, result: ToolResult },
     retry_scheduled: struct { attempt: u8, max_attempts: u8, delay_ms: u64, error_code: []const u8 },
     retry_finished: struct { success: bool, attempt: u8, error_code: ?[]const u8 = null },
@@ -162,9 +170,8 @@ pub const Agent = struct {
         defer self.running = false;
         try self.append(message);
         try self.notifyCommit(sink);
-        const definitions = try self.allocator.alloc(model.ToolDefinition, self.tools.len);
-        defer self.allocator.free(definitions);
-        for (self.tools, definitions) |tool, *definition| definition.* = tool.definition;
+        const definition_buffer = try self.allocator.alloc(model.ToolDefinition, self.tools.len);
+        defer self.allocator.free(definition_buffer);
         var overflow_recovered = false;
         var pending_steering: ?[]u8 = null;
         defer if (pending_steering) |s| self.allocator.free(s);
@@ -185,6 +192,13 @@ pub const Agent = struct {
             var turn_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer turn_arena.deinit();
             const turn_alloc = turn_arena.allocator();
+            var definition_count: usize = 0;
+            for (self.tools) |tool| {
+                if (!tool.available()) continue;
+                definition_buffer[definition_count] = tool.definition;
+                definition_count += 1;
+            }
+            const definitions = definition_buffer[0..definition_count];
             var collected = Collector{ .allocator = turn_alloc, .sink = sink };
             self.callProviderWithRetry(turn_alloc, definitions, &collected, sink) catch |err| {
                 const hint = self.provider.retryHint(err);
@@ -368,6 +382,7 @@ pub const Agent = struct {
             if (call.arguments_error != null) return "Tool call rejected: arguments must be a valid JSON object.";
             for (self.tools) |tool| {
                 if (!std.mem.eql(u8, call.name, tool.definition.name)) continue;
+                if (!tool.available()) break;
                 const outcome = schema.validate(allocator, tool.definition.parameters, call.arguments) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => return "Tool call rejected: the declared tool schema is invalid.",
@@ -385,10 +400,11 @@ pub const Agent = struct {
     const Update = struct {
         call: model.ToolCall,
         sink: Sink,
+        plugin_id: ?[]const u8,
         failure: ?anyerror = null,
         fn emit(context: ?*anyopaque, result: ToolResult) anyerror!void {
             const self: *Update = @ptrCast(@alignCast(context.?));
-            self.sink.emit(self.sink.context, .{ .tool_update = .{ .call = self.call, .result = result } }) catch |err| {
+            self.sink.emit(self.sink.context, .{ .tool_update = .{ .call = self.call, .result = result, .plugin_id = self.plugin_id } }) catch |err| {
                 self.failure = err;
                 return err;
             };
@@ -397,7 +413,8 @@ pub const Agent = struct {
     fn executeTool(self: *Agent, call: model.ToolCall, allocator: std.mem.Allocator, sink: Sink) !ToolResult {
         for (self.tools) |tool| {
             if (!std.mem.eql(u8, call.name, tool.definition.name)) continue;
-            var update = Update{ .call = call, .sink = sink };
+            if (!tool.available()) return .{ .text = "Tool failed: PluginUnavailable", .is_error = true };
+            var update = Update{ .call = call, .sink = sink, .plugin_id = tool.plugin_id };
             var authorization: ?security.Authorization = null;
             const context: ToolContext = .{
                 .allocator = allocator,

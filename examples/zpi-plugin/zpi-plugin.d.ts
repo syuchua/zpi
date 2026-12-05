@@ -1,0 +1,47 @@
+export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+export type JsonSchema = { [key: string]: JsonValue };
+export type SessionReason = 'startup' | 'new' | 'resume' | 'exit';
+
+export interface SessionView {
+  readonly id: string;
+  readonly cwd: string;
+}
+
+export interface SessionContext {
+  readonly session: SessionView;
+}
+
+export interface OperationContext extends SessionContext {
+  readonly signal: AbortSignal;
+  progress(text: string): void;
+}
+
+export interface ToolResult {
+  text: string;
+  details?: JsonValue;
+}
+
+export interface CommandResult {
+  text: string;
+}
+
+export interface ToolDefinition<Args extends Record<string, JsonValue> = Record<string, JsonValue>> {
+  name: string;
+  description: string;
+  parameters: JsonSchema & { type: 'object' };
+  run(args: Args, context: OperationContext): ToolResult | Promise<ToolResult>;
+}
+
+export interface CommandDefinition {
+  name: string;
+  description: string;
+  run(argumentsText: string, context: OperationContext): CommandResult | Promise<CommandResult>;
+}
+
+export interface PluginApi {
+  tool(definition: ToolDefinition): void;
+  command(definition: CommandDefinition): void;
+  on(event: 'session_open', handler: (event: { readonly reason: 'startup' | 'new' | 'resume' }, context: SessionContext) => void | Promise<void>): void;
+  on(event: 'session_close', handler: (event: { readonly reason: 'new' | 'resume' | 'exit' }, context: SessionContext) => void | Promise<void>): void;
+  onDispose(handler: () => void | Promise<void>): void;
+}

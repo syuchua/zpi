@@ -299,6 +299,19 @@ pub fn build(b: *std.Build) void {
         },
     });
     const error_hint = b.createModule(.{ .root_source_file = b.path("src/cli/error_hint.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "zpi", .module = core }} });
+    const plugin_manifest = b.createModule(.{
+        .root_source_file = b.path("src/cli/plugin_manifest.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const plugins = b.createModule(.{
+        .root_source_file = b.path("src/plugins.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "sandbox", .module = sandbox }, .{ .name = "security", .module = security }, .{ .name = "plugin_manifest", .module = plugin_manifest } },
+    });
     const harness = b.addModule("harness", .{
         .root_source_file = b.path("src/harness.zig"),
         .target = target,
@@ -314,6 +327,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "settings", .module = settings },
             .{ .name = "models_json", .module = models_json },
             .{ .name = "context_files", .module = context_files },
+            .{ .name = "plugins", .module = plugins },
+            .{ .name = "plugin_manifest", .module = plugin_manifest },
             .{ .name = "worktree", .module = worktree },
         },
     });
@@ -379,6 +394,8 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     b.installFile("scripts/ts-host.mjs", "share/zpi/ts-host.mjs");
     b.installFile("scripts/pi-sdk.mjs", "share/zpi/pi-sdk.mjs");
+    b.installFile("scripts/zpi-plugin-host.mjs", "share/zpi/zpi-plugin-host.mjs");
+    b.installDirectory(.{ .source_dir = b.path("examples/zpi-plugin"), .install_dir = .{ .custom = "share/zpi/examples/zpi-plugin" }, .install_subdir = "" });
     b.installFile("include/zpi_plugin.h", "include/zpi_plugin.h");
     b.installFile("include/zpi_plugin_runtime.h", "include/zpi_plugin_runtime.h");
 
@@ -409,6 +426,8 @@ pub fn build(b: *std.Build) void {
     const sandbox_tests = b.addTest(.{ .name = "sandbox-tests", .root_module = sandbox });
     const worktree_tests = b.addTest(.{ .name = "worktree-tests", .root_module = worktree });
     const doctor_tests = b.addTest(.{ .name = "doctor-tests", .root_module = doctor });
+    const plugin_manifest_tests = b.addTest(.{ .name = "plugin-manifest-tests", .root_module = plugin_manifest });
+    const plugin_tests = b.addTest(.{ .name = "plugin-tests", .root_module = plugins });
     const context_files_tests = b.addTest(.{ .name = "context-files-tests", .root_module = context_files });
     const error_hint_tests = b.addTest(.{ .name = "error-hint-tests", .root_module = error_hint });
     const audit_tests = b.addTest(.{ .name = "audit-tests", .root_module = audit });
@@ -662,6 +681,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(sandbox_tests).step);
     test_step.dependOn(&b.addRunArtifact(worktree_tests).step);
     test_step.dependOn(&b.addRunArtifact(doctor_tests).step);
+    test_step.dependOn(&b.addRunArtifact(plugin_manifest_tests).step);
+    test_step.dependOn(&b.addRunArtifact(plugin_tests).step);
     test_step.dependOn(&b.addRunArtifact(context_files_tests).step);
     test_step.dependOn(&b.addRunArtifact(error_hint_tests).step);
     test_step.dependOn(&b.addRunArtifact(acp_tests).step);
@@ -713,6 +734,7 @@ pub fn build(b: *std.Build) void {
     test_binaries.dependOn(&b.addInstallArtifact(sandbox_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(worktree_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(doctor_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(plugin_manifest_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(context_files_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(error_hint_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(audit_tests, .{}).step);

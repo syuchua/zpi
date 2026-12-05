@@ -80,6 +80,7 @@ const help =
     \\  -e, --extension PATH   Explicit trusted pi extension (repeatable)
     \\  --pi-sdk DIRECTORY     User-installed pi SDK (1.5.2 or 1.6.0) for extensions
     \\  --extension-host PATH  Override installed ts-host.mjs path
+    \\  --plugin PATH          Explicit local Zpi JS/TS plugin manifest (repeatable)
     \\  --native-plugin PATH   Explicit trusted native library (repeatable)
     \\  --security MODE        Policy: compatibility (default) or secure
     \\  --allow-capability ID       Grant a capability for this invocation
@@ -113,6 +114,7 @@ const help =
 ;
 
 var active_interrupt: ?*zpi.model.Interrupt = null;
+var shutdown_requested = std.atomic.Value(bool).init(false);
 
 fn handleSigint(_: std.posix.SIG) callconv(.c) void {
     if (@atomicLoad(?*zpi.model.Interrupt, &active_interrupt, .acquire)) |interrupt| {
@@ -120,14 +122,21 @@ fn handleSigint(_: std.posix.SIG) callconv(.c) void {
     }
 }
 
+fn handleSigterm(_: std.posix.SIG) callconv(.c) void {
+    shutdown_requested.store(true, .release);
+    handleSigint(.INT);
+}
+
 pub fn main(init: std.process.Init) void {
     run(init) catch |err| {
+        if (shutdown_requested.load(.acquire)) std.process.exit(143);
         var buffer: [2048]u8 = undefined;
         var stderr = std.Io.File.stderr().writerStreaming(init.io, &buffer);
         error_hint.report(&stderr.interface, err, verbose_probe(init)) catch {};
         stderr.interface.flush() catch {};
         std.process.exit(if (error_hint.hintFor(@errorName(err))) |hint| hint.exit_code else 1);
     };
+    if (shutdown_requested.load(.acquire)) std.process.exit(143);
 }
 
 fn runDoctor(init: std.process.Init, a: std.mem.Allocator, options: *const args_module.Options) !void {
@@ -259,6 +268,7 @@ fn run(init: std.process.Init) !void {
     defer options.prompt.deinit(a);
     defer options.extensions.deinit(a);
     defer options.native_plugins.deinit(a);
+    defer options.plugin_manifests.deinit(a);
     defer options.include_files.deinit(a);
     defer options.image_files.deinit(a);
     defer options.append_system_prompt.deinit(a);
@@ -311,9 +321,13 @@ fn run(init: std.process.Init) !void {
         try validateLocalProviderConfig(a, init.io, init.environ_map, host_cwd, options);
     }
 
-    var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp) try zpi.model.Interrupt.init() else null;
+    var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp or options.plugin_manifests.items.len > 0) try zpi.model.Interrupt.init() else null;
     var old_sigint: ?std.posix.Sigaction = null;
+    var old_sigterm: ?std.posix.Sigaction = null;
+    var old_sigpipe: ?std.posix.Sigaction = null;
     defer {
+        if (old_sigpipe) |*old| std.posix.sigaction(.PIPE, old, null);
+        if (old_sigterm) |*old| std.posix.sigaction(.TERM, old, null);
         if (old_sigint) |*old| {
             std.posix.sigaction(.INT, old, null);
             @atomicStore(?*zpi.model.Interrupt, &active_interrupt, null, .release);
@@ -330,8 +344,22 @@ fn run(init: std.process.Init) !void {
         };
         std.posix.sigaction(.INT, &act, &old);
         old_sigint = old;
+        if (options.plugin_manifests.items.len > 0) {
+            shutdown_requested.store(false, .release);
+            var old_term: std.posix.Sigaction = undefined;
+            std.posix.sigaction(.TERM, &.{ .handler = .{ .handler = handleSigterm }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART }, &old_term);
+            old_sigterm = old_term;
+            // A worker can exit between poll and write. Handle EPIPE in the transport.
+            var old_pipe: std.posix.Sigaction = undefined;
+            std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, &old_pipe);
+            old_sigpipe = old_pipe;
+        }
     }
-    const cancel_token: ?zpi.model.Cancel = if (interrupt) |*int| int.cancel() else null;
+    const cancel_token: ?zpi.model.Cancel = if (interrupt) |*int| blk: {
+        var token = int.cancel();
+        if (old_sigterm != null) token.shutdown = &shutdown_requested;
+        break :blk token;
+    } else null;
 
     const configured_mcp = try mcp_config.load(
         a,
@@ -420,6 +448,7 @@ fn run(init: std.process.Init) !void {
         .trust_project_prompts = options.trust_project_prompts,
         .mcp_servers = mcp_servers,
         .native_plugins = options.native_plugins.items,
+        .plugin_paths = options.plugin_manifests.items,
         .extensions = options.extensions.items,
         .pi_sdk = options.pi_sdk,
         .extension_host = options.extension_host,
@@ -537,6 +566,9 @@ fn run(init: std.process.Init) !void {
                 .tool_outputs_expanded = h.settings.tool_outputs_expanded,
                 .thinking_expanded = adapter.thinking_expanded,
                 .run_user_shell = CliAdapter.runUserShellErased,
+                .run_plugin_command = if (h.plugin_commands.items.len > 0) CliAdapter.runPluginCommandErased else null,
+                .show_plugin_command = if (h.plugin_commands.items.len > 0) CliAdapter.showPluginCommandErased else null,
+                .plugin_epoch = CliAdapter.pluginEpochErased,
                 .record_user_shell = CliAdapter.recordUserShellResultErased,
                 .push_steering = CliAdapter.pushSteeringErased,
                 .write_notice = CliAdapter.writeNoticeErased,
@@ -632,7 +664,10 @@ const CliAdapter = struct {
 
     fn resetCancelErased(context: *anyopaque) void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
-        if (self.interrupt) |int| int.reset();
+        if (self.interrupt) |int| {
+            int.reset();
+            if (shutdown_requested.load(.acquire)) int.trigger();
+        }
     }
 
     fn triggerCancelErased(context: *anyopaque) void {
@@ -961,6 +996,40 @@ const CliAdapter = struct {
     fn runUserShellErased(context: *anyopaque, allocator: std.mem.Allocator, command: []const u8, cancel: ?zpi.model.Cancel) anyerror!zpi.agent.ToolResult {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         return self.harness.?.executeUserShell(allocator, command, cancel);
+    }
+
+    fn runPluginCommandErased(context: *anyopaque, allocator: std.mem.Allocator, name: []const u8, arguments: []const u8, cancel: ?zpi.model.Cancel) anyerror!zpi.agent.ToolResult {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        return self.harness.?.runPluginCommand(allocator, name, arguments, cancel, null);
+    }
+
+    fn pluginEpochErased(context: *anyopaque) u64 {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        return self.harness.?.plugin_epoch;
+    }
+
+    fn showPluginCommandErased(context: *anyopaque, raw: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const command = tui.splitPluginCommand(raw);
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const cancel = self.harness.?.runtime.cancel;
+        const result = try self.harness.?.runPluginCommand(scratch.allocator(), command.name, command.arguments, cancel, .{ .context = self, .emit = pluginCommandProgress });
+        const safe = try tui.terminal.safeUtf8Alloc(scratch.allocator(), result.text);
+        try self.outSegment("", safe, if (std.mem.endsWith(u8, safe, "\n")) "" else "\n");
+    }
+
+    fn pluginCommandProgress(context: ?*anyopaque, update: zpi.agent.ToolResult) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context.?));
+        self.showPluginProgress(update.text);
+    }
+
+    fn showPluginProgress(self: *CliAdapter, text: []const u8) void {
+        if (comptime build_options.enable_tui) {
+            const writer = self.live_writer orelse return;
+            const set_progress = writer.set_progress orelse return;
+            set_progress(writer.context, null, text);
+        }
     }
 
     fn recordUserShellResultErased(context: *anyopaque, text: []const u8) anyerror!void {
@@ -1731,6 +1800,15 @@ const CliAdapter = struct {
                     try self.errSegment("[nothing to compact]\n", "", "");
                 }
             },
+            .plugin_diagnostic => |diagnostic| {
+                if (self.mode == .json) {
+                    try self.json(.{ .type = "plugin_diagnostic", .pluginId = diagnostic.id, .phase = diagnostic.phase, .code = diagnostic.code });
+                } else {
+                    try self.errSegment("zpi: plugin ", diagnostic.id, " ");
+                    try self.errSegment("", diagnostic.phase, " ");
+                    try self.errSegment("", diagnostic.code, "\n");
+                }
+            },
             .extension_event => |ext| {
                 if (self.mode == .json) {
                     try self.json(.{ .type = "extension_event", .event = ext });
@@ -1869,9 +1947,17 @@ const CliAdapter = struct {
                 },
                 .tool_update => |update| {
                     if (self.mode == .json) {
+                        if (update.plugin_id) |plugin_id| if (update.result.details == null) {
+                            try self.json(.{ .type = "plugin_progress", .pluginId = plugin_id, .callId = update.call.id, .text = update.result.text });
+                            return;
+                        };
                         try self.json(.{ .type = "tool_execution_update", .id = update.call.id, .name = update.call.name, .result = update.result });
                     } else if (self.mode == .interactive) {
                         if (comptime build_options.enable_tui) {
+                            if (update.plugin_id != null and update.result.details == null) {
+                                if (self.live_writer) |writer| if (writer.set_progress) |set_progress| set_progress(writer.context, null, update.result.text);
+                                return;
+                            }
                             if (update.result.details) |details_val| {
                                 if (details_val == .object) {
                                     if (details_val.object.get("mcpProgress")) |prog_val| {
