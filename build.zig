@@ -167,11 +167,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "sse", .module = sse }, .{ .name = "model", .module = model }, .{ .name = "http_headers", .module = http_headers }, .{ .name = "http_transport", .module = http_transport }, .{ .name = "context_budget", .module = context_budget } },
     });
+    const termios = b.createModule(.{ .root_source_file = b.path("src/termios.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    const termios_tests = b.addTest(.{ .name = "termios-tests", .root_module = termios });
     const tui = b.addModule("tui", .{
         .root_source_file = b.path("src/tui.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "agent", .module = agent }},
+        .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "termios", .module = termios } },
     });
     const clipboard = b.createModule(.{
         .root_source_file = b.path("src/clipboard.zig"),
@@ -290,6 +292,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "termios", .module = termios },
             .{ .name = "config", .module = config },
             .{ .name = "catalog", .module = catalog },
             .{ .name = "oauth", .module = oauth },
@@ -367,6 +370,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "doctor", .module = doctor },
             .{ .name = "mcp_config", .module = mcp_config },
             .{ .name = "manage", .module = manage },
+            .{ .name = "termios", .module = termios },
             .{ .name = "context_files", .module = context_files },
             .{ .name = "error_hint", .module = error_hint },
             .{ .name = "acp", .module = acp },
@@ -380,6 +384,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "doctor", .module = doctor },
             .{ .name = "mcp_config", .module = mcp_config },
             .{ .name = "manage", .module = manage },
+            .{ .name = "termios", .module = termios },
             .{ .name = "context_files", .module = context_files },
             .{ .name = "error_hint", .module = error_hint },
             .{ .name = "acp", .module = acp },
@@ -708,6 +713,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(oauth_tests).step);
     test_step.dependOn(&b.addRunArtifact(skill_tools_tests).step);
     test_step.dependOn(&b.addRunArtifact(manage_tests).step);
+    test_step.dependOn(&b.addRunArtifact(termios_tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "schema-tests", .root_module = schema_mod })).step);
     test_step.dependOn(&b.addRunArtifact(agent_tests).step);
     test_step.dependOn(&b.addRunArtifact(tool_tests).step);
@@ -760,6 +766,7 @@ pub fn build(b: *std.Build) void {
     test_binaries.dependOn(&b.addInstallArtifact(oauth_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(skill_tools_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(manage_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(termios_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(agent_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(tool_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(session_tests, .{}).step);
