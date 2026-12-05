@@ -73,7 +73,7 @@ pub const Request = struct {
 };
 
 pub const TargetMatch = enum { exact, subtree, prefix, origin, host };
-pub const ApprovalOutcome = enum { unavailable, approved, denied };
+pub const ApprovalOutcome = enum { unavailable, approved, approved_session, approved_always, denied };
 pub const Grant = struct {
     capability: Capability,
     scope: Scope = .invocation,
@@ -570,4 +570,176 @@ test "command prefix and network origin/host rules enforce safe boundaries" {
     try std.testing.expectError(error.InvalidSecurityPolicy, parsePolicy(a, "{\"version\":1,\"grants\":[{\"capability\":\"process.exec\",\"effect\":\"allow\",\"target\":{\"kind\":\"command\",\"value\":\"git;sh\",\"match\":\"prefix\"}}]}"));
     try std.testing.expectError(error.InvalidSecurityPolicy, parsePolicy(a, "{\"version\":1,\"grants\":[{\"capability\":\"network.connect\",\"effect\":\"allow\",\"target\":{\"kind\":\"url\",\"value\":\"https://api.example.com/path\",\"match\":\"origin\"}}]}"));
     try std.testing.expectError(error.InvalidSecurityPolicy, parsePolicy(a, "{\"version\":1,\"grants\":[{\"capability\":\"network.connect\",\"effect\":\"allow\",\"target\":{\"kind\":\"url\",\"value\":\"https://host\",\"match\":\"host\"}}]}"));
+}
+
+/// Derive a safe persistent allow rule from an interactive approval request
+/// (e.g. command prefix for `process.exec`, parent subtree for `filesystem.*`,
+/// host rule for `network.connect`). Falls back to exact or capability grant.
+pub fn derivePersistentGrant(a: std.mem.Allocator, request: Request) !Grant {
+    const raw = request.target.value orelse return .{
+        .capability = request.capability,
+        .scope = .persistent,
+        .effect = .allow,
+    };
+    switch (request.target.kind) {
+        .command => if (request.capability == .process_exec) {
+            if (isSafePrefixCommand(raw)) {
+                var tok = std.mem.tokenizeAny(u8, raw, " \t");
+                const first = tok.next() orelse return .{ .capability = request.capability, .scope = .persistent, .effect = .allow };
+                const second = tok.next();
+                const is_subcommand_cli = blk: {
+                    inline for (.{ "git", "zig", "cargo", "npm", "pnpm", "yarn", "bun", "go", "docker", "kubectl", "gh", "uv", "pip", "brew", "jj", "hg", "nix", "zpi" }) |cli| {
+                        if (std.mem.eql(u8, first, cli)) break :blk true;
+                    }
+                    break :blk false;
+                };
+                const prefix = if (is_subcommand_cli and second != null) blk: {
+                    const s = second.?;
+                    if (!std.mem.startsWith(u8, s, "-") and std.mem.indexOfScalar(u8, s, '/') == null and std.mem.indexOfScalar(u8, s, '.') == null)
+                        break :blk try std.fmt.allocPrint(a, "{s} {s}", .{ first, s });
+                    break :blk try a.dupe(u8, first);
+                } else try a.dupe(u8, first);
+                if (isSafePrefixCommand(prefix)) {
+                    return .{
+                        .capability = .process_exec,
+                        .scope = .persistent,
+                        .effect = .allow,
+                        .target_kind = .command,
+                        .target_value = prefix,
+                        .target_match = .prefix,
+                    };
+                }
+                a.free(prefix);
+            }
+            if (raw.len > 0 and raw.len <= 4096 and std.mem.indexOfAny(u8, raw, "\r\n\x00") == null and std.unicode.utf8ValidateSlice(raw)) {
+                return .{
+                    .capability = .process_exec,
+                    .scope = .persistent,
+                    .effect = .allow,
+                    .target_kind = .command,
+                    .target_value = try a.dupe(u8, raw),
+                    .target_match = .exact,
+                };
+            }
+        },
+        .path => if (request.capability == .filesystem_read or request.capability == .filesystem_write) {
+            if (std.fs.path.isAbsolute(raw) and std.unicode.utf8ValidateSlice(raw) and std.mem.indexOfAny(u8, raw, "\r\n\x00") == null) {
+                const norm = try std.fs.path.resolveAlloc(a, &.{raw});
+                defer a.free(norm);
+                const dir = std.fs.path.dirname(norm) orelse norm;
+                return .{
+                    .capability = request.capability,
+                    .scope = .persistent,
+                    .effect = .allow,
+                    .target_kind = .path,
+                    .target_value = try a.dupe(u8, dir),
+                    .target_match = .subtree,
+                };
+            }
+        },
+        .url => if (request.capability == .network_connect) {
+            if (std.Uri.parse(raw)) |uri| {
+                if (uriHostRaw(uri)) |host| {
+                    if (isValidHostPattern(host)) {
+                        const lower = try a.alloc(u8, host.len);
+                        for (host, lower) |c, *dst| dst.* = std.ascii.toLower(c);
+                        return .{
+                            .capability = .network_connect,
+                            .scope = .persistent,
+                            .effect = .allow,
+                            .target_kind = .url,
+                            .target_value = lower,
+                            .target_match = .host,
+                        };
+                    }
+                }
+            } else |_| {}
+        },
+        else => {},
+    }
+    return .{
+        .capability = request.capability,
+        .scope = .persistent,
+        .effect = .allow,
+    };
+}
+
+/// Serialize persistent grants to a v1 JSON security policy document parseable by `parsePolicy`.
+pub fn serializePolicy(a: std.mem.Allocator, grants: []const Grant) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    try json.beginObject();
+    try json.objectField("version");
+    try json.write(@as(u32, 1));
+    try json.objectField("grants");
+    try json.beginArray();
+    for (grants) |grant| {
+        if (grant.scope != .persistent) continue;
+        try json.beginObject();
+        try json.objectField("capability");
+        try json.write(grant.capability.name());
+        try json.objectField("effect");
+        try json.write(@tagName(grant.effect));
+        try json.objectField("scope");
+        try json.write("persistent");
+        if (grant.target_kind) |kind| if (grant.target_value) |val| {
+            try json.objectField("target");
+            try json.beginObject();
+            try json.objectField("kind");
+            try json.write(@tagName(kind));
+            try json.objectField("value");
+            try json.write(val);
+            try json.objectField("match");
+            try json.write(@tagName(grant.target_match));
+            try json.endObject();
+        };
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.endObject();
+    return out.toOwnedSlice();
+}
+
+test "derivePersistentGrant creates safe scoped rules and round-trips through serializePolicy/parsePolicy" {
+    const a = std.testing.allocator;
+    const g_cmd = try derivePersistentGrant(a, .{
+        .capability = .process_exec,
+        .source = .builtin_tool,
+        .target = .{ .kind = .command, .value = "zig build test" },
+    });
+    defer if (g_cmd.target_value) |v| a.free(v);
+    try std.testing.expectEqual(TargetMatch.prefix, g_cmd.target_match);
+    try std.testing.expectEqualStrings("zig build", g_cmd.target_value.?);
+
+    const g_path = try derivePersistentGrant(a, .{
+        .capability = .filesystem_write,
+        .source = .builtin_tool,
+        .target = .{ .kind = .path, .value = "/tmp/workspace/中文文件.txt" },
+    });
+    defer if (g_path.target_value) |v| a.free(v);
+    try std.testing.expectEqual(TargetMatch.subtree, g_path.target_match);
+    try std.testing.expectEqualStrings("/tmp/workspace", g_path.target_value.?);
+
+    const g_url = try derivePersistentGrant(a, .{
+        .capability = .network_connect,
+        .source = .builtin_tool,
+        .target = .{ .kind = .url, .value = "https://Docs.Example.org/api" },
+    });
+    defer if (g_url.target_value) |v| a.free(v);
+    try std.testing.expectEqual(TargetMatch.host, g_url.target_match);
+    try std.testing.expectEqualStrings("docs.example.org", g_url.target_value.?);
+
+    const serialized = try serializePolicy(a, &.{ g_cmd, g_path, g_url });
+    defer a.free(serialized);
+    const parsed = try parsePolicy(a, serialized);
+    defer {
+        for (parsed) |g| if (g.target_value) |v| a.free(v);
+        a.free(parsed);
+    }
+    try std.testing.expectEqual(@as(usize, 3), parsed.len);
+    const policy: Policy = .{ .mode = .secure, .grants = parsed, .active_scopes = .{ .persistent = true } };
+    try std.testing.expect(evaluate(policy, .{ .capability = .process_exec, .source = .builtin_tool, .target = .{ .kind = .command, .value = "zig build install" } }).allowed());
+    try std.testing.expect(evaluate(policy, .{ .capability = .filesystem_write, .source = .builtin_tool, .target = .{ .kind = .path, .value = "/tmp/workspace/sub/a.zig" } }).allowed());
+    try std.testing.expect(evaluate(policy, .{ .capability = .network_connect, .source = .builtin_tool, .target = .{ .kind = .url, .value = "https://docs.example.org/other" } }).allowed());
 }

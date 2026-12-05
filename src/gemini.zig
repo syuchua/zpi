@@ -282,6 +282,12 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
                 try json.objectField("args");
                 try json.write(call.arguments);
                 try json.endObject();
+                if (call.thought_signature) |sig| {
+                    if (sig.len > 0) {
+                        try json.objectField("thoughtSignature");
+                        try json.write(sig);
+                    }
+                }
                 try json.endObject();
                 emitted_parts += 1;
             },
@@ -531,6 +537,12 @@ pub const Decoder = struct {
                                     }
                                 }
                             }
+                            const thought_sig: ?[]const u8 = blk: {
+                                if (part.object.get("thoughtSignature") orelse part.object.get("thought_signature")) |sv| {
+                                    if (sv == .string and sv.string.len > 0) break :blk sv.string;
+                                }
+                                break :blk null;
+                            };
                             if (part.object.get("functionCall")) |fc_val| {
                                 if (fc_val != .object) return error.InvalidToolCall;
                                 const name_val = fc_val.object.get("name") orelse return error.InvalidToolCall;
@@ -551,7 +563,12 @@ pub const Decoder = struct {
                                     .id = call_id,
                                     .name = name_val.string,
                                 } });
-                                const pending: model.ToolCall = .{ .id = call_id, .name = name_val.string, .arguments = .null };
+                                const pending: model.ToolCall = .{
+                                    .id = call_id,
+                                    .name = name_val.string,
+                                    .arguments = .null,
+                                    .thought_signature = thought_sig,
+                                };
                                 try self.emit(.{ .tool_call_end = .{ .index = idx, .call = pending.withArguments(args_val) } });
                             }
                         }
@@ -830,4 +847,45 @@ test "gemini Client streams SSE over loopback HTTP and sends x-goog-api-key head
     try std.testing.expectEqualStrings("Hi from Gemini!", cap.text.items);
     try std.testing.expectEqual(model.StopReason.stop, cap.done.?);
     try std.testing.expectEqual(@as(u64, 17), cap.usage.?.total_tokens);
+}
+
+test "gemini captures and replays thoughtSignature on functionCall parts" {
+    const a = std.testing.allocator;
+    const SigCapture = struct {
+        sig: ?[]u8 = null,
+        fn sink(self: *@This()) model.EventSink {
+            return .{ .context = self, .emit = emit };
+        }
+        fn emit(raw: *anyopaque, event: model.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .tool_call_end) {
+                if (event.tool_call_end.call.thought_signature) |s| {
+                    self.sig = try std.testing.allocator.dupe(u8, s);
+                }
+            }
+        }
+    };
+    var cap = SigCapture{};
+    defer if (cap.sig) |s| a.free(s);
+    var dec = Decoder.init(a, cap.sink());
+    defer dec.deinit();
+    try dec.feed("{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}},\"thoughtSignature\":\"sig_gem_xyz\"}]},\"finishReason\":\"STOP\"}]}");
+    try std.testing.expectEqualStrings("sig_gem_xyz", cap.sig.?);
+
+    var args_map: std.json.ObjectMap = .empty;
+    defer args_map.deinit(a);
+    try args_map.put(a, "path", .{ .string = "a.txt" });
+    const msgs = [_]model.Message{
+        .{ .role = .user, .content = &.{.{ .text = "read a.txt" }} },
+        .{ .role = .assistant, .content = &.{.{ .tool_call = .{
+            .id = "gemini_call_1",
+            .name = "read",
+            .arguments = .{ .object = args_map },
+            .thought_signature = "sig_gem_xyz",
+        } }} },
+        .{ .role = .tool_result, .tool_call_id = "gemini_call_1", .tool_name = "read", .content = &.{.{ .text = "ok" }} },
+    };
+    const encoded = try encodeRequest(a, .{ .endpoint = "u", .model_id = "gemini-2.5-pro", .api_key = "" }, &msgs, &.{});
+    defer a.free(encoded);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"thoughtSignature\":\"sig_gem_xyz\"") != null);
 }

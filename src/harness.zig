@@ -15,6 +15,7 @@ const agent = zpi.agent;
 const subagent = @import("subagent.zig");
 pub const goal = @import("goal.zig");
 pub const checkpoint = @import("checkpoint.zig");
+pub const plan_tools = @import("plan_tools.zig");
 const worktree = @import("worktree");
 const plugins = @import("plugins");
 const plugin_manifest = @import("plugin_manifest");
@@ -283,6 +284,8 @@ pub const Harness = struct {
     anthropic_client: zpi.anthropic.Client,
     gemini_client: zpi.gemini.Client,
     http_pool: zpi.openai.ConnectionPool,
+    prompt_cache_key_buf: [32]u8 = undefined,
+    prompt_cache_key_len: usize = 0,
     provider: zpi.model.Provider,
     store: zpi.session.Store,
     mcp_clients: []zpi.mcp.Client,
@@ -306,6 +309,12 @@ pub const Harness = struct {
     plugin_commands: std.ArrayList(plugins.Command) = .empty,
     plugin_tools: []const agent.Tool = &.{},
     enabled_tools: []agent.Tool,
+    all_enabled_tools: []agent.Tool = &.{},
+    plan_tools_slice: []agent.Tool = &.{},
+    plan_mode: bool = false,
+    todo_store: plan_tools.TodoStore = .{},
+    todo_ctx: plan_tools.TodoToolContext = undefined,
+    ask_ctx: plan_tools.AskToolContext = .{},
     /// Set when the subagent definition was registered; it can match `--tools`.
     subagent_tool: ?agent.Tool = null,
     /// Opted-in project context, framed as inert data for the system prompt.
@@ -334,6 +343,8 @@ pub const Harness = struct {
     subagent_usage_mutex: std.Io.Mutex = .init,
     subagent_usage: zpi.model.Usage = .{},
     subagent_requests: usize = 0,
+    subagent_manager: subagent.AsyncManager = .{},
+    subagent_session_seq: std.atomic.Value(usize) = .init(1),
     approval: ?*const fn (?*anyopaque, zpi.security.Request) anyerror!zpi.security.ApprovalOutcome = null,
     approval_context: ?*anyopaque = null,
 
@@ -438,10 +449,16 @@ pub const Harness = struct {
             if (!zpi.audit.isPrivateFile(file, after) or after.size != stat.size or after.nlink != stat.nlink or after.permissions.toMode() != stat.permissions.toMode() or after.mtime.nanoseconds != stat.mtime.nanoseconds or after.ctime.nanoseconds != stat.ctime.nanoseconds) return error.SecurityPolicyChanged;
             break :blk try zpi.security.parsePolicy(a, bytes);
         } else try a.alloc(zpi.security.Grant, 0);
-        const grant_count = file_grants.len + options.allow_capabilities.len + options.session_capabilities.len + options.request_capabilities.len;
+        const user_approval_grants = if (options.security_mode == .secure and !options.unattended)
+            loadUserApprovalRules(a, io, options.host_cwd, environ) catch &[_]zpi.security.Grant{}
+        else
+            &[_]zpi.security.Grant{};
+        const grant_count = file_grants.len + user_approval_grants.len + options.allow_capabilities.len + options.session_capabilities.len + options.request_capabilities.len;
         const grants = try a.alloc(zpi.security.Grant, grant_count);
         @memcpy(grants[0..file_grants.len], file_grants);
         var grant_index = file_grants.len;
+        @memcpy(grants[grant_index..][0..user_approval_grants.len], user_approval_grants);
+        grant_index += user_approval_grants.len;
         for (options.allow_capabilities) |capability| {
             grants[grant_index] = .{ .capability = capability, .scope = .invocation };
             grant_index += 1;
@@ -460,7 +477,7 @@ pub const Harness = struct {
         self.security_policy = .{
             .mode = options.security_mode,
             .grants = grants,
-            .active_scopes = .{ .request = true, .invocation = true, .session = true, .persistent = options.security_policy_file != null },
+            .active_scopes = .{ .request = true, .invocation = true, .session = true, .persistent = options.security_policy_file != null or user_approval_grants.len > 0 },
         };
 
         const host_cwd = try a.dupe(u8, options.host_cwd);
@@ -568,6 +585,7 @@ pub const Harness = struct {
             .http_pool = &self.http_pool,
             .cancel = options.cancel_token,
         };
+        self.refreshPromptCacheKey();
         self.responses_client = .{
             .io = io,
             .config = .{
@@ -579,6 +597,7 @@ pub const Harness = struct {
                 .context_window = self.selection.context_window,
                 .thinking_level = self.thinking_level,
                 .codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex"),
+                .prompt_cache_key = self.promptCacheKey(),
             },
             .environ = environ,
             .proxy_policy = resp_proxy,
@@ -682,17 +701,25 @@ pub const Harness = struct {
             mgr.setWakeHook(.{ .context = self, .trigger = bgWakeErased });
         }
 
+        self.subagent_manager.wake_ctx = self;
+        self.subagent_manager.wake_fn = subagentWakeErased;
         const delegation = try a.create(subagent.Context);
         delegation.* = .{
             .parent = self,
             .run_child = runChildErased,
             .record_usage = recordSubagentUsageErased,
+            .async_manager = &self.subagent_manager,
+            .gpa = gpa,
             .fail_stop = self.unattended,
         };
-        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 1);
+        self.todo_ctx = .{ .gpa = gpa, .store = &self.todo_store };
+        self.ask_ctx = .{};
+        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 3);
         @memcpy(builtins[0..self.tool_set.tools.len], self.tool_set.tools);
-        builtins[self.tool_set.tools.len] = try subagent.definition(a, delegation);
-        self.subagent_tool = builtins[self.tool_set.tools.len];
+        builtins[self.tool_set.tools.len] = try plan_tools.makeTodoTool(a, &self.todo_ctx);
+        builtins[self.tool_set.tools.len + 1] = try plan_tools.makeAskUserTool(a, &self.ask_ctx);
+        builtins[self.tool_set.tools.len + 2] = try subagent.definition(a, delegation);
+        self.subagent_tool = builtins[self.tool_set.tools.len + 2];
         var registered_tools: []const agent.Tool = builtins;
         self.native_modules = try a.alloc(zpi.native_runtime.Module, options.native_plugins.len);
         errdefer for (self.native_modules[0..self.native_loaded]) |*module| {
@@ -932,6 +959,12 @@ pub const Harness = struct {
         });
         self.enabled_tools = try a.alloc(agent.Tool, selected.len);
         for (selected, self.enabled_tools) |index, *tool| tool.* = registered_tools[index];
+        self.all_enabled_tools = self.enabled_tools;
+        var plan_list: std.ArrayList(agent.Tool) = .empty;
+        for (self.enabled_tools) |t| {
+            if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
+        }
+        self.plan_tools_slice = try plan_list.toOwnedSlice(a);
 
         self.runtime = agent.Agent.init(gpa, io, self.provider, self.enabled_tools, cwd);
         self.configureSecurity(&self.runtime);
@@ -949,6 +982,9 @@ pub const Harness = struct {
         };
         self.runtime.before_tool_context = self;
         self.runtime.before_tool_execute = beforeToolExecuteErased;
+        self.runtime.before_tool_gate = beforeToolGateErased;
+        self.runtime.after_tool_execute = afterToolExecuteErased;
+        self.runtime.on_turn_stop = onTurnStopErased;
         errdefer self.runtime.deinit();
 
         if (self.extension_host) |*host| {
@@ -977,9 +1013,11 @@ pub const Harness = struct {
     }
 
     pub fn deinit(self: *Harness) void {
+        self.subagent_manager.deinit(self.gpa, self.io);
         self.closePlugins();
         self.goal_record.deinit(self.gpa);
         self.checkpoints.deinit(self.gpa);
+        self.todo_store.deinit(self.gpa);
         for (self.steering_queue.items) |msg| self.gpa.free(msg);
         self.steering_queue.deinit(self.gpa);
         self.runtime.deinit();
@@ -1072,9 +1110,14 @@ pub const Harness = struct {
         self.bg_wake_interrupt.trigger();
     }
 
+    fn subagentWakeErased(context: ?*anyopaque) void {
+        const self: *Harness = @ptrCast(@alignCast(context orelse return));
+        self.bg_wake_interrupt.trigger();
+    }
+
     pub fn bgRunningCount(self: *const Harness) usize {
-        if (self.tool_set.bg_manager) |mgr| return mgr.runningCount();
-        return 0;
+        const bg_count = if (self.tool_set.bg_manager) |mgr| mgr.runningCount() else 0;
+        return bg_count + self.subagent_manager.runningCount();
     }
 
     pub fn bgStatusText(self: *const Harness, allocator: std.mem.Allocator, task_id: ?[]const u8) ![]u8 {
@@ -1091,8 +1134,46 @@ pub const Harness = struct {
     }
 
     pub fn popBgNotifications(self: *Harness, allocator: std.mem.Allocator) ![]zpi.bg_tasks.Notification {
-        if (self.tool_set.bg_manager) |mgr| return try mgr.popNotifications(allocator);
-        return try allocator.alloc(zpi.bg_tasks.Notification, 0);
+        var out: std.ArrayList(zpi.bg_tasks.Notification) = .empty;
+        errdefer {
+            for (out.items) |n| {
+                allocator.free(n.task_name);
+                allocator.free(n.text);
+            }
+            out.deinit(allocator);
+        }
+        if (self.tool_set.bg_manager) |mgr| {
+            const bg_notes = try mgr.popNotifications(allocator);
+            defer allocator.free(bg_notes);
+            try out.appendSlice(allocator, bg_notes);
+        }
+        const sa_notes = try self.subagent_manager.popNotifications(self.gpa, self.io);
+        defer self.gpa.free(sa_notes);
+        for (sa_notes) |n| {
+            defer {
+                self.gpa.free(n.name);
+                self.gpa.free(n.text);
+            }
+            const dup_id = try allocator.dupe(u8, n.name);
+            errdefer allocator.free(dup_id);
+            const dup_name = try allocator.dupe(u8, n.name);
+            errdefer allocator.free(dup_name);
+            const dup_text = try allocator.dupe(u8, n.text);
+            const mapped_status: zpi.bg_tasks.Status = if (std.mem.eql(u8, n.status, "completed"))
+                .completed
+            else if (std.mem.eql(u8, n.status, "canceled"))
+                .killed
+            else
+                .failed;
+            try out.append(allocator, .{
+                .task_id = dup_id,
+                .task_name = dup_name,
+                .status = mapped_status,
+                .text = dup_text,
+                .trigger = false,
+            });
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     /// Report `--tools` patterns that matched no available tool. Selection is
@@ -1102,6 +1183,8 @@ pub const Harness = struct {
         var candidates: std.ArrayList(tool_selection.Candidate) = .empty;
         defer candidates.deinit(allocator);
         for (self.tool_set.tools) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = true });
+        try candidates.append(allocator, .{ .name = "todo", .builtin = true });
+        try candidates.append(allocator, .{ .name = "ask_user", .builtin = true });
         if (self.subagent_tool) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = true });
         for (self.plugin_tools) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = false });
         for (self.native_modules[0..self.native_loaded]) |*module| {
@@ -1326,6 +1409,9 @@ pub const Harness = struct {
         staged.steering_hook = self.runtime.steering_hook;
         staged.before_tool_context = self;
         staged.before_tool_execute = beforeToolExecuteErased;
+        staged.before_tool_gate = beforeToolGateErased;
+        staged.after_tool_execute = afterToolExecuteErased;
+        staged.on_turn_stop = onTurnStopErased;
         const history = try self.store.projectedActivePath(a);
         for (history) |entry| {
             if (entry.message.role != .system) continue;
@@ -1411,6 +1497,9 @@ pub const Harness = struct {
         staged.steering_hook = self.runtime.steering_hook;
         staged.before_tool_context = self;
         staged.before_tool_execute = beforeToolExecuteErased;
+        staged.before_tool_gate = beforeToolGateErased;
+        staged.after_tool_execute = afterToolExecuteErased;
+        staged.on_turn_stop = onTurnStopErased;
 
         try loadStoredMessages(&staged, projected);
         if (staged.messages.items.len == 0) {
@@ -1636,6 +1725,7 @@ pub const Harness = struct {
         self.responses_client.config.context_window = self.selection.context_window;
         self.responses_client.config.thinking_level = self.thinking_level;
         self.responses_client.config.codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex");
+        self.responses_client.config.prompt_cache_key = self.promptCacheKey();
 
         self.anthropic_client.config.endpoint = self.selection.endpoint;
         self.anthropic_client.config.model_id = self.selection.model;
@@ -1825,11 +1915,30 @@ pub const Harness = struct {
                 }
                 if (!listed) continue;
             }
-            for (self.enabled_tools) |parent_tool| {
+            for (self.all_enabled_tools) |parent_tool| {
                 if (parent_tool.execute == tool.execute and std.mem.eql(u8, parent_tool.definition.name, tool.definition.name)) {
                     try enabled.append(ctx.allocator, tool);
                     break;
                 }
+            }
+        }
+        // Inherit parent-enabled MCP and Skill tools when permitted (never recursive subagent/bg/interactive tools).
+        if (!request.read_only and (request.include_mcp or request.include_skills)) {
+            for (self.all_enabled_tools) |parent_tool| {
+                const is_mcp = parent_tool.source == .mcp;
+                const is_skill = std.mem.startsWith(u8, parent_tool.definition.name, "skill__");
+                if (!((is_mcp and request.include_mcp) or (is_skill and request.include_skills))) continue;
+                if (tool_filter) |allowed| {
+                    var listed = false;
+                    for (allowed) |name| {
+                        if (std.mem.eql(u8, name, parent_tool.definition.name)) {
+                            listed = true;
+                            break;
+                        }
+                    }
+                    if (!listed) continue;
+                }
+                try enabled.append(ctx.allocator, parent_tool);
             }
         }
 
@@ -1918,17 +2027,74 @@ pub const Harness = struct {
         child.cancel = ctx.cancel;
         child.retry = self.runtime.retry;
         child.max_turns = request.max_turns;
-        for (self.runtime.messages.items) |message| {
-            if (message.role == .system) try child.append(message);
+        var child_store: ?zpi.session.Store = null;
+        defer if (child_store) |*cs| cs.deinit();
+        var persisted_session_id: ?[]const u8 = null;
+        var resumed_child = false;
+
+        if (request.persist_session or request.session_id != null) {
+            const sid = if (request.session_id) |s|
+                try ctx.allocator.dupe(u8, s)
+            else blk: {
+                const seq = self.subagent_session_seq.fetchAdd(1, .monotonic);
+                break :blk try std.fmt.allocPrint(ctx.allocator, "sa_sess_{d}", .{seq});
+            };
+            persisted_session_id = sid;
+            const base_dir: []const u8 = if (self.store.file_path) |sp|
+                std.fs.path.dirname(sp) orelse self.tool_set.temp_dir
+            else
+                self.tool_set.temp_dir;
+            const sa_dir = try std.fs.path.join(ctx.allocator, &.{ base_dir, "subagents" });
+            std.Io.Dir.cwd().createDirPath(ctx.io, sa_dir) catch {};
+            const fname = try std.fmt.allocPrint(ctx.allocator, "{s}.jsonl", .{sid});
+            const child_path = try std.fs.path.join(ctx.allocator, &.{ sa_dir, fname });
+            var cs = zpi.session.Store.openForWorkspace(ctx.allocator, ctx.io, child_path, child_cwd) catch |err| switch (err) {
+                error.FileNotFound => try zpi.session.Store.create(ctx.allocator, ctx.io, child_path, child_cwd),
+                else => return err,
+            };
+            if (cs.entries.items.len > 0) {
+                const prior = try cs.projectedActivePath(ctx.allocator);
+                defer ctx.allocator.free(prior);
+                try loadStoredMessages(&child, prior);
+                resumed_child = true;
+            }
+            child_store = cs;
         }
-        if (request.system_prompt) |extra_sys| {
-            try child.append(.{ .role = .system, .content = &.{.{ .text = extra_sys }} });
+
+        if (!resumed_child) {
+            for (self.runtime.messages.items) |message| {
+                if (message.role == .system) {
+                    try child.append(message);
+                    if (child_store) |*cs| _ = try cs.appendMessage(message);
+                }
+            }
+            if (request.system_prompt) |extra_sys| {
+                const sys_msg: zpi.model.Message = .{ .role = .system, .content = &.{.{ .text = extra_sys }} };
+                try child.append(sys_msg);
+                if (child_store) |*cs| _ = try cs.appendMessage(sys_msg);
+            }
         }
         const child_prompt: []const u8 = if (request.context) |handoff|
             try ctx.allocator.print("Context:\n{s}\n\nTask:\n{s}", .{ handoff, request.task })
         else
             request.task;
-        try child.prompt(child_prompt, sink);
+
+        const ChildSinkBridge = struct {
+            inner: agent.Sink,
+            store: ?*zpi.session.Store,
+            fn emit(raw: *anyopaque, event: agent.Event) anyerror!void {
+                const bridge: *@This() = @ptrCast(@alignCast(raw));
+                if (event == .message_appended) {
+                    if (bridge.store) |cs| _ = try cs.appendMessage(event.message_appended);
+                }
+                try bridge.inner.emit(bridge.inner.context, event);
+            }
+        };
+        var bridge: ChildSinkBridge = .{
+            .inner = sink,
+            .store = if (child_store != null) &child_store.? else null,
+        };
+        try child.prompt(child_prompt, .{ .context = &bridge, .emit = ChildSinkBridge.emit });
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(ctx.allocator);
         var idx = child.messages.items.len;
@@ -1970,6 +2136,7 @@ pub const Harness = struct {
             .text = try ctx.allocator.dupe(u8, text.items),
             .worktree = wt_info,
             .model = model_label,
+            .session_id = persisted_session_id,
         };
     }
 
@@ -2073,6 +2240,10 @@ pub const Harness = struct {
     pub fn addSessionGrant(self: *Harness, capability: zpi.security.Capability) !void {
         self.authorization_mutex.lockUncancelable(self.io);
         defer self.authorization_mutex.unlock(self.io);
+        try self.appendGrantLocked(.{ .capability = capability, .scope = .session, .effect = .allow });
+    }
+
+    fn appendGrantLocked(self: *Harness, new_grant: zpi.security.Grant) !void {
         const a = self.arena.allocator();
         const keep_existing_session = self.security_policy.active_scopes.session;
         var kept: usize = 0;
@@ -2089,12 +2260,76 @@ pub const Harness = struct {
             next_consumed[idx] = consumed;
             idx += 1;
         }
-        next_grants[idx] = .{ .capability = capability, .scope = .session, .effect = .allow };
+        next_grants[idx] = new_grant;
         next_consumed[idx] = false;
         self.grants = next_grants;
         self.request_grants = next_consumed;
         self.security_policy.grants = next_grants;
-        self.security_policy.active_scopes.session = true;
+        if (new_grant.scope == .session) self.security_policy.active_scopes.session = true;
+        if (new_grant.scope == .persistent) self.security_policy.active_scopes.persistent = true;
+    }
+
+    fn userApprovalRulesPath(a: std.mem.Allocator, host_cwd: []const u8, env: *const std.process.Environ.Map) !?[]u8 {
+        if (env.get("PI_CODING_AGENT_DIR")) |dir| {
+            if (dir.len > 0 and std.mem.indexOfScalar(u8, dir, 0) == null and std.unicode.utf8ValidateSlice(dir)) {
+                const resolved = try std.fs.path.resolveAlloc(a, &.{ host_cwd, dir });
+                defer a.free(resolved);
+                return try std.fs.path.join(a, &.{ resolved, "approval-rules.json" });
+            }
+        }
+        const home = env.get("HOME") orelse return null;
+        return try std.fs.path.join(a, &.{ home, ".zpi", "agent", "approval-rules.json" });
+    }
+
+    fn loadUserApprovalRules(a: std.mem.Allocator, io: std.Io, host_cwd: []const u8, env: *const std.process.Environ.Map) ![]zpi.security.Grant {
+        const path = (try userApprovalRulesPath(a, host_cwd, env)) orelse return &.{};
+        defer a.free(path);
+        const fd = std.posix.openat(std.Io.Dir.cwd().handle, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch return &.{};
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        defer file.close(io);
+        const stat = file.stat(io) catch return &.{};
+        if (!zpi.audit.isPrivateFile(file, stat) or stat.size > zpi.security.max_policy_bytes) return &.{};
+        const bytes = try a.alloc(u8, @intCast(stat.size));
+        defer a.free(bytes);
+        if ((file.readPositionalAll(io, bytes, 0) catch return &.{}) != bytes.len) return &.{};
+        return zpi.security.parsePolicy(a, bytes) catch &.{};
+    }
+
+    fn saveUserApprovalRuleLocked(self: *Harness, new_grant: zpi.security.Grant) !void {
+        if (self.unattended) return;
+        const path = (try userApprovalRulesPath(self.gpa, self.host_cwd, self.environ)) orelse return;
+        defer self.gpa.free(path);
+        if (std.fs.path.dirname(path)) |dir| {
+            std.Io.Dir.cwd().createDirPath(self.io, dir) catch {};
+        }
+        var existing: std.ArrayList(zpi.security.Grant) = .empty;
+        defer existing.deinit(self.gpa);
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        if (loadUserApprovalRules(scratch.allocator(), self.io, self.host_cwd, self.environ)) |prev| {
+            for (prev) |g| try existing.append(self.gpa, g);
+        } else |_| {}
+        var dup = false;
+        for (existing.items) |g| {
+            if (g.capability == new_grant.capability and g.effect == new_grant.effect and g.target_kind == new_grant.target_kind and g.target_match == new_grant.target_match) {
+                if (g.target_value == null and new_grant.target_value == null) {
+                    dup = true;
+                    break;
+                }
+                if (g.target_value != null and new_grant.target_value != null and std.mem.eql(u8, g.target_value.?, new_grant.target_value.?)) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if (!dup and existing.items.len < 256) try existing.append(self.gpa, new_grant);
+        const json_bytes = try zpi.security.serializePolicy(self.gpa, existing.items);
+        defer self.gpa.free(json_bytes);
+        const fd = try std.posix.openat(std.Io.Dir.cwd().handle, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        defer file.close(self.io);
+        file.setPermissions(self.io, .fromMode(0o600)) catch {};
+        try file.writeStreamingAll(self.io, json_bytes);
     }
 
     fn auditToolOutcomeErased(context: ?*anyopaque, tool: agent.Tool, authorization: ?zpi.security.Authorization, outcome: zpi.security.Outcome) anyerror!void {
@@ -2134,6 +2369,20 @@ pub const Harness = struct {
                 if (std.mem.eql(u8, result.reason, "missing-grant")) {
                     result = switch (outcome) {
                         .approved => .{ .decision = .allow, .policy_source = .approval, .reason = "interactive-approval" },
+                        .approved_session => blk: {
+                            self.appendGrantLocked(.{ .capability = request.capability, .scope = .session, .effect = .allow }) catch {};
+                            break :blk .{ .decision = .allow, .policy_source = .session, .reason = "explicit-grant" };
+                        },
+                        .approved_always => blk: {
+                            const derived = zpi.security.derivePersistentGrant(self.arena.allocator(), request) catch zpi.security.Grant{
+                                .capability = request.capability,
+                                .scope = .persistent,
+                                .effect = .allow,
+                            };
+                            self.appendGrantLocked(derived) catch {};
+                            self.saveUserApprovalRuleLocked(derived) catch {};
+                            break :blk .{ .decision = .allow, .policy_source = .persistent, .reason = "explicit-grant" };
+                        },
                         .denied => .{ .decision = .deny, .policy_source = .approval, .reason = "interactive-denial" },
                         .unavailable => result,
                     };
@@ -2518,6 +2767,369 @@ pub const Harness = struct {
         try self.checkpoints.recordBeforeWrite(self.gpa, tool_ctx.io, tool_ctx.cwd, path_val.string);
     }
 
+    fn refreshPromptCacheKey(self: *Harness) void {
+        const seed: u64 = if (self.store.file_path) |p|
+            std.hash.Wyhash.hash(0x7a70695f63616368, p)
+        else blk: {
+            var r: [8]u8 = undefined;
+            self.io.random(&r);
+            break :blk std.mem.readInt(u64, &r, .little);
+        };
+        const formatted = std.fmt.bufPrint(&self.prompt_cache_key_buf, "zpi-{x:0>16}", .{seed}) catch return;
+        self.prompt_cache_key_len = formatted.len;
+    }
+
+    fn promptCacheKey(self: *const Harness) ?[]const u8 {
+        if (self.prompt_cache_key_len == 0) return null;
+        return self.prompt_cache_key_buf[0..self.prompt_cache_key_len];
+    }
+
+    fn hookMatchesTool(matcher: []const u8, tool_name: []const u8) bool {
+        if (std.mem.eql(u8, matcher, "*")) return true;
+        var it = std.mem.splitScalar(u8, matcher, '|');
+        while (it.next()) |token| {
+            const trimmed = std.mem.trim(u8, token, " \t");
+            if (trimmed.len > 0 and (std.mem.eql(u8, trimmed, "*") or std.mem.eql(u8, trimmed, tool_name))) return true;
+        }
+        return false;
+    }
+
+    const HookExecResult = struct {
+        exit_code: u32,
+        output: []u8,
+    };
+
+    fn runShellHookCommand(self: *Harness, allocator: std.mem.Allocator, rule: settings_mod.ShellHookRule, payload_json: []const u8) !HookExecResult {
+        if (self.security_policy.mode == .secure) {
+            const auth = try self.authorizeTarget(.process_exec, .builtin_tool, .command, rule.command, null);
+            if (!auth.result.allowed()) return error.CapabilityDenied;
+        }
+        var child = try zpi.sandbox.spawn(allocator, self.io, self.sandbox, .{
+            .argv = &.{ "/bin/sh", "-c", "exec /bin/sh -c \"$1\" 2>&1", "zpi-hook", rule.command },
+            .cwd = self.cwd,
+            .pgid = 0,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        const pid = child.id orelse return error.ChildAlreadyTerminated;
+        var completed = false;
+        defer if (!completed) {
+            std.posix.kill(-pid, .KILL) catch {};
+            child.kill(self.io);
+        };
+        if (child.stdin) |stdin_file| {
+            stdin_file.writeStreamingAll(self.io, payload_json) catch {};
+            stdin_file.close(self.io);
+            child.stdin = null;
+        }
+        const Runner = struct {
+            fn drain(io: std.Io, a: std.mem.Allocator, file: std.Io.File) anyerror![]u8 {
+                var out: std.ArrayList(u8) = .empty;
+                errdefer out.deinit(a);
+                var buf: [4096]u8 = undefined;
+                while (out.items.len < 16 * 1024) {
+                    const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+                        error.EndOfStream => break,
+                        else => return err,
+                    };
+                    if (n == 0) continue;
+                    const take = @min(n, 16 * 1024 - out.items.len);
+                    try out.appendSlice(a, buf[0..take]);
+                }
+                return out.toOwnedSlice(a);
+            }
+            fn timer(io: std.Io, ms: u32) std.Io.Cancelable!void {
+                try io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
+            }
+        };
+        const stdout = child.stdout orelse return error.MissingChildStdout;
+        const Done = union(enum) { read: anyerror![]u8, timeout: std.Io.Cancelable!void };
+        var storage: [2]Done = undefined;
+        var sel = std.Io.Select(Done).init(self.io, &storage);
+        defer sel.cancelDiscard();
+        try sel.concurrent(.read, Runner.drain, .{ self.io, allocator, stdout });
+        try sel.concurrent(.timeout, Runner.timer, .{ self.io, rule.timeout_ms });
+        const output = switch (try sel.await()) {
+            .read => |r| try r,
+            .timeout => return error.Timeout,
+        };
+        errdefer allocator.free(output);
+        const waited = try child.wait(self.io);
+        completed = true;
+        const code: u32 = switch (waited) {
+            .exited => |c| c,
+            .signal => |s| 128 + @as(u32, @intCast(@backingInt(s))),
+            .stopped, .unknown => 1,
+        };
+        return .{ .exit_code = code, .output = output };
+    }
+
+    fn beforeToolGateErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value) anyerror!?agent.ToolResult {
+        const self: *Harness = @ptrCast(@alignCast(context.?));
+        if (self.plan_mode and !isPlanModeSafeTool(tool)) {
+            return .{
+                .text = "Blocked: Plan Mode is active (read-only). Present your plan and ask the user to disable Plan Mode (`/plan off`) before editing files or running shell commands.",
+                .is_error = true,
+            };
+        }
+        const rules = self.settings.hooks.pre_tool_use;
+        if (rules.len == 0) return null;
+        for (rules) |rule| {
+            if (!hookMatchesTool(rule.matcher, tool.definition.name)) continue;
+            const payload = try std.json.Stringify.valueAlloc(tool_ctx.allocator, .{
+                .event = "preToolUse",
+                .tool = tool.definition.name,
+                .arguments = arguments,
+                .cwd = tool_ctx.cwd,
+            }, .{});
+            defer tool_ctx.allocator.free(payload);
+            const res = self.runShellHookCommand(tool_ctx.allocator, rule, payload) catch |err| {
+                return .{
+                    .text = try std.fmt.allocPrint(tool_ctx.allocator, "Blocked by preToolUse hook ({s}): {s}", .{ rule.command, @errorName(err) }),
+                    .is_error = true,
+                };
+            };
+            defer tool_ctx.allocator.free(res.output);
+            if (res.exit_code != 0) {
+                const detail = std.mem.trim(u8, res.output, " \t\r\n");
+                return .{
+                    .text = if (detail.len > 0)
+                        try std.fmt.allocPrint(tool_ctx.allocator, "Blocked by preToolUse hook (exit {d}): {s}", .{ res.exit_code, detail })
+                    else
+                        try std.fmt.allocPrint(tool_ctx.allocator, "Blocked by preToolUse hook (exit {d})", .{res.exit_code}),
+                    .is_error = true,
+                };
+            }
+        }
+        return null;
+    }
+
+    fn afterToolExecuteErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value, result: agent.ToolResult) anyerror!?[]const u8 {
+        const self: *Harness = @ptrCast(@alignCast(context.?));
+        const rules = self.settings.hooks.post_tool_use;
+        if (rules.len == 0) return null;
+        var feedback: std.ArrayList(u8) = .empty;
+        errdefer feedback.deinit(tool_ctx.allocator);
+        for (rules) |rule| {
+            if (!hookMatchesTool(rule.matcher, tool.definition.name)) continue;
+            const payload = try std.json.Stringify.valueAlloc(tool_ctx.allocator, .{
+                .event = "postToolUse",
+                .tool = tool.definition.name,
+                .arguments = arguments,
+                .cwd = tool_ctx.cwd,
+                .isError = result.is_error,
+            }, .{});
+            defer tool_ctx.allocator.free(payload);
+            const res = self.runShellHookCommand(tool_ctx.allocator, rule, payload) catch continue;
+            defer tool_ctx.allocator.free(res.output);
+            const detail = std.mem.trim(u8, res.output, " \t\r\n");
+            if (detail.len > 0 or res.exit_code != 0) {
+                if (feedback.items.len > 0) try feedback.append(tool_ctx.allocator, '\n');
+                if (res.exit_code != 0) {
+                    try feedback.print(tool_ctx.allocator, "[postToolUse hook exit {d}] {s}", .{ res.exit_code, detail });
+                } else {
+                    try feedback.print(tool_ctx.allocator, "[postToolUse hook] {s}", .{detail});
+                }
+            }
+        }
+        if (feedback.items.len == 0) return null;
+        return try feedback.toOwnedSlice(tool_ctx.allocator);
+    }
+
+    fn onTurnStopErased(context: ?*anyopaque) anyerror!void {
+        const self: *Harness = @ptrCast(@alignCast(context.?));
+        const rules = self.settings.hooks.stop;
+        if (rules.len == 0) return;
+        for (rules) |rule| {
+            const payload = try std.json.Stringify.valueAlloc(self.gpa, .{
+                .event = "stop",
+                .cwd = self.cwd,
+            }, .{});
+            defer self.gpa.free(payload);
+            const res = self.runShellHookCommand(self.gpa, rule, payload) catch continue;
+            self.gpa.free(res.output);
+        }
+    }
+
+    pub fn setAskUserCallback(self: *Harness, context: ?*anyopaque, cb: ?plan_tools.AskUserFn) void {
+        self.ask_ctx.ask_context = context;
+        self.ask_ctx.ask_fn = cb;
+    }
+
+    pub fn isPlanModeSafeTool(tool: agent.Tool) bool {
+        if (tool.read_only_concurrent) return true;
+        const name = tool.definition.name;
+        return std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "ask_user");
+    }
+
+    pub fn setPlanMode(self: *Harness, enabled: bool) void {
+        self.plan_mode = enabled;
+        self.enabled_tools = if (enabled) self.plan_tools_slice else self.all_enabled_tools;
+        self.runtime.tools = self.enabled_tools;
+    }
+
+    pub fn formatTodoList(self: *Harness, allocator: std.mem.Allocator) ![]u8 {
+        return self.todo_store.formatListAlloc(self.io, allocator);
+    }
+
+    pub fn formatTodoFooter(self: *Harness, buf: []u8) []const u8 {
+        return self.todo_store.formatFooterSummary(self.io, buf);
+    }
+
+    /// Export the complete active branch (including messages before compaction) to Markdown.
+    pub fn exportMarkdown(self: *Harness, allocator: std.mem.Allocator, raw_path: []const u8) ![]u8 {
+        const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
+        const rel_or_abs = if (trimmed.len > 0) trimmed else "zpi-session-export.md";
+        if (std.mem.indexOfScalar(u8, rel_or_abs, 0) != null or !std.unicode.utf8ValidateSlice(rel_or_abs)) return error.InvalidPath;
+        const target_path = try std.fs.path.resolveAlloc(allocator, &.{ self.cwd, rel_or_abs });
+        errdefer allocator.free(target_path);
+
+        if (self.security_policy.mode == .secure) {
+            const auth = try self.authorizeTarget(.filesystem_write, .builtin_tool, .path, target_path, null);
+            if (!auth.result.allowed()) return error.CapabilityDenied;
+        }
+        const entries = try self.store.activePath(allocator);
+        defer allocator.free(entries);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.print(allocator, "# Zpi Session Export\n\n- Model: `{s}/{s}`\n- Workspace: `{s}`\n", .{ self.selection.provider, self.selection.model, self.cwd });
+        if (self.store.file_path) |sp| try out.print(allocator, "- Session file: `{s}`\n", .{sp});
+        try out.print(allocator, "- Entries on active branch: {d}\n\n---\n\n", .{entries.len});
+
+        var turn_no: usize = 0;
+        for (entries) |entry| {
+            if (entry.message.role == .system) continue;
+            if (entry.compaction) |comp| {
+                try out.print(allocator, "## [Compaction ({d} tokens before)]\n\n{s}\n\n", .{ comp.tokens_before, comp.summary });
+                continue;
+            }
+            if (entry.branch_summary) |bs| {
+                try out.print(allocator, "## [Branch Summary]\n\n{s}\n\n", .{bs.summary});
+                continue;
+            }
+            switch (entry.message.role) {
+                .user => {
+                    turn_no += 1;
+                    try out.print(allocator, "## Turn {d} — User\n\n", .{turn_no});
+                    for (entry.message.content) |part| switch (part) {
+                        .text => |t| try out.print(allocator, "{s}\n\n", .{t}),
+                        .image => |img| try out.print(allocator, "_[image: {s}, {d} bytes]_\n\n", .{ img.mime_type, img.bytes.len }),
+                        else => {},
+                    };
+                },
+                .assistant => {
+                    try out.appendSlice(allocator, "### Assistant\n\n");
+                    for (entry.message.content) |part| switch (part) {
+                        .text => |t| if (t.len > 0) try out.print(allocator, "{s}\n\n", .{t}),
+                        .tool_call => |call| {
+                            const args_str = std.json.Stringify.valueAlloc(allocator, call.arguments, .{}) catch try allocator.dupe(u8, "{}");
+                            defer allocator.free(args_str);
+                            try out.print(allocator, "- Tool call `{s}`: `{s}`\n", .{ call.name, args_str[0..@min(args_str.len, 240)] });
+                        },
+                        else => {},
+                    };
+                    try out.append(allocator, '\n');
+                },
+                .tool_result => {
+                    const tname = entry.message.tool_name orelse "tool";
+                    try out.print(allocator, "<details><summary>Tool result: {s}{s}</summary>\n\n```text\n", .{ tname, if (entry.message.is_error) " (error)" else "" });
+                    for (entry.message.content) |part| switch (part) {
+                        .text => |t| try out.appendSlice(allocator, t[0..@min(t.len, 4096)]),
+                        .image => |img| try out.print(allocator, "\n[image {s}, {d} bytes]\n", .{ img.mime_type, img.bytes.len }),
+                        else => {},
+                    };
+                    try out.appendSlice(allocator, "\n```\n</details>\n\n");
+                },
+                .system => {},
+            }
+        }
+        if (std.fs.path.dirname(target_path)) |dir| {
+            std.Io.Dir.cwd().createDirPath(self.io, dir) catch {};
+        }
+        try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = target_path, .data = out.items });
+        return target_path;
+    }
+
+    /// Format a full active-branch history summary (including pre-compaction turns).
+    pub fn formatHistorySummary(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8) ![]u8 {
+        const entries = try self.store.activePath(allocator);
+        defer allocator.free(entries);
+        const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
+        const limit: usize = if (trimmed.len > 0) (std.fmt.parseInt(usize, trimmed, 10) catch 100) else 100;
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var user_turns: usize = 0;
+        var compactions: usize = 0;
+        for (entries) |entry| {
+            if (entry.compaction != null) compactions += 1 else if (entry.message.role == .user) user_turns += 1;
+        }
+        try out.print(allocator, "Full Session History ({d} user turns, {d} compaction(s), {d} total entries)\n\n", .{ user_turns, compactions, entries.len });
+        if (user_turns == 0 and compactions == 0) {
+            try out.appendSlice(allocator, "(no messages yet)\n");
+            return out.toOwnedSlice(allocator);
+        }
+        var shown: usize = 0;
+        var turn_idx: usize = 0;
+        const skip_turns = user_turns -| limit;
+        for (entries) |entry| {
+            if (entry.compaction) |comp| {
+                try out.print(allocator, "  --- [compaction: {d} tokens before] ---\n", .{comp.tokens_before});
+                continue;
+            }
+            if (entry.message.role != .user) continue;
+            turn_idx += 1;
+            if (turn_idx <= skip_turns) continue;
+            var preview_buf: [120]u8 = undefined;
+            var p_len: usize = 0;
+            for (entry.message.content) |part| if (part == .text) {
+                for (part.text) |c| {
+                    if (p_len >= preview_buf.len) break;
+                    preview_buf[p_len] = if (c == '\n' or c == '\r' or c == '\t') ' ' else c;
+                    p_len += 1;
+                }
+            };
+            while (p_len > 0 and (preview_buf[p_len - 1] & 0xc0) == 0x80) : (p_len -= 1) {}
+            try out.print(allocator, "  #{d:<3} [{s}] {s}\n", .{ turn_idx, entry.id, preview_buf[0..p_len] });
+            shown += 1;
+        }
+        if (skip_turns > 0) {
+            try out.print(allocator, "\nShowing last {d} of {d} turns. Run `/history <N>` or `/export` to view all.\n", .{ shown, user_turns });
+        } else {
+            try out.appendSlice(allocator, "\nTip: run `/export [path.md]` to save the complete uncompacted transcript to Markdown.\n");
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Run `git diff` (optionally `--staged` or `--stat`) in the workspace.
+    pub fn gitDiff(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8) ![]u8 {
+        const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
+        const staged = std.mem.eql(u8, trimmed, "--staged") or std.mem.eql(u8, trimmed, "--cached");
+        const stat_only = std.mem.eql(u8, trimmed, "--stat");
+        const cmd: []const u8 = if (staged)
+            "git diff --staged"
+        else if (stat_only)
+            "git status -sb && echo && git diff --stat"
+        else
+            "git diff";
+        if (self.security_policy.mode == .secure) {
+            const auth = try self.authorizeTarget(.process_exec, .builtin_tool, .command, cmd, null);
+            if (!auth.result.allowed()) return error.CapabilityDenied;
+        }
+        const res = try self.runShellHookCommand(allocator, .{ .command = cmd, .timeout_ms = 10_000 }, "");
+        defer allocator.free(res.output);
+        if (res.exit_code != 0) {
+            const msg = std.mem.trim(u8, res.output, " \t\r\n");
+            return std.fmt.allocPrint(allocator, "git diff failed: {s}", .{if (msg.len > 0) msg else "not a git repository"});
+        }
+        if (std.mem.trim(u8, res.output, " \t\r\n").len == 0) {
+            return allocator.dupe(u8, if (staged) "(no staged changes)" else "(working tree clean — no unstaged diff)");
+        }
+        return allocator.dupe(u8, res.output);
+    }
+
     pub fn rewind(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8) ![]u8 {
         if (self.runtime.running) return error.AgentBusy;
         const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
@@ -2649,6 +3261,7 @@ pub const Harness = struct {
         self.responses_client.config.context_window = self.selection.context_window;
         self.responses_client.config.thinking_level = self.thinking_level;
         self.responses_client.config.codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex");
+        self.responses_client.config.prompt_cache_key = self.promptCacheKey();
 
         self.anthropic_client.config.endpoint = self.selection.endpoint;
         self.anthropic_client.config.model_id = self.selection.model;
@@ -3362,4 +3975,5 @@ test "phase 1: target rules, one-time interactive approvals/denials, and headles
 
 test {
     _ = checkpoint;
+    _ = plan_tools;
 }

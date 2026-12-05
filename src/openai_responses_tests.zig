@@ -406,3 +406,65 @@ test "codex backend responses request lifts system messages to top-level instruc
     try std.testing.expectEqual(@as(usize, 1), include.len);
     try std.testing.expectEqualStrings("reasoning.encrypted_content", include[0].string);
 }
+
+test "responses decoder captures encrypted_content and encoder replays reasoning item with prompt_cache_key" {
+    const a = std.testing.allocator;
+    const EncCapture = struct {
+        item_id: ?[]u8 = null,
+        enc: ?[]u8 = null,
+        text: ?[]u8 = null,
+        fn sink(self: *@This()) model.EventSink {
+            return .{ .context = self, .emit = emit };
+        }
+        fn emit(raw: *anyopaque, event: model.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .thinking_block) {
+                const tb = event.thinking_block;
+                if (tb.item_id) |id| self.item_id = try std.testing.allocator.dupe(u8, id);
+                if (tb.encrypted_content) |e| self.enc = try std.testing.allocator.dupe(u8, e);
+                self.text = try std.testing.allocator.dupe(u8, tb.text);
+            }
+        }
+    };
+    var cap = EncCapture{};
+    defer {
+        if (cap.item_id) |v| a.free(v);
+        if (cap.enc) |v| a.free(v);
+        if (cap.text) |v| a.free(v);
+    }
+    var decoder = openai_responses.Decoder.init(a, cap.sink());
+    defer decoder.deinit();
+    try decoder.feed("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_42\"}}");
+    try decoder.feed("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_42\",\"encrypted_content\":\"enc_blob_abc\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"checked files\"}]}}");
+    try decoder.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}");
+    try std.testing.expectEqualStrings("rs_42", cap.item_id.?);
+    try std.testing.expectEqualStrings("enc_blob_abc", cap.enc.?);
+    try std.testing.expectEqualStrings("checked files", cap.text.?);
+
+    const msgs = [_]model.Message{
+        .{ .role = .user, .content = &.{.{ .text = "hi" }} },
+        .{ .role = .assistant, .content = &.{
+            .{ .thinking = .{ .text = "checked files", .item_id = "rs_42", .encrypted_content = "enc_blob_abc" } },
+            .{ .text = "done" },
+        } },
+        .{ .role = .user, .content = &.{.{ .text = "next" }} },
+    };
+    const body = try openai_responses.encodeRequest(a, .{
+        .endpoint = "https://api.openai.com/v1/responses",
+        .model_id = "gpt-5.2",
+        .api_key = "k",
+        .thinking_level = .medium,
+        .prompt_cache_key = "zpi-session-cache-1",
+    }, &msgs, &.{});
+    defer a.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("zpi-session-cache-1", root.get("prompt_cache_key").?.string);
+    const include = root.get("include").?.array.items;
+    try std.testing.expectEqualStrings("reasoning.encrypted_content", include[0].string);
+    const input = root.get("input").?.array.items;
+    try std.testing.expectEqualStrings("reasoning", input[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("rs_42", input[1].object.get("id").?.string);
+    try std.testing.expectEqualStrings("enc_blob_abc", input[1].object.get("encrypted_content").?.string);
+}

@@ -263,6 +263,101 @@ fn appendNumberedDiffLine(out: *std.ArrayList(u8), allocator: std.mem.Allocator,
     try out.appendSlice(allocator, text);
 }
 
+/// Produce a compact diagnostic hint when `applyWithDiff` fails with
+/// `MatchNotFound` or `AmbiguousMatch`, showing either the matching line numbers
+/// or the closest line window so callers can retry accurately on the next turn.
+pub fn diagnoseFailure(allocator: std.mem.Allocator, original: []const u8, path_label: []const u8, old_text: []const u8, err: anyerror) !?[]u8 {
+    if (old_text.len == 0) return null;
+    const orig_lines = try splitLineSlices(allocator, original);
+    defer allocator.free(orig_lines);
+    if (orig_lines.len == 0) return null;
+
+    if (err == error.AmbiguousMatch) {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "Tool failed: AmbiguousMatch in {s} — oldText matched at lines: ", .{path_label});
+        var pos: usize = 0;
+        var count: usize = 0;
+        while (std.mem.indexOfPos(u8, original, pos, old_text)) |idx| {
+            const line_no = lineIndexAtOffset(orig_lines, idx) + 1;
+            if (count > 0) try out.appendSlice(allocator, ", ");
+            if (count < 8) {
+                try out.print(allocator, "{d}", .{line_no});
+            }
+            count += 1;
+            pos = idx + 1;
+        }
+        if (count > 8) try out.print(allocator, " (+{d} more)", .{count - 8});
+        try out.appendSlice(allocator, ". Include more surrounding context in oldText.");
+        return try out.toOwnedSlice(allocator);
+    }
+
+    if (err != error.MatchNotFound) return null;
+
+    const query_lines = try splitLineSlices(allocator, old_text);
+    defer allocator.free(query_lines);
+    if (query_lines.len == 0) return null;
+
+    // Find the best matching window in `orig_lines` using normalized line similarity.
+    const window = @min(orig_lines.len, @max(@as(usize, 1), query_lines.len));
+    var best_start: usize = 0;
+    var best_score: usize = 0;
+    const max_scan = @min(orig_lines.len, 4000);
+    var start: usize = 0;
+    while (start + window <= max_scan) : (start += 1) {
+        var score: usize = 0;
+        for (0..@min(window, query_lines.len)) |j| {
+            const o = std.mem.trim(u8, original[orig_lines[start + j].start..orig_lines[start + j].end], " \t\r");
+            const q = std.mem.trim(u8, old_text[query_lines[j].start..query_lines[j].end], " \t\r");
+            if (o.len == 0 and q.len == 0) {
+                score += 1;
+            } else if (o.len > 0 and q.len > 0) {
+                if (std.mem.eql(u8, o, q)) {
+                    score += 10;
+                } else if (std.mem.indexOf(u8, o, q) != null or std.mem.indexOf(u8, q, o) != null) {
+                    score += 5;
+                } else {
+                    // Shared prefix score
+                    const lim = @min(o.len, q.len);
+                    var shared: usize = 0;
+                    while (shared < lim and o[shared] == q[shared]) : (shared += 1) {}
+                    if (shared * 2 >= @max(o.len, q.len)) score += 3;
+                }
+            }
+        }
+        if (score > best_score) {
+            best_score = score;
+            best_start = start;
+        }
+    }
+
+    if (best_score == 0) return null;
+    const ctx_start = best_start -| 2;
+    const ctx_end = @min(orig_lines.len, best_start + @min(window, 10) + 2);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "Tool failed: MatchNotFound in {s}. Closest region (lines {d}-{d}):\n", .{ path_label, ctx_start + 1, ctx_end });
+    for (ctx_start..ctx_end) |li| {
+        const slice = original[orig_lines[li].start..orig_lines[li].end];
+        const preview = slice[0..@min(slice.len, 240)];
+        try out.print(allocator, "{d:>4} | {s}\n", .{ li + 1, preview });
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+test "diagnoseFailure reports line numbers for AmbiguousMatch and closest region for MatchNotFound" {
+    const a = std.testing.allocator;
+    const src = "fn alpha() void {\n    const x = 1;\n}\nfn beta() void {\n    const x = 1;\n}\n";
+    const amb = (try diagnoseFailure(a, src, "demo.zig", "const x = 1;", error.AmbiguousMatch)).?;
+    defer a.free(amb);
+    try std.testing.expect(std.mem.indexOf(u8, amb, "2, 5") != null);
+
+    const miss = (try diagnoseFailure(a, src, "demo.zig", "fn beta() void {\n    const x = 2;\n}", error.MatchNotFound)).?;
+    defer a.free(miss);
+    try std.testing.expect(std.mem.indexOf(u8, miss, "Closest region") != null);
+    try std.testing.expect(std.mem.indexOf(u8, miss, "fn beta() void {") != null);
+}
+
 test "replacement order uses original positions, including adjacent ranges" {
     const a = std.testing.allocator;
     const output = try apply(a, "alpha beta gamma", &.{

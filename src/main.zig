@@ -574,6 +574,7 @@ fn run(init: std.process.Init) !void {
                 h.approval = CliAdapter.approveOnceErased;
                 h.approval_context = &adapter;
             }
+            h.setAskUserCallback(&adapter, CliAdapter.askUserErased);
             const untrusted_ctx_count: usize = if (h.project_context == null and !options.no_context_files) blk: {
                 const probe_rep = context_files.probe(init.io, a, h.cwd) catch break :blk 0;
                 break :blk probe_rep.present;
@@ -600,6 +601,11 @@ fn run(init: std.process.Init) !void {
                 .jobs_info = CliAdapter.jobsErased,
                 .goal_info = CliAdapter.goalInfoErased,
                 .rewind = CliAdapter.rewindErased,
+                .plan_cmd = CliAdapter.planErased,
+                .todo_cmd = CliAdapter.todoErased,
+                .diff_cmd = CliAdapter.diffErased,
+                .export_cmd = CliAdapter.exportErased,
+                .history_cmd = CliAdapter.historyErased,
                 .cancel = cancel_token,
                 .reset_cancel = CliAdapter.resetCancelErased,
                 .trigger_cancel = CliAdapter.triggerCancelErased,
@@ -607,6 +613,7 @@ fn run(init: std.process.Init) !void {
                 .set_live_writer = CliAdapter.setLiveWriterErased,
                 .allocator = init.gpa,
                 .fullscreen = options.fullscreen and !std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb"),
+                .transcript_max_lines = h.settings.transcript_max_lines,
                 .cwd = status.cwd,
                 .commands = slash_commands,
                 .compact = CliAdapter.compactErased,
@@ -681,6 +688,7 @@ const CliAdapter = struct {
     thinking_expanded: ?bool = null,
     active_turn: bool = false,
     in_goal: bool = false,
+    show_full_history: bool = true,
     has_live_usage: bool = false,
     status_mutex: std.Io.Mutex = .init,
     cached_tokens: u64 = 0,
@@ -720,6 +728,20 @@ const CliAdapter = struct {
             return approve(writer.context, request, if (self.interrupt) |token| token.cancel() else null);
         }
         return .unavailable;
+    }
+
+    fn askUserErased(context: ?*anyopaque, prompt: harness.plan_tools.AskQuestion, a: std.mem.Allocator, cancel: ?zpi.model.Cancel) anyerror!?[]u8 {
+        const self: *CliAdapter = @ptrCast(@alignCast(context.?));
+        if (comptime build_options.enable_tui) {
+            const writer = self.live_writer orelse return null;
+            const ask = writer.ask_user orelse return null;
+            return ask(writer.context, .{
+                .question = prompt.question,
+                .options = prompt.options,
+                .allow_other = prompt.allow_other,
+            }, a, cancel);
+        }
+        return null;
     }
 
     fn resetCancelErased(context: *anyopaque) void {
@@ -887,8 +909,12 @@ const CliAdapter = struct {
             .bg_running_count = h.bgRunningCount(),
             .mcp_count = h.mcp_server_names.len,
             .secure_mode = h.security_policy.mode == .secure,
+            .plan_mode = h.plan_mode,
             .expanded = expanded,
         };
+        var todo_buf: [96]u8 = undefined;
+        const todo_summary = h.formatTodoFooter(&todo_buf);
+        if (todo_summary.len > 0) info.setTodoSummary(todo_summary);
         info.git_branch_len = tui.components.chrome.detectGitBranch(self.io, status.cwd, &info.git_branch_buf);
         return info;
     }
@@ -1408,6 +1434,90 @@ const CliAdapter = struct {
         try self.historyText(text, false);
     }
 
+    fn planErased(context: *anyopaque, arg: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const trimmed = std.mem.trim(u8, arg, " \t\r\n");
+        if (std.mem.eql(u8, trimmed, "status")) {
+            try self.historyText(if (h.plan_mode) "[plan: active (read-only mode) — run `/plan off` to resume editing]\n" else "[plan: inactive — run `/plan` or `/plan on` to enter read-only planning mode]\n", false);
+            return;
+        }
+        const next_state = if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "toggle"))
+            !h.plan_mode
+        else if (std.mem.eql(u8, trimmed, "on") or std.mem.eql(u8, trimmed, "enable"))
+            true
+        else if (std.mem.eql(u8, trimmed, "off") or std.mem.eql(u8, trimmed, "disable"))
+            false
+        else {
+            try self.historyText("Usage: /plan [on|off|toggle|status]\n", false);
+            return;
+        };
+        h.setPlanMode(next_state);
+        try self.historyText(if (next_state)
+            "[plan: enabled (read-only tools only: read/grep/find/ls/web/todo/ask_user). Run `/plan off` when ready to execute.]\n"
+        else
+            "[plan: disabled — full tool set restored.]\n", false);
+    }
+
+    fn todoErased(context: *anyopaque) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const list = try h.formatTodoList(self.allocator);
+        defer self.allocator.free(list);
+        try self.historyText(list, false);
+        if (!std.mem.endsWith(u8, list, "\n")) try self.historyText("\n", false);
+    }
+
+    fn diffErased(context: *anyopaque, arg: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const diff_text = try h.gitDiff(self.allocator, arg);
+        defer self.allocator.free(diff_text);
+        if (comptime build_options.enable_tui) {
+            if (self.fullscreen_view) |view| {
+                if (std.mem.indexOf(u8, diff_text, "@@") != null or std.mem.startsWith(u8, diff_text, "diff --git")) {
+                    try view.appendToolText("[git diff]", "cmd_git_diff");
+                    try view.appendToolDiff(diff_text, "cmd_git_diff");
+                    try view.appendText("\n");
+                    return;
+                }
+            }
+        }
+        try self.historyText(diff_text, false);
+        if (!std.mem.endsWith(u8, diff_text, "\n")) try self.historyText("\n", false);
+    }
+
+    fn exportErased(context: *anyopaque, arg: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const written = try h.exportMarkdown(self.allocator, arg);
+        defer self.allocator.free(written);
+        const msg = try std.fmt.allocPrint(self.allocator, "[export: saved full active branch to {s}]\n", .{written});
+        defer self.allocator.free(msg);
+        try self.historyText(msg, false);
+    }
+
+    fn historyErased(context: *anyopaque, arg: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const trimmed = std.mem.trim(u8, arg, " \t\r\n");
+        if (std.mem.eql(u8, trimmed, "full")) {
+            self.show_full_history = true;
+            _ = try self.renderSessionHistory();
+            try self.historyText("[history: showing full active branch including pre-compaction turns]\n", false);
+            return;
+        }
+        if (std.mem.eql(u8, trimmed, "compact")) {
+            self.show_full_history = false;
+            _ = try self.renderSessionHistory();
+            try self.historyText("[history: showing compacted active context only]\n", false);
+            return;
+        }
+        const summary = try h.formatHistorySummary(self.allocator, trimmed);
+        defer self.allocator.free(summary);
+        try self.historyText(summary, false);
+    }
+
     fn resetBgWakeErased(context: *anyopaque) void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (self.harness) |h| h.resetBgWake();
@@ -1743,7 +1853,10 @@ const CliAdapter = struct {
 
     fn renderSessionHistory(self: *CliAdapter) anyerror!bool {
         const h = self.harness orelse return false;
-        const projected = try h.store.projectedActivePath(self.allocator);
+        const projected = if (self.show_full_history)
+            try h.store.activePath(self.allocator)
+        else
+            try h.store.projectedActivePath(self.allocator);
         defer self.allocator.free(projected);
 
         if (comptime build_options.enable_tui) if (self.fullscreen_view) |view| view.clear();
@@ -1831,13 +1944,62 @@ const CliAdapter = struct {
                             if (comptime build_options.enable_tui) {
                                 var md: tui.components.markdown.MarkdownStyler = .{};
                                 const wrap_prose = self.fullscreen_view == null;
+                                var tbl_hdr: std.ArrayList(u8) = .empty;
+                                defer tbl_hdr.deinit(self.allocator);
+                                var tbl_buf: std.ArrayList(u8) = .empty;
+                                defer tbl_buf.deinit(self.allocator);
+                                var in_tbl = false;
                                 var lines = std.mem.splitScalar(u8, txt, '\n');
                                 while (lines.next()) |line| {
                                     if (line.len == 0 and lines.index == null) break;
+                                    if (self.fullscreen_view) |view| {
+                                        if (md.fence == null) {
+                                            if (in_tbl) {
+                                                if (tui.components.markdown.MarkdownStyler.isPipeTableCandidate(line) and tbl_buf.items.len + line.len + 1 <= 64 * 1024) {
+                                                    try tbl_buf.append(self.allocator, '\n');
+                                                    try tbl_buf.appendSlice(self.allocator, line);
+                                                    continue;
+                                                }
+                                                try view.appendMarkdownTable(tbl_buf.items);
+                                                tbl_buf.clearRetainingCapacity();
+                                                in_tbl = false;
+                                            } else if (tbl_hdr.items.len > 0) {
+                                                if (tui.components.markdown.MarkdownStyler.isPipeTableSeparator(tbl_hdr.items, line)) {
+                                                    tbl_buf.clearRetainingCapacity();
+                                                    try tbl_buf.appendSlice(self.allocator, tbl_hdr.items);
+                                                    try tbl_buf.append(self.allocator, '\n');
+                                                    try tbl_buf.appendSlice(self.allocator, line);
+                                                    tbl_hdr.clearRetainingCapacity();
+                                                    in_tbl = true;
+                                                    continue;
+                                                }
+                                                if (try md.pushLine(self.allocator, self.tui_theme, tbl_hdr.items, wrap_cols, wrap_prose)) |styled| {
+                                                    defer self.allocator.free(styled);
+                                                    try output.text(styled, true);
+                                                    try output.text("\n", true);
+                                                }
+                                                tbl_hdr.clearRetainingCapacity();
+                                            } else if (tui.components.markdown.MarkdownStyler.isPipeTableCandidate(line)) {
+                                                try tbl_hdr.appendSlice(self.allocator, line);
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     if (try md.pushLine(self.allocator, self.tui_theme, line, wrap_cols, wrap_prose)) |styled| {
                                         defer self.allocator.free(styled);
                                         try output.text(styled, true);
                                         try output.text("\n", true);
+                                    }
+                                }
+                                if (self.fullscreen_view) |view| {
+                                    if (in_tbl and tbl_buf.items.len > 0) {
+                                        try view.appendMarkdownTable(tbl_buf.items);
+                                    } else if (tbl_hdr.items.len > 0) {
+                                        if (try md.pushLine(self.allocator, self.tui_theme, tbl_hdr.items, wrap_cols, wrap_prose)) |styled| {
+                                            defer self.allocator.free(styled);
+                                            try output.text(styled, true);
+                                            try output.text("\n", true);
+                                        }
                                     }
                                 }
                                 if (try md.finish(self.allocator, self.tui_theme, wrap_cols, wrap_prose)) |styled| {

@@ -22,6 +22,7 @@ pub const Config = struct {
     /// no `system` item in `input`, omits `max_output_tokens`). Also auto-enabled
     /// when `endpoint` contains `/codex/responses`.
     codex_backend: bool = false,
+    prompt_cache_key: ?[]const u8 = null,
     timeout_ms: i64 = http_transport.default_request_timeout_ms,
 };
 
@@ -188,11 +189,15 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
         try json.objectField("summary");
         try json.write("auto");
         try json.endObject();
-        if (is_codex) {
-            try json.objectField("include");
-            try json.beginArray();
-            try json.write("reasoning.encrypted_content");
-            try json.endArray();
+        try json.objectField("include");
+        try json.beginArray();
+        try json.write("reasoning.encrypted_content");
+        try json.endArray();
+    }
+    if (config.prompt_cache_key) |cache_key| {
+        if (cache_key.len > 0) {
+            try json.objectField("prompt_cache_key");
+            try json.write(cache_key);
         }
     }
     try json.objectField("input");
@@ -305,7 +310,34 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
                         try json.write(arguments);
                         try json.endObject();
                     },
-                    .image, .thinking => return error.UnsupportedContent,
+                    .thinking => |thinking| {
+                        const enc = thinking.encrypted_content orelse return error.UnsupportedContent;
+                        if (enc.len == 0) return error.UnsupportedContent;
+                        try json.beginObject();
+                        try json.objectField("type");
+                        try json.write("reasoning");
+                        if (thinking.item_id) |rid| {
+                            if (rid.len > 0) {
+                                try json.objectField("id");
+                                try json.write(rid);
+                            }
+                        }
+                        try json.objectField("encrypted_content");
+                        try json.write(enc);
+                        try json.objectField("summary");
+                        try json.beginArray();
+                        if (thinking.text.len > 0) {
+                            try json.beginObject();
+                            try json.objectField("type");
+                            try json.write("summary_text");
+                            try json.objectField("text");
+                            try json.write(thinking.text);
+                            try json.endObject();
+                        }
+                        try json.endArray();
+                        try json.endObject();
+                    },
+                    .image => return error.UnsupportedContent,
                 };
                 msg_index += 1;
             },
@@ -537,10 +569,19 @@ pub const Decoder = struct {
                     self.slots[index] = .{};
                 },
                 .thinking => {
-                    if (self.slots[index].streamed_chars == 0) {
-                        const text = try extractReasoningText(self.allocator, item);
-                        defer self.allocator.free(text);
-                        if (text.len > 0) try self.emit(.{ .thinking_delta = text });
+                    const text = try extractReasoningText(self.allocator, item);
+                    defer self.allocator.free(text);
+                    if (self.slots[index].streamed_chars == 0 and text.len > 0) {
+                        try self.emit(.{ .thinking_delta = text });
+                    }
+                    if (stringField(item, "encrypted_content")) |enc| {
+                        if (enc.len > 0) {
+                            try self.emit(.{ .thinking_block = .{
+                                .text = text,
+                                .item_id = stringField(item, "id"),
+                                .encrypted_content = enc,
+                            } });
+                        }
                     }
                     self.slots[index] = .{};
                 },

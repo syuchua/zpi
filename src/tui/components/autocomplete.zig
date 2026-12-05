@@ -41,6 +41,11 @@ pub const builtin_commands = [_]BuiltinCommandDesc{
     .{ .name = "/compact", .description = "Compact conversation context" },
     .{ .name = "/goal", .description = "Run autonomous goal loop until verified" },
     .{ .name = "/rewind", .description = "Undo file edits from recent turns" },
+    .{ .name = "/plan", .description = "Toggle read-only Plan Mode (/plan [on|off|status])" },
+    .{ .name = "/todo", .description = "Show current session task list" },
+    .{ .name = "/diff", .description = "Show workspace git diff (/diff [--staged|--stat])" },
+    .{ .name = "/export", .description = "Export full session history to Markdown" },
+    .{ .name = "/history", .description = "Inspect full uncompacted session history" },
     .{ .name = "/copy", .description = "Copy last assistant reply to clipboard" },
     .{ .name = "/jobs", .description = "List background tasks" },
     .{ .name = "/exit", .description = "Exit zpi" },
@@ -402,12 +407,12 @@ test "AutocompletePopup filters /commands and @paths with fuzzy match and Up/Dow
     try std.testing.expect(popup.isOpen());
     try std.testing.expect(popup.items.items.len >= 11);
 
-    // `/h` narrows to /help and /hotkeys.
+    // `/h` narrows to /help, /hotkeys, and /history.
     try popup.refresh(std.testing.io, "/h", 2, &.{"/skill:zig"}, cwd);
-    try std.testing.expectEqual(@as(usize, 2), popup.items.items.len);
+    try std.testing.expectEqual(@as(usize, 3), popup.items.items.len);
     try std.testing.expectEqualStrings("/help", popup.selectedItem().?.label);
     popup.moveDown();
-    try std.testing.expectEqualStrings("/hotkeys", popup.selectedItem().?.label);
+    try std.testing.expectEqualStrings("/history", popup.selectedItem().?.label);
     popup.dismiss();
     try std.testing.expect(!popup.isOpen());
 

@@ -14,6 +14,8 @@ pub const ToolCall = struct {
     arguments: std.json.Value,
     /// A rejected call keeps its identity and uses an empty object for history replay.
     arguments_error: ?ToolArgumentsError = null,
+    /// Provider-opaque thought signature attached to function calls (e.g. Gemini 2.5/3).
+    thought_signature: ?[]const u8 = null,
 
     pub fn withArguments(self: ToolCall, value: std.json.Value) ToolCall {
         var call = self;
@@ -37,7 +39,13 @@ pub const ToolCall = struct {
 };
 pub const Content = union(enum) {
     text: []const u8,
-    thinking: struct { text: []const u8, signature: ?[]const u8 = null, redacted_data: ?[]const u8 = null },
+    thinking: struct {
+        text: []const u8,
+        signature: ?[]const u8 = null,
+        redacted_data: ?[]const u8 = null,
+        item_id: ?[]const u8 = null,
+        encrypted_content: ?[]const u8 = null,
+    },
     image: Image,
     tool_call: ToolCall,
 };
@@ -204,8 +212,14 @@ pub const Event = union(enum) {
     start,
     text_delta: []const u8,
     thinking_delta: []const u8,
-    /// Complete thinking block (signed or redacted) for provider replay.
-    thinking_block: struct { text: []const u8, signature: ?[]const u8 = null, redacted_data: ?[]const u8 = null },
+    /// Complete thinking block (signed, redacted, or encrypted) for provider replay.
+    thinking_block: struct {
+        text: []const u8,
+        signature: ?[]const u8 = null,
+        redacted_data: ?[]const u8 = null,
+        item_id: ?[]const u8 = null,
+        encrypted_content: ?[]const u8 = null,
+    },
     tool_call_start: struct { index: usize, id: []const u8, name: []const u8 },
     /// Emitted after tool_call_start; fragment is borrowed for this callback.
     tool_call_delta: struct { index: usize, arguments_fragment: []const u8 },
