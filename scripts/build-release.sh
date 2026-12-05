@@ -58,24 +58,40 @@ if [ -n "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ]; then
         alpine:*) runtime_kind=musl ;;
         *) printf 'Unsupported release runtime image.\n' >&2; exit 1 ;;
     esac
-    docker run --rm --platform "$platform" \
+    docker_args="--rm --platform $platform"
+    node_mount=
+    if [ "$runtime_kind" = gnu ] && [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ]; then
+        host_node=$(command -v node) || { printf '%s\n' 'Node 24 is required for release plugin-example tests.' >&2; exit 1; }
+        node_mount="-v $host_node:/opt/zpi/node:ro"
+    fi
+    # Deliberately split the fixed Docker options and the trusted executable path.
+    # The runner-provisioned Node binary is mounted only for the GNU smoke container.
+    # shellcheck disable=SC2086
+    docker run $docker_args -e ZPI_RELEASE_TEST_PLUGIN_EXAMPLES $node_mount \
         -v "$stage/unpacked:/release:ro" -v "$root:/source:ro" -w /source \
         "$ZPI_RELEASE_CONTAINER_IMAGE" sh -ec '
             case "$1" in
                 gnu)
                     getconf GNU_LIBC_VERSION
                     test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
-                    export PATH=/opt/python/cp312-cp312/bin:$PATH
+                    export PATH=/opt/python/cp312-cp312/bin:/opt/zpi:$PATH
                     ;;
-                musl) apk add --no-cache python3 ripgrep fd bash ca-certificates openssl ;;
+                musl)
+                    apk add --no-cache python3 ripgrep fd bash ca-certificates openssl nodejs-current
+                    node --version
+                    ;;
                 *) exit 2 ;;
             esac
-            exec sh /source/scripts/smoke-release.sh "$2" "$3"
+            sh /source/scripts/smoke-release.sh "$2" "$3"
+            if [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ]; then
+                ZPI_TEST_BINARY="$2" python3 /source/scripts/test-zpi-plugin-cli.py --examples-only
+            fi
         ' sh "$runtime_kind" "/release/$root_name/bin/zpi" "${ZPI_RELEASE_VERSION:-}"
 else
     sh scripts/smoke-release.sh "$binary" "${ZPI_RELEASE_VERSION:-}"
 fi
-if [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ]; then
+if [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ] &&
+    { [ -z "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ] || [ "$runtime_kind" = gnu ]; }; then
     ZPI_TEST_BINARY="$binary" python3 scripts/test-zpi-plugin-cli.py --examples-only
 fi
 

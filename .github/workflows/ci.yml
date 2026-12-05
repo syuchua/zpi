@@ -274,6 +274,11 @@ jobs:
           test "$("$RUNNER_TEMP/zig/zig" version)" = 0.17.0
           printf '%s\n' "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ !endsWith(matrix.platform, '-musl') }}
+        with:
+          node-version: '24.22.1'
+
       - name: Build target archive
         env:
           RELEASE_PLATFORM: ${{ matrix.platform }}
