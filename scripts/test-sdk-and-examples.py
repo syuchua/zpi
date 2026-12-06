@@ -453,10 +453,13 @@ def test_completion_sessions_and_doctor(zpi_bin: Path, tmp: Path):
         r = subprocess.run([str(zpi_bin), "completion", sh], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
         assert r.returncode == 0 and marker in r.stdout, (sh, r.returncode, r.stderr)
 
-    # 2. `zpi doctor` reports plugins, hooks, and v0.3.2
+    # 2. `zpi doctor` reports plugins, hooks, and the build.zig.zon version
+    zon_match = re.search(r'\.version\s*=\s*"([^"]+)"', (ROOT / "build.zig.zon").read_text(encoding="utf-8"))
+    assert zon_match, "could not parse version from build.zig.zon"
+    expected_version = zon_match.group(1)
     r = subprocess.run([str(zpi_bin), "doctor"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
     assert r.returncode == 0, r.stderr
-    assert "zpi doctor 0.3.2" in r.stdout, r.stdout
+    assert f"zpi doctor {expected_version}" in r.stdout, r.stdout
     assert "plugins:" in r.stdout and "hooks:" in r.stdout, r.stdout
 
     # 2b. `zpi sessions --help` and `zpi doctor --help` print real subcommand help (P4)
