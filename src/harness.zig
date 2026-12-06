@@ -104,7 +104,7 @@ pub const Options = struct {
     security_policy_file: ?[]const u8 = null,
     audit_log: ?[]const u8 = null,
     sandbox_mode: ?zpi.sandbox.Mode = null,
-    sandbox_network: zpi.sandbox.Network = .off,
+    sandbox_network: ?zpi.sandbox.Network = null,
     sandbox_backend: zpi.sandbox.Backend = .auto,
     env_isolation: ?zpi.sandbox.EnvIsolation = null,
     env_allow: []const []const u8 = &.{},
@@ -290,7 +290,7 @@ pub const Harness = struct {
     authorization_mutex: std.Io.Mutex = .init,
     audit_sink: zpi.audit.Sink,
     sandbox: zpi.sandbox.Config = .{},
-    subagent_isolation: SubagentIsolation = .shared,
+    subagent_isolation: SubagentIsolation = .auto,
     unattended: bool = false,
     /// Overrides `agent.Agent.max_turns` on every (re)staged runtime; null keeps the default.
     max_turns_override: ?usize = null,
@@ -365,7 +365,7 @@ pub const Harness = struct {
             .request_grants = &.{},
             .audit_sink = undefined,
             .sandbox = .{},
-            .subagent_isolation = options.subagent_isolation orelse .shared,
+            .subagent_isolation = options.subagent_isolation orelse .auto,
             .unattended = options.unattended,
             .max_turns_override = options.max_turns,
             .approval = null,
@@ -383,15 +383,23 @@ pub const Harness = struct {
         if (options.unattended and options.security_policy_file == null) return error.UnattendedRequiresSecurityPolicy;
         if (options.security_policy_file != null and options.security_mode != .secure) return error.PersistentPolicyRequiresSecureMode;
         if (options.request_capabilities.len > 0 and options.audit_log == null) return error.RequestGrantRequiresAuditLog;
-        const effective_sandbox_mode: zpi.sandbox.Mode = options.sandbox_mode orelse if (options.security_mode == .secure or options.unattended) .workspace_write else .off;
+        const sandbox_required = options.sandbox_mode != null or options.security_mode == .secure or options.unattended;
+        const requested_sandbox_mode: zpi.sandbox.Mode = options.sandbox_mode orelse .workspace_write;
+        const effective_sandbox_mode: zpi.sandbox.Mode = if (requested_sandbox_mode == .off)
+            .off
+        else if (sandbox_required) blk: {
+            _ = try zpi.sandbox.detectBackend(io, options.sandbox_backend);
+            break :blk requested_sandbox_mode;
+        } else if (zpi.sandbox.detectBackend(io, options.sandbox_backend)) |_|
+            .workspace_write
+        else |_|
+            .off;
         if (options.unattended and effective_sandbox_mode == .off) return error.UnattendedRequiresSandbox;
-        const effective_env_isolation: zpi.sandbox.EnvIsolation = options.env_isolation orelse if (options.security_mode == .secure or effective_sandbox_mode != .off or options.unattended) .strict else .inherit;
+        const effective_sandbox_network: zpi.sandbox.Network = options.sandbox_network orelse if (sandbox_required) .off else .on;
+        const effective_env_isolation: zpi.sandbox.EnvIsolation = options.env_isolation orelse if (sandbox_required and effective_sandbox_mode != .off) .strict else .inherit;
         if (options.unattended and effective_env_isolation != .strict) return error.UnattendedRequiresEnvIsolation;
         if (manifests.len > 0 and options.security_mode == .secure and
             (effective_sandbox_mode == .off or effective_env_isolation != .strict)) return error.PluginRequiresConfinement;
-        if (effective_sandbox_mode != .off) {
-            _ = try zpi.sandbox.detectBackend(io, options.sandbox_backend);
-        }
         self.audit_sink = try zpi.audit.Sink.init(gpa, io, options.audit_log);
         errdefer self.audit_sink.deinit();
         const file_grants = if (options.security_policy_file) |path| blk: {
@@ -617,9 +625,10 @@ pub const Harness = struct {
         const canonical_workspace = zpi.sandbox.canonicalizePath(a, io, host_cwd, cwd, false) catch try a.dupe(u8, cwd);
         self.sandbox = .{
             .mode = effective_sandbox_mode,
-            .network = options.sandbox_network,
+            .network = effective_sandbox_network,
             .backend = options.sandbox_backend,
             .env_isolation = effective_env_isolation,
+            .restrict_reads = sandbox_required,
             .workspace = canonical_workspace,
             .env_allow = env_allow,
             .parent_environ = environ,

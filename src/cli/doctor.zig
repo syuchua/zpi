@@ -58,7 +58,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     try nodeReport(io, a, writer, options, &warnings);
     try pluginsAndHooksReport(io, a, writer, options);
     const sandbox_status = if (zpi.sandbox.detectBackend(io, .auto)) |backend| @tagName(backend) else |_| "unavailable";
-    try writer.print("  sandbox:  {s} (opt-in via --sandbox or --security secure)\n", .{sandbox_status});
+    try writer.print("  sandbox:  {s} (default: workspace-write when available; override with --sandbox off|read-only|workspace-write)\n", .{sandbox_status});
     try subagentReport(io, a, writer, options);
     try writer.print("  policy:   project resources {s}; project files remain untrusted data and MCP commands are never run by doctor\n", .{
         if (options.trust_project or options.trust_project_skills or options.trust_project_prompts or options.trust_project_mcp or options.enable_project_context)
@@ -400,24 +400,38 @@ fn subagentReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, opti
     defer arena.deinit();
     const settings = settings_mod.load(arena.allocator(), io, options.host_cwd, options.environ) catch settings_mod.Settings{};
     const enabled = subagentInDefaultTools(settings.default_tools);
-    const iso_label: []const u8 = if (settings.subagent_isolation) |iso| @tagName(iso) else "shared";
+    const iso_label: []const u8 = if (settings.subagent_isolation) |iso| @tagName(iso) else "auto";
     if (enabled) {
-        try writer.print("  subagent: enabled via settings defaultTools (isolation: {s}; supports --subagent-isolation shared|worktree|auto)\n", .{iso_label});
+        try writer.print("  subagent: enabled by default (isolation: {s}; disable with --tools -subagent; supports --subagent-isolation shared|worktree|auto)\n", .{iso_label});
     } else {
-        try writer.print("  subagent: opt-in (enable with --tools +subagent; isolation: {s}; supports --subagent-isolation shared|worktree|auto)\n", .{iso_label});
+        try writer.print("  subagent: disabled via settings defaultTools (re-enable with --tools +subagent; isolation: {s})\n", .{iso_label});
     }
 }
 
 fn subagentInDefaultTools(default_tools: ?[]const []const u8) bool {
-    const list = default_tools orelse return false;
-    for (list) |name| {
-        if (std.mem.eql(u8, name, "subagent") or std.mem.eql(u8, name, "+subagent") or std.mem.eql(u8, name, "*")) return true;
+    const list = default_tools orelse return true;
+    var has_plain = false;
+    for (list) |entry| {
+        if (entry.len > 0 and entry[0] != '+' and entry[0] != '-') {
+            has_plain = true;
+            break;
+        }
     }
-    return false;
+    var enabled = !(has_plain or list.len == 0);
+    for (list) |name| {
+        if (std.mem.eql(u8, name, "-subagent")) {
+            enabled = false;
+        } else if (std.mem.eql(u8, name, "subagent") or std.mem.eql(u8, name, "+subagent") or std.mem.eql(u8, name, "*")) {
+            enabled = true;
+        }
+    }
+    return enabled;
 }
 
-test "subagent default tools detection handles opt-in and configured lists" {
-    try std.testing.expect(!subagentInDefaultTools(null));
+test "subagent default tools detection handles default-on and configured lists" {
+    try std.testing.expect(subagentInDefaultTools(null));
+    try std.testing.expect(!subagentInDefaultTools(&.{}));
+    try std.testing.expect(!subagentInDefaultTools(&.{"-subagent"}));
     try std.testing.expect(!subagentInDefaultTools(&.{ "read", "bash" }));
     try std.testing.expect(subagentInDefaultTools(&.{ "read", "subagent" }));
     try std.testing.expect(subagentInDefaultTools(&.{"+subagent"}));

@@ -80,6 +80,11 @@ pub const Config = struct {
     network: Network = .off,
     backend: Backend = .auto,
     env_isolation: EnvIsolation = .inherit,
+    /// When true (secure / explicit `--sandbox`), confine filesystem reads to an
+    /// explicit allowlist. When false (compatibility default `workspace-write`),
+    /// allow reading host toolchains/libraries while confining all writes to the
+    /// workspace and still denying credential directories on Seatbelt.
+    restrict_reads: bool = true,
     workspace: []const u8 = "",
     /// Additional canonical paths readable by confined child processes (e.g., runtime/SDK dirs).
     extra_read_paths: []const []const u8 = &.{},
@@ -363,42 +368,52 @@ pub fn buildSeatbeltProfile(
         \\(allow ipc-posix-shm-read-data)
         \\(allow file-read-metadata)
         \\(allow file-ioctl)
-        \\(allow file-read*
-        \\    (literal "/")
-        \\    (subpath "/usr")
-        \\    (subpath "/bin")
-        \\    (subpath "/sbin")
-        \\    (subpath "/System")
-        \\    (subpath "/Library")
-        \\    (subpath "/Applications/Xcode.app/Contents")
-        \\    (subpath "/opt/homebrew")
-        \\    (subpath "/private/etc")
-        \\    (subpath "/etc")
-        \\    (subpath "/dev")
-        \\    (subpath "/private/var/db")
-        \\    (subpath "/private/var/select")
-        \\    (subpath "/private/var/run")
-        \\    (subpath "/AppleInternal")
         \\
     );
-    if (workspace_canonical.len > 0) {
-        try buf.appendSlice(a, "    (subpath ");
-        try appendSbplString(&buf, a, workspace_canonical);
+    if (!config.restrict_reads) {
+        // Compatibility workspace-write mode: allow reading host toolchains and
+        // libraries while denying credential directories below and confining
+        // all writes strictly to the workspace.
+        try buf.appendSlice(a, "(allow file-read*)\n");
+    } else {
+        try buf.appendSlice(a,
+            \\(allow file-read*
+            \\    (literal "/")
+            \\    (subpath "/usr")
+            \\    (subpath "/bin")
+            \\    (subpath "/sbin")
+            \\    (subpath "/System")
+            \\    (subpath "/Library")
+            \\    (subpath "/Applications/Xcode.app/Contents")
+            \\    (subpath "/opt/homebrew")
+            \\    (subpath "/private/etc")
+            \\    (subpath "/etc")
+            \\    (subpath "/dev")
+            \\    (subpath "/private/var/db")
+            \\    (subpath "/private/var/select")
+            \\    (subpath "/private/var/run")
+            \\    (subpath "/AppleInternal")
+            \\
+        );
+        if (workspace_canonical.len > 0) {
+            try buf.appendSlice(a, "    (subpath ");
+            try appendSbplString(&buf, a, workspace_canonical);
+            try buf.appendSlice(a, ")\n");
+        }
+        for (extra_reads) |path| {
+            if (path.len == 0 or !std.fs.path.isAbsolute(path)) continue;
+            try buf.appendSlice(a, "    (subpath ");
+            try appendSbplString(&buf, a, path);
+            try buf.appendSlice(a, ")\n");
+        }
+        for (extra_writes) |path| {
+            if (path.len == 0 or !std.fs.path.isAbsolute(path)) continue;
+            try buf.appendSlice(a, "    (subpath ");
+            try appendSbplString(&buf, a, path);
+            try buf.appendSlice(a, ")\n");
+        }
         try buf.appendSlice(a, ")\n");
     }
-    for (extra_reads) |path| {
-        if (path.len == 0 or !std.fs.path.isAbsolute(path)) continue;
-        try buf.appendSlice(a, "    (subpath ");
-        try appendSbplString(&buf, a, path);
-        try buf.appendSlice(a, ")\n");
-    }
-    for (extra_writes) |path| {
-        if (path.len == 0 or !std.fs.path.isAbsolute(path)) continue;
-        try buf.appendSlice(a, "    (subpath ");
-        try appendSbplString(&buf, a, path);
-        try buf.appendSlice(a, ")\n");
-    }
-    try buf.appendSlice(a, ")\n");
 
     // Defense-in-depth: explicitly deny reading host credential directories under
     // real HOME unless the workspace itself was intentionally placed inside them.
@@ -475,17 +490,23 @@ pub fn buildBwrapArgv(
     if (config.network == .off) {
         try argv.append(a, "--unshare-net");
     }
-    // Mount read-only system runtime trees that exist on this host.
-    inline for (.{ "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt" }) |sys_dir| {
-        if (std.Io.Dir.cwd().access(io, sys_dir, .{})) |_| {
-            try argv.appendSlice(a, &.{ "--ro-bind", sys_dir, sys_dir });
-        } else |_| {}
+    // Mount read-only host filesystem or strict system runtime trees.
+    if (!config.restrict_reads) {
+        try argv.appendSlice(a, &.{ "--ro-bind", "/", "/" });
+    } else {
+        inline for (.{ "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt" }) |sys_dir| {
+            if (std.Io.Dir.cwd().access(io, sys_dir, .{})) |_| {
+                try argv.appendSlice(a, &.{ "--ro-bind", sys_dir, sys_dir });
+            } else |_| {}
+        }
     }
     try argv.appendSlice(a, &.{ "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp" });
 
-    for (extra_reads) |path| {
-        if (path.len == 0 or !std.fs.path.isAbsolute(path)) continue;
-        try argv.appendSlice(a, &.{ "--ro-bind", path, path });
+    if (config.restrict_reads) {
+        for (extra_reads) |path| {
+            if (path.len == 0 or !std.fs.path.isAbsolute(path)) continue;
+            try argv.appendSlice(a, &.{ "--ro-bind", path, path });
+        }
     }
     if (workspace_canonical.len > 0) {
         const flag = if (config.mode == .workspace_write) "--bind" else "--ro-bind";
@@ -682,6 +703,7 @@ fn prepareCommand(
             const spec_json = try std.json.Stringify.valueAlloc(a, LinuxSandboxSpec{
                 .mode = config.mode.name(),
                 .network = config.network == .on,
+                .restrict_reads = config.restrict_reads,
                 .workspace = workspace_canon,
                 .cwd = cwd_canon,
                 .extra_reads = reads.items,
@@ -738,6 +760,7 @@ pub var linux_self_exec_available: bool = false;
 const LinuxSandboxSpec = struct {
     mode: []const u8,
     network: bool,
+    restrict_reads: bool = true,
     workspace: []const u8,
     cwd: []const u8,
     extra_reads: []const []const u8,
@@ -976,12 +999,14 @@ fn execInternalLinuxSandboxImpl(
     if (abi >= 5) fs_all |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
 
     const fs_read: u64 = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    const fs_write_only: u64 = fs_all & ~fs_read;
     var fs_write_file: u64 = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
     if (abi >= 3) fs_write_file |= LANDLOCK_ACCESS_FS_TRUNCATE;
     if (abi >= 5) fs_write_file |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
 
+    const handled_fs: u64 = if (spec.restrict_reads) fs_all else fs_write_only;
     var attr: LandlockRulesetAttr = .{
-        .handled_access_fs = fs_all,
+        .handled_access_fs = handled_fs,
         .handled_access_net = if (!spec.network and abi >= 4) (LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP) else 0,
     };
     const attr_size: usize = if (abi >= 4) @sizeOf(LandlockRulesetAttr) else @sizeOf(u64);
@@ -991,19 +1016,26 @@ fn execInternalLinuxSandboxImpl(
     const ruleset_fd: i32 = @intCast(ruleset_signed);
     defer _ = std.os.linux.close(ruleset_fd);
 
-    inline for (.{ "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/opt" }) |sys_dir| {
-        linuxAddLandlockPath(ruleset_fd, sys_dir, fs_read);
+    if (spec.restrict_reads) {
+        inline for (.{ "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/opt" }) |sys_dir| {
+            linuxAddLandlockPath(ruleset_fd, sys_dir, fs_read);
+        }
+        if (spec.network) linuxAddLandlockPath(ruleset_fd, "/run", fs_read);
+        for (spec.extra_reads) |path| linuxAddLandlockPath(ruleset_fd, path, fs_read);
     }
-    if (spec.network) linuxAddLandlockPath(ruleset_fd, "/run", fs_read);
-    linuxAddLandlockPath(ruleset_fd, "/dev/null", fs_write_file);
-    linuxAddLandlockPath(ruleset_fd, "/dev/zero", fs_write_file);
+    const dev_null_access = fs_write_file & handled_fs;
+    linuxAddLandlockPath(ruleset_fd, "/dev/null", dev_null_access);
+    linuxAddLandlockPath(ruleset_fd, "/dev/zero", dev_null_access);
 
-    for (spec.extra_reads) |path| linuxAddLandlockPath(ruleset_fd, path, fs_read);
     if (spec.workspace.len > 0) {
-        linuxAddLandlockPath(ruleset_fd, spec.workspace, if (mode == .workspace_write) fs_all else fs_read);
+        if (mode == .workspace_write) {
+            linuxAddLandlockPath(ruleset_fd, spec.workspace, handled_fs);
+        } else if (spec.restrict_reads) {
+            linuxAddLandlockPath(ruleset_fd, spec.workspace, fs_read);
+        }
     }
     if (mode == .workspace_write) {
-        for (spec.extra_writes) |path| linuxAddLandlockPath(ruleset_fd, path, fs_all);
+        for (spec.extra_writes) |path| linuxAddLandlockPath(ruleset_fd, path, handled_fs);
     }
 
     const restrict_rc = std.os.linux.syscall2(.landlock_restrict_self, @as(usize, @intCast(ruleset_fd)), 0);
@@ -1156,6 +1188,21 @@ test "seatbelt profile escapes quotes and denies network and credential dirs by 
     try std.testing.expect(std.mem.indexOf(u8, profile, "\"/workspace/my \\\"dir\\\"\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, profile, "\"/Users/alice/.ssh\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, profile, "\"/Users/alice/.zpi\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, profile, "(allow file-read*)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, profile, "(subpath \"/opt/homebrew\")") != null);
+
+    const compat_profile = try buildSeatbeltProfile(
+        a,
+        .{ .mode = .workspace_write, .network = .on, .restrict_reads = false },
+        "/workspace/project",
+        &.{},
+        &.{},
+        "/Users/alice",
+    );
+    defer a.free(compat_profile);
+    try std.testing.expect(std.mem.indexOf(u8, compat_profile, "(allow file-read*)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compat_profile, "\"/Users/alice/.ssh\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compat_profile, "(allow network*)") != null);
 }
 
 test "bwrap argv builder configures read-only and workspace-write with network off" {

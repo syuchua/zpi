@@ -99,12 +99,12 @@ const help =
     \\  --security-policy PATH      Load private persistent policy JSON in secure mode
     \\  --audit-log PATH           Append redacted JSONL events (required by secure)
     \\  --sandbox MODE             OS confinement: off, read-only, or workspace-write
-    \\                             (default: off in compatibility, workspace-write in secure)
-    \\  --sandbox-network MODE     Child network under sandbox: off (default) or on
+    \\                             (default: workspace-write when supported; fails closed in secure)
+    \\  --sandbox-network MODE     Child network under sandbox: on (default in compatibility) or off (default in secure/explicit --sandbox)
     \\  --sandbox-backend NAME     Backend: auto (default), seatbelt, landlock, or bwrap
-    \\  --env-isolation MODE       Child env: inherit or strict (default: strict with sandbox/secure)
+    \\  --env-isolation MODE       Child env: inherit (default in compatibility) or strict (default in secure/explicit --sandbox)
     \\  --env-allow NAME           Forward an env var under strict isolation (repeatable)
-    \\  --subagent-isolation MODE  Subagent workspace: shared (default), worktree, or auto
+    \\  --subagent-isolation MODE  Subagent workspace: auto (default), shared, or worktree
     \\  --unattended               Headless fail-stop mode requiring secure + policy + sandbox + audit
     \\  --max-turns N              Limit agent turns per prompt (1..10000; default unlimited)
     \\  --output-schema PATH       Require final JSON output matching a JSON Schema file

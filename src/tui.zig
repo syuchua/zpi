@@ -521,7 +521,7 @@ fn renderStartupBanner(io: std.Io, output: std.Io.File, submit: Submit, th: them
     lines += try writeStartupSection(&out, a, th, "MCP", submit.startup_info.mcp_servers, max_cols);
     lines += try writeStartupSection(&out, a, th, "Tools", submit.startup_info.tools, max_cols);
     if (submit.startup_info.tools.len > 0 and !containsToolName(submit.startup_info.tools, "subagent")) {
-        const wrapped_sub = try terminal.wrapAnsiAlloc(a, "  subagent: opt-in via --tools +subagent", max_cols);
+        const wrapped_sub = try terminal.wrapAnsiAlloc(a, "  subagent: disabled (re-enable with --tools +subagent)", max_cols);
         defer a.free(wrapped_sub);
         var sub_it = std.mem.splitScalar(u8, wrapped_sub, '\n');
         while (sub_it.next()) |sline| {

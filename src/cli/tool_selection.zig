@@ -26,8 +26,8 @@ pub fn validate(selection: Selection) !void {
     }
 }
 
-/// Caller owns indices. The default set matches pi's `read`, `bash`, `edit`,
-/// `write`; modifiers and exclusions are applied in order.
+/// Caller owns indices. The default set includes core file/shell/search/web/bg
+/// tools plus `todo`, `ask_user`, and `subagent`; modifiers and exclusions apply in order.
 pub fn select(a: std.mem.Allocator, candidates: []const Candidate, selection: Selection) ![]usize {
     try validate(selection);
     const enabled = try a.alloc(bool, candidates.len);
@@ -139,7 +139,7 @@ pub fn unmatchedPatterns(out: *std.ArrayList([]const u8), a: std.mem.Allocator, 
 }
 
 fn isDefaultBuiltin(name: []const u8) bool {
-    inline for (.{ "read", "bash", "edit", "write", "grep", "find", "ls", "web_fetch", "get_content", "web_search", "bg_run", "bg_status", "bg_logs", "bg_kill", "todo", "ask_user" }) |default_name| {
+    inline for (.{ "read", "bash", "edit", "write", "grep", "find", "ls", "web_fetch", "get_content", "web_search", "bg_run", "bg_status", "bg_logs", "bg_kill", "todo", "ask_user", "subagent" }) |default_name| {
         if (std.mem.eql(u8, name, default_name)) return true;
     }
     return false;

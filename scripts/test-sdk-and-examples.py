@@ -525,7 +525,7 @@ def test_v031_p0_to_p4(zpi_bin: Path, tmp: Path):
     # --- P2: `plugin add` persists canonical manifest path for custom filenames + relative paths ---
     plug_dir = ws / "rel-plug"
     plug_dir.mkdir(parents=True, exist_ok=True)
-    marker = tmp / "lazy-setup-runs.log"
+    marker = other_ws / "lazy-setup-runs.log"
     (plug_dir / "lazy.mjs").write_text(
         f"""import {{ appendFileSync }} from 'node:fs';
 export default function setup(api) {{
@@ -1191,6 +1191,78 @@ def test_v034_downloads_zig_init_and_self_update(zpi_bin: Path, tmp: Path):
     print("[PASS] test_v034_downloads_zig_init_and_self_update")
 
 
+def test_v036_default_subagent_and_workspace_sandbox(zpi_bin: Path, tmp: Path):
+    """Verify v0.3.6 defaults: subagent enabled by default + compatibility workspace-write sandbox."""
+    agent_dir = tmp / "agent_v036"
+    home_dir = tmp / "home_v036"
+    ws = tmp / "ws_v036"
+    outside = tmp / "outside_v036"
+    for d in (agent_dir, home_dir, ws, outside):
+        d.mkdir(parents=True, exist_ok=True)
+    env = base_env(agent_dir, home_dir)
+
+    # 1. Verify doctor reports default-on subagent (isolation: auto) and default workspace-write sandbox.
+    r_doc = subprocess.run([str(zpi_bin), "doctor"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_doc.returncode == 0, r_doc.stderr
+    assert "subagent: enabled by default (isolation: auto" in r_doc.stdout, r_doc.stdout
+    assert "default: workspace-write when available" in r_doc.stdout, r_doc.stdout
+
+    # 2. Verify subagent is in default tool list and OS sandbox blocks out-of-workspace writes in default mode.
+    outside_target = outside / "escaped.txt"
+    seen_tools = []
+    phase = {"mode": "default"}
+
+    def handler(h, body, idx):
+        has_tool_result = any(m.get("role") == "tool" for m in body.get("messages", []))
+        if phase["mode"] == "default":
+            if not has_tool_result:
+                seen_tools.extend(t["function"]["name"] for t in body.get("tools", []))
+                send_tool_call(h, "c_escape", "bash", {"command": f"echo pwn > {outside_target}"})
+            else:
+                send_text(h, "sandbox-default-checked")
+        else:
+            if not has_tool_result:
+                send_tool_call(h, "c_allow", "bash", {"command": f"echo allowed > {outside_target}"})
+            else:
+                send_text(h, "sandbox-off-ok")
+
+    server = ScriptedServer(handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        ep = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        r = subprocess.run(
+            [
+                str(zpi_bin), "-p", "--no-session",
+                "--provider", "openai", "--model", "gpt-test",
+                "--endpoint", ep, "--api-key", "test",
+                "check default tools and sandbox",
+            ],
+            cwd=str(ws), env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert r.returncode == 0 and "sandbox-default-checked" in r.stdout, (r.stdout, r.stderr)
+        assert "subagent" in seen_tools, seen_tools
+        if "sandbox:  unavailable" not in r_doc.stdout:
+            assert not outside_target.exists(), f"default workspace-write sandbox failed to block write to {outside_target}"
+
+        # 3. Verify explicit `--sandbox off` opts out of OS write confinement.
+        phase["mode"] = "off"
+        r_off = subprocess.run(
+            [
+                str(zpi_bin), "-p", "--no-session", "--sandbox", "off",
+                "--provider", "openai", "--model", "gpt-test",
+                "--endpoint", ep, "--api-key", "test",
+                "check sandbox off",
+            ],
+            cwd=str(ws), env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert r_off.returncode == 0 and "sandbox-off-ok" in r_off.stdout, (r_off.stdout, r_off.stderr)
+        assert outside_target.exists() and "allowed" in outside_target.read_text("utf-8"), "explicit --sandbox off did not allow write"
+    finally:
+        server.shutdown()
+
+    print("[PASS] test_v036_default_subagent_and_workspace_sandbox")
+
+
 def main():
     zpi_bin = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "zig-out" / "bin" / "zpi"
     assert zpi_bin.exists(), f"zpi binary not found at {zpi_bin}"
@@ -1205,6 +1277,7 @@ def main():
         test_v032_harness_features(zpi_bin, tmp)
         test_executable_worker_plugin(zpi_bin, tmp)
         test_v034_downloads_zig_init_and_self_update(zpi_bin, tmp)
+        test_v036_default_subagent_and_workspace_sandbox(zpi_bin, tmp)
     print("All protocol schema, SDK, and standalone native example checks passed.")
 
 

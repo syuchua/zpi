@@ -25,7 +25,7 @@
       <a class="brand" href="#">
         <img class="brand-logo" src="/favicon.svg" alt="Zpi" width="30" height="30" />
         <span>zpi</span>
-        <span class="brand-ver">v0.3.5</span>
+        <span class="brand-ver">v0.3.6</span>
       </a>
       <nav class="nav-links">
         <a href="#benchmarks" data-i18n="nav.bench">Benchmarks</a>
@@ -36,7 +36,7 @@
       </nav>
       <div class="nav-actions">
         <button class="btn-ghost" id="langToggle" type="button">中文</button>
-        <a class="btn-primary" href="#install" data-i18n="nav.cta">Install v0.3.5</a>
+        <a class="btn-primary" href="#install" data-i18n="nav.cta">Install v0.3.6</a>
       </div>
     </div>
   </header>
@@ -44,9 +44,9 @@
   <main class="container">
     <!-- Hero -->
     <section class="hero" id="install">
-      <a class="pill" href="https://github.com/syuchua/zpi/releases/tag/v0.3.5" target="_blank" rel="noopener">
+      <a class="pill" href="https://github.com/syuchua/zpi/releases/tag/v0.3.6" target="_blank" rel="noopener">
         <span class="pill-dot"></span>
-        <span data-i18n="hero.pill">v0.3.5 Released · Pure Zig 0.17.0 · Native Executable Worker Plugins</span>
+        <span data-i18n="hero.pill">v0.3.6 Released · Default OS Sandbox &amp; Subagents · Pure Zig 0.17.0</span>
       </a>
       <h1 data-i18n="hero.title">The terminal coding agent built for native speed.</h1>
       <p class="hero-sub" data-i18n="hero.sub">
@@ -280,11 +280,11 @@
         </div>
         <div class="card">
           <h3><span class="icon-badge">OS</span> <span data-i18n="f3.title">Confinement &amp; Trust Boundaries</span></h3>
-          <p data-i18n="f3.desc">Opt-in OS sandboxing (--sandbox workspace-write|read-only), SSRF-hardened pure-Zig web_search/web_fetch, scoped 0600 approval rules, and untrusted AGENTS.md framing.</p>
+          <p data-i18n="f3.desc">Default workspace-write OS confinement (Seatbelt / Landlock / bwrap), SSRF-hardened pure-Zig web_search/web_fetch, scoped 0600 approval rules in --security secure, and untrusted AGENTS.md framing.</p>
         </div>
         <div class="card">
           <h3><span class="icon-badge">//</span> <span data-i18n="f4.title">Parallel Worktree Subagents</span></h3>
-          <p data-i18n="f4.desc">Run up to 8 concurrent subagents in isolated git worktrees with strict tool subsetting, auto-compaction, unified diff capture, and aggregated /cost tracking.</p>
+          <p data-i18n="f4.desc">Enabled by default with auto git-worktree isolation for parallel batches (up to 8 concurrent agents), strict tool subsetting, auto-compaction, unified diff capture, and aggregated /cost tracking.</p>
         </div>
         <div class="card">
           <h3><span class="icon-badge">IO</span> <span data-i18n="f5.title">MCP, JSONL RPC &amp; Zed ACP</span></h3>

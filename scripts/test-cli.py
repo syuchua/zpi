@@ -353,7 +353,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == '/settings-switch/v1/chat/completions':
                 tools = {t['function']['name'] for t in request.get('tools', [])}
-                assert tools == {'read', 'edit', 'write', 'grep', 'find', 'ls', 'web_fetch', 'get_content', 'web_search', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill', 'todo', 'ask_user'}, tools
+                assert tools == {'read', 'edit', 'write', 'grep', 'find', 'ls', 'web_fetch', 'get_content', 'web_search', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill', 'todo', 'ask_user', 'subagent'}, tools
                 user = [m['content'] for m in request['messages'] if m['role'] == 'user'][-1]
                 if user == 'settings-check':
                     assert request.get('reasoning_effort') == 'medium', request
@@ -5368,8 +5368,8 @@ for line in sys.stdin:
             for index, (flags, expected) in enumerate([
                 (['--tools', 'read,ls'], {'read', 'ls'}),
                 (['-t', 'r*,*sh', '-xt', '*sh'], {'read'}),
-                (['--tools=+write,-write,-bash,-grep,-find,-ls,-web_fetch,-web_search,-get_content,-bg_run,-bg_status,-bg_logs,-bg_kill,-todo,-ask_user'], {'read', 'edit'}),
-                ([], {'read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'web_fetch', 'web_search', 'get_content', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill', 'todo', 'ask_user'}),
+                (['--tools=+write,-write,-bash,-grep,-find,-ls,-web_fetch,-web_search,-get_content,-bg_run,-bg_status,-bg_logs,-bg_kill,-todo,-ask_user,-subagent'], {'read', 'edit'}),
+                ([], {'read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'web_fetch', 'web_search', 'get_content', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill', 'todo', 'ask_user', 'subagent'}),
                 (['-nt', '-t', '+read,+ls', '--exclude-tools=ls'], {'read'}),
                 (['-nbt'], set()), (['--tools', ''], set()),
                 (['--tools', 'unknown'], set()),
