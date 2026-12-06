@@ -37,13 +37,20 @@
 
 ### Install a Prebuilt Release
 
-Supports **macOS (`arm64` / `x64`)** and **Linux (`x64` / `arm64`, both `glibc` and `musl`)**. The installer verifies SHA-256 checksums, extracts under `~/.local/opt/zpi`, and updates `~/.local/bin/zpi` atomically:
+Supports **macOS (`arm64` / `x64`)** and **Linux (`x64` / `arm64`, both `glibc` and `musl`)**:
 
 ```sh
+# Shell installer (auto-detects OS/Arch/libc, SHA-256 verified, atomic symlink)
 curl -fsSL https://zpi.yuchu.me/install.sh | bash
+
+# Homebrew (macOS & Linux)
+brew install syuchua/tap/zpi
+
+# Container image (multi-arch linux/amd64 & linux/arm64 on GHCR)
+docker run --rm -it -e ANTHROPIC_API_KEY -v "$PWD:/workspace" ghcr.io/syuchua/zpi:latest
 ```
 
-> POSIX `sh`-compatible (`| sh` also works). Pass `--without-search-tools` or `--with-search-tools` to control optional `rg` / `fd` installation. Upgrade Zpi and all managed plugins anytime with `zpi update --plugins`.
+> The shell installer is POSIX `sh`-compatible (`| sh` also works). Pass `--without-search-tools` or `--with-search-tools` to control optional `rg` / `fd` installation. Upgrade Zpi anytime with `zpi update` (add `--plugins` to also update managed plugins, or `--only-plugins` for plugins only).
 
 ### First Five Minutes
 

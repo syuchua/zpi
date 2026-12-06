@@ -1,8 +1,9 @@
 // Install command presets
 const installPresets = {
   curl: "curl -fsSL https://zpi.yuchu.me/install.sh | bash",
-  source: "git clone https://github.com/syuchua/zpi && cd zpi && zig build",
-  update: "zpi update --plugins",
+  brew: "brew install syuchua/tap/zpi",
+  docker: "docker run --rm -it -e ANTHROPIC_API_KEY -v \"$PWD:/workspace\" ghcr.io/syuchua/zpi:latest",
+  update: "zpi update",
 };
 
 const installCodeEl = document.getElementById("installCode");
@@ -240,7 +241,7 @@ const i18nZh = {
   "f5.title": "MCP、JSONL RPC 与 Zed ACP",
   "f5.desc": "完整支持 stdio / Streamable HTTP / SSE MCP 客户端，附零依赖 TS/Python RPC SDK，并原生支持 Zed 编辑器的 ACP v1 协议。",
   "f6.title": "内置原子自更新",
-  "f6.desc": "一条 zpi update --plugins 即可完成 Zpi 主程序与全部托管插件的 SHA-256 校验下载和原子软链切换。",
+  "f6.desc": "一条 zpi update 即可完成主程序 SHA-256 校验与原子软链切换；附带 --plugins 可同步更新全部托管插件（--only-plugins 仅更新插件）。",
   "plug.kicker": "官方插件生态 · syuchua/zpi-plugins",
   "plug.title": "纯 Zig 原生 Worker 插件，彻底告别 Node.js 依赖。",
   "plug.desc": "基于 runtime: \"executable\" 协议，安装时自动按平台拉取约 460 KB 裁剪二进制并校验 SHA-256，全程在 Zpi 沙盒内通过 NDJSON 通信。",

@@ -1,0 +1,144 @@
+name: Publish Packages (GHCR & Homebrew)
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag (for example v0.3.5)
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish packages for (for example v0.3.5)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  ghcr:
+    name: Publish multi-arch GHCR image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download and verify musl release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
+            printf 'Expected a version tag, got %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          ver="${RELEASE_TAG#v}"
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" -R "${{ github.repository }}" -D dist \
+            -p "zpi-${ver}-linux-x64-musl.tar.gz" \
+            -p "zpi-${ver}-linux-x64-musl.tar.gz.sha256" \
+            -p "zpi-${ver}-linux-arm64-musl.tar.gz" \
+            -p "zpi-${ver}-linux-arm64-musl.tar.gz.sha256"
+          (
+            cd dist
+            sha256sum -c "zpi-${ver}-linux-x64-musl.tar.gz.sha256"
+            sha256sum -c "zpi-${ver}-linux-arm64-musl.tar.gz.sha256"
+            mv "zpi-${ver}-linux-x64-musl.tar.gz" zpi-linux-amd64-musl.tar.gz
+            mv "zpi-${ver}-linux-arm64-musl.tar.gz" zpi-linux-arm64-musl.tar.gz
+          )
+          owner_lower=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          tags="ghcr.io/${owner_lower}/zpi:${ver},ghcr.io/${owner_lower}/zpi:v${ver}"
+          case "$ver" in
+            *-*) ;;
+            *) tags="${tags},ghcr.io/${owner_lower}/zpi:latest" ;;
+          esac
+          printf 'ZPI_VERSION=%s\n' "$ver" >> "$GITHUB_ENV"
+          printf 'IMAGE_TAGS=%s\n' "$tags" >> "$GITHUB_ENV"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE_TAGS }}
+          build-args: |
+            ZPI_VERSION=${{ env.ZPI_VERSION }}
+
+  homebrew:
+    name: Update Homebrew tap formula
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Render and verify Formula/zpi.rb
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          ver="${RELEASE_TAG#v}"
+          mkdir -p /tmp/zpi-sha
+          gh release download "$RELEASE_TAG" -R "${{ github.repository }}" -D /tmp/zpi-sha \
+            -p "zpi-${ver}-macos-arm64.tar.gz.sha256" \
+            -p "zpi-${ver}-macos-x64.tar.gz.sha256" \
+            -p "zpi-${ver}-linux-arm64-gnu.tar.gz.sha256" \
+            -p "zpi-${ver}-linux-x64-gnu.tar.gz.sha256"
+          python3 scripts/render-homebrew-formula.py \
+            --version "$ver" \
+            --macos-arm64 "$(awk '{print $1}' "/tmp/zpi-sha/zpi-${ver}-macos-arm64.tar.gz.sha256")" \
+            --macos-x64 "$(awk '{print $1}' "/tmp/zpi-sha/zpi-${ver}-macos-x64.tar.gz.sha256")" \
+            --linux-arm64 "$(awk '{print $1}' "/tmp/zpi-sha/zpi-${ver}-linux-arm64-gnu.tar.gz.sha256")" \
+            --linux-x64 "$(awk '{print $1}' "/tmp/zpi-sha/zpi-${ver}-linux-x64-gnu.tar.gz.sha256")" \
+            --output /tmp/zpi.rb
+          ruby -c /tmp/zpi.rb
+
+      - name: Push Formula/zpi.rb to syuchua/homebrew-tap
+        if: ${{ !contains(inputs.tag, '-') }}
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            printf 'Notice: HOMEBREW_TAP_TOKEN secret is not set; skipping automatic push to syuchua/homebrew-tap.\n'
+            exit 0
+          fi
+          ver="${RELEASE_TAG#v}"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/syuchua/homebrew-tap.git" /tmp/homebrew-tap
+          cp /tmp/zpi.rb /tmp/homebrew-tap/Formula/zpi.rb
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- Formula/zpi.rb; then
+            printf 'Formula/zpi.rb already up to date for v%s.\n' "$ver"
+            exit 0
+          fi
+          git add Formula/zpi.rb
+          git commit -m "chore(zpi): bump formula to v${ver}"
+          git push origin main

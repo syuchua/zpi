@@ -29,6 +29,22 @@ Add `~/.local/bin` to `PATH` when needed:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+## Install with Homebrew
+
+```sh
+brew install syuchua/tap/zpi
+```
+
+Upgrade with `brew upgrade syuchua/tap/zpi`. The formula installs `zpi`, native ABI headers, extension host scripts, and shell completions (`bash`/`zsh`/`fish`).
+
+## Run via Container (GHCR)
+
+Multi-arch (`linux/amd64`, `linux/arm64`) Alpine images built from the verified `musl` release archives (with `ca-certificates`, `git`, `rg`, and `fd` included) are published to GitHub Container Registry:
+
+```sh
+docker run --rm -it -e ANTHROPIC_API_KEY -v "$PWD:/workspace" ghcr.io/syuchua/zpi:latest
+```
+
 ## Install a release archive
 
 GitHub release archives cover Linux x64 and arm64 with separate glibc and musl builds, plus macOS x64 and arm64. Each versioned `.tar.gz` has a matching `.sha256` file and extracts to a version/platform-named directory containing `bin/`, `include/` and `share/`. Linux glibc archives target glibc 2.17 and run offline CLI smoke tests in manylinux2014 containers. The search-tool scenarios run in the standard Linux CI matrix, which installs `rg` and `fd`. Musl archives are tested on Alpine 3.24. The macOS x64 binary declares a Catalina 10.15 deployment target; Apple Silicon declares a Big Sur 11.0 target. CI checks these load-command minimums and runs the binaries on current macOS runners, not on macOS 10.15/11 systems. All binaries target baseline CPU features. Verify the checksum before extraction.

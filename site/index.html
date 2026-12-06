@@ -55,8 +55,9 @@
 
       <div class="install-wrap">
         <div class="install-tabs" role="tablist">
-          <button class="install-tab active" data-install="curl" type="button">curl (macOS / Linux)</button>
-          <button class="install-tab" data-install="source" type="button">Build from Source</button>
+          <button class="install-tab active" data-install="curl" type="button">curl</button>
+          <button class="install-tab" data-install="brew" type="button">Homebrew</button>
+          <button class="install-tab" data-install="docker" type="button">Docker (GHCR)</button>
           <button class="install-tab" data-install="update" type="button">Self-Update</button>
         </div>
         <div class="install-bar">
@@ -291,7 +292,7 @@
         </div>
         <div class="card">
           <h3><span class="icon-badge">UP</span> <span data-i18n="f6.title">Atomic Self-Update</span></h3>
-          <p data-i18n="f6.desc">Upgrade both the Zpi binary and every managed plugin in one command via zpi update --plugins—SHA-256 verified and atomically symlinked.</p>
+          <p data-i18n="f6.desc">Upgrade Zpi atomically with zpi update (SHA-256 verified). Add --plugins to update managed plugins together, or --only-plugins for plugins alone.</p>
         </div>
       </div>
     </section>

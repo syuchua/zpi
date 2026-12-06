@@ -225,7 +225,7 @@ printf '    %s1.%s Authenticate  %szpi auth login anthropic%s\n' "$c_amber" "$c_
 printf '    %s2.%s Zig plugins   %szpi plugin install syuchua/zpi-plugins/plugins/lsp%s\n' "$c_amber" "$c_reset" "$c_cyan" "$c_reset"
 printf '                     %szpi plugin install syuchua/zpi-plugins/plugins/memory%s\n' "$c_cyan" "$c_reset"
 printf '    %s3.%s Verify & run  %szpi doctor && zpi%s\n' "$c_amber" "$c_reset" "$c_cyan" "$c_reset"
-printf '    %s*%s  Upgrade later %szpi update --plugins%s\n' "$c_dim" "$c_reset" "$c_dim" "$c_reset"
+printf '    %s*%s  Upgrade later %szpi update%s %s(add --plugins to also update plugins)%s\n' "$c_dim" "$c_reset" "$c_dim" "$c_reset" "$c_dim" "$c_reset"
 printf '\n'
 
 need_rg=0
