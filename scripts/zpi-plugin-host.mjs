@@ -283,7 +283,11 @@ async function invoke(call, op, p) {
       registering = true;
       try { requireValue((await module.default(api)) === undefined && !registrationFailed); }
       finally { registering = false; }
-      const result = snapshot({ tools: [...tools.values()].map(x => x.meta), commands: [...commands.values()].map(x => x.meta) });
+      const result = snapshot({
+        tools: [...tools.values()].map(x => x.meta),
+        commands: [...commands.values()].map(x => x.meta),
+        hooks: [...hooks.keys()],
+      });
       const frame = { type: 'response', id: call.id, ok: true, result };
       requireValue(Buffer.byteLength(JSON.stringify(frame)) < MAX_FRAME);
       setupDone = !call.canceled;

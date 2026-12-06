@@ -66,7 +66,7 @@ const bash_script =
     \\        --sandbox) COMPREPLY=( $(compgen -W "off read-only workspace-write" -- "$cur") ); return 0 ;;
     \\        --subagent-isolation) COMPREPLY=( $(compgen -W "shared worktree auto" -- "$cur") ); return 0 ;;
     \\      esac
-    \\      COMPREPLY=( $(compgen -W "-p --print --mode --tui-mode --provider --model --thinking --show-thinking --models-file --endpoint --image --cwd --session --session-dir --continue --branch --no-session --tools --exclude-tools --no-tools --no-builtin-tools --plugin --native-plugin --mcp-stdio --mcp-http --mcp-sse --security --security-policy --audit-log --sandbox --sandbox-network --env-isolation --subagent-isolation --unattended --max-turns --enable-project-context --trust-project --verbose --help --version" -- "$cur") )
+    \\      COMPREPLY=( $(compgen -W "-p --print --mode --tui-mode --provider --model --thinking --show-thinking --models-file --endpoint --image --cwd --session --session-dir --continue --branch --no-session --tools --exclude-tools --no-tools --no-builtin-tools --plugin --no-plugins --native-plugin --mcp-stdio --mcp-http --mcp-sse --security --security-policy --audit-log --sandbox --sandbox-network --env-isolation --subagent-isolation --unattended --max-turns --enable-project-context --trust-project --verbose --help --version" -- "$cur") )
     \\      ;;
     \\  esac
     \\}
@@ -145,6 +145,7 @@ const fish_script =
     \\complete -c zpi -l security -x -a "compatibility secure" -d "Security policy mode"
     \\complete -c zpi -l sandbox -x -a "off read-only workspace-write" -d "OS sandbox mode"
     \\complete -c zpi -l subagent-isolation -x -a "shared worktree auto" -d "Subagent workspace mode"
+    \\complete -c zpi -l no-plugins -d "Ignore plugins configured in settings.json"
     \\complete -c zpi -s c -l continue -d "Continue newest session"
     \\complete -c zpi -s h -l help -d "Show help"
     \\complete -c zpi -s v -l version -d "Show version"

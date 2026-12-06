@@ -69,12 +69,12 @@ pub const Host = struct {
     }
     pub fn load(self: *Host, paths: []const []const u8) !Response {
         if (paths.len == 0 or paths.len > 64) return error.InvalidExtensionPaths;
-        var response = try self.request("load", .{ .cwd = self.config.cwd, .paths = paths });
         errdefer {
-            response.deinit();
             self.failed = true;
             self.terminate();
         }
+        var response = try self.request("load", .{ .cwd = self.config.cwd, .paths = paths });
+        errdefer response.deinit();
         const value = response.value();
         if (value != .object) return error.InvalidExtensionHandshake;
         const protocol = value.object.get("protocol") orelse return error.InvalidExtensionHandshake;
@@ -151,8 +151,14 @@ pub const Host = struct {
         };
     }
     fn exchange(self: *Host, id: u64, encoded: []const u8) anyerror!Response {
-        try self.child.stdin.?.writeStreamingAll(self.io, encoded);
-        try self.child.stdin.?.writeStreamingAll(self.io, "\n");
+        self.child.stdin.?.writeStreamingAll(self.io, encoded) catch |err| switch (err) {
+            error.BrokenPipe => return error.ExtensionHostDisconnected,
+            else => return err,
+        };
+        self.child.stdin.?.writeStreamingAll(self.io, "\n") catch |err| switch (err) {
+            error.BrokenPipe => return error.ExtensionHostDisconnected,
+            else => return err,
+        };
         var aggregate: usize = 0;
         while (true) {
             if (std.mem.indexOfScalar(u8, self.pending.items, '\n')) |newline| {
@@ -199,7 +205,8 @@ pub const Host = struct {
                 error.EndOfStream => return error.ExtensionHostDisconnected,
                 else => return err,
             };
-            if (n > 0) try self.pending.appendSlice(self.allocator, buffer[0..n]);
+            if (n == 0) return error.ExtensionHostDisconnected;
+            try self.pending.appendSlice(self.allocator, buffer[0..n]);
         }
     }
 };

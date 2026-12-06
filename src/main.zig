@@ -85,6 +85,7 @@ const help =
     \\  --pi-sdk DIRECTORY     User-installed pi SDK (1.5.2 or 1.6.0) for extensions
     \\  --extension-host PATH  Override installed ts-host.mjs path
     \\  --plugin PATH          Explicit local Zpi JS/TS plugin manifest (repeatable)
+    \\  --no-plugins           Ignore configured plugins from ~/.zpi/agent/settings.json
     \\  --native-plugin PATH   Explicit trusted native library (repeatable)
     \\  --security MODE        Policy: compatibility (default) or secure
     \\  --allow-capability ID       Grant a capability for this invocation
@@ -189,10 +190,46 @@ fn runManageSubcommand(init: std.process.Init, a: std.mem.Allocator, sub: args_m
     try stdout.interface.flush();
 }
 
+const doctor_help =
+    \\Usage:
+    \\  zpi doctor [options]
+    \\
+    \\Offline configuration, credential, plugin, MCP, and runtime diagnostic checks.
+    \\
+    \\Options:
+    \\  --trust-project            Include project skills, prompts, context settings, and MCP config
+    \\  --trust-project-skills     Include project skills from .agents/skills and .zpi/agent/skills
+    \\  --trust-project-prompts    Include project prompt templates from .zpi/prompts
+    \\  --trust-project-mcp        Include project MCP servers from .zpi/mcp.json or .mcp.json
+    \\  --enable-project-context   Inspect project AGENTS.md/CLAUDE.md context loading
+    \\  --no-context-files         Disable project context loading checks
+    \\  --no-skills                Disable skill discovery checks
+    \\  --no-prompt-templates      Disable prompt template discovery checks
+    \\  -h, --help                 Show this help
+    \\
+;
+
 const sessions_help =
     \\Usage:
     \\  zpi sessions list [--cwd PATH] [--session-dir PATH] [--limit N]
     \\  zpi sessions export <session.jsonl> [output.md | -]
+    \\
+    \\Commands:
+    \\  list     List saved sessions for a workspace directory (newest first)
+    \\  export   Export a Zpi JSONL session transcript to Markdown
+    \\
+    \\Options:
+    \\  --cwd PATH          Workspace directory to filter sessions by (default: current directory)
+    \\  --session-dir PATH  Override session directory (default: PI_CODING_AGENT_SESSION_DIR,
+    \\                      settings.json sessionDir, or ~/.zpi/agent/sessions/)
+    \\  --limit N           Maximum number of sessions to show (1..500; default: 30)
+    \\  output.md | -       Markdown destination path (default: zpi-session-export.md; `-` for stdout)
+    \\  -h, --help          Show this help
+    \\
+    \\Examples:
+    \\  zpi sessions list --limit 10
+    \\  zpi sessions export ~/.zpi/agent/sessions/<id>.jsonl -
+    \\  zpi sessions export ~/.zpi/agent/sessions/<id>.jsonl transcript.md
     \\
 ;
 
@@ -294,22 +331,7 @@ fn validateLocalProviderConfig(a: std.mem.Allocator, io: std.Io, env: *const std
         .api_key = options.api_key,
         .models_file = options.models_file,
     });
-    // Anonymous custom endpoints are valid; require auth only for known
-    // providers when neither a resolved key nor an auth header is available.
-    const provider = selection.provider;
-    const built_in = inline for (.{
-        "openai", "openai-codex", "anthropic", "gemini", "github-copilot", "copilot", "google", "google-gemini-cli", "claude", "codex", "openrouter", "opencode-go", "opencode", "deepseek",
-    }) |name| {
-        if (std.mem.eql(u8, provider, name)) break true;
-    } else false;
-    var credential_header = false;
-    for (selection.headers) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "authorization") or
-            std.ascii.eqlIgnoreCase(header.name, "x-api-key") or
-            std.ascii.eqlIgnoreCase(header.name, "x-goog-api-key")) credential_header = true;
-    }
-    const explicit_endpoint = options.endpoint != null or (if (std.mem.eql(u8, provider, "openai")) env.get("OPENAI_BASE_URL") != null else false);
-    if (selection.api_key.len == 0 and built_in and !credential_header and !explicit_endpoint) return error.MissingProviderCredential;
+    try harness.validateCredentialPresence(selection);
 }
 
 fn loadProjectContext(init: std.process.Init, a: std.mem.Allocator, h: *harness.Harness, options: args_module.Options) !void {
@@ -398,11 +420,14 @@ fn run(init: std.process.Init) !void {
     defer options.request_capabilities.deinit(a);
     defer options.session_capabilities.deinit(a);
     defer options.env_allow.deinit(a);
+    if (options.doctor_subcommand) {
+        if (options.print_help) return std.Io.File.stdout().writeStreamingAll(init.io, doctor_help);
+        return runDoctor(init, a, &options);
+    }
     if (options.print_help) return std.Io.File.stdout().writeStreamingAll(init.io, help);
     if (options.print_version) {
         return std.Io.File.stdout().writeStreamingAll(init.io, "zpi " ++ zpi.VERSION ++ "\n");
     }
-    if (options.doctor_subcommand) return runDoctor(init, a, &options);
     if (options.subcommand) |sub| return runManageSubcommand(init, a, sub, options.subcommand_args);
     if (options.unattended and options.mode == .interactive) return error.UnattendedRequiresHeadlessMode;
     if (options.mode == .interactive and !build_options.enable_tui) return error.TuiDisabled;
@@ -444,7 +469,8 @@ fn run(init: std.process.Init) !void {
     const audit_log = options.audit_log orelse settings.audit_log;
     // Resolve provider/model and credential presence before launching MCP or
     // plugin resources. This path never refreshes OAuth or performs network IO.
-    if ((prompt.len > 0 or images.len > 0) and security_mode == .compatibility and
+    const may_inherit_session_route = (options.session != null or options.continue_session) and options.provider == null and options.model == null;
+    if ((prompt.len > 0 or images.len > 0) and !may_inherit_session_route and security_mode == .compatibility and
         security_policy == null and options.allow_capabilities.items.len == 0 and
         options.request_capabilities.items.len == 0 and options.session_capabilities.items.len == 0 and
         audit_log == null and options.sandbox_mode == null and !options.unattended)
@@ -466,7 +492,7 @@ fn run(init: std.process.Init) !void {
     }
 
     var merged_plugins: std.ArrayList([]const u8) = .empty;
-    if (settings.plugins.len > 0 and options.mode != .acp and !options.unattended and
+    if (!options.no_plugins and settings.plugins.len > 0 and options.mode != .acp and !options.unattended and
         options.extensions.items.len == 0 and options.native_plugins.items.len == 0)
     {
         for (settings.plugins) |p| try merged_plugins.append(a, p);
@@ -483,7 +509,7 @@ fn run(init: std.process.Init) !void {
     }
     const effective_plugin_paths = merged_plugins.items;
 
-    var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp or effective_plugin_paths.len > 0) try zpi.model.Interrupt.init() else null;
+    var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp or effective_plugin_paths.len > 0 or options.extensions.items.len > 0) try zpi.model.Interrupt.init() else null;
     var old_sigint: ?std.posix.Sigaction = null;
     var old_sigterm: ?std.posix.Sigaction = null;
     var old_sigpipe: ?std.posix.Sigaction = null;
@@ -506,12 +532,14 @@ fn run(init: std.process.Init) !void {
         };
         std.posix.sigaction(.INT, &act, &old);
         old_sigint = old;
-        if (effective_plugin_paths.len > 0) {
-            shutdown_requested.store(false, .release);
-            var old_term: std.posix.Sigaction = undefined;
-            std.posix.sigaction(.TERM, &.{ .handler = .{ .handler = handleSigterm }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART }, &old_term);
-            old_sigterm = old_term;
-            // A worker can exit between poll and write. Handle EPIPE in the transport.
+        if (effective_plugin_paths.len > 0 or options.extensions.items.len > 0) {
+            if (effective_plugin_paths.len > 0) {
+                shutdown_requested.store(false, .release);
+                var old_term: std.posix.Sigaction = undefined;
+                std.posix.sigaction(.TERM, &.{ .handler = .{ .handler = handleSigterm }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART }, &old_term);
+                old_sigterm = old_term;
+            }
+            // A worker or extension host can exit between poll and write. Handle EPIPE in the transport.
             var old_pipe: std.posix.Sigaction = undefined;
             std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, &old_pipe);
             old_sigpipe = old_pipe;
@@ -618,6 +646,7 @@ fn run(init: std.process.Init) !void {
         .exclude_tools = options.exclude_tools,
         .no_builtin_tools = options.no_builtin_tools,
         .no_tools = options.no_tools,
+        .validate_credentials = (prompt.len > 0 or images.len > 0) and options.mode != .rpc and options.mode != .acp,
         .allow_loopback_web_fetch = options.allow_loopback_web_fetch,
         .security_mode = security_mode,
         .allow_capabilities = options.allow_capabilities.items,

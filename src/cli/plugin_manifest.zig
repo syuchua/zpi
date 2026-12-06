@@ -8,14 +8,30 @@ pub const Manifest = struct {
     version: []const u8,
     directory: []const u8,
     entry: []const u8,
+    manifest_path: []const u8 = "",
+
+    /// Returns the canonical absolute path to persist in user settings.json:
+    /// the plugin directory when the manifest uses the standard `zpi-plugin.json`
+    /// filename, or the canonical manifest file path for custom filenames (such
+    /// as `typescript.json`).
+    pub fn canonicalStoragePath(self: Manifest) []const u8 {
+        if (self.manifest_path.len > 0 and !std.mem.eql(u8, std.fs.path.basename(self.manifest_path), "zpi-plugin.json")) {
+            return self.manifest_path;
+        }
+        return self.directory;
+    }
 };
 
 /// The caller supplies an invocation arena for the selected manifests.
 pub fn loadAll(a: std.mem.Allocator, io: std.Io, cwd: []const u8, paths: []const []const u8) ![]const Manifest {
+    return loadAllWithHome(a, io, cwd, null, paths);
+}
+
+pub fn loadAllWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, paths: []const []const u8) ![]const Manifest {
     if (paths.len > max_plugins) return error.TooManyPlugins;
     const manifests = try a.alloc(Manifest, paths.len);
     for (paths, manifests, 0..) |path, *out, index| {
-        out.* = try load(a, io, cwd, path);
+        out.* = try loadWithHome(a, io, cwd, home, path);
         for (manifests[0..index]) |prior| {
             if (std.mem.eql(u8, prior.id, out.id)) return error.DuplicatePluginId;
         }
@@ -55,9 +71,18 @@ fn validEntry(path: []const u8) bool {
 }
 
 pub fn load(a: std.mem.Allocator, io: std.Io, cwd: []const u8, input: []const u8) !Manifest {
+    return loadWithHome(a, io, cwd, null, input);
+}
+
+pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, input: []const u8) !Manifest {
     if (!validPath(input)) return error.InvalidPluginManifest;
     const dir = std.Io.Dir.cwd();
-    const path = if (std.fs.path.isAbsolute(input)) input else try std.fs.path.join(a, &.{ cwd, input });
+    const expanded = if (std.mem.eql(u8, input, "~") or std.mem.startsWith(u8, input, "~/")) blk: {
+        const home_dir = home orelse return error.MissingHome;
+        if (input.len == 1) break :blk home_dir;
+        break :blk try std.fs.path.join(a, &.{ home_dir, input[2..] });
+    } else input;
+    const path = if (std.fs.path.isAbsolute(expanded)) expanded else try std.fs.path.join(a, &.{ cwd, expanded });
     const stat = try dir.statFile(io, path, .{});
     const candidate = if (stat.kind == .directory) try std.fs.path.join(a, &.{ path, "zpi-plugin.json" }) else path;
     const canonical = try dir.realPathFileAlloc(io, candidate, a);
@@ -92,7 +117,25 @@ pub fn load(a: std.mem.Allocator, io: std.Io, cwd: []const u8, input: []const u8
         (directory.len > 1 and entry[directory.len] != '/')) return error.InvalidPluginEntry;
     if ((!std.mem.endsWith(u8, entry, ".mjs") and !std.mem.endsWith(u8, entry, ".mts")) or
         (try dir.statFile(io, entry, .{})).kind != .file) return error.InvalidPluginEntry;
-    return .{ .id = raw.id, .version = raw.version, .directory = directory, .entry = entry };
+    return .{ .id = raw.id, .version = raw.version, .directory = directory, .entry = entry, .manifest_path = canonical };
+}
+
+test "canonicalStoragePath preserves non-default manifest filenames" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin.mts", .data = "export default () => {};" });
+    const body = "{\"manifestVersion\":1,\"apiMajor\":1,\"id\":\"ts-plug\",\"version\":\"1.0.0\",\"entry\":\"./plugin.mts\"}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "typescript.json", .data = body });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zpi-plugin.json", .data = body });
+    const custom = try load(a, io, cwd, "./typescript.json");
+    try std.testing.expect(std.mem.endsWith(u8, custom.canonicalStoragePath(), "/typescript.json"));
+    const standard = try load(a, io, cwd, ".");
+    try std.testing.expectEqualStrings(standard.directory, standard.canonicalStoragePath());
 }
 
 test "manifest preflight resolves entries and rejects duplicate IDs and keys" {

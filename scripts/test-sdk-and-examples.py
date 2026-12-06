@@ -453,11 +453,23 @@ def test_completion_sessions_and_doctor(zpi_bin: Path, tmp: Path):
         r = subprocess.run([str(zpi_bin), "completion", sh], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
         assert r.returncode == 0 and marker in r.stdout, (sh, r.returncode, r.stderr)
 
-    # 2. `zpi doctor` reports plugins, hooks, and v0.3.0
+    # 2. `zpi doctor` reports plugins, hooks, and v0.3.1
     r = subprocess.run([str(zpi_bin), "doctor"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
     assert r.returncode == 0, r.stderr
-    assert "zpi doctor 0.3.0" in r.stdout, r.stdout
+    assert "zpi doctor 0.3.1" in r.stdout, r.stdout
     assert "plugins:" in r.stdout and "hooks:" in r.stdout, r.stdout
+
+    # 2b. `zpi sessions --help` and `zpi doctor --help` print real subcommand help (P4)
+    for argv, expected_marker in (
+        (["sessions", "--help"], "zpi sessions export <session.jsonl>"),
+        (["sessions", "list", "--help"], "Maximum number of sessions"),
+        (["sessions", "export", "--help"], "Export a Zpi JSONL session transcript"),
+        (["doctor", "--help"], "zpi doctor [options]"),
+    ):
+        rh = subprocess.run([str(zpi_bin)] + argv, cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+        assert rh.returncode == 0, (argv, rh.returncode, rh.stderr)
+        assert expected_marker in rh.stdout, (argv, rh.stdout)
+        assert "Interactive full-screen terminal UI" not in rh.stdout, (argv, rh.stdout)
 
     # 3. `zpi sessions list` and `zpi sessions export`
     sess_dir = tmp / "sessions_v030"
@@ -494,6 +506,215 @@ def test_completion_sessions_and_doctor(zpi_bin: Path, tmp: Path):
     print("[PASS] test_completion_sessions_and_doctor")
 
 
+def test_v031_p0_to_p4(zpi_bin: Path, tmp: Path):
+    agent_dir = tmp / "agent_v031"
+    home_dir = tmp / "home_v031"
+    ws = tmp / "ws_v031"
+    other_ws = tmp / "other_ws_v031"
+    for d in (agent_dir, home_dir, ws, other_ws):
+        d.mkdir(parents=True, exist_ok=True)
+    env = base_env(agent_dir, home_dir)
+
+    # --- P2: `plugin add` persists canonical manifest path for custom filenames + relative paths ---
+    plug_dir = ws / "rel-plug"
+    plug_dir.mkdir(parents=True, exist_ok=True)
+    marker = tmp / "lazy-setup-runs.log"
+    (plug_dir / "lazy.mjs").write_text(
+        f"""import {{ appendFileSync }} from 'node:fs';
+export default function setup(api) {{
+  appendFileSync({json.dumps(str(marker))}, 'setup\\n');
+  api.tool({{
+    name: 'ping',
+    description: 'Ping lazily',
+    parameters: {{
+      type: 'object',
+      properties: {{ msg: {{ type: 'string' }} }},
+      required: ['msg'],
+      additionalProperties: false,
+    }},
+    run: ({{ msg }}) => ({{ text: `lazy-pong:${{msg}}` }}),
+  }});
+}}
+""",
+        encoding="utf-8",
+    )
+    (plug_dir / "custom-manifest.json").write_text(
+        json.dumps({
+            "manifestVersion": 1,
+            "apiMajor": 1,
+            "id": "lazy-plug",
+            "version": "1.0.0",
+            "entry": "./lazy.mjs",
+        }),
+        encoding="utf-8",
+    )
+    r = subprocess.run([str(zpi_bin), "plugin", "add", "./rel-plug/custom-manifest.json"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0, f"plugin add custom manifest failed: {r.stderr}"
+    settings_data = json.loads((agent_dir / "settings.json").read_text("utf-8"))
+    assert len(settings_data["plugins"]) == 1, settings_data
+    stored = settings_data["plugins"][0]
+    assert stored.endswith("/custom-manifest.json") and os.path.isabs(stored), stored
+
+    # Listing from a completely different working directory still resolves the persisted custom manifest.
+    r = subprocess.run([str(zpi_bin), "plugin", "list"], cwd=str(other_ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0 and "lazy-plug" in r.stdout and "custom-manifest.json" in r.stdout, (r.stdout, r.stderr)
+
+    # --- P0: On-demand (lazy) plugin worker startup ---
+    call_tool_next = {"flag": False}
+
+    def handler(h, body, idx):
+        tool_names = [t["function"]["name"] for t in body.get("tools", [])]
+        if call_tool_next["flag"]:
+            if not any(m.get("role") == "tool" for m in body["messages"]):
+                assert "zpi_lazy-plug__ping" in tool_names, tool_names
+                send_tool_call(h, "call_lazy", "zpi_lazy-plug__ping", {"msg": "awake"})
+            else:
+                assert any("lazy-pong:awake" in str(m.get("content", "")) for m in body["messages"] if m.get("role") == "tool")
+                send_text(h, "lazy-tool-ok")
+        else:
+            send_text(h, "no-tool-ok")
+
+    server = ScriptedServer(handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        ep = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        # Run 1 (cache miss): warms plugin-cache.json -> setup runs once.
+        r1 = subprocess.run(
+            [str(zpi_bin), "-p", "--no-session", "--provider", "openai", "--model", "gpt-test", "--endpoint", ep, "--api-key", "test", "warm"],
+            cwd=str(other_ws),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r1.returncode == 0 and "no-tool-ok" in r1.stdout, (r1.stdout, r1.stderr)
+        assert (agent_dir / "plugin-cache.json").exists(), "plugin-cache.json was not created"
+        runs_after_warm = len(marker.read_text("utf-8").splitlines())
+        assert runs_after_warm == 1, runs_after_warm
+
+        # Run 2 (cache hit, tool NOT called): 0 Node workers should spawn!
+        r2 = subprocess.run(
+            [str(zpi_bin), "-p", "--no-session", "--provider", "openai", "--model", "gpt-test", "--endpoint", ep, "--api-key", "test", "plain"],
+            cwd=str(other_ws),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r2.returncode == 0 and "no-tool-ok" in r2.stdout, (r2.stdout, r2.stderr)
+        runs_after_idle = len(marker.read_text("utf-8").splitlines())
+        assert runs_after_idle == 1, f"lazy plugin worker spawned unnecessarily! runs={runs_after_idle}"
+
+        # Run 3 (cache hit, tool IS called): worker spawns lazily on demand!
+        call_tool_next["flag"] = True
+        r3 = subprocess.run(
+            [str(zpi_bin), "-p", "--no-session", "--provider", "openai", "--model", "gpt-test", "--endpoint", ep, "--api-key", "test", "call ping"],
+            cwd=str(other_ws),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r3.returncode == 0 and "lazy-tool-ok" in r3.stdout, (r3.stdout, r3.stderr)
+        runs_after_call = len(marker.read_text("utf-8").splitlines())
+        assert runs_after_call == 2, f"expected on-demand worker start; runs={runs_after_call}"
+
+        # Run 4 (`--no-plugins`): tool is omitted from provider declaration.
+        call_tool_next["flag"] = False
+        r4 = subprocess.run(
+            [str(zpi_bin), "-p", "--no-session", "--no-plugins", "--provider", "openai", "--model", "gpt-test", "--endpoint", ep, "--api-key", "test", "no plugins"],
+            cwd=str(other_ws),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r4.returncode == 0 and "no-tool-ok" in r4.stdout, (r4.stdout, r4.stderr)
+        last_tools = [t["function"]["name"] for t in server.requests[-1].get("tools", [])]
+        assert "zpi_lazy-plug__ping" not in last_tools, last_tools
+    finally:
+        server.shutdown()
+
+    # Remove custom manifest cleanly by path
+    r = subprocess.run([str(zpi_bin), "plugin", "remove", str(plug_dir / "custom-manifest.json")], cwd=str(other_ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0, r.stderr
+
+    # --- P1: Local `--model` / credential preflight validation ---
+    r_bad_prov = subprocess.run(
+        [str(zpi_bin), "-p", "--no-session", "--model", "unknown-vendor/foo-1", "hi"],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r_bad_prov.returncode == 2 and "ProviderNotConfigured" in r_bad_prov.stderr, (r_bad_prov.returncode, r_bad_prov.stderr)
+
+    r_bad_model = subprocess.run(
+        [str(zpi_bin), "-p", "--no-session", "--provider", "openai", "--model", "bad model", "hi"],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r_bad_model.returncode == 2 and "InvalidModel" in r_bad_model.stderr, (r_bad_model.returncode, r_bad_model.stderr)
+
+    audit_file = tmp / "p1-secure-audit.jsonl"
+    r_sec_nocred = subprocess.run(
+        [str(zpi_bin), "-p", "--no-session", "--security", "secure", "--audit-log", str(audit_file), "--provider", "anthropic", "--model", "claude-sonnet-4-5", "hi"],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r_sec_nocred.returncode == 2 and "MissingProviderCredential" in r_sec_nocred.stderr, (r_sec_nocred.returncode, r_sec_nocred.stderr)
+
+    # --- P3: Extension load fast-fail path ---
+    fake_sdk = tmp / "fake-sdk"
+    fake_sdk.mkdir(parents=True, exist_ok=True)
+    # Missing package.json in --pi-sdk fails fast with InvalidExtensionConfig
+    ext_file = tmp / "sample-ext.ts"
+    ext_file.write_text("export default () => {};\n", encoding="utf-8")
+    r_ext_sdk = subprocess.run(
+        [str(zpi_bin), "-p", "--no-session", "--provider", "openai", "--endpoint", "http://127.0.0.1:1/v1", "--api-key", "k", "--pi-sdk", str(fake_sdk), "-e", str(ext_file), "hi"],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r_ext_sdk.returncode == 2 and "InvalidExtensionConfig" in r_ext_sdk.stderr, (r_ext_sdk.returncode, r_ext_sdk.stderr)
+
+    # Valid SDK dir + missing extension file fails fast with InvalidExtensionPaths
+    (fake_sdk / "package.json").write_text('{"name":"@earendil-works/pi-coding-agent","version":"1.6.0"}', encoding="utf-8")
+    r_ext_missing = subprocess.run(
+        [str(zpi_bin), "-p", "--no-session", "--provider", "openai", "--endpoint", "http://127.0.0.1:1/v1", "--api-key", "k", "--pi-sdk", str(fake_sdk), "-e", str(tmp / "does-not-exist.ts"), "hi"],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r_ext_missing.returncode == 2 and "InvalidExtensionPaths" in r_ext_missing.stderr, (r_ext_missing.returncode, r_ext_missing.stderr)
+
+    # Host script that exits immediately fails fast with ExtensionHostDisconnected (never SIGPIPE 141)
+    bad_host = tmp / "bad-ts-host.mjs"
+    bad_host.write_text("process.exit(1);\n", encoding="utf-8")
+    r_ext_crash = subprocess.run(
+        [str(zpi_bin), "-p", "--no-session", "--provider", "openai", "--endpoint", "http://127.0.0.1:1/v1", "--api-key", "k", "--pi-sdk", str(fake_sdk), "--extension-host", str(bad_host), "-e", str(ext_file), "hi"],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r_ext_crash.returncode == 1 and "ExtensionHostDisconnected" in r_ext_crash.stderr, (r_ext_crash.returncode, r_ext_crash.stderr)
+
+    print("[PASS] test_v031_p0_to_p4")
+
+
 def main():
     zpi_bin = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "zig-out" / "bin" / "zpi"
     assert zpi_bin.exists(), f"zpi binary not found at {zpi_bin}"
@@ -504,6 +725,7 @@ def main():
         test_ts_and_python_rpc_sdks(zpi_bin, tmp)
         test_standalone_native_examples(zpi_bin, tmp)
         test_completion_sessions_and_doctor(zpi_bin, tmp)
+        test_v031_p0_to_p4(zpi_bin, tmp)
     print("All protocol schema, SDK, and standalone native example checks passed.")
 
 

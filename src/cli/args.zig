@@ -52,6 +52,7 @@ pub const Options = struct {
     trust_project_prompts: bool = false,
     trust_project_mcp: bool = false,
     no_mcp_config: bool = false,
+    no_plugins: bool = false,
     no_proxy: bool = false,
     no_tools: bool = false,
     allow_loopback_web_fetch: bool = false,
@@ -107,6 +108,8 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
                 result.no_skills = true;
             } else if (std.mem.eql(u8, arg, "--no-prompt-templates")) {
                 result.no_prompt_templates = true;
+            } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+                result.print_help = true;
             } else return error.UnknownOption;
         }
         return result;
@@ -449,6 +452,10 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
                 if (prior != mode and !(prior == .auto and mode == .print)) return error.ConflictingMode;
             }
             selected_mode = mode;
+            continue;
+        }
+        if (!positional_only and std.mem.eql(u8, arg, "--no-plugins")) {
+            result.no_plugins = true;
             continue;
         }
         if (!positional_only and (std.mem.eql(u8, arg, "--plugin") or std.mem.startsWith(u8, arg, "--plugin="))) {

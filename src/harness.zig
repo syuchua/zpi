@@ -35,6 +35,7 @@ pub const freeSessionList = recent_session.freeList;
 pub const resolveSessionDirectory = recent_session.resolveDirectory;
 pub const listSessionsInDir = recent_session.list;
 pub const renderSessionMarkdown = harness_hooks.renderSessionMarkdown;
+pub const validateCredentialPresence = config.validateCredentialPresence;
 
 pub fn diagnosticModel(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, cwd: []const u8, overrides: config.Overrides) !Selection {
     const settings = try settings_mod.load(a, io, cwd, environ);
@@ -109,6 +110,8 @@ pub const Options = struct {
     unattended: bool = false,
     /// Upper bound on agent turns per prompt; CLI overrides settings and agent defaults.
     max_turns: ?usize = null,
+    /// Require local provider credentials before launching MCP, extensions, or plugins.
+    validate_credentials: bool = false,
 };
 
 pub const Event = union(enum) {
@@ -424,7 +427,7 @@ pub const Harness = struct {
         const a = self.arena.allocator();
         if (options.plugin_paths.len > 0 and (options.extensions.len > 0 or options.native_plugins.len > 0)) return error.PluginModeConflict;
         if (options.plugin_paths.len > 0 and options.unattended) return error.PluginUnsupportedMode;
-        const manifests = try plugin_manifest.loadAll(a, io, options.host_cwd, options.plugin_paths);
+        const manifests = try plugin_manifest.loadAllWithHome(a, io, options.host_cwd, environ.get("HOME"), options.plugin_paths);
         if (options.unattended and options.security_mode != .secure) return error.UnattendedRequiresSecureMode;
         if (options.security_mode == .secure and options.audit_log == null) return error.SecureModeRequiresAuditLog;
         if (options.unattended and options.security_policy_file == null) return error.UnattendedRequiresSecurityPolicy;
@@ -560,6 +563,9 @@ pub const Harness = struct {
             .default_provider = self.settings.default_provider,
             .default_model = self.settings.default_model,
         });
+        if (options.validate_credentials) {
+            try config.validateCredentialPresence(self.selection);
+        }
         const saved_thinking = if (options.thinking == null and self.selection.thinking_suffix == null) saved_config else null;
         self.thinking_level = options.thinking orelse
             self.selection.thinking_suffix orelse
@@ -898,6 +904,43 @@ pub const Harness = struct {
             if (!extension_auth.result.allowed()) return error.CapabilityDenied;
             const process_auth = try self.authorizeTarget(.process_exec, .typescript, .command, "node", extension_auth.event_id);
             if (!process_auth.result.allowed()) return error.CapabilityDenied;
+            if (options.extension_host == null) {
+                const sdk_stat = std.Io.Dir.cwd().statFile(io, sdk_directory, .{}) catch {
+                    try self.auditOutcome(.failed, extension_auth);
+                    return error.InvalidExtensionConfig;
+                };
+                if (sdk_stat.kind != .directory) {
+                    try self.auditOutcome(.failed, extension_auth);
+                    return error.InvalidExtensionConfig;
+                }
+                const sdk_pkg = try std.fs.path.join(a, &.{ sdk_directory, "package.json" });
+                const sdk_pkg_stat = std.Io.Dir.cwd().statFile(io, sdk_pkg, .{}) catch {
+                    try self.auditOutcome(.failed, extension_auth);
+                    return error.InvalidExtensionConfig;
+                };
+                if (sdk_pkg_stat.kind != .file) {
+                    try self.auditOutcome(.failed, extension_auth);
+                    return error.InvalidExtensionConfig;
+                }
+                const script_stat = std.Io.Dir.cwd().statFile(io, script, .{}) catch {
+                    try self.auditOutcome(.failed, extension_auth);
+                    return error.InvalidExtensionConfig;
+                };
+                if (script_stat.kind != .file) {
+                    try self.auditOutcome(.failed, extension_auth);
+                    return error.InvalidExtensionConfig;
+                }
+                for (paths) |resolved| {
+                    const estat = std.Io.Dir.cwd().statFile(io, resolved, .{}) catch {
+                        try self.auditOutcome(.failed, extension_auth);
+                        return error.InvalidExtensionPaths;
+                    };
+                    if (estat.kind != .file) {
+                        try self.auditOutcome(.failed, extension_auth);
+                        return error.InvalidExtensionPaths;
+                    }
+                }
+            }
             self.extension_host = zpi.extensions.Host.start(gpa, io, .{
                 .host_script = script,
                 .sdk_directory = sdk_directory,
@@ -934,7 +977,32 @@ pub const Harness = struct {
                 auth.process = try self.authorizeTarget(.process_exec, .typescript, .command, "node", auth.load.event_id);
                 if (!auth.process.result.allowed()) return error.CapabilityDenied;
             }
+            if (!plugins.nodeAvailable(io, environ)) return error.PluginNodeMissing;
+            var plugin_cache = plugins.cache.Store.load(a, io, host_cwd, environ);
             for (manifests, authorizations, self.plugin_workers) |manifest, auth, *worker| {
+                const cached_catalog = plugin_cache.lookup(io, manifest);
+                const lazy_hooks: ?plugins.Hooks = if (cached_catalog) |cat| blk: {
+                    const parsed_hooks = plugins.Hooks.parse(cat.object.get("hooks")) catch break :blk null;
+                    break :blk if (parsed_hooks.known and !parsed_hooks.session_open) parsed_hooks else null;
+                } else null;
+                if (lazy_hooks) |hooks| {
+                    worker.* = plugins.Worker.initLazy(gpa, io, .{
+                        .node = "node",
+                        .script = script,
+                        .cwd = self.cwd,
+                        .sandbox = self.sandbox,
+                        .manifest = manifest,
+                        .process_auth = auth.process,
+                        .load_auth = auth.load,
+                    }, hooks);
+                    self.plugin_count += 1;
+                    registered_tools = plugins.combine(a, worker, &self.plugin_scope, manifest, cached_catalog.?, registered_tools, &self.plugin_commands) catch |err| {
+                        try self.auditOutcome(.failed, auth.load);
+                        return err;
+                    };
+                    try self.auditOutcome(.allowed, auth.load);
+                    continue;
+                }
                 worker.* = plugins.Worker.start(gpa, io, "node", script, self.cwd, self.sandbox, manifest, auth.process, auth.load, options.cancel_token) catch |err| {
                     try self.auditOutcome(.failed, auth.process);
                     return if (err == error.FileNotFound) error.PluginNodeMissing else err;
@@ -951,7 +1019,11 @@ pub const Harness = struct {
                     return err;
                 };
                 try self.auditOutcome(.allowed, auth.load);
+                if (agent.cloneValue(a, reply.result(), 0)) |cloned| {
+                    plugin_cache.put(a, io, manifest, cloned);
+                } else |_| {}
             }
+            plugin_cache.save(a, io);
             self.plugin_tools = registered_tools[first_plugin_tool..];
         }
         const candidates = try a.alloc(tool_selection.Candidate, registered_tools.len);

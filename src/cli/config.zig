@@ -17,6 +17,7 @@ pub const Selection = struct {
     model: []const u8 = "gpt-4o-mini",
     endpoint: []const u8 = "https://api.openai.com/v1/chat/completions",
     api_key: []const u8 = "",
+    has_custom_endpoint: bool = false,
     use_oauth_bearer: bool = false,
     headers: []const std.http.Header = &.{},
     max_tokens: u32 = 16384,
@@ -117,11 +118,13 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     // `defaultModel` in settings.json). Otherwise a literal model ID with a
     // slash (e.g. `anthropic/claude-sonnet-4.5` under `openrouter` or a custom
     // proxy in models.json) would be misparsed as a different provider.
+    var routed_from_prefix = false;
     if (overrides.provider == null and (overrides.model != null or overrides.default_provider == null)) {
         if (model_override) |reference| {
             if (try splitKnownProvider(providers, reference)) |route| {
                 provider = route.provider;
                 model_override = route.model;
+                routed_from_prefix = true;
             }
         }
     }
@@ -129,6 +132,22 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     const has_literal_provider = if (providers) |configured| configured.object.contains(provider) else false;
     if (!has_literal_provider) {
         provider = catalog.normalizeProviderAlias(provider);
+    }
+    if (!routed_from_prefix and overrides.provider == null and overrides.endpoint == null) {
+        if (model_override) |raw_model| {
+            if (std.mem.indexOfScalar(u8, raw_model, '/')) |slash| {
+                if (slash == 0 or slash + 1 >= raw_model.len) return error.InvalidModel;
+                const is_aggregator = std.mem.eql(u8, provider, "openrouter") or
+                    std.mem.eql(u8, provider, "opencode-go") or
+                    std.mem.eql(u8, provider, "github-copilot");
+                if (!is_aggregator and
+                    !hasLiteralConfiguredModel(providers, null, raw_model) and
+                    catalog.findBuiltinModel(provider, raw_model) == null)
+                {
+                    return error.ProviderNotConfigured;
+                }
+            }
+        }
     }
 
     const builtin_prov = catalog.findProvider(provider);
@@ -142,6 +161,7 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
         .model = model_override orelse default_model_from_env orelse (if (builtin_prov) |bp| bp.default_model else "gpt-4o-mini"),
         .endpoint = default_base_from_env orelse (if (builtin_prov) |bp| bp.base_url else "https://api.openai.com/v1"),
         .api_key = default_env_key orelse "",
+        .has_custom_endpoint = default_base_from_env != null,
         .thinking_suffix = thinking_suffix,
     };
 
@@ -187,7 +207,10 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
             if (entry != .object) return error.InvalidModelsConfig;
             found_provider = true;
             if (entry.object.get("api")) |api| result.api = try parseApi(try str(api));
-            if (entry.object.get("baseUrl")) |base| result.endpoint = try str(base);
+            if (entry.object.get("baseUrl")) |base| {
+                result.endpoint = try str(base);
+                result.has_custom_endpoint = true;
+            }
             if (entry.object.get("apiKey")) |key| {
                 result.api_key = try resolveKey(allocator, env, try str(key));
                 result.use_oauth_bearer = std.mem.startsWith(u8, result.api_key, "sk-ant-oat") or std.mem.startsWith(u8, result.api_key, "ya29.");
@@ -206,7 +229,10 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                     if (!std.mem.eql(u8, try str(try field(model, "id")), result.model)) continue;
                     model_context_window = if (result.context_window > 0) result.context_window else 128000;
                     if (model.object.get("api")) |api| result.api = try parseApi(try str(api));
-                    if (model.object.get("baseUrl")) |base| result.endpoint = try str(base);
+                    if (model.object.get("baseUrl")) |base| {
+                        result.endpoint = try str(base);
+                        result.has_custom_endpoint = true;
+                    }
                     model_headers = model.object.get("headers");
                     model_compat = model.object.get("compat");
                     if (model.object.get("maxTokens")) |tokens| model_max_tokens = try tokenLimit(tokens);
@@ -251,11 +277,14 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
         result.headers = auth_headers;
     }
     if (!found_provider and overrides.endpoint == null) return error.ProviderNotConfigured;
-    if (overrides.endpoint) |endpoint| result.endpoint = endpoint;
+    if (overrides.endpoint) |endpoint| {
+        result.endpoint = endpoint;
+        result.has_custom_endpoint = true;
+    }
     if (overrides.api_key) |key| result.api_key = key;
     try validateCredential(result.api_key);
     if (model_override) |model| result.model = model;
-    if (result.model.len == 0) return error.InvalidModel;
+    try validateModelId(result.model);
     const base = std.mem.trimEnd(u8, result.endpoint, "/");
     if (result.api == .gemini_generate_content) {
         if (std.mem.indexOf(u8, base, ":streamGenerateContent") != null) {
@@ -946,6 +975,25 @@ test "credential interpolation is explicit and never executes commands" {
     try validateCredential(bounded_key);
 }
 
+pub fn validateModelId(id: []const u8) !void {
+    if (id.len == 0 or id.len > 256 or !std.unicode.utf8ValidateSlice(id)) return error.InvalidModel;
+    if (id[0] == '/' or id[id.len - 1] == '/') return error.InvalidModel;
+    for (id) |c| {
+        if (c < 0x20 or c == 0x7f or std.ascii.isWhitespace(c)) return error.InvalidModel;
+    }
+}
+
+pub fn validateCredentialPresence(selection: Selection) !void {
+    const built_in = catalog.findProvider(catalog.normalizeProviderAlias(selection.provider)) != null;
+    if (!built_in or selection.api_key.len > 0 or selection.has_custom_endpoint) return;
+    for (selection.headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization") or
+            std.ascii.eqlIgnoreCase(header.name, "x-api-key") or
+            std.ascii.eqlIgnoreCase(header.name, "x-goog-api-key")) return;
+    }
+    return error.MissingProviderCredential;
+}
+
 fn validateCredential(key: []const u8) !void {
     if (key.len > 16 * 1024 or std.mem.indexOfAny(u8, key, "\r\n") != null) return error.InvalidCredential;
 }
@@ -1314,4 +1362,24 @@ test "defaultProvider paired with slash-containing defaultModel and gateway lite
         .model = "deepseek/deepseek-r1",
         .models_file = dup_path,
     }));
+}
+
+test "local preflight rejects invalid model IDs, unknown provider prefixes, and missing credentials" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectError(error.InvalidModel, load(a, std.testing.io, &env, .{ .provider = "openai", .model = "bad model" }));
+    try std.testing.expectError(error.InvalidModel, load(a, std.testing.io, &env, .{ .provider = "openai", .model = "/leading" }));
+    try std.testing.expectError(error.ProviderNotConfigured, load(a, std.testing.io, &env, .{ .model = "unknown-vendor/foo-1" }));
+
+    const no_cred = try load(a, std.testing.io, &env, .{ .provider = "anthropic", .model = "claude-sonnet-4-5" });
+    try std.testing.expectError(error.MissingProviderCredential, validateCredentialPresence(no_cred));
+
+    try env.put("ANTHROPIC_BASE_URL", "http://127.0.0.1:9999");
+    const custom_ep = try load(a, std.testing.io, &env, .{ .provider = "anthropic", .model = "claude-sonnet-4-5" });
+    try std.testing.expect(custom_ep.has_custom_endpoint);
+    try validateCredentialPresence(custom_ep);
 }

@@ -632,8 +632,8 @@ pub fn runPlugin(
         try writer.print("Configured plugins ({s}):\n", .{path});
         for (list_val.?.array.items) |item| {
             if (item != .string) continue;
-            if (plugin_manifest.load(a, io, launch_cwd, item.string)) |m| {
-                try writer.print("  {s}  v{s}  ({s})  entry={s}\n", .{ m.id, m.version, m.directory, std.fs.path.basename(m.entry) });
+            if (plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), item.string)) |m| {
+                try writer.print("  {s}  v{s}  ({s})  entry={s}\n", .{ m.id, m.version, m.canonicalStoragePath(), std.fs.path.basename(m.entry) });
             } else |err| {
                 try writer.print("  <invalid: {s}>  {s}\n", .{ @errorName(err), item.string });
             }
@@ -642,7 +642,8 @@ pub fn runPlugin(
     }
     if (std.mem.eql(u8, args[0], "add")) {
         if (args.len != 2 or args[1].len == 0 or args[1][0] == '-') return error.InvalidPluginArguments;
-        const manifest = try plugin_manifest.load(a, io, launch_cwd, args[1]);
+        const manifest = try plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), args[1]);
+        const stored_path = manifest.canonicalStoragePath();
         const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
         const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
         var root = try readJsonObjectOrEmpty(a, io, path);
@@ -653,14 +654,16 @@ pub fn runPlugin(
             if (existing != .array) return error.InvalidSettings;
             for (existing.array.items) |item| {
                 if (item != .string) continue;
-                const same_path = std.mem.eql(u8, item.string, manifest.directory);
-                const same_id = if (plugin_manifest.load(a, io, launch_cwd, item.string)) |prior|
+                const same_path = std.mem.eql(u8, item.string, stored_path) or
+                    std.mem.eql(u8, item.string, manifest.directory) or
+                    std.mem.eql(u8, item.string, manifest.manifest_path);
+                const same_id = if (plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), item.string)) |prior|
                     std.mem.eql(u8, prior.id, manifest.id)
                 else |_|
                     false;
                 if (same_path or same_id) {
                     if (!updated) {
-                        try next.append(.{ .string = manifest.directory });
+                        try next.append(.{ .string = stored_path });
                         updated = true;
                     }
                 } else {
@@ -670,7 +673,7 @@ pub fn runPlugin(
         }
         if (!updated) {
             if (next.items.len >= plugin_manifest.max_plugins) return error.TooManyPlugins;
-            try next.append(.{ .string = manifest.directory });
+            try next.append(.{ .string = stored_path });
         }
         try root.put(a, "plugins", .{ .array = next });
         try mcp_config.writeJsonPrivateAtomic(a, io, path, .{ .object = root });
@@ -678,7 +681,7 @@ pub fn runPlugin(
             if (updated) "Updated" else "Added",
             manifest.id,
             manifest.version,
-            manifest.directory,
+            stored_path,
             path,
         });
         return;
@@ -686,7 +689,13 @@ pub fn runPlugin(
     if (std.mem.eql(u8, args[0], "remove")) {
         if (args.len != 2 or args[1].len == 0 or args[1][0] == '-') return error.InvalidPluginArguments;
         const needle = args[1];
-        const resolved_needle = std.Io.Dir.cwd().realPathFileAlloc(io, needle, a) catch null;
+        const expanded_needle = if (std.mem.eql(u8, needle, "~") or std.mem.startsWith(u8, needle, "~/")) blk: {
+            if (env.get("HOME")) |home| {
+                break :blk if (needle.len == 1) home else try std.fs.path.join(a, &.{ home, needle[2..] });
+            }
+            break :blk needle;
+        } else needle;
+        const resolved_needle = std.Io.Dir.cwd().realPathFileAlloc(io, expanded_needle, a) catch null;
         const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
         const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
         var root = try readJsonObjectOrEmpty(a, io, path);
@@ -702,9 +711,10 @@ pub fn runPlugin(
                 matches = std.mem.eql(u8, item.string, resolved_needle.?);
             }
             if (!matches) {
-                if (plugin_manifest.load(a, io, launch_cwd, item.string)) |m| {
+                if (plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), item.string)) |m| {
                     if (std.mem.eql(u8, m.id, needle) or
-                        (resolved_needle != null and std.mem.eql(u8, m.directory, resolved_needle.?)))
+                        (resolved_needle != null and (std.mem.eql(u8, m.directory, resolved_needle.?) or
+                            std.mem.eql(u8, m.manifest_path, resolved_needle.?))))
                     {
                         matches = true;
                     }

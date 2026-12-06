@@ -5,9 +5,67 @@ const sandbox = @import("sandbox");
 const security = @import("security");
 const manifest_mod = @import("plugin_manifest");
 pub const Manifest = manifest_mod.Manifest;
+pub const cache = @import("plugin_cache.zig");
 const max_frame = 1024 * 1024;
 const max_id = 9007199254740991;
 const capabilities = [_][]const u8{ "tools", "commands", "session_hooks", "cancel", "progress" };
+
+pub const Hooks = struct {
+    session_open: bool = true,
+    session_close: bool = true,
+    turn_end: bool = true,
+    tool_result: bool = true,
+    known: bool = false,
+
+    pub fn parse(value: ?std.json.Value) !Hooks {
+        const raw = value orelse return .{};
+        if (raw != .array or raw.array.items.len > 8) return error.PluginInvalidCatalog;
+        var out: Hooks = .{
+            .session_open = false,
+            .session_close = false,
+            .turn_end = false,
+            .tool_result = false,
+            .known = true,
+        };
+        for (raw.array.items) |item| {
+            if (item != .string) return error.PluginInvalidCatalog;
+            if (eql(item.string, "session_open")) {
+                out.session_open = true;
+            } else if (eql(item.string, "session_close")) {
+                out.session_close = true;
+            } else if (eql(item.string, "turn_end")) {
+                out.turn_end = true;
+            } else if (eql(item.string, "tool_result")) {
+                out.tool_result = true;
+            } else return error.PluginInvalidCatalog;
+        }
+        return out;
+    }
+};
+
+pub const LazyConfig = struct {
+    node: []const u8,
+    script: []const u8,
+    cwd: []const u8,
+    sandbox: sandbox.Config,
+    manifest: Manifest,
+    process_auth: agent.security.Authorization,
+    load_auth: agent.security.Authorization,
+};
+
+/// Fast PATH probe for `node` without spawning a subprocess.
+pub fn nodeAvailable(io: std.Io, env: *const std.process.Environ.Map) bool {
+    const path_env = env.get("PATH") orelse return false;
+    var parts = std.mem.splitScalar(u8, path_env, ':');
+    var buf: [4096]u8 = undefined;
+    while (parts.next()) |dir_entry| {
+        if (dir_entry.len == 0) continue;
+        const candidate = std.fmt.bufPrint(&buf, "{s}/node", .{dir_entry}) catch continue;
+        const st = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch continue;
+        if (st.kind == .file and (st.permissions.toMode() & 0o111) != 0) return true;
+    }
+    return false;
+}
 
 pub const Session = struct { id: []const u8, cwd: []const u8 };
 pub const Reply = struct {
@@ -23,13 +81,29 @@ pub const Reply = struct {
 pub const Worker = struct {
     a: std.mem.Allocator,
     io: std.Io,
-    child: std.process.Child,
+    child: ?std.process.Child = null,
     pending: std.ArrayList(u8) = .empty,
     next_id: u64 = 1,
     id: []const u8,
+    started: bool = false,
     started_setup: bool = false,
+    session_opened: bool = false,
     faulted: bool = false,
     stopped_cleanly: bool = false,
+    hooks: Hooks = .{},
+    lazy_config: ?LazyConfig = null,
+
+    pub fn initLazy(a: std.mem.Allocator, io: std.Io, config: LazyConfig, hooks: Hooks) Worker {
+        return .{
+            .a = a,
+            .io = io,
+            .child = null,
+            .id = config.manifest.id,
+            .started = false,
+            .hooks = hooks,
+            .lazy_config = config,
+        };
+    }
 
     pub fn start(a: std.mem.Allocator, io: std.Io, node: []const u8, script: []const u8, cwd: []const u8, sb: sandbox.Config, manifest: Manifest, process_auth: agent.security.Authorization, load_auth: agent.security.Authorization, cancel: ?agent.model.Cancel) !Worker {
         if (isCanceled(cancel)) return error.Canceled;
@@ -44,6 +118,7 @@ pub const Worker = struct {
             .a = a,
             .io = io,
             .id = manifest.id,
+            .started = true,
             .child = try sandbox.spawn(a, io, config, .{
                 .argv = &.{ node, script, "--worker", manifest.id },
                 .cwd = cwd,
@@ -56,12 +131,46 @@ pub const Worker = struct {
             }),
         };
         errdefer self.deinit();
-        for ([_]std.Io.File{ self.child.stdin.?, self.child.stdout.? }) |file| {
+        for ([_]std.Io.File{ self.child.?.stdin.?, self.child.?.stdout.? }) |file| {
             const flags: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
             if (std.c.fcntl(file.handle, std.posix.F.SETFL, flags) < 0) return error.PluginProtocolFault;
         }
         try self.handshake(manifest.id, cancel);
         return self;
+    }
+
+    /// Lazily spawns, handshakes, sets up, and opens the current session scope on first demand.
+    pub fn ensureStarted(self: *Worker, view: Session, cancel: ?agent.model.Cancel) !void {
+        if (self.faulted or self.stopped_cleanly) return error.PluginUnavailable;
+        if (self.started) return;
+        const cfg = self.lazy_config orelse return error.PluginUnavailable;
+        var live = Worker.start(self.a, self.io, cfg.node, cfg.script, cfg.cwd, cfg.sandbox, cfg.manifest, cfg.process_auth, cfg.load_auth, cancel) catch |err| {
+            self.faulted = true;
+            return if (err == error.FileNotFound) error.PluginNodeMissing else err;
+        };
+        self.child = live.child;
+        live.child = null;
+        live.stopped_cleanly = true;
+        self.started = true;
+        errdefer self.quarantine();
+        const reply = try self.setup(cfg.manifest, cancel);
+        defer reply.deinit();
+        if (reply.result() == .object) {
+            self.hooks = Hooks.parse(reply.result().object.get("hooks")) catch self.hooks;
+        }
+        if (view.id.len > 0) {
+            try self.sendSessionOpen(view, "startup");
+        }
+    }
+
+    fn sendSessionOpen(self: *Worker, view: Session, reason: []const u8) !void {
+        const reply = try self.request("session_open", .{ .session = view, .reason = reason }, 2000, null, null);
+        defer reply.deinit();
+        if (reply.result() != .null) {
+            self.quarantine();
+            return error.PluginProtocolFault;
+        }
+        self.session_opened = true;
     }
 
     fn handshake(self: *Worker, id: []const u8, cancel: ?agent.model.Cancel) !void {
@@ -109,15 +218,31 @@ pub const Worker = struct {
     }
 
     pub fn session(self: *Worker, op: enum { session_open, session_close }, view: Session, reason: []const u8) !void {
-        const reply = try self.request(@tagName(op), .{ .session = view, .reason = reason }, 2000, null, null);
-        defer reply.deinit();
-        if (reply.result() != .null) {
-            self.quarantine();
-            return error.PluginProtocolFault;
+        switch (op) {
+            .session_open => {
+                if (!self.started) {
+                    if (self.hooks.known and !self.hooks.session_open) return;
+                    try self.ensureStarted(view, null);
+                    return;
+                }
+                try self.sendSessionOpen(view, reason);
+            },
+            .session_close => {
+                if (!self.started or !self.session_opened) return;
+                const reply = try self.request("session_close", .{ .session = view, .reason = reason }, 2000, null, null);
+                defer reply.deinit();
+                self.session_opened = false;
+                if (reply.result() != .null) {
+                    self.quarantine();
+                    return error.PluginProtocolFault;
+                }
+            },
         }
     }
 
     pub fn turnEnd(self: *Worker, view: Session, reason: []const u8, has_tool_calls: bool) !void {
+        if (self.hooks.known and !self.hooks.turn_end) return;
+        if (!self.started) try self.ensureStarted(view, null);
         const reply = try self.request("turn_end", .{
             .session = view,
             .reason = reason,
@@ -131,6 +256,8 @@ pub const Worker = struct {
     }
 
     pub fn toolResult(self: *Worker, view: Session, tool: []const u8, is_error: bool, summary: []const u8) !void {
+        if (self.hooks.known and !self.hooks.tool_result) return;
+        if (!self.started) try self.ensureStarted(view, null);
         const reply = try self.request("tool_result", .{
             .session = view,
             .tool = tool,
@@ -145,7 +272,7 @@ pub const Worker = struct {
     }
 
     pub fn dispose(self: *Worker) !void {
-        if (self.faulted or self.stopped_cleanly or !self.started_setup) return;
+        if (!self.started or self.faulted or self.stopped_cleanly or !self.started_setup) return;
         const reply = try self.request("dispose", std.json.Value{ .object = .empty }, 2000, null, null);
         defer reply.deinit();
         if (reply.result() != .null) return error.PluginProtocolFault;
@@ -195,7 +322,8 @@ pub const Worker = struct {
 
     fn checkIdle(self: *Worker) !void {
         if (self.pending.items.len != 0) return error.PluginProtocolFault;
-        var fds = [_]std.posix.pollfd{.{ .fd = self.child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const child = self.child orelse return error.PluginUnavailable;
+        var fds = [_]std.posix.pollfd{.{ .fd = child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 }};
         if (try std.posix.poll(&fds, 0) != 0) return error.PluginProtocolFault;
     }
 
@@ -255,7 +383,7 @@ pub const Worker = struct {
     }
 
     fn writeFrame(self: *Worker, bytes: []const u8, deadline: i64, cancel: ?agent.model.Cancel) !void {
-        const fd = self.child.stdin.?.handle;
+        const fd = (self.child orelse return error.PluginUnavailable).stdin.?.handle;
         var offset: usize = 0;
         while (offset < bytes.len) {
             try self.awaitFd(fd, std.posix.POLL.OUT, deadline, cancel);
@@ -272,7 +400,7 @@ pub const Worker = struct {
     }
 
     fn readFrame(self: *Worker, deadline: i64, cancel: ?agent.model.Cancel) !std.json.Parsed(std.json.Value) {
-        const fd = self.child.stdout.?.handle;
+        const fd = (self.child orelse return error.PluginUnavailable).stdout.?.handle;
         while (true) {
             if (isCanceled(cancel)) return error.Canceled;
             if (self.now() >= deadline) return error.PluginTimeout;
@@ -311,18 +439,26 @@ pub const Worker = struct {
     }
 
     fn stop(self: *Worker) !void {
-        const pid = self.child.id orelse return;
-        if (self.child.stdin) |file| file.close(self.io);
-        if (self.child.stdout) |file| file.close(self.io);
-        self.child.stdin = null;
-        self.child.stdout = null;
+        if (self.child == null) {
+            self.stopped_cleanly = true;
+            return;
+        }
+        const child = &self.child.?;
+        const pid = child.id orelse {
+            self.stopped_cleanly = true;
+            return;
+        };
+        if (child.stdin) |file| file.close(self.io);
+        if (child.stdout) |file| file.close(self.io);
+        child.stdin = null;
+        child.stdout = null;
         std.posix.kill(-pid, .KILL) catch {};
         std.posix.kill(pid, .KILL) catch {};
         const deadline = self.now() + 5000;
         while (self.now() < deadline) {
             const result = std.c.waitpid(pid, null, std.posix.W.NOHANG);
             if (result == pid) {
-                self.child.id = null;
+                child.id = null;
                 self.stopped_cleanly = true;
                 self.pending.clearRetainingCapacity();
                 return;
@@ -341,6 +477,7 @@ pub const Command = struct {
 
     pub fn run(self: Command, a: std.mem.Allocator, view: Session, args: []const u8, cancel: ?agent.model.Cancel, progress: ?Worker.Progress) !agent.ToolResult {
         if (args.len > 8192 or !std.unicode.utf8ValidateSlice(args)) return error.PluginInvalidArguments;
+        if (!self.worker.started) try self.worker.ensureStarted(view, cancel);
         const reply = try self.worker.request("command_execute", .{ .name = self.local, .arguments = args, .session = view }, 60000, cancel, progress);
         defer reply.deinit();
         const result = reply.result();
@@ -365,6 +502,7 @@ pub const Entry = struct {
         if (self.worker.faulted) return error.PluginUnavailable;
         var bounds: Bounds = .{};
         bounds.check(arguments, 0) catch return error.PluginInvalidArguments;
+        if (!self.worker.started) try self.worker.ensureStarted(self.session.*, ctx.cancel);
         const reply = try self.worker.request("tool_execute", .{ .name = self.local_name, .callId = ctx.call_id, .arguments = arguments, .session = self.session.* }, 60000, ctx.cancel, if (ctx.on_update) |emit| .{ .context = ctx.update_context, .emit = emit } else null);
         defer reply.deinit();
         const result = reply.result();
@@ -389,7 +527,11 @@ pub const Entry = struct {
 /// Catalog construction uses the harness arena. No tool is published until the
 /// caller has staged all workers and merged all catalogs successfully.
 pub fn combine(a: std.mem.Allocator, worker: *Worker, session: *const Session, manifest: Manifest, ready: std.json.Value, existing: []const agent.Tool, catalog: *std.ArrayList(Command)) ![]agent.Tool {
-    if (ready != .object or ready.object.count() != 2) return error.PluginInvalidCatalog;
+    if (ready != .object) return error.PluginInvalidCatalog;
+    const hooks_field = ready.object.get("hooks");
+    const expected_fields: usize = if (hooks_field != null) 3 else 2;
+    if (ready.object.count() != expected_fields) return error.PluginInvalidCatalog;
+    worker.hooks = try Hooks.parse(hooks_field);
     const tools = ready.object.get("tools") orelse return error.PluginInvalidCatalog;
     const commands = ready.object.get("commands") orelse return error.PluginInvalidCatalog;
     if (tools != .array or commands != .array or tools.array.items.len > 32 or commands.array.items.len > 32) return error.PluginInvalidCatalog;
@@ -560,7 +702,7 @@ test "worker deadline drains a late response and quarantines duplicates or missi
             else => return err,
         };
         defer worker.deinit();
-        const pid = worker.child.id.?;
+        const pid = worker.child.?.id.?;
         try expectWorkerError(error.PluginTimeout, worker.request(op, payload, 100, null, null));
         if (eql(op, "late")) {
             const reply = try worker.request("probe", payload, 2000, null, null);
@@ -575,7 +717,7 @@ test "worker deadline drains a late response and quarantines duplicates or missi
                 try std.testing.expectEqual(@as(u64, 2), worker.next_id);
             }
             try std.testing.expect(worker.faulted);
-            try std.testing.expect(worker.child.id == null);
+            try std.testing.expect(worker.child.?.id == null);
             const reaped = std.c.waitpid(pid, null, std.posix.W.NOHANG);
             try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(reaped));
             try expectWorkerError(error.PluginUnavailable, worker.request("probe", payload, 2000, null, null));
@@ -586,4 +728,8 @@ test "worker deadline drains a late response and quarantines duplicates or missi
 fn expectWorkerError(expected: anyerror, outcome: anyerror!Reply) !void {
     if (outcome) |reply| reply.deinit() else |err| return std.testing.expectEqual(expected, err);
     return error.TestExpectedError;
+}
+
+test {
+    _ = cache;
 }

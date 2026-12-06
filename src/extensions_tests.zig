@@ -89,3 +89,26 @@ test "Zig extension bridge kills an unresponsive host on deadline" {
     try std.testing.expect(host.closed);
     try std.testing.expect(host.child.id == null);
 }
+
+test "Zig extension bridge fails fast and terminates on immediate host exit or load rejection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "exit-immediately.sh", .data = "exit 1\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "reject-load.sh", .data = "read line; printf '{\"id\":1,\"ok\":false,\"kind\":\"rejected\",\"error\":\"ExtensionLoadFailed\"}\\n'; sleep 30\n" });
+    const cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    defer a.free(cwd);
+
+    const exit_script = try std.fs.path.join(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path, "exit-immediately.sh" });
+    defer a.free(exit_script);
+    var host1 = try extensions.Host.start(a, std.testing.io, .{ .node_exe = "/bin/sh", .host_script = exit_script, .sdk_directory = "/unused", .cwd = cwd, .timeout_ms = 5000 });
+    defer host1.deinit();
+    try std.testing.expectError(error.ExtensionHostDisconnected, host1.load(&.{exit_script}));
+    try std.testing.expect(host1.closed);
+
+    const reject_script = try std.fs.path.join(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path, "reject-load.sh" });
+    defer a.free(reject_script);
+    var host2 = try extensions.Host.start(a, std.testing.io, .{ .node_exe = "/bin/sh", .host_script = reject_script, .sdk_directory = "/unused", .cwd = cwd, .timeout_ms = 5000 });
+    defer host2.deinit();
+    try std.testing.expectError(error.ExtensionHostRejected, host2.load(&.{reject_script}));
+    try std.testing.expect(host2.closed);
+}
