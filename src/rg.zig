@@ -114,9 +114,11 @@ pub fn grep(a: std.mem.Allocator, io: std.Io, options: GrepOptions) !Result {
     const stat = try std.Io.Dir.cwd().statFile(io, root, .{});
     const directory = stat.kind == .directory;
     const cwd = if (directory) root else std.fs.path.dirname(root) orelse "/";
+    const rg_exe = try resolveSearchExecutable(a, io, options.sandbox.parent_environ, &.{"rg"}) orelse return error.RipgrepNotInstalled;
+    defer a.free(rg_exe);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(a);
-    try argv.appendSlice(a, &.{ "rg", "--no-config", "--json", "--line-number", "--color=never", "--hidden" });
+    try argv.appendSlice(a, &.{ rg_exe, "--no-config", "--json", "--line-number", "--color=never", "--hidden" });
     if (options.ignore_case) try argv.append(a, "--ignore-case");
     if (options.literal) try argv.append(a, "--fixed-strings");
     var glob: ?[]u8 = null;
@@ -220,9 +222,11 @@ pub fn find(a: std.mem.Allocator, io: std.Io, options: FindOptions) !Result {
     const limit = @max(options.limit, 1);
     const max_results = try std.fmt.allocPrint(a, "{d}", .{limit + 1});
     defer a.free(max_results);
+    const fd_exe = try resolveSearchExecutable(a, io, options.sandbox.parent_environ, &.{ "fd", "fdfind" }) orelse return error.FdNotInstalled;
+    defer a.free(fd_exe);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(a);
-    try argv.appendSlice(a, &.{ "fd", "--color=never", "--hidden", "--print0" });
+    try argv.appendSlice(a, &.{ fd_exe, "--color=never", "--hidden", "--print0" });
     if (!try insideGit(a, io, root)) try argv.append(a, "--no-require-git");
     try argv.appendSlice(a, &.{ "--glob", "--max-results", max_results });
     if (has_path) try argv.append(a, "--full-path");
@@ -428,6 +432,54 @@ fn utf16Prefix(text: []const u8, max_units: usize) usize {
         pos += size;
     }
     return pos;
+}
+
+fn resolveSearchExecutable(
+    a: std.mem.Allocator,
+    io: std.Io,
+    parent_env: ?*const std.process.Environ.Map,
+    candidates: []const []const u8,
+) !?[]u8 {
+    const path_env: []const u8 = if (parent_env) |env|
+        (env.get("PATH") orelse "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+    else
+        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+    for (candidates) |name| {
+        var it = std.mem.splitScalar(u8, path_env, ':');
+        while (it.next()) |dir| {
+            if (dir.len == 0) continue;
+            const full = try std.fs.path.join(a, &.{ dir, name });
+            const st = std.Io.Dir.cwd().statFile(io, full, .{}) catch {
+                a.free(full);
+                continue;
+            };
+            if (st.kind == .file and (st.permissions.toMode() & 0o111) != 0) {
+                return full;
+            }
+            a.free(full);
+        }
+    }
+    return null;
+}
+
+test "resolveSearchExecutable falls back from fd to fdfind on PATH" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fdfind", .data = "#!/bin/sh\nexit 0\n" });
+    var f = try tmp.dir.openFile(io, "fdfind", .{});
+    try f.setPermissions(io, .fromMode(0o755));
+    f.close(io);
+    const bin_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(bin_dir);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PATH", bin_dir);
+    const found = (try resolveSearchExecutable(a, io, &env, &.{ "fd", "fdfind" })).?;
+    defer a.free(found);
+    try std.testing.expect(std.mem.endsWith(u8, found, "/fdfind"));
+    try std.testing.expect((try resolveSearchExecutable(a, io, &env, &.{"rg"})) == null);
 }
 
 test "directory listing includes hidden files and directory suffixes" {
