@@ -172,8 +172,12 @@ pub const Worker = struct {
             self.faulted = true;
             return if (err == error.FileNotFound and cfg.manifest.runtime == .node) error.PluginNodeMissing else err;
         };
+        defer live.deinit();
         self.child = live.child;
         live.child = null;
+        self.pending.deinit(self.a);
+        self.pending = live.pending;
+        live.pending = .empty;
         live.stopped_cleanly = true;
         self.started = true;
         errdefer self.quarantine();
@@ -788,6 +792,47 @@ test "worker deadline drains a late response and quarantines duplicates or missi
             try expectWorkerError(error.PluginUnavailable, worker.request("probe", payload, 2000, null, null));
         }
     }
+}
+
+test "lazy worker ensureStarted transfers handshake buffer without leaking" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const path = std.testing.environ.getPosix("PATH") orelse return error.SkipZigTest;
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    try env.put("PATH", path);
+    const host = try std.Io.Dir.cwd().realPathFileAlloc(io, "scripts/zpi-worker-fixture.mjs", a);
+    defer a.free(host);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+    const manifest: Manifest = .{ .id = "lazy-fixture", .version = "1.0.0", .directory = cwd, .entry = host };
+    const load_auth: agent.security.Authorization = .{
+        .request = .{ .capability = .extension_load, .source = .typescript, .target = .{ .kind = .plugin, .value = manifest.id } },
+        .result = .{ .decision = .allow, .policy_source = .invocation, .reason = "fixture" },
+        .event_id = null,
+    };
+    var process_auth = load_auth;
+    process_auth.request = .{ .capability = .process_exec, .source = .typescript, .target = .{ .kind = .command, .value = "node" } };
+
+    var worker = Worker.initLazy(a, io, .{
+        .node = "node",
+        .script = host,
+        .cwd = cwd,
+        .sandbox = .{ .parent_environ = &env },
+        .manifest = manifest,
+        .process_auth = process_auth,
+        .load_auth = load_auth,
+    }, .{ .session_open = true, .known = true });
+    defer worker.deinit();
+
+    worker.ensureStarted(.{ .id = "sess-1", .cwd = cwd }, null) catch |err| switch (err) {
+        error.PluginNodeMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    try std.testing.expect(worker.started);
+    try std.testing.expect(worker.session_opened);
 }
 
 fn expectWorkerError(expected: anyerror, outcome: anyerror!Reply) !void {

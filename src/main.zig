@@ -349,13 +349,15 @@ fn run(init: std.process.Init) !void {
     // explicit --security-policy requirement from settings.
     const security_policy = options.security_policy_file orelse if (security_mode == .secure and !options.unattended) settings.security_policy else null;
     const audit_log = options.audit_log orelse settings.audit_log;
+    const requested_sandbox_mode = options.sandbox_mode orelse settings.sandbox_mode;
+    const requested_sandbox_network = options.sandbox_network orelse settings.sandbox_network;
     // Resolve provider/model and credential presence before launching MCP or
     // plugin resources. This path never refreshes OAuth or performs network IO.
     const may_inherit_session_route = (options.session != null or options.continue_session) and options.provider == null and options.model == null;
     if ((prompt.len > 0 or images.len > 0) and !may_inherit_session_route and security_mode == .compatibility and
         security_policy == null and options.allow_capabilities.items.len == 0 and
         options.request_capabilities.items.len == 0 and options.session_capabilities.items.len == 0 and
-        audit_log == null and options.sandbox_mode == null and !options.unattended)
+        audit_log == null and requested_sandbox_mode == null and !options.unattended)
     {
         try validateLocalProviderConfig(a, init.io, init.environ_map, host_cwd, options);
     } else if (options.mode == .interactive and input_tty and output_tty and
@@ -545,9 +547,10 @@ fn run(init: std.process.Init) !void {
         .session_capabilities = options.session_capabilities.items,
         .security_policy_file = security_policy,
         .audit_log = audit_log,
-        .sandbox_mode = options.sandbox_mode,
-        .sandbox_network = options.sandbox_network,
+        .sandbox_mode = requested_sandbox_mode,
+        .sandbox_network = requested_sandbox_network,
         .sandbox_backend = options.sandbox_backend,
+        .sandbox_extra_write_paths = settings.sandbox_extra_write_paths,
         .env_isolation = options.env_isolation,
         .env_allow = options.env_allow.items,
         .subagent_isolation = if (options.subagent_isolation) |iso| switch (iso) {

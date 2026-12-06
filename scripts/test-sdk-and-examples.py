@@ -1192,12 +1192,15 @@ def test_v034_downloads_zig_init_and_self_update(zpi_bin: Path, tmp: Path):
 
 
 def test_v036_default_subagent_and_workspace_sandbox(zpi_bin: Path, tmp: Path):
-    """Verify v0.3.6 defaults: subagent enabled by default + compatibility workspace-write sandbox."""
+    """Verify default subagent, compatibility workspace-write + /tmp sandbox, and settings.json sandbox options."""
     agent_dir = tmp / "agent_v036"
     home_dir = tmp / "home_v036"
     ws = tmp / "ws_v036"
-    outside = tmp / "outside_v036"
-    for d in (agent_dir, home_dir, ws, outside):
+    cache_tmp = ROOT / ".zig-cache" / "tmp"
+    cache_tmp.mkdir(parents=True, exist_ok=True)
+    outside_td = tempfile.TemporaryDirectory(prefix="zpi-outside-v036-", dir=str(cache_tmp))
+    outside = Path(outside_td.name)
+    for d in (agent_dir, home_dir, ws):
         d.mkdir(parents=True, exist_ok=True)
     env = base_env(agent_dir, home_dir)
 
@@ -1207,8 +1210,11 @@ def test_v036_default_subagent_and_workspace_sandbox(zpi_bin: Path, tmp: Path):
     assert "subagent: enabled by default (isolation: auto" in r_doc.stdout, r_doc.stdout
     assert "default: workspace-write when available" in r_doc.stdout, r_doc.stdout
 
-    # 2. Verify subagent is in default tool list and OS sandbox blocks out-of-workspace writes in default mode.
+    # 2. Verify subagent is in default tool list, /tmp write succeeds, and non-tmp outside write is blocked.
     outside_target = outside / "escaped.txt"
+    tmp_probe = Path("/tmp") / f"zpi-compat-tmp-{os.getpid()}.txt"
+    if tmp_probe.exists():
+        tmp_probe.unlink()
     seen_tools = []
     phase = {"mode": "default"}
 
@@ -1217,9 +1223,19 @@ def test_v036_default_subagent_and_workspace_sandbox(zpi_bin: Path, tmp: Path):
         if phase["mode"] == "default":
             if not has_tool_result:
                 seen_tools.extend(t["function"]["name"] for t in body.get("tools", []))
-                send_tool_call(h, "c_escape", "bash", {"command": f"echo pwn > {outside_target}"})
+                send_tool_call(
+                    h,
+                    "c_escape",
+                    "bash",
+                    {"command": f"printf ok > {tmp_probe} && echo pwn > {outside_target}"},
+                )
             else:
                 send_text(h, "sandbox-default-checked")
+        elif phase["mode"] == "extra_write":
+            if not has_tool_result:
+                send_tool_call(h, "c_extra", "bash", {"command": f"echo extra > {outside_target}"})
+            else:
+                send_text(h, "sandbox-extra-ok")
         else:
             if not has_tool_result:
                 send_tool_call(h, "c_allow", "bash", {"command": f"echo allowed > {outside_target}"})
@@ -1241,10 +1257,31 @@ def test_v036_default_subagent_and_workspace_sandbox(zpi_bin: Path, tmp: Path):
         )
         assert r.returncode == 0 and "sandbox-default-checked" in r.stdout, (r.stdout, r.stderr)
         assert "subagent" in seen_tools, seen_tools
+        assert tmp_probe.exists() and tmp_probe.read_text("utf-8") == "ok", "default compatibility sandbox should allow /tmp writes"
         if "sandbox:  unavailable" not in r_doc.stdout:
             assert not outside_target.exists(), f"default workspace-write sandbox failed to block write to {outside_target}"
 
-        # 3. Verify explicit `--sandbox off` opts out of OS write confinement.
+        # 3. Verify settings.json sandboxExtraWritePaths allows writing to configured outside path.
+        (agent_dir / "settings.json").write_text(
+            json.dumps({"sandboxExtraWritePaths": [str(outside)]}),
+            encoding="utf-8",
+        )
+        phase["mode"] = "extra_write"
+        r_extra = subprocess.run(
+            [
+                str(zpi_bin), "-p", "--no-session",
+                "--provider", "openai", "--model", "gpt-test",
+                "--endpoint", ep, "--api-key", "test",
+                "check sandboxExtraWritePaths",
+            ],
+            cwd=str(ws), env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert r_extra.returncode == 0 and "sandbox-extra-ok" in r_extra.stdout, (r_extra.stdout, r_extra.stderr)
+        assert outside_target.exists() and "extra" in outside_target.read_text("utf-8"), "sandboxExtraWritePaths did not allow write"
+        outside_target.unlink()
+        (agent_dir / "settings.json").unlink()
+
+        # 4. Verify explicit `--sandbox off` opts out of OS write confinement.
         phase["mode"] = "off"
         r_off = subprocess.run(
             [
@@ -1259,6 +1296,9 @@ def test_v036_default_subagent_and_workspace_sandbox(zpi_bin: Path, tmp: Path):
         assert outside_target.exists() and "allowed" in outside_target.read_text("utf-8"), "explicit --sandbox off did not allow write"
     finally:
         server.shutdown()
+        if tmp_probe.exists():
+            tmp_probe.unlink()
+        outside_td.cleanup()
 
     print("[PASS] test_v036_default_subagent_and_workspace_sandbox")
 

@@ -26,6 +26,8 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     }
   } else if (frame.type === 'request' && !pending) {
     if (frame.op === 'probe') send(response(frame.id, 'reused'));
+    else if (frame.op === 'setup') send(response(frame.id, { tools: [], commands: [], hooks: ['session_open'] }));
+    else if (frame.op === 'session_open') send(response(frame.id, null));
     else pending = frame;
   } else {
     process.exit(3);

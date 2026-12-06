@@ -47,6 +47,9 @@ pub const Settings = struct {
     security_mode: zpi.security.Mode = .compatibility,
     audit_log: ?[]const u8 = null,
     security_policy: ?[]const u8 = null,
+    sandbox_mode: ?zpi.sandbox.Mode = null,
+    sandbox_network: ?zpi.sandbox.Network = null,
+    sandbox_extra_write_paths: []const []const u8 = &.{},
     image_paste_max_bytes: usize = 2 * 1024 * 1024,
     default_thinking_level: ?zpi.model.ThinkingLevel = null,
     model_thinking_levels: []const ModelThinkingEntry = &.{},
@@ -104,6 +107,13 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, launch_cwd: []const u8, en
         const base = std.fs.path.dirname(settings_path) orelse launch_cwd;
         if (settings.audit_log) |value| settings.audit_log = try resolveSettingPath(allocator, base, env, value);
         if (settings.security_policy) |value| settings.security_policy = try resolveSettingPath(allocator, base, env, value);
+        if (settings.sandbox_extra_write_paths.len > 0) {
+            const resolved_paths = try allocator.alloc([]const u8, settings.sandbox_extra_write_paths.len);
+            for (settings.sandbox_extra_write_paths, resolved_paths) |value, *dst| {
+                dst.* = try resolveSettingPath(allocator, base, env, value);
+            }
+            settings.sandbox_extra_write_paths = resolved_paths;
+        }
         if (settings.plugins.len > 0) {
             const resolved_plugins = try allocator.alloc([]const u8, settings.plugins.len);
             for (settings.plugins, resolved_plugins) |value, *dst| {
@@ -192,6 +202,23 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
     if (obj.get("securityPolicy")) |v| {
         if (v != .string or v.string.len == 0) return error.InvalidSettings;
         out.security_policy = v.string;
+    }
+    if (obj.get("sandboxMode")) |v| {
+        if (v != .string) return error.InvalidSettings;
+        out.sandbox_mode = zpi.sandbox.Mode.parse(v.string) orelse return error.InvalidSettings;
+    }
+    if (obj.get("sandboxNetwork")) |v| {
+        if (v != .string) return error.InvalidSettings;
+        out.sandbox_network = zpi.sandbox.Network.parse(v.string) orelse return error.InvalidSettings;
+    }
+    if (obj.get("sandboxExtraWritePaths")) |v| {
+        if (v != .array or v.array.items.len > 32) return error.InvalidSettings;
+        var list = try allocator.alloc([]const u8, v.array.items.len);
+        for (v.array.items, 0..) |item, i| {
+            if (item != .string or item.string.len == 0 or std.mem.indexOfScalar(u8, item.string, 0) != null or !std.unicode.utf8ValidateSlice(item.string)) return error.InvalidSettings;
+            list[i] = item.string;
+        }
+        out.sandbox_extra_write_paths = list;
     }
     if (obj.get("collapseToolOutput")) |v| {
         if (v != .bool) return error.InvalidSettings;
@@ -398,6 +425,9 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
         \\  "securityMode": "secure",
         \\  "auditLog": "~/zpi-audit.jsonl",
         \\  "securityPolicy": "policy.json",
+        \\  "sandboxMode": "workspace-write",
+        \\  "sandboxNetwork": "on",
+        \\  "sandboxExtraWritePaths": ["~/shared-cache", "./extra-out"],
         \\  "collapseThinking": false,
         \\  "collapseToolOutput": false,
         \\  "imagePasteMaxBytes": 1048576,
@@ -439,6 +469,11 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
     try std.testing.expectEqual(zpi.security.Mode.secure, s.security_mode);
     try std.testing.expectEqualStrings("/fixture-home/zpi-audit.jsonl", s.audit_log.?);
     try std.testing.expect(std.mem.endsWith(u8, s.security_policy.?, "/policy.json"));
+    try std.testing.expectEqual(zpi.sandbox.Mode.workspace_write, s.sandbox_mode.?);
+    try std.testing.expectEqual(zpi.sandbox.Network.on, s.sandbox_network.?);
+    try std.testing.expectEqual(@as(usize, 2), s.sandbox_extra_write_paths.len);
+    try std.testing.expectEqualStrings("/fixture-home/shared-cache", s.sandbox_extra_write_paths[0]);
+    try std.testing.expect(std.mem.endsWith(u8, s.sandbox_extra_write_paths[1], "/extra-out"));
     try std.testing.expectEqual(@as(?bool, false), s.collapse_thinking);
     try std.testing.expectEqual(@as(usize, 1_048_576), s.image_paste_max_bytes);
     try std.testing.expect(!s.collapse_tool_output);

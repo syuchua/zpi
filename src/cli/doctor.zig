@@ -58,7 +58,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     try nodeReport(io, a, writer, options, &warnings);
     try pluginsAndHooksReport(io, a, writer, options);
     const sandbox_status = if (zpi.sandbox.detectBackend(io, .auto)) |backend| @tagName(backend) else |_| "unavailable";
-    try writer.print("  sandbox:  {s} (default: workspace-write when available; override with --sandbox off|read-only|workspace-write)\n", .{sandbox_status});
+    try writer.print("  sandbox:  {s} (default: workspace-write when available, + /tmp in compatibility mode; override with --sandbox or settings.json)\n", .{sandbox_status});
     try subagentReport(io, a, writer, options);
     try writer.print("  policy:   project resources {s}; project files remain untrusted data and MCP commands are never run by doctor\n", .{
         if (options.trust_project or options.trust_project_skills or options.trust_project_prompts or options.trust_project_mcp or options.enable_project_context)

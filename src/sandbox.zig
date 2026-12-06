@@ -239,6 +239,22 @@ pub fn resolveToolPath(
             defer a.free(extra_canon);
             if (isWithinSubtree(canonical, extra_canon)) return canonical;
         }
+        if (config.mode == .workspace_write and !config.restrict_reads) {
+            if (canonicalizePath(a, io, cwd, "/tmp", false)) |tmp_canon| {
+                defer a.free(tmp_canon);
+                if (isSafeSystemTempDir(tmp_canon) and isWithinSubtree(canonical, tmp_canon)) return canonical;
+            } else |_| {}
+            if (config.parent_environ) |env| {
+                if (env.get("TMPDIR")) |tmpdir| {
+                    if (tmpdir.len > 0) {
+                        if (canonicalizePath(a, io, cwd, tmpdir, false)) |td_canon| {
+                            defer a.free(td_canon);
+                            if (isSafeSystemTempDir(td_canon) and isWithinSubtree(canonical, td_canon)) return canonical;
+                        } else |_| {}
+                    }
+                }
+            }
+        }
     } else {
         for (config.extra_read_paths) |extra| {
             const extra_canon = canonicalizePath(a, io, cwd, extra, false) catch continue;
@@ -615,6 +631,45 @@ const PreparedCommand = struct {
     }
 };
 
+fn isSafeSystemTempDir(canon: []const u8) bool {
+    if (std.mem.eql(u8, canon, "/tmp") or std.mem.startsWith(u8, canon, "/tmp/")) return true;
+    if (std.mem.eql(u8, canon, "/private/tmp") or std.mem.startsWith(u8, canon, "/private/tmp/")) return true;
+    if (std.mem.eql(u8, canon, "/var/tmp") or std.mem.startsWith(u8, canon, "/var/tmp/")) return true;
+    if (std.mem.eql(u8, canon, "/private/var/tmp") or std.mem.startsWith(u8, canon, "/private/var/tmp/")) return true;
+    if (std.mem.startsWith(u8, canon, "/var/folders/") or std.mem.startsWith(u8, canon, "/private/var/folders/")) return true;
+    if (std.mem.startsWith(u8, canon, "/run/user/")) return true;
+    return false;
+}
+
+fn appendUniquePath(a: std.mem.Allocator, list: *std.ArrayList([]const u8), path: []const u8) !void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, path)) return;
+    }
+    try list.append(a, path);
+}
+
+fn appendDefaultTempWritePaths(
+    a: std.mem.Allocator,
+    io: std.Io,
+    config: Config,
+    cwd_canon: []const u8,
+    writes: *std.ArrayList([]const u8),
+) !void {
+    if (config.mode != .workspace_write or config.restrict_reads) return;
+    if (canonicalizePath(a, io, cwd_canon, "/tmp", false)) |tmp_canon| {
+        if (isSafeSystemTempDir(tmp_canon)) try appendUniquePath(a, writes, tmp_canon);
+    } else |_| {}
+    if (config.parent_environ) |env| {
+        if (env.get("TMPDIR")) |tmpdir| {
+            if (tmpdir.len > 0) {
+                if (canonicalizePath(a, io, cwd_canon, tmpdir, false)) |td_canon| {
+                    if (isSafeSystemTempDir(td_canon)) try appendUniquePath(a, writes, td_canon);
+                } else |_| {}
+            }
+        }
+    }
+}
+
 fn prepareCommand(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -671,18 +726,19 @@ fn prepareCommand(
     var writes: std.ArrayList([]const u8) = .empty;
     for (config.extra_write_paths) |p| {
         const c = canonicalizePath(a, io, cwd_canon, p, false) catch continue;
-        try writes.append(a, c);
+        try appendUniquePath(a, &writes, c);
     }
     for (call_extra_writes) |p| {
         const c = canonicalizePath(a, io, cwd_canon, p, false) catch continue;
-        try writes.append(a, c);
+        try appendUniquePath(a, &writes, c);
     }
     if (config.sandbox_tmp_dir) |d| {
-        if (canonicalizePath(a, io, cwd_canon, d, false)) |c| try writes.append(a, c) else |_| {}
+        if (canonicalizePath(a, io, cwd_canon, d, false)) |c| try appendUniquePath(a, &writes, c) else |_| {}
     }
     if (config.sandbox_home_dir) |d| {
-        if (canonicalizePath(a, io, cwd_canon, d, false)) |c| try writes.append(a, c) else |_| {}
+        if (canonicalizePath(a, io, cwd_canon, d, false)) |c| try appendUniquePath(a, &writes, c) else |_| {}
     }
+    try appendDefaultTempWritePaths(a, io, config, cwd_canon, &writes);
 
     const wrapped_argv = switch (backend) {
         .seatbelt => blk: {
@@ -1289,4 +1345,60 @@ test "macos seatbelt blocks out-of-workspace writes and strips secret env vars" 
     }
     try std.testing.expect(bad_res.term != .exited or bad_res.term.exited != 0);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, escape_path, .{}));
+
+    // 3. Compatibility mode (!restrict_reads) allows writing to /tmp while still blocking non-tmp outside dirs.
+    const compat_cfg: Config = .{
+        .mode = .workspace_write,
+        .network = .on,
+        .backend = .seatbelt,
+        .env_isolation = .inherit,
+        .restrict_reads = false,
+        .workspace = ws,
+        .parent_environ = &parent,
+    };
+    const tmp_ok = try run(a, io, compat_cfg, .{
+        .argv = &.{ "/bin/sh", "-c", "f=$(mktemp /tmp/zpi-sb-test.XXXXXX) && printf ok > \"$f\" && cat \"$f\" && rm -f \"$f\"" },
+        .cwd = ws,
+    });
+    defer {
+        a.free(tmp_ok.stdout);
+        a.free(tmp_ok.stderr);
+    }
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tmp_ok.term);
+    try std.testing.expectEqualStrings("ok", tmp_ok.stdout);
+
+    const compat_bad = try run(a, io, compat_cfg, .{
+        .argv = &.{ "/bin/sh", "-c", cmd },
+        .cwd = ws,
+    });
+    defer {
+        a.free(compat_bad.stdout);
+        a.free(compat_bad.stderr);
+    }
+    try std.testing.expect(compat_bad.term != .exited or compat_bad.term.exited != 0);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, escape_path, .{}));
+}
+
+test "system temp dir guard and compatibility /tmp tool path policy" {
+    try std.testing.expect(isSafeSystemTempDir("/tmp"));
+    try std.testing.expect(isSafeSystemTempDir("/private/tmp"));
+    try std.testing.expect(isSafeSystemTempDir("/private/var/folders/ab/cd/T"));
+    try std.testing.expect(!isSafeSystemTempDir("/"));
+    try std.testing.expect(!isSafeSystemTempDir("/Users/alice"));
+    try std.testing.expect(!isSafeSystemTempDir("/etc"));
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(ws);
+
+    const strict_cfg: Config = .{ .mode = .workspace_write, .workspace = ws, .restrict_reads = true };
+    try std.testing.expectError(error.PathOutsideWorkspace, resolveToolPath(a, io, strict_cfg, ws, "/tmp/zpi-strict-denied.txt", true));
+
+    const compat_cfg: Config = .{ .mode = .workspace_write, .workspace = ws, .restrict_reads = false };
+    const resolved = try resolveToolPath(a, io, compat_cfg, ws, "/tmp/zpi-compat-allowed.txt", true);
+    defer a.free(resolved);
+    try std.testing.expect(std.mem.endsWith(u8, resolved, "/zpi-compat-allowed.txt"));
 }

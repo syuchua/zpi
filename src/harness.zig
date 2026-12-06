@@ -106,6 +106,7 @@ pub const Options = struct {
     sandbox_mode: ?zpi.sandbox.Mode = null,
     sandbox_network: ?zpi.sandbox.Network = null,
     sandbox_backend: zpi.sandbox.Backend = .auto,
+    sandbox_extra_write_paths: []const []const u8 = &.{},
     env_isolation: ?zpi.sandbox.EnvIsolation = null,
     env_allow: []const []const u8 = &.{},
     subagent_isolation: ?SubagentIsolation = null,
@@ -622,6 +623,10 @@ pub const Harness = struct {
             if (!zpi.sandbox.validateEnvVarName(entry)) return error.InvalidEnvAllowlist;
             dst.* = try a.dupe(u8, entry);
         }
+        const extra_writes = try a.alloc([]const u8, options.sandbox_extra_write_paths.len);
+        for (options.sandbox_extra_write_paths, extra_writes) |entry, *dst| {
+            dst.* = try a.dupe(u8, entry);
+        }
         const canonical_workspace = zpi.sandbox.canonicalizePath(a, io, host_cwd, cwd, false) catch try a.dupe(u8, cwd);
         self.sandbox = .{
             .mode = effective_sandbox_mode,
@@ -630,6 +635,7 @@ pub const Harness = struct {
             .env_isolation = effective_env_isolation,
             .restrict_reads = sandbox_required,
             .workspace = canonical_workspace,
+            .extra_write_paths = extra_writes,
             .env_allow = env_allow,
             .parent_environ = environ,
         };
