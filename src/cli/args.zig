@@ -12,7 +12,7 @@ pub const McpServer = struct {
 };
 
 pub const SubagentIsolation = enum { shared, worktree, auto };
-pub const Subcommand = enum { auth, models, mcp, plugin, sessions, completion, update };
+pub const Subcommand = enum { init, auth, models, mcp, plugin, sessions, completion, update };
 
 pub const Options = struct {
     mode: OutputMode = .auto,
@@ -65,6 +65,7 @@ pub const Options = struct {
     sandbox_mode: ?zpi.sandbox.Mode = null,
     sandbox_network: ?zpi.sandbox.Network = null,
     sandbox_backend: zpi.sandbox.Backend = .auto,
+    require_sandbox: bool = false,
     env_isolation: ?zpi.sandbox.EnvIsolation = null,
     env_allow: std.ArrayList([]const u8) = .empty,
     subagent_isolation: ?SubagentIsolation = null,
@@ -74,6 +75,7 @@ pub const Options = struct {
     context_files: bool = false,
     no_context_files: bool = false,
     doctor_subcommand: bool = false,
+    doctor_strict: bool = false,
     subcommand: ?Subcommand = null,
     subcommand_args: []const [:0]const u8 = &.{},
     verbose: bool = false,
@@ -109,6 +111,8 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
                 result.no_skills = true;
             } else if (std.mem.eql(u8, arg, "--no-prompt-templates")) {
                 result.no_prompt_templates = true;
+            } else if (std.mem.eql(u8, arg, "--strict")) {
+                result.doctor_strict = true;
             } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
                 result.print_help = true;
             } else return error.UnknownOption;
@@ -116,6 +120,11 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         return result;
     }
     if (args.len > 0) {
+        if (std.mem.eql(u8, args[0], "init")) {
+            result.subcommand = .init;
+            result.subcommand_args = args[1..];
+            return result;
+        }
         if (std.mem.eql(u8, args[0], "auth")) {
             result.subcommand = .auth;
             result.subcommand_args = args[1..];
@@ -296,6 +305,10 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         if (!positional_only and (std.mem.eql(u8, arg, "--sandbox") or std.mem.startsWith(u8, arg, "--sandbox="))) {
             const value = if (std.mem.eql(u8, arg, "--sandbox")) try takeValue(args, &i) else arg[10..];
             result.sandbox_mode = zpi.sandbox.Mode.parse(value) orelse return error.InvalidSandboxMode;
+            continue;
+        }
+        if (!positional_only and std.mem.eql(u8, arg, "--require-sandbox")) {
+            result.require_sandbox = true;
             continue;
         }
         if (!positional_only and (std.mem.eql(u8, arg, "--sandbox-network") or std.mem.startsWith(u8, arg, "--sandbox-network="))) {

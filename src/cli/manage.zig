@@ -11,6 +11,7 @@
 //!   atomically with `0600` owner-only permissions.
 const std = @import("std");
 const termios = @import("termios");
+const sandbox = @import("sandbox");
 const config = @import("config");
 const catalog = @import("catalog");
 const oauth = @import("oauth");
@@ -981,6 +982,38 @@ fn sanitizePluginId(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
+/// Explicit `zpi init` interactive setup wizard (can be re-run anytime).
+pub fn runInit(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    input_file: std.Io.File,
+    args: []const [:0]const u8,
+    writer: *std.Io.Writer,
+) !void {
+    if (args.len > 0) {
+        if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) {
+            try writer.writeAll(
+                \\Usage: zpi init
+                \\
+                \\Interactive setup wizard to configure a provider credential (API key or OAuth),
+                \\choose a default model, and check OS sandbox availability.
+                \\
+                \\Credentials are stored in ~/.zpi/agent/auth.json (mode 0600) and defaults in
+                \\~/.zpi/agent/settings.json.
+                \\
+            );
+            return;
+        }
+        return error.InvalidManageArguments;
+    }
+    const ok = try runFirstRunOnboardingImpl(io, a, launch_cwd, env, input_file, writer, true);
+    if (!ok) {
+        try writer.writeAll("Setup canceled.\n");
+    }
+}
+
 /// Interactive first-run onboarding when launched in a TTY with no configured
 /// provider credentials. Saves credentials (mode 0600) and defaultProvider/Model.
 /// Returns true if setup completed, false if the user chose to cancel.
@@ -992,6 +1025,18 @@ pub fn runFirstRunOnboarding(
     input_file: std.Io.File,
     writer: *std.Io.Writer,
 ) !bool {
+    return runFirstRunOnboardingImpl(io, a, launch_cwd, env, input_file, writer, false);
+}
+
+fn runFirstRunOnboardingImpl(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    input_file: std.Io.File,
+    writer: *std.Io.Writer,
+    explicit_init: bool,
+) !bool {
     const Choice = struct {
         key: []const u8,
         provider: [:0]const u8,
@@ -1001,15 +1046,19 @@ pub fn runFirstRunOnboarding(
         supports_oauth: bool = false,
     };
     const choices = [_]Choice{
-        .{ .key = "1", .provider = "openai", .default_model = "gpt-5.2", .label = "OpenAI (API key)" },
-        .{ .key = "2", .provider = "anthropic", .default_model = "claude-sonnet-4-5", .label = "Anthropic (API key or OAuth)", .supports_oauth = true },
+        .{ .key = "1", .provider = "openai", .default_model = "gpt-5", .label = "OpenAI (API key)" },
+        .{ .key = "2", .provider = "anthropic", .default_model = "claude-sonnet-4-6", .label = "Anthropic (API key or OAuth)", .supports_oauth = true },
         .{ .key = "3", .provider = "gemini", .default_model = "gemini-2.5-pro", .label = "Google Gemini (API key or OAuth)", .supports_oauth = true },
         .{ .key = "4", .provider = "openai-codex", .default_model = "gpt-5.3-codex", .label = "OpenAI Codex / ChatGPT Plus (OAuth)", .oauth_only = true, .supports_oauth = true },
         .{ .key = "5", .provider = "github-copilot", .default_model = "gpt-4.1", .label = "GitHub Copilot (OAuth)", .oauth_only = true, .supports_oauth = true },
         .{ .key = "6", .provider = "openrouter", .default_model = "anthropic/claude-sonnet-4.5", .label = "OpenRouter (API key)" },
     };
 
-    try writer.writeAll("\nWelcome to Zpi — no provider credentials are configured yet.\n\nChoose a provider to set up:\n");
+    if (explicit_init) {
+        try writer.writeAll("\nWelcome to Zpi setup.\n\nChoose a provider to configure:\n");
+    } else {
+        try writer.writeAll("\nWelcome to Zpi — no provider credentials are configured yet.\n\nChoose a provider to set up:\n");
+    }
     for (choices) |c| {
         try writer.print("  {s}) {s}\n", .{ c.key, c.label });
     }
@@ -1074,7 +1123,16 @@ pub fn runFirstRunOnboarding(
     defer a.free(default_spec);
     const set_default_args = [_][:0]const u8{ "set-default", default_spec };
     runModels(io, a, launch_cwd, env, &set_default_args, writer) catch {};
-    try writer.writeAll("Setup complete — starting Zpi...\n\n");
+    if (sandbox.detectBackend(io, .auto)) |backend| {
+        try writer.print("OS sandbox: {s} (default: workspace-write + /tmp).\n", .{@tagName(backend)});
+    } else |_| {
+        try writer.writeAll("Warning: OS sandbox unavailable on this host (install bwrap on Linux or pass --require-sandbox to fail closed).\n");
+    }
+    if (explicit_init) {
+        try writer.writeAll("Setup complete — run `zpi` to start or `zpi doctor` to verify.\n");
+    } else {
+        try writer.writeAll("Setup complete — starting Zpi...\n\n");
+    }
     try writer.flush();
     return true;
 }

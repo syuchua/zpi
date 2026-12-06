@@ -26,7 +26,8 @@ const help =
     \\Usage: zpi [options] [--] [@files...] PROMPT...
     \\       zpi [options] --image PATH    Analyze an image with a text prompt
     \\       zpi [options]                 Interactive full-screen terminal UI
-    \\       zpi doctor                    Offline configuration and runtime checks
+    \\       zpi init                      Interactive first-run setup wizard
+    \\       zpi doctor [--strict]         Offline configuration and runtime checks
     \\       zpi auth status|login|logout|set|remove  Manage OAuth & API credentials (0600)
     \\       zpi models list|sync|set-default         Browse/sync model catalog or set default
     \\       zpi mcp list|add|login|remove            Manage stdio/HTTP/SSE MCP servers
@@ -99,7 +100,8 @@ const help =
     \\  --security-policy PATH      Load private persistent policy JSON in secure mode
     \\  --audit-log PATH           Append redacted JSONL events (required by secure)
     \\  --sandbox MODE             OS confinement: off, read-only, or workspace-write
-    \\                             (default: workspace-write when supported; fails closed in secure)
+    \\                             (default: workspace-write + /tmp when supported; fails closed in secure)
+    \\  --require-sandbox          Fail closed if no OS sandbox backend is available (even in compatibility mode)
     \\  --sandbox-network MODE     Child network under sandbox: on (default in compatibility) or off (default in secure/explicit --sandbox)
     \\  --sandbox-backend NAME     Backend: auto (default), seatbelt, landlock, or bwrap
     \\  --env-isolation MODE       Child env: inherit (default in compatibility) or strict (default in secure/explicit --sandbox)
@@ -177,6 +179,7 @@ fn runDoctor(init: std.process.Init, a: std.mem.Allocator, options: *const args_
         .trust_project_prompts = options.trust_project_prompts,
         .trust_project_mcp = options.trust_project_mcp,
         .no_mcp_config = options.no_mcp_config,
+        .strict = options.doctor_strict,
     });
     try stdout.interface.flush();
 }
@@ -186,6 +189,7 @@ fn runManageSubcommand(init: std.process.Init, a: std.mem.Allocator, sub: args_m
     var buffer: [8192]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     switch (sub) {
+        .init => try manage.runInit(init.io, a, host_cwd, init.environ_map, std.Io.File.stdin(), sub_args, &stdout.interface),
         .auth => try manage.runAuth(init.io, a, host_cwd, init.environ_map, sub_args, null, &stdout.interface),
         .models => try manage.runModels(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
         .mcp => try manage.runMcp(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
@@ -351,13 +355,14 @@ fn run(init: std.process.Init) !void {
     const audit_log = options.audit_log orelse settings.audit_log;
     const requested_sandbox_mode = options.sandbox_mode orelse settings.sandbox_mode;
     const requested_sandbox_network = options.sandbox_network orelse settings.sandbox_network;
+    const require_sandbox = options.require_sandbox or settings.sandbox_required;
     // Resolve provider/model and credential presence before launching MCP or
     // plugin resources. This path never refreshes OAuth or performs network IO.
     const may_inherit_session_route = (options.session != null or options.continue_session) and options.provider == null and options.model == null;
     if ((prompt.len > 0 or images.len > 0) and !may_inherit_session_route and security_mode == .compatibility and
         security_policy == null and options.allow_capabilities.items.len == 0 and
         options.request_capabilities.items.len == 0 and options.session_capabilities.items.len == 0 and
-        audit_log == null and requested_sandbox_mode == null and !options.unattended)
+        audit_log == null and requested_sandbox_mode == null and !require_sandbox and !options.unattended)
     {
         try validateLocalProviderConfig(a, init.io, init.environ_map, host_cwd, options);
     } else if (options.mode == .interactive and input_tty and output_tty and
@@ -550,6 +555,7 @@ fn run(init: std.process.Init) !void {
         .sandbox_mode = requested_sandbox_mode,
         .sandbox_network = requested_sandbox_network,
         .sandbox_backend = options.sandbox_backend,
+        .require_sandbox = require_sandbox,
         .sandbox_extra_write_paths = settings.sandbox_extra_write_paths,
         .env_isolation = options.env_isolation,
         .env_allow = options.env_allow.items,
@@ -571,6 +577,9 @@ fn run(init: std.process.Init) !void {
     }
     try loadProjectContext(init, a, h, options);
     if (options.mode != .rpc and options.mode != .acp) try warnUnmatchedTools(init.io, a, h, options.tools);
+    if (h.sandbox_degraded and options.mode != .interactive and options.mode != .rpc and options.mode != .acp) {
+        std.Io.File.stderr().writeStreamingAll(init.io, "zpi: warning: OS sandbox unavailable on this host; running unconfined (pass --require-sandbox to fail closed)\n") catch {};
+    }
     if (options.mode == .rpc) {
         const timings_enabled = std.mem.eql(u8, init.environ_map.get("ZPI_RPC_TIMINGS") orelse "", "1");
         return rpc.run(h, &interrupt.?, timings_enabled);
@@ -687,6 +696,8 @@ fn run(init: std.process.Init) !void {
                     .extensions = startup_res.extensions,
                     .mcp_servers = startup_res.mcp_servers,
                     .tools = startup_res.tools,
+                    .sandbox_summary = startup_res.sandbox_summary,
+                    .sandbox_degraded = startup_res.sandbox_degraded,
                     .untrusted_project_context_count = untrusted_ctx_count,
                 },
             });
@@ -1513,14 +1524,21 @@ const CliAdapter = struct {
         }
         const ctx = try h.contextSummary();
         const b = ctx.breakdown;
+        const used_tokens = if (ctx.effective_tokens > 0) ctx.effective_tokens else b.total_tokens;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
         try buf.print(self.allocator, "Context Breakdown\n\nModel: {s}/{s}\n", .{ ctx.provider, ctx.model });
         if (ctx.context_window > 0) {
-            const pct = @min(@as(u64, 100), (b.total_tokens *| 100) / @as(u64, ctx.context_window));
-            try buf.print(self.allocator, "Estimated usage: {d} / {d} tokens ({d}%)\n", .{ b.total_tokens, ctx.context_window, pct });
+            const pct = @min(@as(u64, 100), (used_tokens *| 100) / @as(u64, ctx.context_window));
+            if (ctx.anchored) {
+                try buf.print(self.allocator, "Context usage: {d} / {d} tokens ({d}%) [provider-anchored at {d} msgs + estimated delta]\n", .{ used_tokens, ctx.context_window, pct, ctx.anchored_messages });
+            } else {
+                try buf.print(self.allocator, "Estimated usage: ~{d} / {d} tokens ({d}%) [UTF-16 char estimate; calibrates after first turn]\n", .{ used_tokens, ctx.context_window, pct });
+            }
+        } else if (ctx.anchored) {
+            try buf.print(self.allocator, "Context usage: {d} tokens [provider-anchored at {d} msgs; context window not configured]\n", .{ used_tokens, ctx.anchored_messages });
         } else {
-            try buf.print(self.allocator, "Estimated usage: {d} tokens (context window not configured)\n", .{b.total_tokens});
+            try buf.print(self.allocator, "Estimated usage: ~{d} tokens [UTF-16 char estimate; context window not configured]\n", .{used_tokens});
         }
         try buf.print(self.allocator, "\n  System prompt:    ~{d} tok", .{b.system_tokens});
         if (ctx.project_context_tokens > 0 or ctx.skills_tokens > 0) {
@@ -2512,8 +2530,11 @@ const CliAdapter = struct {
                         if (comptime build_options.enable_tui) {
                             if (self.live_writer) |writer| if (writer.set_phase) |set_phase| set_phase(writer.context, .streaming, "");
                         }
-                        var msg: [160]u8 = undefined;
-                        const line = try std.fmt.bufPrint(&msg, "\n[compacted: {d} tokens before compaction]\n", .{c.tokens_before});
+                        var msg: [220]u8 = undefined;
+                        const line = if (c.tokens_after > 0)
+                            try std.fmt.bufPrint(&msg, "\n[compacted: {d} -> ~{d} tokens ({d} msg(s) summarized; full history preserved in session)]\n", .{ c.tokens_before, c.tokens_after, c.summarized_messages })
+                        else
+                            try std.fmt.bufPrint(&msg, "\n[compacted: {d} tokens before compaction]\n", .{c.tokens_before});
                         try self.errSegment(line, "", "");
                     }
                     self.refreshCachedStats();

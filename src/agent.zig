@@ -74,7 +74,7 @@ pub const Event = union(enum) {
     tool_end: struct { call: model.ToolCall, result: ToolResult },
     retry_scheduled: struct { attempt: u8, max_attempts: u8, delay_ms: u64, error_code: []const u8 },
     retry_finished: struct { success: bool, attempt: u8, error_code: ?[]const u8 = null },
-    compacted: struct { tokens_before: u64, summary: []const u8, first_kept_id: ?[]const u8 = null, automatic: bool = false },
+    compacted: struct { tokens_before: u64, tokens_after: u64 = 0, summarized_messages: usize = 0, summary: []const u8, first_kept_id: ?[]const u8 = null, automatic: bool = false },
     /// A complete message has entered the conversation. The message is
     /// borrowed for this callback; persist or copy it synchronously.
     message_appended: model.Message,

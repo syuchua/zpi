@@ -54,16 +54,20 @@ docker run --rm -it -e ANTHROPIC_API_KEY -v "$PWD:/workspace" ghcr.io/syuchua/zp
 
 ### First Five Minutes
 
+Run `zpi` directly in a terminal — if no credentials are configured yet, the **interactive first-run wizard** walks you through choosing a provider (OpenAI, Anthropic, Gemini, Codex, Copilot, OpenRouter), logging in via API key (`0600`) or OAuth, setting a default model, and checking OS sandbox status. Re-run the wizard anytime with `zpi init`.
+
 ```sh
-# 1. Authenticate (API key env var, 0600 auth.json, or OAuth subscription login)
-zpi auth login anthropic                 # or: zpi auth set openai --api-key-env OPENAI_API_KEY
-zpi models set-default anthropic/claude-sonnet-4-6
+# 1. Interactive one-step setup (or simply run `zpi` on first launch)
+zpi init
+# Non-interactive alternative:
+#   zpi auth login anthropic               # or: zpi auth set openai --api-key-env OPENAI_API_KEY
+#   zpi models set-default anthropic/claude-sonnet-4-6
 
 # 2. Optional: install official pure-Zig plugins (zero Node.js required)
 zpi plugin install syuchua/zpi-plugins/plugins/lsp
 zpi plugin install syuchua/zpi-plugins/plugins/memory
 
-# 3. Inspect configuration, sandbox backend, and tools (offline, zero network)
+# 3. Verify credentials, OS sandbox backend, and tools (add --strict for non-zero exit on warnings)
 zpi doctor
 
 # 4. Run a one-shot prompt or open the interactive TUI
@@ -91,7 +95,7 @@ Measured on Apple M4, macOS 27.2.1 (`arm64`), isolated temporary `HOME`, 3 warmu
 
 | Agent | Runtime | Disk Footprint | `--version` p50 | `--help` p50 (p95) | Peak RSS (`--help`) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **Zpi 0.3.5** | **Zig 0.17.0 (Native)** | **4.17 MB** | **3.11 ms** | **2.73 ms** (3.24) | **2.16 MiB** |
+| **Zpi 0.4.0** | **Zig 0.17.0 (Native)** | **3.69 MB** | **3.41 ms** | **2.85 ms** (3.83) | **2.11 MiB** |
 | **Codex 0.174.0** | Rust native binary\* | 266.1 MB (347 MB npm) | 11.11 ms\* | 12.49 ms\* (13.08) | 18.53 MiB |
 | **Claude Code 2.1.337** | Bun single executable | 393.3 MB | 14.61 ms | 52.68 ms (54.37) | 88.38 MiB |
 | **OpenCode 2.4.5** | Bun single executable | 224.9 MB | 41.83 ms | 40.92 ms (43.07) | 86.52 MiB |
@@ -183,7 +187,7 @@ zpi plugin update                 # or: zpi update --plugins
 
 | | Zpi | pi |
 | --- | --- | --- |
-| Runtime | Standalone Zig executable (`4.17 MB`); zero Node required for core & Zig plugins | Node.js 22.19+ |
+| Runtime | Standalone Zig executable (`3.69 MB` stripped); zero Node required for core & Zig plugins | Node.js 22.19+ |
 | Interactive UI | Fullscreen & native-scrollback Zig TUI, streaming, search, `/rewind`, `/goal`, OSC 7501 | Full-featured interactive TUI with broader extension UI |
 | Built-in Web & Jobs | Pure-Zig `web_search`, `web_fetch`, `get_content` (SSRF-hardened), `bg_run` / `bg_*` | Available via tool/extension ecosystem |
 | Plugins & Extensions | Native Zig/C executable workers (`lsp`, `memory`), JS/TS workers, opt-in pi TS extension host | Broad TypeScript extension and package ecosystem |
@@ -191,7 +195,7 @@ zpi plugin update                 # or: zpi update --plugins
 
 ### Current Status & Known Gaps
 
-Zpi is a tested, daily-usable subset and is **not yet production-ready or broadly pi-compatible**. Remaining gaps include image inputs over experimental RPC/extensions, pi session export parity, stable C/Rust plugin ABI guarantees, and optional Tree-sitter integration. See the [compatibility matrix](docs/spec/compatibility-matrix.md) for details.
+Zpi is a daily-usable native coding agent with automated 4-platform CI (`macos-arm64`, `macos-x64`, `linux-arm64`, `linux-x64`), OS sandboxing, and CI startup/restore regression guards. Remaining gaps (such as split-turn compaction prefix summarization, Azure/Bedrock/Vertex adapters, pi JSONL export parity, and a frozen C/Rust native plugin ABI) are tracked per capability and platform in the [compatibility matrix](docs/spec/compatibility-matrix.md).
 
 ---
 
@@ -201,7 +205,7 @@ Zpi is a tested, daily-usable subset and is **not yet production-ready or broadl
 - **Guides & Operations**: [Install, upgrade & remove](docs/install.md) · [Configuration (`settings.json`)](docs/settings.md) · [Security notes](docs/security.md) · [Capability & audit contract](docs/spec/security-capabilities.md) · [Execution boundaries](docs/spec/security-boundaries.md)
 - **Specs & Benchmarks**: [Compatibility matrix](docs/spec/compatibility-matrix.md) · [Performance baseline](docs/spec/performance-baseline.md) · [Platform verification](docs/spec/platform-verification.md) · [Implementation spec](docs/spec/implementation-spec.md)
 - **Plugins & Protocols**: [Zpi plugin contract](docs/spec/zpi-plugin-contract.md) · [Manifest schema](docs/spec/zpi-plugin-manifest.schema.json) · [Worker protocol](docs/spec/zpi-plugin-protocol.md) · [JSONL RPC v1](docs/spec/zpi-rpc-v1.md) · [Native C/Zig ABI](docs/spec/native-plugin-abi.md) · [TypeScript extension host](docs/spec/typescript-extension-host.md)
-- **Recent Releases**: [v0.3.7](docs/releases/v0.3.7.md) · [v0.3.6](docs/releases/v0.3.6.md) · [v0.3.5](docs/releases/v0.3.5.md) · [v0.3.4](docs/releases/v0.3.4.md) · [v0.3.3](docs/releases/v0.3.3.md) · [v0.3.2](docs/releases/v0.3.2.md) · [v0.3.1](docs/releases/v0.3.1.md) · [v0.3.0](docs/releases/v0.3.0.md) · [All releases](https://github.com/syuchua/zpi/releases)
+- **Recent Releases**: [v0.4.0](docs/releases/v0.4.0.md) · [v0.3.7](docs/releases/v0.3.7.md) · [v0.3.6](docs/releases/v0.3.6.md) · [v0.3.5](docs/releases/v0.3.5.md) · [v0.3.4](docs/releases/v0.3.4.md) · [v0.3.3](docs/releases/v0.3.3.md) · [v0.3.2](docs/releases/v0.3.2.md) · [v0.3.1](docs/releases/v0.3.1.md) · [v0.3.0](docs/releases/v0.3.0.md) · [All releases](https://github.com/syuchua/zpi/releases)
 
 ## Development Checks
 

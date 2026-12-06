@@ -18,6 +18,7 @@ pub const doctor_help =
     \\  --no-context-files         Disable project context loading checks
     \\  --no-skills                Disable skill discovery checks
     \\  --no-prompt-templates      Disable prompt template discovery checks
+    \\  --strict                   Exit non-zero if any warning is reported
     \\  -h, --help                 Show this help
     \\
 ;

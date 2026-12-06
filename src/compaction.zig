@@ -85,9 +85,20 @@ pub fn shouldCompact(
     context_window: u32,
     settings: Settings,
 ) !bool {
+    return shouldCompactAnchored(allocator, messages, tools, context_window, settings, null);
+}
+
+pub fn shouldCompactAnchored(
+    allocator: std.mem.Allocator,
+    messages: []const model.Message,
+    tools: []const model.ToolDefinition,
+    context_window: u32,
+    settings: Settings,
+    anchor: ?context_budget.UsageAnchor,
+) !bool {
     if (!settings.enabled or context_window == 0) return false;
-    const input = try context_budget.estimateInputTokens(allocator, messages, tools);
-    return input > (@as(u64, context_window) -| settings.reserve_tokens);
+    const est = try context_budget.estimateAnchoredInputTokens(allocator, messages, tools, anchor);
+    return est.tokens > (@as(u64, context_window) -| settings.reserve_tokens);
 }
 
 pub const Plan = struct {

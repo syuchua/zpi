@@ -299,6 +299,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "termios", .module = termios },
+            .{ .name = "sandbox", .module = sandbox },
             .{ .name = "config", .module = config },
             .{ .name = "catalog", .module = catalog },
             .{ .name = "oauth", .module = oauth },

@@ -106,6 +106,7 @@ pub const Options = struct {
     sandbox_mode: ?zpi.sandbox.Mode = null,
     sandbox_network: ?zpi.sandbox.Network = null,
     sandbox_backend: zpi.sandbox.Backend = .auto,
+    require_sandbox: bool = false,
     sandbox_extra_write_paths: []const []const u8 = &.{},
     env_isolation: ?zpi.sandbox.EnvIsolation = null,
     env_allow: []const []const u8 = &.{},
@@ -166,6 +167,8 @@ pub const StartupResources = struct {
     extensions: []const []const u8,
     mcp_servers: []const []const u8,
     tools: []const []const u8,
+    sandbox_summary: []const u8 = "",
+    sandbox_degraded: bool = false,
 
     pub fn deinit(self: *StartupResources) void {
         self.allocator.free(self.skills);
@@ -210,6 +213,9 @@ pub const ContextSummary = struct {
     model: []const u8,
     context_window: u32,
     breakdown: zpi.context_budget.Breakdown,
+    effective_tokens: u64 = 0,
+    anchored: bool = false,
+    anchored_messages: usize = 0,
     project_context_tokens: u64 = 0,
     skills_tokens: u64 = 0,
 };
@@ -233,6 +239,7 @@ pub const Harness = struct {
     settings: Settings,
     selection: Selection,
     compaction_settings: zpi.compaction.Settings,
+    usage_anchor: ?zpi.context_budget.UsageAnchor = null,
     thinking_level: zpi.model.ThinkingLevel,
     explicit_thinking: bool,
     models_file: ?[]const u8,
@@ -291,6 +298,8 @@ pub const Harness = struct {
     authorization_mutex: std.Io.Mutex = .init,
     audit_sink: zpi.audit.Sink,
     sandbox: zpi.sandbox.Config = .{},
+    sandbox_summary: []const u8 = "",
+    sandbox_degraded: bool = false,
     subagent_isolation: SubagentIsolation = .auto,
     unattended: bool = false,
     /// Overrides `agent.Agent.max_turns` on every (re)staged runtime; null keeps the default.
@@ -384,20 +393,27 @@ pub const Harness = struct {
         if (options.unattended and options.security_policy_file == null) return error.UnattendedRequiresSecurityPolicy;
         if (options.security_policy_file != null and options.security_mode != .secure) return error.PersistentPolicyRequiresSecureMode;
         if (options.request_capabilities.len > 0 and options.audit_log == null) return error.RequestGrantRequiresAuditLog;
-        const sandbox_required = options.sandbox_mode != null or options.security_mode == .secure or options.unattended;
+        const strict_sandbox = options.sandbox_mode != null or options.security_mode == .secure or options.unattended;
+        const must_confine = strict_sandbox or options.require_sandbox;
         const requested_sandbox_mode: zpi.sandbox.Mode = options.sandbox_mode orelse .workspace_write;
-        const effective_sandbox_mode: zpi.sandbox.Mode = if (requested_sandbox_mode == .off)
-            .off
-        else if (sandbox_required) blk: {
-            _ = try zpi.sandbox.detectBackend(io, options.sandbox_backend);
+        var resolved_backend: ?zpi.sandbox.ResolvedBackend = null;
+        var sandbox_degraded = false;
+        const effective_sandbox_mode: zpi.sandbox.Mode = if (requested_sandbox_mode == .off) blk: {
+            if (options.require_sandbox) return error.SandboxRequired;
+            break :blk .off;
+        } else if (must_confine) blk: {
+            resolved_backend = try zpi.sandbox.detectBackend(io, options.sandbox_backend);
             break :blk requested_sandbox_mode;
-        } else if (zpi.sandbox.detectBackend(io, options.sandbox_backend)) |_|
-            .workspace_write
-        else |_|
-            .off;
+        } else if (zpi.sandbox.detectBackend(io, options.sandbox_backend)) |backend| blk: {
+            resolved_backend = backend;
+            break :blk .workspace_write;
+        } else |_| blk: {
+            sandbox_degraded = true;
+            break :blk .off;
+        };
         if (options.unattended and effective_sandbox_mode == .off) return error.UnattendedRequiresSandbox;
-        const effective_sandbox_network: zpi.sandbox.Network = options.sandbox_network orelse if (sandbox_required) .off else .on;
-        const effective_env_isolation: zpi.sandbox.EnvIsolation = options.env_isolation orelse if (sandbox_required and effective_sandbox_mode != .off) .strict else .inherit;
+        const effective_sandbox_network: zpi.sandbox.Network = options.sandbox_network orelse if (strict_sandbox) .off else .on;
+        const effective_env_isolation: zpi.sandbox.EnvIsolation = options.env_isolation orelse if (strict_sandbox and effective_sandbox_mode != .off) .strict else .inherit;
         if (options.unattended and effective_env_isolation != .strict) return error.UnattendedRequiresEnvIsolation;
         if (manifests.len > 0 and options.security_mode == .secure and
             (effective_sandbox_mode == .off or effective_env_isolation != .strict)) return error.PluginRequiresConfinement;
@@ -633,12 +649,29 @@ pub const Harness = struct {
             .network = effective_sandbox_network,
             .backend = options.sandbox_backend,
             .env_isolation = effective_env_isolation,
-            .restrict_reads = sandbox_required,
+            .restrict_reads = strict_sandbox,
             .workspace = canonical_workspace,
             .extra_write_paths = extra_writes,
             .env_allow = env_allow,
             .parent_environ = environ,
         };
+        self.sandbox_degraded = sandbox_degraded;
+        self.sandbox_summary = if (sandbox_degraded)
+            "unavailable (unconfined fallback)"
+        else if (effective_sandbox_mode == .off)
+            "off"
+        else if (resolved_backend) |backend| blk: {
+            if (!strict_sandbox and effective_sandbox_mode == .workspace_write) {
+                break :blk try std.fmt.allocPrint(a, "workspace-write + /tmp ({s}{s})", .{
+                    @tagName(backend),
+                    if (options.require_sandbox) ", required" else "",
+                });
+            }
+            break :blk try std.fmt.allocPrint(a, "{s} ({s}, strict)", .{
+                effective_sandbox_mode.name(),
+                @tagName(backend),
+            });
+        } else effective_sandbox_mode.name();
 
         self.mcp_clients = try a.alloc(zpi.mcp.Client, options.mcp_servers.len);
         errdefer for (self.mcp_clients[0..self.mcp_started]) |*client| client.deinit();
@@ -1379,6 +1412,8 @@ pub const Harness = struct {
             .extensions = exts,
             .mcp_servers = mcps,
             .tools = tool_names,
+            .sandbox_summary = self.sandbox_summary,
+            .sandbox_degraded = self.sandbox_degraded,
         };
     }
 
@@ -1529,6 +1564,7 @@ pub const Harness = struct {
         self.store = next;
         self.runtime = staged;
         self.expireSessionGrants();
+        self.usage_anchor = null;
         self.steering_mutex.lockUncancelable(self.io);
         for (self.steering_queue.items) |item| self.gpa.free(item);
         self.steering_queue.clearRetainingCapacity();
@@ -1627,6 +1663,7 @@ pub const Harness = struct {
             self.syncClients();
         }
         self.expireSessionGrants();
+        self.usage_anchor = null;
         installed = true;
         self.replacePluginScope("resume");
         try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
@@ -1683,7 +1720,7 @@ pub const Harness = struct {
         const defs = try self.gpa.alloc(zpi.model.ToolDefinition, self.enabled_tools.len);
         defer self.gpa.free(defs);
         for (self.enabled_tools, defs) |tool, *def| def.* = tool.definition;
-        const est = zpi.context_budget.estimateInputTokens(self.gpa, self.runtime.messages.items, defs) catch 0;
+        const est = (zpi.context_budget.estimateAnchoredInputTokens(self.gpa, self.runtime.messages.items, defs, self.usage_anchor) catch zpi.context_budget.AnchoredEstimate{ .tokens = 0, .anchored = false }).tokens;
         return .{
             .file_path = self.store.file_path,
             .provider = self.selection.provider,
@@ -1758,6 +1795,7 @@ pub const Harness = struct {
             .gemini_generate_content => self.gemini_client.provider(),
         };
         self.runtime.provider = self.provider;
+        self.usage_anchor = null;
     }
 
     pub fn modelCost(self: *const Harness) ?ModelCost {
@@ -1769,6 +1807,7 @@ pub const Harness = struct {
         defer self.gpa.free(defs);
         for (self.enabled_tools, defs) |tool, *def| def.* = tool.definition;
         const breakdown = try zpi.context_budget.estimateBreakdown(self.gpa, self.runtime.messages.items, defs);
+        const anchored_est = try zpi.context_budget.estimateAnchoredInputTokens(self.gpa, self.runtime.messages.items, defs, self.usage_anchor);
         const proj_tok: u64 = if (self.project_context) |ctx| (zpi.context_budget.estimateTextTokens(ctx) catch 0) else 0;
         const skills_tok: u64 = if (self.skills_prompt.len > 0) (zpi.context_budget.estimateTextTokens(self.skills_prompt) catch 0) else 0;
         return .{
@@ -1776,6 +1815,9 @@ pub const Harness = struct {
             .model = self.selection.model,
             .context_window = self.selection.context_window,
             .breakdown = breakdown,
+            .effective_tokens = anchored_est.tokens,
+            .anchored = anchored_est.anchored,
+            .anchored_messages = if (anchored_est.anchored) self.usage_anchor.?.message_count else 0,
             .project_context_tokens = proj_tok,
             .skills_tokens = skills_tok,
         };
@@ -2923,8 +2965,25 @@ pub const Harness = struct {
         if (self.sink) |sink| try sink.emit(sink.context, event);
     }
 
+    fn promptTokensForApi(api: Api, u: zpi.model.Usage) u64 {
+        return switch (api) {
+            .anthropic_messages => u.input_tokens +| u.cache_read_tokens +| u.cache_write_tokens,
+            .openai_completions, .openai_responses, .gemini_generate_content => u.input_tokens,
+        };
+    }
+
     fn agentEmitErased(context: *anyopaque, event: agent.Event) anyerror!void {
         const self: *Harness = @ptrCast(@alignCast(context));
+        if (event == .provider and event.provider == .usage) {
+            const prompt_tokens = promptTokensForApi(self.selection.api, event.provider.usage);
+            if (prompt_tokens > 0 and self.runtime.messages.items.len > 0) {
+                self.usage_anchor = .{
+                    .message_count = self.runtime.messages.items.len,
+                    .prompt_tokens = prompt_tokens,
+                    .tool_count = self.enabled_tools.len,
+                };
+            }
+        }
         if (event == .message_appended) {
             const message = event.message_appended;
             const timing = self.runtime.timing;
@@ -2961,7 +3020,7 @@ pub const Harness = struct {
         for (self.enabled_tools, defs) |tool, *def| def.* = tool.definition;
 
         if (automatic) {
-            if (!try zpi.compaction.shouldCompact(self.gpa, self.runtime.messages.items, defs, self.selection.context_window, self.compaction_settings)) {
+            if (!try zpi.compaction.shouldCompactAnchored(self.gpa, self.runtime.messages.items, defs, self.selection.context_window, self.compaction_settings, self.usage_anchor)) {
                 return false;
             }
         }
@@ -2981,7 +3040,8 @@ pub const Harness = struct {
         const plan = try zpi.compaction.findPlan(self.gpa, msgs, default_keep, force) orelse return false;
         if (plan.cut_index <= plan.summarize_start) return false;
 
-        const tokens_before = try zpi.context_budget.estimateInputTokens(self.gpa, self.runtime.messages.items, defs);
+        const tokens_before = (try zpi.context_budget.estimateAnchoredInputTokens(self.gpa, self.runtime.messages.items, defs, self.usage_anchor)).tokens;
+        const summarized_count = plan.cut_index - plan.summarize_start;
         const sum_res = try zpi.compaction.summarizeWithUsage(
             self.gpa,
             self.provider,
@@ -3006,8 +3066,11 @@ pub const Harness = struct {
         _ = try self.store.appendCompaction(summary, first_kept_id, tokens_before);
         try self.rebuildRuntimeMessages();
         self.applyPluginContext("compaction") catch {};
+        const tokens_after = zpi.context_budget.estimateInputTokens(self.gpa, self.runtime.messages.items, defs) catch 0;
         try self.emitEvent(.{ .agent = .{ .compacted = .{
             .tokens_before = tokens_before,
+            .tokens_after = tokens_after,
+            .summarized_messages = summarized_count,
             .summary = summary,
             .first_kept_id = first_kept_id,
             .automatic = automatic,
@@ -3016,6 +3079,7 @@ pub const Harness = struct {
     }
 
     fn rebuildRuntimeMessages(self: *Harness) !void {
+        self.usage_anchor = null;
         const reprojected = try self.store.projectedActivePath(self.gpa);
         defer self.gpa.free(reprojected);
         self.runtime.messages.clearRetainingCapacity();

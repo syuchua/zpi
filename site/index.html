@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Zpi — Native Zig Terminal Coding Agent</title>
-  <meta name="description" content="Zpi is a standalone terminal coding agent written in Zig 0.17.0. 2.73 ms startup, 2.16 MiB RSS, OS sandboxing, native TUI, and zero-Node Zig plugins." />
+  <meta name="description" content="Zpi is a standalone terminal coding agent written in Zig 0.17.0. 2.85 ms startup, 2.11 MiB RSS, OS sandboxing, native TUI, and zero-Node Zig plugins." />
   <meta property="og:title" content="Zpi — Native Zig Terminal Coding Agent" />
-  <meta property="og:description" content="4.17 MB single binary · 2.73 ms startup · 2.16 MiB RSS · Pure-Zig LSP & Memory plugins." />
+  <meta property="og:description" content="3.69 MB single binary · 2.85 ms startup · 2.11 MiB RSS · Pure-Zig LSP & Memory plugins." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://zpi.yuchu.me/" />
   <meta property="og:image" content="https://zpi.yuchu.me/og-card.svg" />
@@ -25,7 +25,7 @@
       <a class="brand" href="#">
         <img class="brand-logo" src="/favicon.svg" alt="Zpi" width="30" height="30" />
         <span>zpi</span>
-        <span class="brand-ver">v0.3.7</span>
+        <span class="brand-ver">v0.4.0</span>
       </a>
       <nav class="nav-links">
         <a href="#benchmarks" data-i18n="nav.bench">Benchmarks</a>
@@ -36,7 +36,7 @@
       </nav>
       <div class="nav-actions">
         <button class="btn-ghost" id="langToggle" type="button">中文</button>
-        <a class="btn-primary" href="#install" data-i18n="nav.cta">Install v0.3.7</a>
+        <a class="btn-primary" href="#install" data-i18n="nav.cta">Install v0.4.0</a>
       </div>
     </div>
   </header>
@@ -44,13 +44,13 @@
   <main class="container">
     <!-- Hero -->
     <section class="hero" id="install">
-      <a class="pill" href="https://github.com/syuchua/zpi/releases/tag/v0.3.7" target="_blank" rel="noopener">
+      <a class="pill" href="https://github.com/syuchua/zpi/releases/tag/v0.4.0" target="_blank" rel="noopener">
         <span class="pill-dot"></span>
-        <span data-i18n="hero.pill">v0.3.7 Released · Default OS Sandbox &amp; Subagents · Pure Zig 0.17.0</span>
+        <span data-i18n="hero.pill">v0.4.0 Released · zpi init · Usage-Anchored Context · Pure Zig 0.17.0</span>
       </a>
       <h1 data-i18n="hero.title">The terminal coding agent built for native speed.</h1>
       <p class="hero-sub" data-i18n="hero.sub">
-        Single standalone Zig executable (4.17 MB). 2.73 ms startup, 2.16 MiB peak RSS, OS-level sandboxing, fullscreen Zig TUI, and zero-Node official LSP &amp; Memory plugins.
+        Single standalone Zig executable (3.69 MB). 2.85 ms startup, 2.11 MiB peak RSS, OS-level sandboxing, fullscreen Zig TUI, and zero-Node official LSP &amp; Memory plugins.
       </p>
 
       <div class="install-wrap">
@@ -81,17 +81,17 @@
       <!-- 4 Key Metric Highlights -->
       <div class="kpi-row">
         <div class="kpi-card">
-          <div class="kpi-value">2.73 <small>ms</small></div>
+          <div class="kpi-value">2.85 <small>ms</small></div>
           <div class="kpi-label" data-i18n="kpi.1.lbl">CLI --help Startup (p50)</div>
-          <div class="kpi-delta" data-i18n="kpi.1.delta">19.3× faster than Claude · 50.4× vs pi</div>
+          <div class="kpi-delta" data-i18n="kpi.1.delta">18.5× faster than Claude · 48.2× vs pi</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-value">2.16 <small>MiB</small></div>
+          <div class="kpi-value">2.11 <small>MiB</small></div>
           <div class="kpi-label" data-i18n="kpi.2.lbl">Peak Memory RSS</div>
-          <div class="kpi-delta" data-i18n="kpi.2.delta">40×+ smaller than OpenCode &amp; Claude</div>
+          <div class="kpi-delta" data-i18n="kpi.2.delta">41×+ smaller than OpenCode &amp; Claude</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-value">4.17 <small>MB</small></div>
+          <div class="kpi-value">3.69 <small>MB</small></div>
           <div class="kpi-label" data-i18n="kpi.3.lbl">Standalone Binary Size</div>
           <div class="kpi-delta" data-i18n="kpi.3.delta">64×–94× smaller than Codex / Claude</div>
         </div>
@@ -184,7 +184,7 @@
           <thead>
             <tr>
               <th>Dimension</th>
-              <th class="col-zpi">Zpi 0.3.5</th>
+              <th class="col-zpi">Zpi 0.4.0</th>
               <th>Codex 0.174.0</th>
               <th>Claude Code 2.1</th>
               <th>OpenCode 2.4.5</th>
@@ -202,7 +202,7 @@
             </tr>
             <tr>
               <td class="dim-name">Disk Footprint</td>
-              <td class="col-zpi"><strong>4.17 MB</strong></td>
+              <td class="col-zpi"><strong>3.69 MB</strong></td>
               <td>266.1 MB (347 MB npm)</td>
               <td>393.3 MB</td>
               <td>224.9 MB</td>
@@ -210,7 +210,7 @@
             </tr>
             <tr>
               <td class="dim-name">--help Startup</td>
-              <td class="col-zpi"><strong>2.73 ms</strong> (p95 3.24)</td>
+              <td class="col-zpi"><strong>2.85 ms</strong> (p95 3.83)</td>
               <td>12.49 ms* (37.7 npm)</td>
               <td>52.68 ms (p95 54.4)</td>
               <td>40.92 ms (p95 43.1)</td>
@@ -218,7 +218,7 @@
             </tr>
             <tr>
               <td class="dim-name">Peak RSS (--help)</td>
-              <td class="col-zpi"><strong>2.16 MiB</strong></td>
+              <td class="col-zpi"><strong>2.11 MiB</strong></td>
               <td>18.53 MiB</td>
               <td>88.38 MiB</td>
               <td>86.52 MiB</td>
@@ -376,9 +376,9 @@
         </div>
         <div class="card step-card">
           <div class="step-num">STEP 02</div>
-          <h3 data-i18n="qs.2.t">2. Authenticate</h3>
-          <p data-i18n="qs.2.d">Use env vars, store API keys in mode 0600 auth.json, or run OAuth subscription login.</p>
-          <div class="step-code">zpi auth login anthropic</div>
+          <h3 data-i18n="qs.2.t">2. Run Setup Wizard</h3>
+          <p data-i18n="qs.2.d">Choose a provider, save API key (mode 0600) or run OAuth login, set default model, and check OS sandbox.</p>
+          <div class="step-code">zpi init</div>
         </div>
         <div class="card step-card">
           <div class="step-num">STEP 03</div>

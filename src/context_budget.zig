@@ -99,6 +99,35 @@ pub fn estimateBreakdown(allocator: std.mem.Allocator, messages: []const model.M
     return out;
 }
 
+pub const UsageAnchor = struct {
+    message_count: usize = 0,
+    prompt_tokens: u64 = 0,
+    tool_count: usize = 0,
+};
+
+pub const AnchoredEstimate = struct {
+    tokens: u64,
+    anchored: bool,
+};
+
+pub fn estimateAnchoredInputTokens(
+    allocator: std.mem.Allocator,
+    messages: []const model.Message,
+    tools: []const model.ToolDefinition,
+    anchor: ?UsageAnchor,
+) !AnchoredEstimate {
+    if (anchor) |a| {
+        if (a.prompt_tokens > 0 and a.message_count > 0 and a.message_count <= messages.len and a.tool_count == tools.len) {
+            var delta: u64 = 0;
+            for (messages[a.message_count..]) |message| {
+                delta = saturatingAdd(delta, try estimateMessageTokens(allocator, message));
+            }
+            return .{ .tokens = saturatingAdd(a.prompt_tokens, delta), .anchored = true };
+        }
+    }
+    return .{ .tokens = try estimateInputTokens(allocator, messages, tools), .anchored = false };
+}
+
 pub fn estimateInputTokens(allocator: std.mem.Allocator, messages: []const model.Message, tools: []const model.ToolDefinition) !u64 {
     var total: u64 = 0;
     for (messages) |message| total = saturatingAdd(total, try estimateMessageTokens(allocator, message));
@@ -213,4 +242,29 @@ test "estimateBreakdown separates system, conversation roles, and tool definitio
     try std.testing.expectEqual(b.system_tokens + b.user_tokens + b.assistant_tokens + b.tool_result_tokens + b.tool_definition_tokens, b.total_tokens);
     try std.testing.expectEqual(@as(usize, 3), b.message_count);
     try std.testing.expectEqual(@as(usize, 1), b.tool_count);
+}
+
+test "usage prefix anchor calibrates historical tokens and estimates only incremental delta" {
+    const a = std.testing.allocator;
+    const msgs = [_]model.Message{
+        .{ .role = .system, .content = &.{.{ .text = "system prompt" }} },
+        .{ .role = .user, .content = &.{.{ .text = "hello world" }} },
+        .{ .role = .assistant, .content = &.{.{ .text = "1234567" }} },
+    };
+    const anchored = try estimateAnchoredInputTokens(a, &msgs, &.{}, .{
+        .message_count = 2,
+        .prompt_tokens = 1500,
+        .tool_count = 0,
+    });
+    try std.testing.expect(anchored.anchored);
+    try std.testing.expectEqual(@as(u64, 1502), anchored.tokens);
+
+    // Invalid/stale anchor (message_count > messages.len or mismatched tool_count) falls back to estimate.
+    const stale = try estimateAnchoredInputTokens(a, &msgs, &.{}, .{
+        .message_count = 5,
+        .prompt_tokens = 1500,
+        .tool_count = 0,
+    });
+    try std.testing.expect(!stale.anchored);
+    try std.testing.expectEqual(try estimateInputTokens(a, &msgs, &.{}), stale.tokens);
 }

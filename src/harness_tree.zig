@@ -178,6 +178,7 @@ pub fn runCommand(self: anytype, args: []const u8, loadStoredMessagesFn: anytype
     std.mem.swap(@TypeOf(staged.messages), &self.runtime.messages, &staged.messages);
     std.mem.swap(std.heap.ArenaAllocator, &self.runtime.arena, &staged.arena);
     self.runtime.unresolved_tools = false;
+    self.usage_anchor = null;
     return .{ .branched = .{
         .target = self.store.entries.items[self.store.entryIndex(target).?].id,
         .summarized = summary != null,

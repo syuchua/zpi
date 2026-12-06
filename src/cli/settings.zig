@@ -49,6 +49,7 @@ pub const Settings = struct {
     security_policy: ?[]const u8 = null,
     sandbox_mode: ?zpi.sandbox.Mode = null,
     sandbox_network: ?zpi.sandbox.Network = null,
+    sandbox_required: bool = false,
     sandbox_extra_write_paths: []const []const u8 = &.{},
     image_paste_max_bytes: usize = 2 * 1024 * 1024,
     default_thinking_level: ?zpi.model.ThinkingLevel = null,
@@ -210,6 +211,10 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
     if (obj.get("sandboxNetwork")) |v| {
         if (v != .string) return error.InvalidSettings;
         out.sandbox_network = zpi.sandbox.Network.parse(v.string) orelse return error.InvalidSettings;
+    }
+    if (obj.get("sandboxRequired")) |v| {
+        if (v != .bool) return error.InvalidSettings;
+        out.sandbox_required = v.bool;
     }
     if (obj.get("sandboxExtraWritePaths")) |v| {
         if (v != .array or v.array.items.len > 32) return error.InvalidSettings;
@@ -427,6 +432,7 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
         \\  "securityPolicy": "policy.json",
         \\  "sandboxMode": "workspace-write",
         \\  "sandboxNetwork": "on",
+        \\  "sandboxRequired": true,
         \\  "sandboxExtraWritePaths": ["~/shared-cache", "./extra-out"],
         \\  "collapseThinking": false,
         \\  "collapseToolOutput": false,
@@ -471,6 +477,7 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
     try std.testing.expect(std.mem.endsWith(u8, s.security_policy.?, "/policy.json"));
     try std.testing.expectEqual(zpi.sandbox.Mode.workspace_write, s.sandbox_mode.?);
     try std.testing.expectEqual(zpi.sandbox.Network.on, s.sandbox_network.?);
+    try std.testing.expect(s.sandbox_required);
     try std.testing.expectEqual(@as(usize, 2), s.sandbox_extra_write_paths.len);
     try std.testing.expectEqualStrings("/fixture-home/shared-cache", s.sandbox_extra_write_paths[0]);
     try std.testing.expect(std.mem.endsWith(u8, s.sandbox_extra_write_paths[1], "/extra-out"));

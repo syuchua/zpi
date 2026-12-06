@@ -316,6 +316,8 @@ pub const StartupInfo = struct {
     extensions: []const []const u8 = &.{},
     mcp_servers: []const []const u8 = &.{},
     tools: []const []const u8 = &.{},
+    sandbox_summary: []const u8 = "",
+    sandbox_degraded: bool = false,
     untrusted_project_context_count: usize = 0,
 };
 
@@ -525,6 +527,32 @@ fn renderStartupBanner(io: std.Io, output: std.Io.File, submit: Submit, th: them
         defer a.free(wrapped_sub);
         var sub_it = std.mem.splitScalar(u8, wrapped_sub, '\n');
         while (sub_it.next()) |sline| {
+            try th.paint(&out, a, theme.Theme.muted, sline);
+            try out.append(a, '\n');
+            lines += 1;
+        }
+        try out.append(a, '\n');
+        lines += 1;
+    }
+    if (submit.startup_info.sandbox_degraded) {
+        const warn_msg = "[!] Sandbox unavailable on this host — running UNCONFINED (install bwrap on Linux or pass --require-sandbox to fail closed)";
+        const wrapped_sb = try terminal.wrapAnsiAlloc(a, warn_msg, max_cols);
+        defer a.free(wrapped_sb);
+        var sb_it = std.mem.splitScalar(u8, wrapped_sb, '\n');
+        while (sb_it.next()) |sline| {
+            try th.paint(&out, a, theme.Theme.warn, sline);
+            try out.append(a, '\n');
+            lines += 1;
+        }
+        try out.append(a, '\n');
+        lines += 1;
+    } else if (submit.startup_info.sandbox_summary.len > 0) {
+        var sb_buf: [160]u8 = undefined;
+        const sb_line = std.fmt.bufPrint(&sb_buf, "  sandbox: {s}", .{submit.startup_info.sandbox_summary}) catch submit.startup_info.sandbox_summary;
+        const wrapped_sb = try terminal.wrapAnsiAlloc(a, sb_line, max_cols);
+        defer a.free(wrapped_sb);
+        var sb_it = std.mem.splitScalar(u8, wrapped_sb, '\n');
+        while (sb_it.next()) |sline| {
             try th.paint(&out, a, theme.Theme.muted, sline);
             try out.append(a, '\n');
             lines += 1;

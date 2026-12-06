@@ -98,12 +98,16 @@ pub fn formatSubagentSummaryAlloc(allocator: std.mem.Allocator, details: ?std.js
         }
         if (entry.object.get("worktree")) |wt| {
             if (wt == .object) {
-                if (wt.object.get("changedFiles")) |cf| {
-                    if (cf == .array) {
-                        try out.print(allocator, " [worktree: {d} file(s)]", .{cf.array.items.len});
-                    }
+                const changed_count: usize = if (wt.object.get("changedFiles")) |cf| (if (cf == .array) cf.array.items.len else 0) else 0;
+                const kept_path: ?[]const u8 = if (wt.object.get("path")) |wp| (if (wp == .string and wp.string.len > 0) wp.string else null) else null;
+                if (kept_path) |kp| {
+                    try out.print(allocator, " [worktree: {d} file(s), kept at {s}]", .{ changed_count, kp });
+                } else {
+                    try out.print(allocator, " [worktree: {d} file(s), diff returned]", .{changed_count});
                 }
             }
+        } else {
+            try out.appendSlice(allocator, " [shared workspace]");
         }
         if (!ok) {
             if (entry.object.get("error_code")) |ec| {

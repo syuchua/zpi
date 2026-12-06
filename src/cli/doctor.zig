@@ -36,10 +36,12 @@ pub const Options = struct {
     trust_project_prompts: bool = false,
     trust_project_mcp: bool = false,
     no_mcp_config: bool = false,
+    strict: bool = false,
 };
 
 /// Warnings mark items that usually prevent a first request or make tools
-/// unavailable. They are advisory: `zpi doctor` exits 0 after reporting.
+/// unavailable. By default they are advisory (`zpi doctor` exits 0); pass
+/// `--strict` to exit non-zero when any warning is reported.
 pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, writer: *std.Io.Writer, options: Options) !void {
     var warnings: usize = 0;
     try writer.print("zpi doctor {s}\n", .{zpi.VERSION});
@@ -57,8 +59,14 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     try searchReport(io, a, writer, options, &warnings);
     try nodeReport(io, a, writer, options, &warnings);
     try pluginsAndHooksReport(io, a, writer, options);
-    const sandbox_status = if (zpi.sandbox.detectBackend(io, .auto)) |backend| @tagName(backend) else |_| "unavailable";
+    const sandbox_backend = zpi.sandbox.detectBackend(io, .auto) catch null;
+    const sandbox_status = if (sandbox_backend) |backend| @tagName(backend) else "unavailable";
     try writer.print("  sandbox:  {s} (default: workspace-write when available, + /tmp in compatibility mode; override with --sandbox or settings.json)\n", .{sandbox_status});
+    if (sandbox_backend == null) {
+        try writer.writeAll("            warning: default compatibility mode will fall back to unconfined execution on this host\n");
+        try writer.writeAll("            hint: install bubblewrap (`bwrap`) on Linux or upgrade to kernel 5.13+ for Landlock; pass --require-sandbox (or settings.json `sandboxRequired: true`) to fail closed\n");
+        warnings += 1;
+    }
     try subagentReport(io, a, writer, options);
     try writer.print("  policy:   project resources {s}; project files remain untrusted data and MCP commands are never run by doctor\n", .{
         if (options.trust_project or options.trust_project_skills or options.trust_project_prompts or options.trust_project_mcp or options.enable_project_context)
@@ -69,7 +77,11 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     if (warnings == 0) {
         try writer.writeAll("\nno warnings; start with `zpi` in a terminal or `zpi -p \"hello\"`\n");
     } else {
-        try writer.print("\n{d} warning(s); resolve the relevant ones before the first request\n", .{warnings});
+        try writer.print("\n{d} warning(s); resolve the relevant ones before the first request (re-check with `zpi doctor --strict`)\n", .{warnings});
+        if (options.strict) {
+            try writer.flush();
+            return error.DoctorWarnings;
+        }
     }
 }
 
@@ -136,7 +148,7 @@ fn models(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Opt
     try writer.print("  endpoint: configured ({s})\n", .{endpointShape(selection.endpoint)});
     try writer.print("  credential: {s}\n", .{credentialState(options, settings.default_provider)});
     if (selection.api_key.len == 0) {
-        try writer.writeAll("            hint: provide the credential through the environment or models.json\n");
+        try writer.writeAll("            hint: run `zpi init`, `zpi auth login <provider>`, or `zpi auth set <provider> --stdin`\n");
         warnings.* += 1;
     }
     const thinking = options.thinking orelse selection.thinking_suffix orelse settings.default_thinking_level orelse .off;
@@ -179,10 +191,10 @@ fn envState(env: *const std.process.Environ.Map, name: []const u8) []const u8 {
 fn hintFor(err: anyerror) ?[]const u8 {
     const name = @errorName(err);
     inline for (.{
-        .{ "ProviderNotConfigured", "set --provider openai, anthropic, or gemini, or add a provider to models.json" },
+        .{ "ProviderNotConfigured", "run `zpi init` or set --provider openai, anthropic, or gemini (or add a provider to models.json)" },
         .{ "MissingProviderEndpoint", "add baseUrl to the provider entry in models.json" },
         .{ "MissingCredentialEnvironment", "set the environment variable named by the models.json credential reference" },
-        .{ "MissingProviderCredential", "provide a credential or recognized auth header before making a provider request" },
+        .{ "MissingProviderCredential", "run `zpi init`, `zpi auth login <provider>`, or `zpi auth set <provider> --stdin`" },
         .{ "InvalidModelsConfig", "models.json must use the supported JSON-with-comments subset" },
         .{ "InvalidModelsUtf8", "models.json must be UTF-8 text" },
         .{ "FileNotFound", "an explicit --models-file or ZPI_MODELS_FILE path does not exist" },

@@ -1303,6 +1303,48 @@ def test_v036_default_subagent_and_workspace_sandbox(zpi_bin: Path, tmp: Path):
     print("[PASS] test_v036_default_subagent_and_workspace_sandbox")
 
 
+def test_v040_init_doctor_strict_and_require_sandbox(zpi_bin: Path, tmp: Path):
+    """Verify v0.4.0: `zpi init --help`, `zpi doctor --strict`, and `--require-sandbox` / `sandboxRequired`."""
+    agent_dir = tmp / "agent_v040"
+    home_dir = tmp / "home_v040"
+    ws = tmp / "ws_v040"
+    for d in (agent_dir, home_dir, ws):
+        d.mkdir(parents=True, exist_ok=True)
+    env = base_env(agent_dir, home_dir)
+
+    # 1. `zpi init --help` prints wizard usage.
+    r_init = subprocess.run([str(zpi_bin), "init", "--help"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_init.returncode == 0 and "Usage: zpi init" in r_init.stdout, (r_init.returncode, r_init.stdout, r_init.stderr)
+
+    # 2. `zpi doctor --strict` exits non-zero when credentials are missing and hints `zpi init`.
+    r_strict = subprocess.run([str(zpi_bin), "doctor", "--strict"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_strict.returncode != 0, (r_strict.returncode, r_strict.stdout, r_strict.stderr)
+    assert "zpi init" in r_strict.stdout, r_strict.stdout
+
+    # 3. `--require-sandbox --sandbox off` fails closed (SandboxRequired, exit 2).
+    r_req = subprocess.run(
+        [
+            str(zpi_bin), "-p", "--no-session", "--require-sandbox", "--sandbox", "off",
+            "--provider", "openai", "--model", "gpt-test", "--api-key", "test", "hi",
+        ],
+        cwd=str(ws), env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert r_req.returncode == 2 and "SandboxRequired" in r_req.stderr, (r_req.returncode, r_req.stdout, r_req.stderr)
+
+    # 4. `settings.json` `"sandboxRequired": true` with `--sandbox off` also fails closed.
+    (agent_dir / "settings.json").write_text(json.dumps({"sandboxRequired": True}), encoding="utf-8")
+    r_req_cfg = subprocess.run(
+        [
+            str(zpi_bin), "-p", "--no-session", "--sandbox", "off",
+            "--provider", "openai", "--model", "gpt-test", "--api-key", "test", "hi",
+        ],
+        cwd=str(ws), env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert r_req_cfg.returncode == 2 and "SandboxRequired" in r_req_cfg.stderr, (r_req_cfg.returncode, r_req_cfg.stdout, r_req_cfg.stderr)
+
+    print("[PASS] test_v040_init_doctor_strict_and_require_sandbox")
+
+
 def main():
     zpi_bin = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "zig-out" / "bin" / "zpi"
     assert zpi_bin.exists(), f"zpi binary not found at {zpi_bin}"
@@ -1318,6 +1360,7 @@ def main():
         test_executable_worker_plugin(zpi_bin, tmp)
         test_v034_downloads_zig_init_and_self_update(zpi_bin, tmp)
         test_v036_default_subagent_and_workspace_sandbox(zpi_bin, tmp)
+        test_v040_init_doctor_strict_and_require_sandbox(zpi_bin, tmp)
     print("All protocol schema, SDK, and standalone native example checks passed.")
 
 

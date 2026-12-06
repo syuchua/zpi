@@ -81,6 +81,7 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 | `auditLog` | `string` | `null` | Path to redacted JSONL audit log (`~/` or relative to `settings.json`). Required in `secure` mode. Overridden by `--audit-log`. |
 | `sandboxMode` | `string` | `null` (implicit `workspace-write`) | OS confinement mode: `"off"`, `"read-only"`, or `"workspace-write"`. When omitted in `compatibility` mode, Zpi enables `workspace-write` + `/tmp` writes whenever Seatbelt/Landlock/`bwrap` is available and falls back gracefully if unavailable. Setting an explicit value fails closed if no backend is available. Overridden by `--sandbox`. |
 | `sandboxNetwork` | `string` | `null` | Child process network policy under sandbox: `"on"` or `"off"`. Defaults to `"on"` in implicit `compatibility` mode and `"off"` in `secure` mode or when `sandboxMode` / `--sandbox` is set explicitly. Overridden by `--sandbox-network`. |
+| `sandboxRequired` | `boolean` | `false` | When `true`, fail closed (`SandboxUnavailable` / `SandboxRequired`) if no OS sandbox backend is available or if `--sandbox off` is passed, while keeping `compatibility` ergonomics (reads, `/tmp`, network, inherited env). Overridden by `--require-sandbox`. |
 | `sandboxExtraWritePaths` | `string[]` | `[]` | Up to 32 additional writable directories under `workspace-write` confinement (`~/` and paths relative to `settings.json` are supported). Applies to both built-in file tools and sandboxed child processes. |
 | `subagentIsolation` | `string` | `null` (`"auto"`) | Subagent workspace isolation: `"auto"` (isolates parallel batches in git worktrees), `"shared"`, or `"worktree"`. Overridden by `--subagent-isolation`. |
 | `maxTurns` | `integer \| null` | `null` (unlimited) | Maximum agent turns per prompt (`1`–`10000`, or `null` for unlimited). Overridden by `--max-turns`. |
@@ -140,6 +141,6 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 | `sandboxExtraWritePaths` | Allowed | Allowed (`workspace-write`) |
 | Network | On (unless `sandboxNetwork: "off"`) | Off (unless `sandboxNetwork: "on"`) |
 | Environment variables | Inherited | Strict allowlist (`PATH`, `TERM`, etc.; secrets stripped) |
-| Missing OS backend | Graceful fallback to `off` | Fails closed (`SandboxUnavailable`) |
+| Missing OS backend | Graceful fallback to `off` with visible TUI/stderr/doctor warning (or fail closed with `--require-sandbox` / `sandboxRequired: true`) | Fails closed (`SandboxUnavailable`) |
 
 For deeper security and capability policy details, see [docs/security.md](security.md) and [docs/spec/security-capabilities.md](spec/security-capabilities.md).

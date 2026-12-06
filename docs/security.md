@@ -2,9 +2,13 @@
 
 The opt-in capability and audit contract is defined in [security-capabilities.md](spec/security-capabilities.md). It adds a policy layer without changing the default compatibility behavior.
 
-## Enable secure mode and OS confinement
+## Default OS confinement & secure mode
 
-Default `compatibility` mode preserves existing behavior (`--sandbox off`, `--env-isolation inherit`). Enabling `--security secure` turns on capability policy checks, requires `--audit-log`, defaults child processes to OS confinement (`--sandbox workspace-write`, `--sandbox-network off`), enforces canonical-path checks on built-in file tools, and enables strict child environment allowlisting (`--env-isolation strict`).
+Default `compatibility` mode automatically enables OS write confinement (`workspace-write` + `/tmp` & safe `$TMPDIR`, network on, environment inherited) whenever a supported backend is available (macOS Seatbelt, Linux Landlock, or Linux `bwrap`), while keeping `$HOME` (`~/.ssh`, `~/.aws`, other repos) and system directories write-protected. If no OS backend is available on an older host, compatibility mode falls back to unconfined execution and displays a visible warning in the TUI startup banner, stderr, and `zpi doctor`.
+
+To **require** OS sandboxing and fail closed without enabling the full `secure` policy layer, pass `--require-sandbox` or set `"sandboxRequired": true` in `~/.zpi/agent/settings.json`. To opt out of default sandboxing, pass `--sandbox off` or set `"sandboxMode": "off"`.
+
+Enabling `--security secure` turns on capability policy checks, requires `--audit-log`, enforces strict OS confinement (`--sandbox workspace-write`, `--sandbox-network off`, host `/tmp` blocked, `--env-isolation strict`), and enforces canonical-path checks on built-in file tools.
 
 ```sh
 mkdir -p -m 700 "$HOME/.zpi/audit"
@@ -36,12 +40,12 @@ zpi --unattended \
 
 Grant lifetimes and persistent policy schemas are documented in [security-capabilities.md](spec/security-capabilities.md), and the threat model and confinement evidence are mapped in [security-boundaries.md](spec/security-boundaries.md).
 
-In default `compatibility` mode, Zpi runs with the permissions of the account that launches it. `--cwd` sets the working directory for tools, and enabled tools can read and change other files that the account can access unless `--sandbox` or `--security secure` is enabled.
+In default `compatibility` mode, writes are confined to `--cwd` (the workspace), `/tmp` / safe `$TMPDIR`, and any configured `sandboxExtraWritePaths` whenever an OS sandbox backend is available; if a host lacks Seatbelt/Landlock/`bwrap`, Zpi warns prominently and runs with the launching account's permissions unless `--require-sandbox`, `--sandbox`, or `--security secure` is set.
 
 ## Select the resources and executables you trust
 
 - Start with `--no-tools` when reviewing unfamiliar or imported conversation history. A restrictive selection such as `--tools read` allows file reads. `--tools` can enable tools even when `--no-tools` is present.
-- The `subagent` tool shares the parent working directory and OS permissions. Children can use eligible native tools selected for the parent. Use `--tools subagent,read` for file-reading delegation, or `--exclude-tools subagent` to disable delegation in a wildcard tool selection.
+- The `subagent` tool is enabled by default with `--subagent-isolation auto`: parallel multi-task batches automatically run in detached git worktrees (`[worktree: N file(s), diff returned]`), while a single subagent task runs in the shared parent workspace (`[shared workspace]`) under the same OS sandbox boundary. Use `--subagent-isolation worktree` to isolate single tasks too, `--tools subagent,read` for read-only delegation, or `--tools -subagent` / `--exclude-tools subagent` to disable delegation.
 - Project skill (including declarative `tools.json` skill tool manifests), prompt-template, and MCP configuration discovery require separate opt-ins (`--trust-project-skills`, `--trust-project-prompts`, `--trust-project-mcp`). User-level `~/.zpi/agent/mcp.json` can be disabled with `--no-mcp-config`. Review project files before enabling them because they can affect instructions, declared tools, or child commands. Inspect `--system-prompt`, `--append-system-prompt`, and `@file` inputs for the same reason.
 - Declarative skill tools (`tools.json` beside `SKILL.md`) are never executed during discovery, forbid model-controlled executables in `argv[0]`, substitute parameters strictly into individual `argv` elements (never `/bin/sh -c`), and execute under `Capability.process_exec` (`Source.skill`), policy authorization, audit logging, and OS sandboxing.
 - `--extension`, `--native-plugin`, `--mcp-stdio`, `--mcp-http`, `--mcp-sse`, and configured `mcp.json` entries authorize executable code or remote tool endpoints. Stdio MCP servers and TypeScript extensions run in child processes (`mcp.start` + `process.exec` + OS sandbox); remote HTTP/SSE MCP servers and MCP OAuth 2.1 discovery/DCR/authorization/token/refresh endpoints enforce SSRF protections (blocking loopback and private/link-local hosts, re-validating redirects and connected peers unless `--allow-loopback-web-fetch` is set for local testing) and require `mcp.start` + `network.connect` authorization in `--security secure`. Native libraries run inside Zpi and can affect its memory and stability. Explicitly selected modules and servers still load when tools are disabled. Use trusted executable paths, SDK installations, and `PATH` entries.
