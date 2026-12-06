@@ -289,14 +289,14 @@ pub const Worker = struct {
                 .isError = is_error,
                 .summary = summary,
                 .path = p,
-            }, 2000, null, null)
+            }, 5000, null, null)
         else
             try self.request("tool_result", .{
                 .session = view,
                 .tool = tool,
                 .isError = is_error,
                 .summary = summary,
-            }, 2000, null, null);
+            }, 5000, null, null);
         defer reply.deinit();
         const res = reply.result();
         if (res == .null) return null;

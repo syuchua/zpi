@@ -182,13 +182,13 @@ pub fn install(
         std.Io.Dir.cwd().deleteTree(io, dir) catch {};
     };
 
-    const source_manifest: plugin_manifest.Manifest = switch (parsed) {
+    const prep: plugin_manifest.InstallPrep = switch (parsed) {
         .local => |path_in| blk: {
             const target = if (subdir_override) |sub|
                 try std.fs.path.join(a, &.{ path_in, sub })
             else
                 path_in;
-            break :blk try plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), target);
+            break :blk try plugin_manifest.loadForInstall(a, io, launch_cwd, env.get("HOME"), target);
         },
         .git => |g| blk: {
             var rand: [8]u8 = undefined;
@@ -224,14 +224,14 @@ pub fn install(
                 try std.fs.path.join(a, &.{ clone_dir, sub })
             else
                 clone_dir;
-            break :blk try plugin_manifest.load(a, io, clone_dir, manifest_input);
+            break :blk try plugin_manifest.loadForInstall(a, io, clone_dir, null, manifest_input);
         },
     };
 
     // Copy validated plugin directory into staging dir, then atomically replace `<agent_dir>/plugins/<id>`.
     var rand: [8]u8 = undefined;
     io.random(&rand);
-    const stage_dir = try std.fmt.allocPrint(a, "{s}/.tmp-stage-{s}-{x}", .{ plugins_root, source_manifest.id, &rand });
+    const stage_dir = try std.fmt.allocPrint(a, "{s}/.tmp-stage-{s}-{x}", .{ plugins_root, prep.id, &rand });
     var stage_active = true;
     defer if (stage_active) {
         std.Io.Dir.cwd().deleteTree(io, stage_dir) catch {};
@@ -239,12 +239,33 @@ pub fn install(
     try std.Io.Dir.cwd().createDirPath(io, stage_dir);
 
     var stats: CopyStats = .{};
-    try copyTreeBounded(a, io, source_manifest.directory, stage_dir, &stats);
+    try copyTreeBounded(a, io, prep.directory, stage_dir, &stats);
 
-    const dest_dir = try std.fs.path.join(a, &.{ plugins_root, source_manifest.id });
-    // Avoid self-overwrite if source_manifest.directory is already dest_dir.
+    // For `runtime: "executable"`, if the target binary isn't present in the repo copy
+    // and `downloads[platform]` is declared, fetch & SHA-256 verify it into `stage_dir`.
+    if (prep.runtime == .executable) {
+        const staged_entry = try std.fs.path.join(a, &.{ stage_dir, prep.rel_entry });
+        const exists_already = if (std.Io.Dir.cwd().statFile(io, staged_entry, .{})) |st|
+            st.kind == .file and (st.permissions.toMode() & 0o111) != 0
+        else |_|
+            false;
+        if (!exists_already) {
+            const dl = prep.download orelse return error.InvalidPluginEntry;
+            try downloadVerifiedExecutable(a, io, launch_cwd, env, dl.url, dl.sha256, staged_entry);
+        }
+    }
+
+    // Record installation source metadata so `zpi plugin update` and `zpi update --plugins` work.
+    const recorded_source: []const u8 = switch (parsed) {
+        .local => prep.directory,
+        .git => raw_source,
+    };
+    try writeSourceMetadata(a, io, stage_dir, recorded_source, subdir_override, ref_override);
+
+    const dest_dir = try std.fs.path.join(a, &.{ plugins_root, prep.id });
+    // Avoid self-overwrite if prep.directory is already dest_dir.
     const same_dest = if (std.Io.Dir.cwd().realPathFileAlloc(io, dest_dir, a)) |real_dest|
-        std.mem.eql(u8, real_dest, source_manifest.directory)
+        std.mem.eql(u8, real_dest, prep.directory)
     else |_|
         false;
     if (!same_dest) {
@@ -253,7 +274,7 @@ pub fn install(
         stage_active = false;
     }
 
-    const manifest_base = std.fs.path.basename(source_manifest.manifest_path);
+    const manifest_base = std.fs.path.basename(prep.manifest_path);
     const final_target = if (std.mem.eql(u8, manifest_base, "zpi-plugin.json"))
         dest_dir
     else
@@ -266,6 +287,154 @@ pub fn install(
         .stored_path = verified.canonicalStoragePath(),
         .installed_dir = verified.directory,
     };
+}
+
+pub const UpdateOutcome = struct {
+    updated: usize = 0,
+    skipped: usize = 0,
+    failed: usize = 0,
+};
+
+pub fn updateManagedPlugins(
+    a: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    agent_dir: []const u8,
+    target_id: ?[]const u8,
+    writer: anytype,
+) !UpdateOutcome {
+    const plugins_root = try std.fs.path.join(a, &.{ agent_dir, "plugins" });
+    var dir = std.Io.Dir.cwd().openDir(io, plugins_root, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => {
+            if (target_id != null) return error.PluginNotFound;
+            try writer.writeAll("No managed plugins installed.\n");
+            return .{};
+        },
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var ids: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        if (std.mem.startsWith(u8, entry.name, ".tmp-")) continue;
+        if (target_id) |want| {
+            if (!std.mem.eql(u8, entry.name, want)) continue;
+        }
+        try ids.append(a, try a.dupe(u8, entry.name));
+    }
+    if (target_id != null and ids.items.len == 0) return error.PluginNotFound;
+    if (ids.items.len == 0) {
+        try writer.writeAll("No managed plugins installed.\n");
+        return .{};
+    }
+
+    var outcome: UpdateOutcome = .{};
+    for (ids.items) |id| {
+        const meta_path = try std.fs.path.join(a, &.{ plugins_root, id, ".zpi-source.json" });
+        const meta_bytes = std.Io.Dir.cwd().readFileAlloc(io, meta_path, a, .limited(32 * 1024)) catch {
+            outcome.skipped += 1;
+            try writer.print("  skip  {s} (no .zpi-source.json metadata)\n", .{id});
+            continue;
+        };
+        const SourceMeta = struct {
+            source: []const u8,
+            subdir: ?[]const u8 = null,
+            ref: ?[]const u8 = null,
+        };
+        const meta = std.json.parseFromSliceLeaky(SourceMeta, a, meta_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch {
+            outcome.failed += 1;
+            try writer.print("  fail  {s} (invalid .zpi-source.json)\n", .{id});
+            continue;
+        };
+        if (install(a, io, launch_cwd, env, agent_dir, meta.source, meta.subdir, meta.ref)) |res| {
+            outcome.updated += 1;
+            try writer.print("  ok    {s} -> v{s}\n", .{ res.id, res.version });
+        } else |err| {
+            outcome.failed += 1;
+            try writer.print("  fail  {s} ({s})\n", .{ id, @errorName(err) });
+        }
+    }
+    return outcome;
+}
+
+fn writeSourceMetadata(
+    a: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    source: []const u8,
+    subdir: ?[]const u8,
+    ref: ?[]const u8,
+) !void {
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "source", .{ .string = source });
+    if (subdir) |s| try obj.put(a, "subdir", .{ .string = s });
+    if (ref) |r| try obj.put(a, "ref", .{ .string = r });
+    const encoded = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = obj }, .{ .whitespace = .indent_2 });
+    const payload = try std.fmt.allocPrint(a, "{s}\n", .{encoded});
+    const meta_path = try std.fs.path.join(a, &.{ dir_path, ".zpi-source.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = meta_path, .data = payload });
+}
+
+pub fn verifySha256(bytes: []const u8, expected_hex: []const u8) bool {
+    if (expected_hex.len != 64) return false;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const actual_hex = std.fmt.bytesToHex(digest, .lower);
+    var diff: u8 = 0;
+    for (actual_hex, expected_hex) |a_ch, e_ch| {
+        diff |= a_ch ^ std.ascii.toLower(e_ch);
+    }
+    return diff == 0;
+}
+
+fn downloadVerifiedExecutable(
+    a: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    url: []const u8,
+    expected_sha256: []const u8,
+    dest_path: []const u8,
+) !void {
+    if (std.fs.path.dirname(dest_path)) |parent| {
+        try std.Io.Dir.cwd().createDirPath(io, parent);
+    }
+    const bytes: []u8 = if (std.mem.startsWith(u8, url, "file://")) blk: {
+        const local_path = url["file://".len..];
+        break :blk std.Io.Dir.cwd().readFileAlloc(io, local_path, a, .limited(max_copy_bytes + 1)) catch return error.PluginInstallFailed;
+    } else blk: {
+        var rand: [8]u8 = undefined;
+        io.random(&rand);
+        const tmp_dl = try std.fmt.allocPrint(a, "{s}.dl-{x}.tmp", .{ dest_path, &rand });
+        defer std.Io.Dir.cwd().deleteFile(io, tmp_dl) catch {};
+        const run_res = std.process.run(a, io, .{
+            .argv = &.{ "curl", "-fsSL", "--proto", "=https", "--connect-timeout", "15", "--max-time", "120", "-o", tmp_dl, url },
+            .cwd = .{ .path = launch_cwd },
+            .environ_map = env,
+            .stdout_limit = .limited(16 * 1024),
+            .stderr_limit = .limited(16 * 1024),
+        }) catch return error.PluginInstallFailed;
+        const ok = switch (run_res.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (!ok) return error.PluginInstallFailed;
+        break :blk std.Io.Dir.cwd().readFileAlloc(io, tmp_dl, a, .limited(max_copy_bytes + 1)) catch return error.PluginInstallFailed;
+    };
+    if (bytes.len == 0 or bytes.len > max_copy_bytes) return error.PluginInstallFailed;
+    if (!verifySha256(bytes, expected_sha256)) return error.PluginChecksumMismatch;
+    const fd = try std.posix.openat(
+        std.Io.Dir.cwd().handle,
+        dest_path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o755,
+    );
+    const out_file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer out_file.close(io);
+    try out_file.writeStreamingAll(io, bytes);
 }
 
 const CopyStats = struct {

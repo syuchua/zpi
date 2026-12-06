@@ -22,7 +22,7 @@ const bash_script =
     \\  cmd="${COMP_WORDS[1]}"
     \\
     \\  if [[ $COMP_CWORD -eq 1 ]]; then
-    \\    COMPREPLY=( $(compgen -W "doctor auth models mcp plugin sessions completion -p --print --mode --provider --model --thinking --cwd --session --continue --branch --tools --exclude-tools --plugin --native-plugin --security --sandbox --help --version" -- "$cur") )
+    \\    COMPREPLY=( $(compgen -W "doctor auth models mcp plugin sessions completion update -p --print --mode --provider --model --thinking --cwd --session --continue --branch --tools --exclude-tools --plugin --native-plugin --security --sandbox --help --version" -- "$cur") )
     \\    return 0
     \\  fi
     \\
@@ -44,8 +44,11 @@ const bash_script =
     \\      ;;
     \\    plugin)
     \\      if [[ $COMP_CWORD -eq 2 ]]; then
-    \\        COMPREPLY=( $(compgen -W "list add install remove init --help" -- "$cur") )
+    \\        COMPREPLY=( $(compgen -W "list add install update remove init --help" -- "$cur") )
     \\      fi
+    \\      ;;
+    \\    update)
+    \\      COMPREPLY=( $(compgen -W "--check --version --plugins --only-plugins --help" -- "$cur") )
     \\      ;;
     \\    sessions)
     \\      if [[ $COMP_CWORD -eq 2 ]]; then
@@ -86,6 +89,7 @@ const zsh_script =
     \\    'plugin:Manage local Zpi JS/TS plugins'
     \\    'sessions:List or export saved sessions'
     \\    'completion:Generate shell completion scripts'
+    \\    'update:Update zpi binary and/or managed plugins'
     \\  )
     \\  if (( CURRENT == 2 )); then
     \\    _describe -t commands 'zpi command' subcommands
@@ -113,9 +117,10 @@ const zsh_script =
     \\    auth) compadd status login logout set remove ;;
     \\    models) compadd list sync set-default ;;
     \\    mcp) compadd list add login remove ;;
-    \\    plugin) compadd list add install remove init ;;
+    \\    plugin) compadd list add install update remove init ;;
     \\    sessions) compadd list export ;;
     \\    completion) compadd bash zsh fish ;;
+    \\    update) compadd --check --version --plugins --only-plugins --help ;;
     \\    *) _files ;;
     \\  esac
     \\}

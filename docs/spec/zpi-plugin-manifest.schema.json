@@ -59,6 +59,31 @@
         "linux-x64": { "type": "string", "minLength": 1, "maxLength": 1024 },
         "linux-arm64": { "type": "string", "minLength": 1, "maxLength": 1024 }
       }
+    },
+    "downloads": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "description": "Optional per-platform binary downloads with SHA-256 checksums for `runtime: \"executable\"` plugins installed from source repos.",
+      "properties": {
+        "darwin-arm64": { "$ref": "#/$defs/downloadSpec" },
+        "darwin-x64": { "$ref": "#/$defs/downloadSpec" },
+        "macos-arm64": { "$ref": "#/$defs/downloadSpec" },
+        "macos-x64": { "$ref": "#/$defs/downloadSpec" },
+        "linux-x64": { "$ref": "#/$defs/downloadSpec" },
+        "linux-arm64": { "$ref": "#/$defs/downloadSpec" }
+      }
+    }
+  },
+  "$defs": {
+    "downloadSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "sha256"],
+      "properties": {
+        "url": { "type": "string", "pattern": "^(https|file)://", "maxLength": 2048 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+      }
     }
   },
   "allOf": [
@@ -75,7 +100,12 @@
       },
       "else": {
         "required": ["entry"],
-        "not": { "required": ["entries"] },
+        "not": {
+          "anyOf": [
+            { "required": ["entries"] },
+            { "required": ["downloads"] }
+          ]
+        },
         "properties": {
           "entry": {
             "pattern": "^(\\./)?([A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\\.(mjs|mts)$"

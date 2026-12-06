@@ -8,6 +8,21 @@ pub const Runtime = enum {
     executable,
 };
 
+pub const DownloadSpec = struct {
+    url: []const u8,
+    sha256: []const u8,
+};
+
+pub const InstallPrep = struct {
+    id: []const u8,
+    version: []const u8,
+    directory: []const u8,
+    manifest_path: []const u8,
+    runtime: Runtime,
+    rel_entry: []const u8,
+    download: ?DownloadSpec = null,
+};
+
 pub const Manifest = struct {
     id: []const u8,
     version: []const u8,
@@ -111,11 +126,29 @@ fn validEntry(path: []const u8) bool {
     return validRelativeEntry(path, true);
 }
 
+fn validSha256Hex(s: []const u8) bool {
+    if (s.len != 64) return false;
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+fn validDownloadUrl(url: []const u8) bool {
+    if (!validPath(url) or url.len > 2048) return false;
+    if (std.mem.indexOfAny(u8, url, " \t\r\n") != null) return false;
+    return std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "file://");
+}
+
 pub fn load(a: std.mem.Allocator, io: std.Io, cwd: []const u8, input: []const u8) !Manifest {
     return loadWithHome(a, io, cwd, null, input);
 }
 
-pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, input: []const u8) !Manifest {
+pub fn loadForInstall(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, input: []const u8) !InstallPrep {
+    return parseManifestFile(a, io, cwd, home, input);
+}
+
+fn parseManifestFile(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, input: []const u8) !InstallPrep {
     if (!validPath(input)) return error.InvalidPluginManifest;
     const dir = std.Io.Dir.cwd();
     const expanded = if (std.mem.eql(u8, input, "~") or std.mem.startsWith(u8, input, "~/")) blk: {
@@ -146,6 +179,7 @@ pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]
         runtime: ?[]const u8 = null,
         entry: ?[]const u8 = null,
         entries: ?std.json.Value = null,
+        downloads: ?std.json.Value = null,
     };
     const raw = std.json.parseFromSliceLeaky(Raw, a, storage[0..size], .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -161,9 +195,10 @@ pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]
         return error.InvalidPluginManifest;
     } else .node;
 
+    var download: ?DownloadSpec = null;
     const selected_entry: []const u8 = switch (runtime) {
         .node => blk: {
-            if (raw.entries != null) return error.InvalidPluginManifest;
+            if (raw.entries != null or raw.downloads != null) return error.InvalidPluginManifest;
             const e = raw.entry orelse return error.InvalidPluginManifest;
             if (!validEntry(e)) return error.InvalidPluginManifest;
             break :blk e;
@@ -171,6 +206,29 @@ pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]
         .executable => blk: {
             if (raw.entry) |e| {
                 if (!validRelativeEntry(e, false)) return error.InvalidPluginManifest;
+            }
+            if (raw.downloads) |dl_val| {
+                if (dl_val != .object or dl_val.object.count() == 0) return error.InvalidPluginManifest;
+                var dit = dl_val.object.iterator();
+                while (dit.next()) |kv| {
+                    if (!validPlatformKey(kv.key_ptr.*)) return error.InvalidPluginManifest;
+                    if (kv.value_ptr.* != .object) return error.InvalidPluginManifest;
+                    const dobj = kv.value_ptr.object;
+                    if (dobj.count() != 2) return error.InvalidPluginManifest;
+                    const url_v = dobj.get("url") orelse return error.InvalidPluginManifest;
+                    const sha_v = dobj.get("sha256") orelse return error.InvalidPluginManifest;
+                    if (url_v != .string or sha_v != .string) return error.InvalidPluginManifest;
+                    if (!validDownloadUrl(url_v.string) or !validSha256Hex(sha_v.string)) return error.InvalidPluginManifest;
+                }
+                for (hostPlatformKeys()) |host_key| {
+                    if (dl_val.object.get(host_key)) |v| {
+                        download = .{
+                            .url = v.object.get("url").?.string,
+                            .sha256 = v.object.get("sha256").?.string,
+                        };
+                        break;
+                    }
+                }
             }
             var platform_match: ?[]const u8 = null;
             if (raw.entries) |entries_val| {
@@ -196,13 +254,27 @@ pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]
         },
     };
 
-    const entry_path = try std.fs.path.join(a, &.{ directory, selected_entry });
+    return .{
+        .id = raw.id,
+        .version = raw.version,
+        .directory = directory,
+        .manifest_path = canonical,
+        .runtime = runtime,
+        .rel_entry = selected_entry,
+        .download = download,
+    };
+}
+
+pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, input: []const u8) !Manifest {
+    const prep = try parseManifestFile(a, io, cwd, home, input);
+    const dir = std.Io.Dir.cwd();
+    const entry_path = try std.fs.path.join(a, &.{ prep.directory, prep.rel_entry });
     const entry = try dir.realPathFileAlloc(io, entry_path, a);
-    if (!validPath(entry) or !std.mem.startsWith(u8, entry, directory) or entry.len <= directory.len or
-        (directory.len > 1 and entry[directory.len] != '/')) return error.InvalidPluginEntry;
+    if (!validPath(entry) or !std.mem.startsWith(u8, entry, prep.directory) or entry.len <= prep.directory.len or
+        (prep.directory.len > 1 and entry[prep.directory.len] != '/')) return error.InvalidPluginEntry;
     const entry_stat = try dir.statFile(io, entry, .{});
     if (entry_stat.kind != .file) return error.InvalidPluginEntry;
-    switch (runtime) {
+    switch (prep.runtime) {
         .node => {
             if (!std.mem.endsWith(u8, entry, ".mjs") and !std.mem.endsWith(u8, entry, ".mts")) {
                 return error.InvalidPluginEntry;
@@ -213,12 +285,12 @@ pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]
         },
     }
     return .{
-        .id = raw.id,
-        .version = raw.version,
-        .directory = directory,
+        .id = prep.id,
+        .version = prep.version,
+        .directory = prep.directory,
         .entry = entry,
-        .manifest_path = canonical,
-        .runtime = runtime,
+        .manifest_path = prep.manifest_path,
+        .runtime = prep.runtime,
     };
 }
 

@@ -8,6 +8,7 @@
 6. Standalone C native plugin example (examples/zpi-native-plugin/c) compile + live run
 7. Standalone Zig native plugin example (examples/zpi-native-plugin/zig) compile + live run
 """
+import hashlib
 import http.server
 import json
 import os
@@ -17,6 +18,7 @@ import shutil
 import socketserver
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 from pathlib import Path
@@ -1031,6 +1033,164 @@ def test_executable_worker_plugin(zpi_bin: Path, tmp: Path):
     print("[PASS] test_executable_worker_plugin")
 
 
+def test_v034_downloads_zig_init_and_self_update(zpi_bin: Path, tmp: Path):
+    """Verify v0.3.4: executable downloads+SHA256, plugin init --zig, plugin update, and zpi update [--plugins]."""
+    agent_dir = tmp / "agent_v034"
+    home_dir = tmp / "home_v034"
+    ws = tmp / "ws_v034"
+    for d in (agent_dir, home_dir, ws):
+        d.mkdir(parents=True, exist_ok=True)
+    env = base_env(agent_dir, home_dir)
+
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    os_key = "darwin" if sys_name == "darwin" else "linux"
+    arch_key = "arm64" if mach in ("arm64", "aarch64") else "x64"
+    plat_key = f"{os_key}-{arch_key}"
+
+    # 1. `zpi plugin init --zig` scaffolds a real compilable Zig 0.17.0 worker binary
+    zig_plug = tmp / "zig-hello-plug"
+    r_init = subprocess.run(
+        [str(zpi_bin), "plugin", "init", str(zig_plug), "--id", "zighello", "--zig"],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert r_init.returncode == 0, (r_init.stdout, r_init.stderr)
+    assert (zig_plug / "build.zig").exists() and (zig_plug / "src" / "main.zig").exists()
+    zig_exe = shutil.which("zig")
+    assert zig_exe, "zig must be on PATH for plugin init --zig E2E test"
+    r_build = subprocess.run([zig_exe, "build"], cwd=str(zig_plug), capture_output=True, text=True, timeout=60)
+    assert r_build.returncode == 0, (r_build.stdout, r_build.stderr)
+    built_bin = zig_plug / "zig-out" / "bin" / "zighello"
+    assert built_bin.exists() and os.access(built_bin, os.X_OK)
+
+    # 2. Source-only repo with `downloads[plat_key]` + SHA-256 auto-downloads the binary on `zpi plugin install`
+    bin_bytes = built_bin.read_bytes()
+    good_sha = hashlib.sha256(bin_bytes).hexdigest()
+    release_assets = tmp / "plugin_release_assets"
+    release_assets.mkdir()
+    asset_file = release_assets / f"zighello-{plat_key}"
+    asset_file.write_bytes(bin_bytes)
+
+    dl_src = tmp / "dl_plug_src"
+    dl_src.mkdir()
+    def write_dl_manifest(ver: str, sha: str):
+        (dl_src / "zpi-plugin.json").write_text(
+            json.dumps({
+                "manifestVersion": 1,
+                "apiMajor": 1,
+                "id": "zighello",
+                "version": ver,
+                "runtime": "executable",
+                "entries": {plat_key: "./bin/zighello"},
+                "downloads": {
+                    plat_key: {
+                        "url": f"file://{asset_file}",
+                        "sha256": sha,
+                    }
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+    # Bad checksum is rejected with PluginChecksumMismatch
+    write_dl_manifest("0.1.0", "0" * 64)
+    r_bad = subprocess.run([str(zpi_bin), "plugin", "install", str(dl_src)], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_bad.returncode != 0 and "PluginChecksumMismatch" in r_bad.stderr, (r_bad.returncode, r_bad.stderr)
+
+    # Valid checksum installs cleanly and runs with ZERO Node.js on PATH!
+    write_dl_manifest("0.1.0", good_sha)
+    r_good = subprocess.run([str(zpi_bin), "plugin", "install", str(dl_src)], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_good.returncode == 0 and "v0.1.0" in r_good.stdout, (r_good.stdout, r_good.stderr)
+    assert (agent_dir / "plugins" / "zighello" / ".zpi-source.json").exists()
+
+    no_node_env = dict(env)
+    no_node_env["PATH"] = ""
+
+    def zig_ping_handler(h, body, idx):
+        if idx == 1:
+            send_tool_call(h, "z1", "zpi_zighello__ping", {"message": "from-zig-worker"})
+        else:
+            send_text(h, "zig-worker-ok")
+
+    server = ScriptedServer(zig_ping_handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        ep = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        r_run = subprocess.run(
+            [str(zpi_bin), "-p", "--no-session", "--provider", "openai", "--endpoint", ep, "--model", "gpt-4o-mini", "--api-key", "sk-test", "ping"],
+            cwd=str(ws),
+            env=no_node_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r_run.returncode == 0 and "zig-worker-ok" in r_run.stdout, (r_run.returncode, r_run.stderr, r_run.stdout)
+        tool_msgs = [str(m.get("content", "")) for m in server.requests[1]["messages"] if m.get("role") == "tool"]
+        assert any("from-zig-worker (from zighello)" in t for t in tool_msgs), tool_msgs
+    finally:
+        server.shutdown()
+
+    # 3. `zpi plugin update` and `zpi update --only-plugins` update from recorded `.zpi-source.json`
+    write_dl_manifest("0.2.0", good_sha)
+    r_pu = subprocess.run([str(zpi_bin), "plugin", "update", "zighello"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_pu.returncode == 0 and "v0.2.0" in r_pu.stdout, (r_pu.stdout, r_pu.stderr)
+
+    write_dl_manifest("0.3.0", good_sha)
+    r_uo = subprocess.run([str(zpi_bin), "update", "--only-plugins"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_uo.returncode == 0 and "v0.3.0" in r_uo.stdout, (r_uo.stdout, r_uo.stderr)
+
+    # 4. `zpi update --help`, `--check`, and full `zpi update --plugins` against a mock file:// release archive
+    r_uh = subprocess.run([str(zpi_bin), "update", "--help"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_uh.returncode == 0 and "--plugins" in r_uh.stdout and "--only-plugins" in r_uh.stdout, r_uh.stdout
+
+    if sys_name == "darwin":
+        rel_plat = f"macos-{arch_key}"
+    else:
+        # Detect gnu vs musl from the zpi binary via ldd or default gnu
+        ldd_out = subprocess.run(["ldd", str(zpi_bin)], capture_output=True, text=True).stdout + subprocess.run(["ldd", str(zpi_bin)], capture_output=True, text=True).stderr
+        libc = "musl" if "musl" in ldd_out else "gnu"
+        rel_plat = f"linux-{arch_key}-{libc}"
+
+    fake_ver = "9.9.9"
+    rel_name = f"zpi-{fake_ver}-{rel_plat}"
+    archive_name = f"{rel_name}.tar.gz"
+    rel_dir = tmp / "mock_release"
+    rel_stage = rel_dir / "stage" / rel_name / "bin"
+    rel_stage.mkdir(parents=True)
+    fake_zpi = rel_stage / "zpi"
+    fake_zpi.write_text(f"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'zpi {fake_ver}'; exit 0; fi\n", encoding="utf-8")
+    os.chmod(fake_zpi, 0o755)
+    archive_path = rel_dir / archive_name
+    with tarfile.open(archive_path, "w:gz") as tf:
+        tf.add(rel_dir / "stage" / rel_name, arcname=rel_name)
+    archive_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    (rel_dir / f"{archive_name}.sha256").write_text(f"{archive_sha}  {archive_name}\n", encoding="utf-8")
+
+    install_root = tmp / "install_root"
+    upd_env = dict(env)
+    upd_env["ZPI_INSTALL_ROOT"] = str(install_root)
+    upd_env["ZPI_UPDATE_BASE_URL"] = f"file://{rel_dir}"
+    upd_env["ZPI_UPDATE_LATEST_VERSION"] = f"v{fake_ver}"
+
+    r_chk = subprocess.run([str(zpi_bin), "update", "--check"], cwd=str(ws), env=upd_env, capture_output=True, text=True, timeout=15)
+    assert r_chk.returncode == 0 and f"-> {fake_ver}" in r_chk.stdout, (r_chk.stdout, r_chk.stderr)
+
+    write_dl_manifest("0.4.0", good_sha)
+    r_up = subprocess.run([str(zpi_bin), "update", "--plugins"], cwd=str(ws), env=upd_env, capture_output=True, text=True, timeout=20)
+    assert r_up.returncode == 0, (r_up.stdout, r_up.stderr)
+    assert f"-> {fake_ver}" in r_up.stdout and "v0.4.0" in r_up.stdout, r_up.stdout
+    installed_link = install_root / "bin" / "zpi"
+    assert installed_link.is_symlink(), installed_link
+    r_new_ver = subprocess.run([str(installed_link), "--version"], capture_output=True, text=True, timeout=10)
+    assert r_new_ver.stdout.strip() == f"zpi {fake_ver}", r_new_ver.stdout
+
+    print("[PASS] test_v034_downloads_zig_init_and_self_update")
+
+
 def main():
     zpi_bin = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "zig-out" / "bin" / "zpi"
     assert zpi_bin.exists(), f"zpi binary not found at {zpi_bin}"
@@ -1044,6 +1204,7 @@ def main():
         test_v031_p0_to_p4(zpi_bin, tmp)
         test_v032_harness_features(zpi_bin, tmp)
         test_executable_worker_plugin(zpi_bin, tmp)
+        test_v034_downloads_zig_init_and_self_update(zpi_bin, tmp)
     print("All protocol schema, SDK, and standalone native example checks passed.")
 
 

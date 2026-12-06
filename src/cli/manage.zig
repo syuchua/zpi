@@ -19,6 +19,7 @@ const models_json = @import("models_json");
 const mcp_config = @import("mcp_config");
 const plugin_manifest = @import("plugin_manifest");
 const plugin_install = @import("plugin_install.zig");
+const self_update = @import("self_update.zig");
 
 const max_file_bytes: usize = 4 * 1024 * 1024;
 const max_secret_bytes: usize = 16 * 1024;
@@ -608,6 +609,18 @@ pub fn runMcp(
     return error.InvalidMcpArguments;
 }
 
+pub fn runUpdate(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    current_version: []const u8,
+    args: []const [:0]const u8,
+    writer: *std.Io.Writer,
+) !void {
+    return self_update.run(io, a, launch_cwd, env, current_version, args, writer);
+}
+
 pub fn runPlugin(
     io: std.Io,
     a: std.mem.Allocator,
@@ -751,6 +764,20 @@ pub fn runPlugin(
         });
         return;
     }
+    if (std.mem.eql(u8, args[0], "update")) {
+        if (args.len > 2) return error.InvalidPluginArguments;
+        const target_id: ?[]const u8 = if (args.len == 2) blk: {
+            if (args[1].len == 0 or args[1][0] == '-') return error.InvalidPluginArguments;
+            break :blk args[1];
+        } else null;
+        const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+        const outcome = try plugin_install.updateManagedPlugins(a, io, launch_cwd, env, dir, target_id, writer);
+        if (outcome.updated + outcome.skipped + outcome.failed > 0) {
+            try writer.print("Plugin update complete: {d} updated, {d} skipped, {d} failed\n", .{ outcome.updated, outcome.skipped, outcome.failed });
+        }
+        if (outcome.failed > 0) return error.PluginInstallFailed;
+        return;
+    }
     if (std.mem.eql(u8, args[0], "remove")) {
         if (args.len < 2 or args.len > 3 or args[1].len == 0 or args[1][0] == '-') return error.InvalidPluginArguments;
         const purge = if (args.len == 3) blk: {
@@ -819,11 +846,14 @@ pub fn runPlugin(
         if (target_dir_raw.len == 0 or target_dir_raw[0] == '-') return error.InvalidPluginArguments;
         var id_override: ?[]const u8 = null;
         var use_ts = false;
+        var use_zig = false;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
             if (std.mem.eql(u8, arg, "--ts")) {
                 use_ts = true;
+            } else if (std.mem.eql(u8, arg, "--zig")) {
+                use_zig = true;
             } else if (std.mem.eql(u8, arg, "--id")) {
                 i += 1;
                 if (i >= args.len) return error.MissingValue;
@@ -832,12 +862,32 @@ pub fn runPlugin(
                 id_override = arg["--id=".len..];
             } else return error.InvalidPluginArguments;
         }
+        if (use_ts and use_zig) return error.InvalidPluginArguments;
         const target_dir = try std.fs.path.resolveAlloc(a, &.{ launch_cwd, target_dir_raw });
         const raw_base = std.fs.path.basename(target_dir);
         const plugin_id = id_override orelse try sanitizePluginId(a, raw_base);
         if (!plugin_manifest.validName(plugin_id)) return error.InvalidPluginManifest;
 
         try std.Io.Dir.cwd().createDirPath(io, target_dir);
+        if (use_zig) {
+            const src_dir = try std.fs.path.join(a, &.{ target_dir, "src" });
+            try std.Io.Dir.cwd().createDirPath(io, src_dir);
+            const manifest_path = try std.fs.path.join(a, &.{ target_dir, "zpi-plugin.json" });
+            const build_path = try std.fs.path.join(a, &.{ target_dir, "build.zig" });
+            const main_path = try std.fs.path.join(a, &.{ src_dir, "main.zig" });
+            const manifest_json = try std.fmt.allocPrint(
+                a,
+                "{{\n  \"manifestVersion\": 1,\n  \"apiMajor\": 1,\n  \"id\": \"{s}\",\n  \"version\": \"0.1.0\",\n  \"runtime\": \"executable\",\n  \"entry\": \"./zig-out/bin/{s}\"\n}}\n",
+                .{ plugin_id, plugin_id },
+            );
+            const build_zig = try std.fmt.allocPrint(a, zig_plugin_build_template, .{plugin_id});
+            const main_zig = try std.fmt.allocPrint(a, zig_plugin_main_template, .{ plugin_id, plugin_id, plugin_id, plugin_id });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest_path, .data = manifest_json });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = build_path, .data = build_zig });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = main_path, .data = main_zig });
+            try writer.print("Initialized Zig executable Zpi plugin '{s}' in {s}\nNext:\n  cd {s} && zig build\n  zpi plugin add {s}\n", .{ plugin_id, target_dir, target_dir, target_dir });
+            return;
+        }
         const entry_name = if (use_ts) "plugin.mts" else "plugin.mjs";
         const manifest_path = try std.fs.path.join(a, &.{ target_dir, "zpi-plugin.json" });
         const entry_path = try std.fs.path.join(a, &.{ target_dir, entry_name });
@@ -1423,16 +1473,146 @@ const plugin_help =
     \\  zpi plugin list
     \\  zpi plugin add <path-or-manifest>
     \\  zpi plugin install <github-url-or-local> [--subdir PATH] [--ref REF]
+    \\  zpi plugin update [id]
     \\  zpi plugin remove <id-or-path> [--purge]
-    \\  zpi plugin init <dir> [--id NAME] [--ts]
+    \\  zpi plugin init <dir> [--id NAME] [--ts | --zig]
     \\
     \\Examples:
     \\  zpi plugin install syuchua/zpi-plugins/plugins/memory
     \\  zpi plugin install https://github.com/syuchua/zpi-plugins/tree/main/plugins/lsp
-    \\  zpi plugin install ./my-local-plugin
+    \\  zpi plugin update
+    \\  zpi plugin init ./my-zig-plugin --zig
     \\
     \\Plugins are installed under ~/.zpi/agent/plugins/<id>, stored in ~/.zpi/agent/settings.json ("plugins"),
-    \\and loaded in isolated Node workers (never auto-discovered from project directories).
+    \\and run in isolated worker processes (Node.js for .mjs/.mts, or directly for `runtime: "executable"`).
+    \\
+;
+
+const zig_plugin_build_template =
+    \\const std = @import("std");
+    \\
+    \\pub fn build(b: *std.Build) void {{
+    \\    const target = b.standardTargetOptions(.{{}});
+    \\    const optimize = b.standardOptimizeOption(.{{}});
+    \\    const exe = b.addExecutable(.{{
+    \\        .name = "{s}",
+    \\        .root_module = b.createModule(.{{
+    \\            .root_source_file = b.path("src/main.zig"),
+    \\            .target = target,
+    \\            .optimize = optimize,
+    \\        }}),
+    \\    }});
+    \\    b.installArtifact(exe);
+    \\}}
+    \\
+;
+
+const zig_plugin_main_template =
+    \\const std = @import("std");
+    \\
+    \\const caps = [_][]const u8{{ "tools", "commands", "session_hooks", "cancel", "progress" }};
+    \\
+    \\fn writeLine(io: std.Io, a: std.mem.Allocator, value: anytype) !void {{
+    \\    const json = try std.json.Stringify.valueAlloc(a, value, .{{}});
+    \\    defer a.free(json);
+    \\    const line = try std.fmt.allocPrint(a, "{{s}}\n", .{{json}});
+    \\    defer a.free(line);
+    \\    try std.Io.File.stdout().writeStreamingAll(io, line);
+    \\}}
+    \\
+    \\pub fn main(init: std.process.Init) !void {{
+    \\    const a = init.gpa;
+    \\    const io = init.io;
+    \\    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    \\    if (args.len != 3 or !std.mem.eql(u8, args[1], "--worker")) return error.InvalidArguments;
+    \\    const plugin_id = args[2];
+    \\
+    \\    try writeLine(io, a, .{{
+    \\        .type = "hello",
+    \\        .protocolMajor = 1,
+    \\        .protocolMinor = 0,
+    \\        .pluginId = plugin_id,
+    \\        .pluginApiMajor = 1,
+    \\        .capabilities = caps,
+    \\        .requires = caps,
+    \\    }});
+    \\
+    \\    var in_buf: [16 * 1024]u8 = undefined;
+    \\    var reader = std.Io.File.stdin().readerStreaming(io, &in_buf);
+    \\
+    \\    // Expect hello_ok
+    \\    const ack_line = (try reader.interface.takeDelimiter('\n')) orelse return;
+    \\    const ack = try std.json.parseFromSlice(std.json.Value, a, ack_line, .{{}});
+    \\    defer ack.deinit();
+    \\
+    \\    while (try reader.interface.takeDelimiter('\n')) |raw_line| {{
+    \\        if (raw_line.len == 0) continue;
+    \\        var arena = std.heap.ArenaAllocator.init(a);
+    \\        defer arena.deinit();
+    \\        const aa = arena.allocator();
+    \\        const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw_line, .{{}}) catch continue;
+    \\        if (parsed != .object) continue;
+    \\        const msg_type = parsed.object.get("type") orelse continue;
+    \\        if (msg_type != .string or !std.mem.eql(u8, msg_type.string, "request")) continue;
+    \\        const id_val = parsed.object.get("id") orelse continue;
+    \\        if (id_val != .integer) continue;
+    \\        const op_val = parsed.object.get("op") orelse continue;
+    \\        if (op_val != .string) continue;
+    \\        const op = op_val.string;
+    \\
+    \\        if (std.mem.eql(u8, op, "setup")) {{
+    \\            try writeLine(io, aa, .{{
+    \\                .type = "response",
+    \\                .id = id_val.integer,
+    \\                .ok = true,
+    \\                .result = .{{
+    \\                    .tools = .{{
+    \\                        .{{
+    \\                            .name = "ping",
+    \\                            .description = "Example Zig worker tool from {s}",
+    \\                            .parameters = .{{
+    \\                                .type = "object",
+    \\                                .properties = .{{
+    \\                                    .message = .{{ .type = "string" }},
+    \\                                }},
+    \\                                .additionalProperties = false,
+    \\                            }},
+    \\                        }},
+    \\                    }},
+    \\                    .commands = .{{
+    \\                        .{{
+    \\                            .name = "status",
+    \\                            .description = "Show status for {s}",
+    \\                        }},
+    \\                    }},
+    \\                    .hooks = [_][]const u8{{}},
+    \\                }},
+    \\            }});
+    \\        }} else if (std.mem.eql(u8, op, "tool_execute")) {{
+    \\            var msg: []const u8 = "pong";
+    \\            if (parsed.object.get("payload")) |pl| {{
+    \\                if (pl == .object) {{
+    \\                    if (pl.object.get("arguments")) |tool_args| {{
+    \\                        if (tool_args == .object) {{
+    \\                            if (tool_args.object.get("message")) |m| {{
+    \\                                if (m == .string and m.string.len > 0) msg = m.string;
+    \\                            }}
+    \\                        }}
+    \\                    }}
+    \\                }}
+    \\            }}
+    \\            const text = try std.fmt.allocPrint(aa, "{{s}} (from {s})", .{{msg}});
+    \\            try writeLine(io, aa, .{{ .type = "response", .id = id_val.integer, .ok = true, .result = .{{ .text = text }} }});
+    \\        }} else if (std.mem.eql(u8, op, "command_execute")) {{
+    \\            try writeLine(io, aa, .{{ .type = "response", .id = id_val.integer, .ok = true, .result = .{{ .text = "{s} ready" }} }});
+    \\        }} else if (std.mem.eql(u8, op, "dispose")) {{
+    \\            try writeLine(io, aa, .{{ .type = "response", .id = id_val.integer, .ok = true, .result = null }});
+    \\            return;
+    \\        }} else {{
+    \\            try writeLine(io, aa, .{{ .type = "response", .id = id_val.integer, .ok = true, .result = null }});
+    \\        }}
+    \\    }}
+    \\}}
     \\
 ;
 
@@ -1617,4 +1797,5 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
 
 test {
     _ = plugin_install;
+    _ = self_update;
 }

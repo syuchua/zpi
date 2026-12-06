@@ -30,9 +30,10 @@ const help =
     \\       zpi auth status|login|logout|set|remove  Manage OAuth & API credentials (0600)
     \\       zpi models list|sync|set-default         Browse/sync model catalog or set default
     \\       zpi mcp list|add|login|remove            Manage stdio/HTTP/SSE MCP servers
-    \\       zpi plugin list|add|install|remove|init  Manage local & GitHub Zpi JS/TS plugins
+    \\       zpi plugin list|add|install|update|remove|init  Manage Zpi plugins (Node & executable)
     \\       zpi sessions list|export                 List workspace sessions or export to Markdown
     \\       zpi completion bash|zsh|fish             Print shell completion script
+    \\       zpi update [--check] [--plugins]         Update zpi binary and/or managed plugins
     \\       zpi --import-pi-session SOURCE --session DESTINATION
     \\       zpi --fork-session SOURCE --session DESTINATION
     \\
@@ -191,6 +192,7 @@ fn runManageSubcommand(init: std.process.Init, a: std.mem.Allocator, sub: args_m
         .plugin => try manage.runPlugin(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
         .sessions => try sessions_cli.run(init, a, host_cwd, sub_args, &stdout.interface),
         .completion => try completion.run(sub_args, &stdout.interface),
+        .update => try manage.runUpdate(init.io, a, host_cwd, init.environ_map, zpi.VERSION, sub_args, &stdout.interface),
     }
     try stdout.interface.flush();
 }
