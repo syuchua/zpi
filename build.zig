@@ -287,6 +287,12 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "models_json", .module = models_json } },
     });
     const context_files = b.createModule(.{ .root_source_file = b.path("src/cli/context_files.zig"), .target = target, .optimize = optimize });
+    const plugin_manifest = b.createModule(.{
+        .root_source_file = b.path("src/cli/plugin_manifest.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const manage = b.createModule(.{
         .root_source_file = b.path("src/cli/manage.zig"),
         .target = target,
@@ -299,15 +305,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "settings", .module = settings },
             .{ .name = "models_json", .module = models_json },
             .{ .name = "mcp_config", .module = mcp_config },
+            .{ .name = "plugin_manifest", .module = plugin_manifest },
         },
     });
     const error_hint = b.createModule(.{ .root_source_file = b.path("src/cli/error_hint.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "zpi", .module = core }} });
-    const plugin_manifest = b.createModule(.{
-        .root_source_file = b.path("src/cli/plugin_manifest.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
     const plugins = b.createModule(.{
         .root_source_file = b.path("src/plugins.zig"),
         .target = target,
@@ -401,6 +402,7 @@ pub fn build(b: *std.Build) void {
     b.installFile("scripts/pi-sdk.mjs", "share/zpi/pi-sdk.mjs");
     b.installFile("scripts/zpi-plugin-host.mjs", "share/zpi/zpi-plugin-host.mjs");
     b.installDirectory(.{ .source_dir = b.path("examples/zpi-plugin"), .install_dir = .{ .custom = "share/zpi/examples/zpi-plugin" }, .install_subdir = "" });
+    b.installDirectory(.{ .source_dir = b.path("examples/zpi-memory-plugin"), .install_dir = .{ .custom = "share/zpi/examples/zpi-memory-plugin" }, .install_subdir = "" });
     b.installFile("include/zpi_plugin.h", "include/zpi_plugin.h");
     b.installFile("include/zpi_plugin_runtime.h", "include/zpi_plugin_runtime.h");
 

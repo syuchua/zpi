@@ -16,6 +16,8 @@ const subagent = @import("subagent.zig");
 pub const goal = @import("goal.zig");
 pub const checkpoint = @import("checkpoint.zig");
 pub const plan_tools = @import("plan_tools.zig");
+const harness_security = @import("harness_security.zig");
+const harness_hooks = @import("harness_hooks.zig");
 const worktree = @import("worktree");
 const plugins = @import("plugins");
 const plugin_manifest = @import("plugin_manifest");
@@ -308,6 +310,7 @@ pub const Harness = struct {
     plugin_scope_id: [32]u8 = undefined,
     plugin_commands: std.ArrayList(plugins.Command) = .empty,
     plugin_tools: []const agent.Tool = &.{},
+    plugin_hook_mutex: std.Io.Mutex = .init,
     enabled_tools: []agent.Tool,
     all_enabled_tools: []agent.Tool = &.{},
     plan_tools_slice: []agent.Tool = &.{},
@@ -450,7 +453,7 @@ pub const Harness = struct {
             break :blk try zpi.security.parsePolicy(a, bytes);
         } else try a.alloc(zpi.security.Grant, 0);
         const user_approval_grants = if (options.security_mode == .secure and !options.unattended)
-            loadUserApprovalRules(a, io, options.host_cwd, environ) catch &[_]zpi.security.Grant{}
+            harness_security.loadUserApprovalRules(a, io, options.host_cwd, environ) catch &[_]zpi.security.Grant{}
         else
             &[_]zpi.security.Grant{};
         const grant_count = file_grants.len + user_approval_grants.len + options.allow_capabilities.len + options.session_capabilities.len + options.request_capabilities.len;
@@ -2269,67 +2272,9 @@ pub const Harness = struct {
         if (new_grant.scope == .persistent) self.security_policy.active_scopes.persistent = true;
     }
 
-    fn userApprovalRulesPath(a: std.mem.Allocator, host_cwd: []const u8, env: *const std.process.Environ.Map) !?[]u8 {
-        if (env.get("PI_CODING_AGENT_DIR")) |dir| {
-            if (dir.len > 0 and std.mem.indexOfScalar(u8, dir, 0) == null and std.unicode.utf8ValidateSlice(dir)) {
-                const resolved = try std.fs.path.resolveAlloc(a, &.{ host_cwd, dir });
-                defer a.free(resolved);
-                return try std.fs.path.join(a, &.{ resolved, "approval-rules.json" });
-            }
-        }
-        const home = env.get("HOME") orelse return null;
-        return try std.fs.path.join(a, &.{ home, ".zpi", "agent", "approval-rules.json" });
-    }
-
-    fn loadUserApprovalRules(a: std.mem.Allocator, io: std.Io, host_cwd: []const u8, env: *const std.process.Environ.Map) ![]zpi.security.Grant {
-        const path = (try userApprovalRulesPath(a, host_cwd, env)) orelse return &.{};
-        defer a.free(path);
-        const fd = std.posix.openat(std.Io.Dir.cwd().handle, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch return &.{};
-        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-        defer file.close(io);
-        const stat = file.stat(io) catch return &.{};
-        if (!zpi.audit.isPrivateFile(file, stat) or stat.size > zpi.security.max_policy_bytes) return &.{};
-        const bytes = try a.alloc(u8, @intCast(stat.size));
-        defer a.free(bytes);
-        if ((file.readPositionalAll(io, bytes, 0) catch return &.{}) != bytes.len) return &.{};
-        return zpi.security.parsePolicy(a, bytes) catch &.{};
-    }
-
     fn saveUserApprovalRuleLocked(self: *Harness, new_grant: zpi.security.Grant) !void {
         if (self.unattended) return;
-        const path = (try userApprovalRulesPath(self.gpa, self.host_cwd, self.environ)) orelse return;
-        defer self.gpa.free(path);
-        if (std.fs.path.dirname(path)) |dir| {
-            std.Io.Dir.cwd().createDirPath(self.io, dir) catch {};
-        }
-        var existing: std.ArrayList(zpi.security.Grant) = .empty;
-        defer existing.deinit(self.gpa);
-        var scratch = std.heap.ArenaAllocator.init(self.gpa);
-        defer scratch.deinit();
-        if (loadUserApprovalRules(scratch.allocator(), self.io, self.host_cwd, self.environ)) |prev| {
-            for (prev) |g| try existing.append(self.gpa, g);
-        } else |_| {}
-        var dup = false;
-        for (existing.items) |g| {
-            if (g.capability == new_grant.capability and g.effect == new_grant.effect and g.target_kind == new_grant.target_kind and g.target_match == new_grant.target_match) {
-                if (g.target_value == null and new_grant.target_value == null) {
-                    dup = true;
-                    break;
-                }
-                if (g.target_value != null and new_grant.target_value != null and std.mem.eql(u8, g.target_value.?, new_grant.target_value.?)) {
-                    dup = true;
-                    break;
-                }
-            }
-        }
-        if (!dup and existing.items.len < 256) try existing.append(self.gpa, new_grant);
-        const json_bytes = try zpi.security.serializePolicy(self.gpa, existing.items);
-        defer self.gpa.free(json_bytes);
-        const fd = try std.posix.openat(std.Io.Dir.cwd().handle, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
-        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-        defer file.close(self.io);
-        file.setPermissions(self.io, .fromMode(0o600)) catch {};
-        try file.writeStreamingAll(self.io, json_bytes);
+        try harness_security.saveUserApprovalRule(self.gpa, self.io, self.host_cwd, self.environ, new_grant);
     }
 
     fn auditToolOutcomeErased(context: ?*anyopaque, tool: agent.Tool, authorization: ?zpi.security.Authorization, outcome: zpi.security.Outcome) anyerror!void {
@@ -2784,85 +2729,12 @@ pub const Harness = struct {
         return self.prompt_cache_key_buf[0..self.prompt_cache_key_len];
     }
 
-    fn hookMatchesTool(matcher: []const u8, tool_name: []const u8) bool {
-        if (std.mem.eql(u8, matcher, "*")) return true;
-        var it = std.mem.splitScalar(u8, matcher, '|');
-        while (it.next()) |token| {
-            const trimmed = std.mem.trim(u8, token, " \t");
-            if (trimmed.len > 0 and (std.mem.eql(u8, trimmed, "*") or std.mem.eql(u8, trimmed, tool_name))) return true;
-        }
-        return false;
-    }
-
-    const HookExecResult = struct {
-        exit_code: u32,
-        output: []u8,
-    };
-
-    fn runShellHookCommand(self: *Harness, allocator: std.mem.Allocator, rule: settings_mod.ShellHookRule, payload_json: []const u8) !HookExecResult {
+    fn runShellHookCommand(self: *Harness, allocator: std.mem.Allocator, rule: settings_mod.ShellHookRule, payload_json: []const u8) !harness_hooks.HookExecResult {
         if (self.security_policy.mode == .secure) {
             const auth = try self.authorizeTarget(.process_exec, .builtin_tool, .command, rule.command, null);
             if (!auth.result.allowed()) return error.CapabilityDenied;
         }
-        var child = try zpi.sandbox.spawn(allocator, self.io, self.sandbox, .{
-            .argv = &.{ "/bin/sh", "-c", "exec /bin/sh -c \"$1\" 2>&1", "zpi-hook", rule.command },
-            .cwd = self.cwd,
-            .pgid = 0,
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .ignore,
-        });
-        const pid = child.id orelse return error.ChildAlreadyTerminated;
-        var completed = false;
-        defer if (!completed) {
-            std.posix.kill(-pid, .KILL) catch {};
-            child.kill(self.io);
-        };
-        if (child.stdin) |stdin_file| {
-            stdin_file.writeStreamingAll(self.io, payload_json) catch {};
-            stdin_file.close(self.io);
-            child.stdin = null;
-        }
-        const Runner = struct {
-            fn drain(io: std.Io, a: std.mem.Allocator, file: std.Io.File) anyerror![]u8 {
-                var out: std.ArrayList(u8) = .empty;
-                errdefer out.deinit(a);
-                var buf: [4096]u8 = undefined;
-                while (out.items.len < 16 * 1024) {
-                    const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
-                        error.EndOfStream => break,
-                        else => return err,
-                    };
-                    if (n == 0) continue;
-                    const take = @min(n, 16 * 1024 - out.items.len);
-                    try out.appendSlice(a, buf[0..take]);
-                }
-                return out.toOwnedSlice(a);
-            }
-            fn timer(io: std.Io, ms: u32) std.Io.Cancelable!void {
-                try io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
-            }
-        };
-        const stdout = child.stdout orelse return error.MissingChildStdout;
-        const Done = union(enum) { read: anyerror![]u8, timeout: std.Io.Cancelable!void };
-        var storage: [2]Done = undefined;
-        var sel = std.Io.Select(Done).init(self.io, &storage);
-        defer sel.cancelDiscard();
-        try sel.concurrent(.read, Runner.drain, .{ self.io, allocator, stdout });
-        try sel.concurrent(.timeout, Runner.timer, .{ self.io, rule.timeout_ms });
-        const output = switch (try sel.await()) {
-            .read => |r| try r,
-            .timeout => return error.Timeout,
-        };
-        errdefer allocator.free(output);
-        const waited = try child.wait(self.io);
-        completed = true;
-        const code: u32 = switch (waited) {
-            .exited => |c| c,
-            .signal => |s| 128 + @as(u32, @intCast(@backingInt(s))),
-            .stopped, .unknown => 1,
-        };
-        return .{ .exit_code = code, .output = output };
+        return harness_hooks.runSandboxedShell(allocator, self.io, self.cwd, self.sandbox, rule.command, rule.timeout_ms, payload_json, 16 * 1024);
     }
 
     fn beforeToolGateErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value) anyerror!?agent.ToolResult {
@@ -2876,7 +2748,7 @@ pub const Harness = struct {
         const rules = self.settings.hooks.pre_tool_use;
         if (rules.len == 0) return null;
         for (rules) |rule| {
-            if (!hookMatchesTool(rule.matcher, tool.definition.name)) continue;
+            if (!harness_hooks.hookMatchesTool(rule.matcher, tool.definition.name)) continue;
             const payload = try std.json.Stringify.valueAlloc(tool_ctx.allocator, .{
                 .event = "preToolUse",
                 .tool = tool.definition.name,
@@ -2907,12 +2779,26 @@ pub const Harness = struct {
 
     fn afterToolExecuteErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value, result: agent.ToolResult) anyerror!?[]const u8 {
         const self: *Harness = @ptrCast(@alignCast(context.?));
+        if (self.plugin_count > 0 and self.plugin_scope.id.len > 0) {
+            var clip_len = @min(result.text.len, 512);
+            while (clip_len > 0 and clip_len < result.text.len and (result.text[clip_len] & 0xc0) == 0x80) clip_len -= 1;
+            const raw_summary = result.text[0..clip_len];
+            const summary = if (std.unicode.utf8ValidateSlice(raw_summary)) raw_summary else "";
+            self.plugin_hook_mutex.lockUncancelable(self.io);
+            defer self.plugin_hook_mutex.unlock(self.io);
+            for (self.plugin_workers[0..self.plugin_count]) |*worker| {
+                if (worker.faulted) continue;
+                worker.toolResult(self.plugin_scope, tool.definition.name, result.is_error, summary) catch |err| {
+                    self.pluginDiagnostic(worker, "tool_result", err);
+                };
+            }
+        }
         const rules = self.settings.hooks.post_tool_use;
         if (rules.len == 0) return null;
         var feedback: std.ArrayList(u8) = .empty;
         errdefer feedback.deinit(tool_ctx.allocator);
         for (rules) |rule| {
-            if (!hookMatchesTool(rule.matcher, tool.definition.name)) continue;
+            if (!harness_hooks.hookMatchesTool(rule.matcher, tool.definition.name)) continue;
             const payload = try std.json.Stringify.valueAlloc(tool_ctx.allocator, .{
                 .event = "postToolUse",
                 .tool = tool.definition.name,
@@ -2939,6 +2825,27 @@ pub const Harness = struct {
 
     fn onTurnStopErased(context: ?*anyopaque) anyerror!void {
         const self: *Harness = @ptrCast(@alignCast(context.?));
+        if (self.plugin_count > 0 and self.plugin_scope.id.len > 0) {
+            var has_tool_calls = false;
+            var idx = self.runtime.messages.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const msg = self.runtime.messages.items[idx];
+                if (msg.role == .user) break;
+                if (msg.role == .tool_result) {
+                    has_tool_calls = true;
+                    break;
+                }
+            }
+            self.plugin_hook_mutex.lockUncancelable(self.io);
+            defer self.plugin_hook_mutex.unlock(self.io);
+            for (self.plugin_workers[0..self.plugin_count]) |*worker| {
+                if (worker.faulted) continue;
+                worker.turnEnd(self.plugin_scope, "stop", has_tool_calls) catch |err| {
+                    self.pluginDiagnostic(worker, "turn_end", err);
+                };
+            }
+        }
         const rules = self.settings.hooks.stop;
         if (rules.len == 0) return;
         for (rules) |rule| {
@@ -2977,6 +2884,26 @@ pub const Harness = struct {
         return self.todo_store.formatFooterSummary(self.io, buf);
     }
 
+    pub fn todoCount(self: *Harness) usize {
+        return self.todo_store.count(self.io);
+    }
+
+    pub fn todoSnapshots(self: *Harness, allocator: std.mem.Allocator) ![]plan_tools.TodoStore.Snapshot {
+        return self.todo_store.snapshotAlloc(self.io, allocator);
+    }
+
+    pub fn freeTodoSnapshots(allocator: std.mem.Allocator, list: []plan_tools.TodoStore.Snapshot) void {
+        plan_tools.TodoStore.freeSnapshots(allocator, list);
+    }
+
+    pub fn subagentSnapshots(self: *Harness, allocator: std.mem.Allocator) ![]subagent.AsyncManager.JobSnapshot {
+        return self.subagent_manager.listSnapshotsAlloc(self.io, allocator);
+    }
+
+    pub fn freeSubagentSnapshots(allocator: std.mem.Allocator, list: []subagent.AsyncManager.JobSnapshot) void {
+        subagent.AsyncManager.freeSnapshots(allocator, list);
+    }
+
     /// Export the complete active branch (including messages before compaction) to Markdown.
     pub fn exportMarkdown(self: *Harness, allocator: std.mem.Allocator, raw_path: []const u8) ![]u8 {
         const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
@@ -2991,64 +2918,12 @@ pub const Harness = struct {
         }
         const entries = try self.store.activePath(allocator);
         defer allocator.free(entries);
-
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(allocator);
-        try out.print(allocator, "# Zpi Session Export\n\n- Model: `{s}/{s}`\n- Workspace: `{s}`\n", .{ self.selection.provider, self.selection.model, self.cwd });
-        if (self.store.file_path) |sp| try out.print(allocator, "- Session file: `{s}`\n", .{sp});
-        try out.print(allocator, "- Entries on active branch: {d}\n\n---\n\n", .{entries.len});
-
-        var turn_no: usize = 0;
-        for (entries) |entry| {
-            if (entry.message.role == .system) continue;
-            if (entry.compaction) |comp| {
-                try out.print(allocator, "## [Compaction ({d} tokens before)]\n\n{s}\n\n", .{ comp.tokens_before, comp.summary });
-                continue;
-            }
-            if (entry.branch_summary) |bs| {
-                try out.print(allocator, "## [Branch Summary]\n\n{s}\n\n", .{bs.summary});
-                continue;
-            }
-            switch (entry.message.role) {
-                .user => {
-                    turn_no += 1;
-                    try out.print(allocator, "## Turn {d} — User\n\n", .{turn_no});
-                    for (entry.message.content) |part| switch (part) {
-                        .text => |t| try out.print(allocator, "{s}\n\n", .{t}),
-                        .image => |img| try out.print(allocator, "_[image: {s}, {d} bytes]_\n\n", .{ img.mime_type, img.bytes.len }),
-                        else => {},
-                    };
-                },
-                .assistant => {
-                    try out.appendSlice(allocator, "### Assistant\n\n");
-                    for (entry.message.content) |part| switch (part) {
-                        .text => |t| if (t.len > 0) try out.print(allocator, "{s}\n\n", .{t}),
-                        .tool_call => |call| {
-                            const args_str = std.json.Stringify.valueAlloc(allocator, call.arguments, .{}) catch try allocator.dupe(u8, "{}");
-                            defer allocator.free(args_str);
-                            try out.print(allocator, "- Tool call `{s}`: `{s}`\n", .{ call.name, args_str[0..@min(args_str.len, 240)] });
-                        },
-                        else => {},
-                    };
-                    try out.append(allocator, '\n');
-                },
-                .tool_result => {
-                    const tname = entry.message.tool_name orelse "tool";
-                    try out.print(allocator, "<details><summary>Tool result: {s}{s}</summary>\n\n```text\n", .{ tname, if (entry.message.is_error) " (error)" else "" });
-                    for (entry.message.content) |part| switch (part) {
-                        .text => |t| try out.appendSlice(allocator, t[0..@min(t.len, 4096)]),
-                        .image => |img| try out.print(allocator, "\n[image {s}, {d} bytes]\n", .{ img.mime_type, img.bytes.len }),
-                        else => {},
-                    };
-                    try out.appendSlice(allocator, "\n```\n</details>\n\n");
-                },
-                .system => {},
-            }
-        }
+        const md_text = try harness_hooks.renderSessionMarkdown(allocator, self.selection.provider, self.selection.model, self.cwd, self.store.file_path, entries);
+        defer allocator.free(md_text);
         if (std.fs.path.dirname(target_path)) |dir| {
             std.Io.Dir.cwd().createDirPath(self.io, dir) catch {};
         }
-        try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = target_path, .data = out.items });
+        try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = target_path, .data = md_text });
         return target_path;
     }
 
@@ -3056,51 +2931,7 @@ pub const Harness = struct {
     pub fn formatHistorySummary(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8) ![]u8 {
         const entries = try self.store.activePath(allocator);
         defer allocator.free(entries);
-        const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
-        const limit: usize = if (trimmed.len > 0) (std.fmt.parseInt(usize, trimmed, 10) catch 100) else 100;
-
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        var user_turns: usize = 0;
-        var compactions: usize = 0;
-        for (entries) |entry| {
-            if (entry.compaction != null) compactions += 1 else if (entry.message.role == .user) user_turns += 1;
-        }
-        try out.print(allocator, "Full Session History ({d} user turns, {d} compaction(s), {d} total entries)\n\n", .{ user_turns, compactions, entries.len });
-        if (user_turns == 0 and compactions == 0) {
-            try out.appendSlice(allocator, "(no messages yet)\n");
-            return out.toOwnedSlice(allocator);
-        }
-        var shown: usize = 0;
-        var turn_idx: usize = 0;
-        const skip_turns = user_turns -| limit;
-        for (entries) |entry| {
-            if (entry.compaction) |comp| {
-                try out.print(allocator, "  --- [compaction: {d} tokens before] ---\n", .{comp.tokens_before});
-                continue;
-            }
-            if (entry.message.role != .user) continue;
-            turn_idx += 1;
-            if (turn_idx <= skip_turns) continue;
-            var preview_buf: [120]u8 = undefined;
-            var p_len: usize = 0;
-            for (entry.message.content) |part| if (part == .text) {
-                for (part.text) |c| {
-                    if (p_len >= preview_buf.len) break;
-                    preview_buf[p_len] = if (c == '\n' or c == '\r' or c == '\t') ' ' else c;
-                    p_len += 1;
-                }
-            };
-            while (p_len > 0 and (preview_buf[p_len - 1] & 0xc0) == 0x80) : (p_len -= 1) {}
-            try out.print(allocator, "  #{d:<3} [{s}] {s}\n", .{ turn_idx, entry.id, preview_buf[0..p_len] });
-            shown += 1;
-        }
-        if (skip_turns > 0) {
-            try out.print(allocator, "\nShowing last {d} of {d} turns. Run `/history <N>` or `/export` to view all.\n", .{ shown, user_turns });
-        } else {
-            try out.appendSlice(allocator, "\nTip: run `/export [path.md]` to save the complete uncompacted transcript to Markdown.\n");
-        }
-        return out.toOwnedSlice(allocator);
+        return harness_hooks.formatHistorySummary(allocator, entries, raw_arg);
     }
 
     /// Run `git diff` (optionally `--staged` or `--stat`) in the workspace.
@@ -3240,7 +3071,53 @@ pub const Harness = struct {
         if (try skills.expandCommand(scratch, self.io, effective, self.discovered_skills)) |text| effective = text;
         if (try prompt_templates.expand(scratch, effective, self.discovered_templates)) |text| effective = text;
         if (try zpi.mcp_tools.expandPromptCommand(scratch, effective, self.discovered_mcp_prompts)) |text| effective = text;
+        if (try self.expandGitAtRefs(scratch, effective)) |text| effective = text;
         return effective;
+    }
+
+    fn expandGitAtRefs(self: *Harness, scratch: std.mem.Allocator, input: []const u8) !?[]const u8 {
+        if (std.mem.indexOf(u8, input, "@git:diff") == null and std.mem.indexOf(u8, input, "@git:staged") == null) {
+            return null;
+        }
+        const max_diff_bytes: usize = 64 * 1024;
+        var out: std.ArrayList(u8) = .empty;
+        var changed = false;
+        var i: usize = 0;
+        while (i < input.len) {
+            const at_boundary = i == 0 or std.ascii.isWhitespace(input[i - 1]);
+            if (at_boundary and std.mem.startsWith(u8, input[i..], "@git:staged") and
+                (i + 11 == input.len or std.ascii.isWhitespace(input[i + 11])))
+            {
+                const diff = try self.gitDiff(scratch, "--staged");
+                var clip = @min(diff.len, max_diff_bytes);
+                while (clip > 0 and clip < diff.len and (diff[clip] & 0xc0) == 0x80) clip -= 1;
+                try out.appendSlice(scratch, "<git-diff scope=\"staged\">\n");
+                try out.appendSlice(scratch, diff[0..clip]);
+                if (clip < diff.len) try out.appendSlice(scratch, "\n... (truncated at 64 KiB)");
+                try out.appendSlice(scratch, "\n</git-diff>");
+                i += 11;
+                changed = true;
+                continue;
+            }
+            if (at_boundary and std.mem.startsWith(u8, input[i..], "@git:diff") and
+                (i + 9 == input.len or std.ascii.isWhitespace(input[i + 9])))
+            {
+                const diff = try self.gitDiff(scratch, "");
+                var clip = @min(diff.len, max_diff_bytes);
+                while (clip > 0 and clip < diff.len and (diff[clip] & 0xc0) == 0x80) clip -= 1;
+                try out.appendSlice(scratch, "<git-diff scope=\"unstaged\">\n");
+                try out.appendSlice(scratch, diff[0..clip]);
+                if (clip < diff.len) try out.appendSlice(scratch, "\n... (truncated at 64 KiB)");
+                try out.appendSlice(scratch, "\n</git-diff>");
+                i += 9;
+                changed = true;
+                continue;
+            }
+            try out.append(scratch, input[i]);
+            i += 1;
+        }
+        if (!changed) return null;
+        return try out.toOwnedSlice(scratch);
     }
 
     fn syncClients(self: *Harness) void {
@@ -3976,4 +3853,6 @@ test "phase 1: target rules, one-time interactive approvals/denials, and headles
 test {
     _ = checkpoint;
     _ = plan_tools;
+    _ = harness_security;
+    _ = harness_hooks;
 }

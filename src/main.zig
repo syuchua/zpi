@@ -25,6 +25,7 @@ const help =
     \\       zpi auth status|login|logout|set|remove  Manage OAuth & API credentials (0600)
     \\       zpi models list|sync|set-default         Browse/sync model catalog or set default
     \\       zpi mcp list|add|login|remove            Manage stdio/HTTP/SSE MCP servers
+    \\       zpi plugin list|add|remove|init          Manage local Zpi JS/TS plugins
     \\       zpi --import-pi-session SOURCE --session DESTINATION
     \\       zpi --fork-session SOURCE --session DESTINATION
     \\
@@ -178,6 +179,7 @@ fn runManageSubcommand(init: std.process.Init, a: std.mem.Allocator, sub: args_m
         .auth => try manage.runAuth(init.io, a, host_cwd, init.environ_map, sub_args, null, &stdout.interface),
         .models => try manage.runModels(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
         .mcp => try manage.runMcp(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
+        .plugin => try manage.runPlugin(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
     }
     try stdout.interface.flush();
 }
@@ -321,7 +323,19 @@ fn run(init: std.process.Init) !void {
         break :blk std.mem.trim(u8, piped, " \t\r\n");
     };
     const host_cwd = try std.process.currentPathAlloc(init.io, a);
-    const prompt = if (options.mode == .rpc or options.mode == .acp) "" else try initial_prompt.build(a, init.io, host_cwd, init.environ_map.get("HOME"), piped_input, options.include_files.items, options.prompt.items);
+    var file_includes: std.ArrayList([]const u8) = .empty;
+    var git_ref_words: std.ArrayList([]const u8) = .empty;
+    for (options.include_files.items) |inc| {
+        if (std.mem.eql(u8, inc, "git:diff") or std.mem.eql(u8, inc, "git:staged")) {
+            try git_ref_words.append(a, try a.print("@{s}", .{inc}));
+        } else {
+            try file_includes.append(a, inc);
+        }
+    }
+    var prompt_words: std.ArrayList([]const u8) = .empty;
+    for (git_ref_words.items) |w| try prompt_words.append(a, w);
+    for (options.prompt.items) |w| try prompt_words.append(a, w);
+    const prompt = if (options.mode == .rpc or options.mode == .acp) "" else try initial_prompt.build(a, init.io, host_cwd, init.environ_map.get("HOME"), piped_input, file_includes.items, prompt_words.items);
     var image_input = std.heap.ArenaAllocator.init(init.gpa);
     defer image_input.deinit();
     const images = try initial_prompt.buildImages(image_input.allocator(), init.io, host_cwd, init.environ_map.get("HOME"), options.image_files.items);

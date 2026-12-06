@@ -122,6 +122,8 @@ jobs:
           node --check scripts/zpi-worker-fixture.mjs
           node --check scripts/test-pi-session-parity.mjs
           node --check scripts/test-rpc-client.mjs
+          node --check packages/zpi-rpc-sdk/index.mjs
+          node --check examples/zpi-memory-plugin/plugin.mjs
           node --check scripts/probe-ts-installed.mjs
           sh -n install.sh
           python3 scripts/test-package-release.py
@@ -145,6 +147,7 @@ jobs:
           python3 scripts/test-subagent-goal.py "$(pwd)/zig-out/bin/zpi"
           python3 scripts/test-waves-1-3.py "$(pwd)/zig-out/bin/zpi"
           python3 scripts/test-ux-protocol-subagent.py "$(pwd)/zig-out/bin/zpi"
+          python3 scripts/test-opt4.py "$(pwd)/zig-out/bin/zpi"
           ZPI_BIN="$(pwd)/zig-out/bin/zpi" python3 scripts/test-connectivity-extensibility.py
           python3 scripts/test-ts-host.py "$ZPI_PI_SDK"
           python3 scripts/test-context-budget.py

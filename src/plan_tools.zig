@@ -93,6 +93,52 @@ pub const TodoStore = struct {
         self.items = staged;
     }
 
+    pub const Snapshot = struct {
+        id: []u8,
+        content: []u8,
+        status: []const u8,
+    };
+
+    pub fn count(self: *TodoStore, io: std.Io) usize {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.items.items.len;
+    }
+
+    pub fn snapshotAlloc(self: *TodoStore, io: std.Io, a: std.mem.Allocator) ![]Snapshot {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const out = try a.alloc(Snapshot, self.items.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |s| {
+                a.free(s.id);
+                a.free(s.content);
+            }
+            a.free(out);
+        }
+        for (self.items.items) |item| {
+            const id_copy = try a.dupe(u8, item.id);
+            errdefer a.free(id_copy);
+            const content_copy = try a.dupe(u8, item.content);
+            out[built] = .{
+                .id = id_copy,
+                .content = content_copy,
+                .status = @tagName(item.status),
+            };
+            built += 1;
+        }
+        return out;
+    }
+
+    pub fn freeSnapshots(a: std.mem.Allocator, list: []Snapshot) void {
+        for (list) |item| {
+            a.free(item.id);
+            a.free(item.content);
+        }
+        a.free(list);
+    }
+
     pub fn formatListAlloc(self: *TodoStore, io: std.Io, a: std.mem.Allocator) ![]u8 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);

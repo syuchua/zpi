@@ -12,7 +12,7 @@ pub const McpServer = struct {
 };
 
 pub const SubagentIsolation = enum { shared, worktree, auto };
-pub const Subcommand = enum { auth, models, mcp };
+pub const Subcommand = enum { auth, models, mcp, plugin };
 
 pub const Options = struct {
     mode: OutputMode = .auto,
@@ -124,6 +124,11 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         }
         if (std.mem.eql(u8, args[0], "mcp")) {
             result.subcommand = .mcp;
+            result.subcommand_args = args[1..];
+            return result;
+        }
+        if (std.mem.eql(u8, args[0], "plugin")) {
+            result.subcommand = .plugin;
             result.subcommand_args = args[1..];
             return result;
         }

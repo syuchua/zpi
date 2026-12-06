@@ -35,6 +35,11 @@ const supported_commands = [_][]const u8{
     "switch_branch",
     "get_stats",
     "approval_response",
+    "set_plan_mode",
+    "get_todos",
+    "rewind",
+    "export_session",
+    "list_subagents",
 };
 
 pub fn run(h: *harness.Harness, interrupt: *zpi.model.Interrupt, timings_enabled: bool) !void {
@@ -233,6 +238,11 @@ const Server = struct {
         if (std.mem.eql(u8, req.command, "get_tree")) return self.getTree(req, obj);
         if (std.mem.eql(u8, req.command, "switch_branch")) return self.switchBranch(req, obj);
         if (std.mem.eql(u8, req.command, "get_stats")) return self.getStats(req);
+        if (std.mem.eql(u8, req.command, "set_plan_mode")) return self.setPlanMode(req, obj);
+        if (std.mem.eql(u8, req.command, "get_todos")) return self.getTodos(req);
+        if (std.mem.eql(u8, req.command, "rewind")) return self.rewindCommand(req, obj);
+        if (std.mem.eql(u8, req.command, "export_session")) return self.exportSession(req, obj);
+        if (std.mem.eql(u8, req.command, "list_subagents")) return self.listSubagents(req);
         return self.failure(req, "UnsupportedCommand", "Unsupported RPC command");
     }
 
@@ -318,6 +328,8 @@ const Server = struct {
                 .cwd = self.status.cwd,
                 .pendingMessageCount = pending_steering,
                 .pendingApprovalCount = self.pending_approvals.items.len,
+                .planMode = self.h.plan_mode,
+                .todoCount = self.h.todoCount(),
                 .securityMode = @tagName(self.h.security_policy.mode),
                 .sandboxMode = @tagName(self.h.sandbox.mode),
                 .tools = tool_names,
@@ -1000,6 +1012,95 @@ const Server = struct {
             .contextTokensEstimate = stats.context_tokens_estimate,
             .contextWindow = stats.context_window,
         });
+    }
+
+    fn setPlanMode(self: *Server, req: Request, obj: std.json.ObjectMap) !void {
+        if (self.isBusy()) return self.failure(req, "AgentBusy", "Agent is busy");
+        try self.waitForWorker();
+        const enabled_val = obj.get("enabled") orelse return self.failure(req, "InvalidParams", "Missing enabled boolean");
+        if (enabled_val != .bool) return self.failure(req, "InvalidParams", "Expected boolean enabled");
+        self.h.setPlanMode(enabled_val.bool);
+        const tool_names = try self.h.gpa.alloc([]const u8, self.h.enabled_tools.len);
+        defer self.h.gpa.free(tool_names);
+        for (self.h.enabled_tools, tool_names) |tool, *dst| dst.* = tool.definition.name;
+        return self.response(req, .{
+            .planMode = self.h.plan_mode,
+            .tools = tool_names,
+        });
+    }
+
+    fn getTodos(self: *Server, req: Request) !void {
+        const items = self.h.todoSnapshots(self.h.gpa) catch |err| {
+            return self.failure(req, @errorName(err), @errorName(err));
+        };
+        defer harness.Harness.freeTodoSnapshots(self.h.gpa, items);
+        return self.response(req, .{ .todos = items });
+    }
+
+    fn rewindCommand(self: *Server, req: Request, obj: std.json.ObjectMap) !void {
+        if (self.isBusy()) return self.failure(req, "AgentBusy", "Agent is busy");
+        try self.waitForWorker();
+        const target_str: []const u8 = if (obj.get("target")) |v| blk: {
+            if (v != .string) return self.failure(req, "InvalidParams", "Expected string target");
+            break :blk v.string;
+        } else "list";
+        var branch = false;
+        if (obj.get("branch")) |v| {
+            if (v != .bool) return self.failure(req, "InvalidParams", "Expected boolean branch");
+            branch = v.bool;
+        }
+        const is_list = target_str.len == 0 or std.mem.eql(u8, target_str, "list") or std.mem.eql(u8, target_str, "--list");
+        if (!is_list) {
+            const auth = self.h.authorize(.rpc_control, .rpc, .request, null) catch |err| {
+                return self.failure(req, @errorName(err), @errorName(err));
+            };
+            if (!auth.result.allowed()) return self.failure(req, "CapabilityDenied", "CapabilityDenied");
+            try self.h.auditOutcome(.allowed, auth);
+        }
+        const arg = if (branch and !is_list)
+            try std.fmt.allocPrint(self.h.gpa, "{s} --branch", .{target_str})
+        else
+            try self.h.gpa.dupe(u8, target_str);
+        defer self.h.gpa.free(arg);
+        const msg = self.h.rewind(self.h.gpa, arg) catch |err| {
+            return self.failure(req, @errorName(err), @errorName(err));
+        };
+        defer self.h.gpa.free(msg);
+        self.mutex.lockUncancelable(self.h.io);
+        defer self.mutex.unlock(self.h.io);
+        self.refreshSnapshotLocked();
+        return self.writeResponseLocked(req, .{
+            .message = std.mem.trimEnd(u8, msg, "\r\n"),
+            .activeLeaf = self.activeLeafLocked(),
+        });
+    }
+
+    fn exportSession(self: *Server, req: Request, obj: std.json.ObjectMap) !void {
+        if (self.isBusy()) return self.failure(req, "AgentBusy", "Agent is busy");
+        try self.waitForWorker();
+        const raw_path: []const u8 = if (obj.get("path")) |v| blk: {
+            if (v != .string) return self.failure(req, "InvalidParams", "Expected string path");
+            break :blk v.string;
+        } else "";
+        const auth = self.h.authorize(.rpc_control, .rpc, .request, null) catch |err| {
+            return self.failure(req, @errorName(err), @errorName(err));
+        };
+        if (!auth.result.allowed()) return self.failure(req, "CapabilityDenied", "CapabilityDenied");
+        const written = self.h.exportMarkdown(self.h.gpa, raw_path) catch |err| {
+            try self.h.auditOutcome(.failed, auth);
+            return self.failure(req, @errorName(err), @errorName(err));
+        };
+        defer self.h.gpa.free(written);
+        try self.h.auditOutcome(.allowed, auth);
+        return self.response(req, .{ .path = written });
+    }
+
+    fn listSubagents(self: *Server, req: Request) !void {
+        const items = self.h.subagentSnapshots(self.h.gpa) catch |err| {
+            return self.failure(req, @errorName(err), @errorName(err));
+        };
+        defer harness.Harness.freeSubagentSnapshots(self.h.gpa, items);
+        return self.response(req, .{ .subagents = items });
     }
 
     fn joinWorker(self: *Server) void {

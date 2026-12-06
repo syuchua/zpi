@@ -223,6 +223,50 @@
             "id": { "type": "string" },
             "type": { "const": "get_stats" }
           }
+        },
+        {
+          "type": "object",
+          "required": ["type", "enabled"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "set_plan_mode" },
+            "enabled": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "get_todos" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "rewind" },
+            "target": { "type": "string" },
+            "branch": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "export_session" },
+            "path": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "id": { "type": "string" },
+            "type": { "const": "list_subagents" }
+          }
         }
       ]
     },

@@ -75,7 +75,8 @@ Response `data`:
     "get_models", "set_model", "set_thinking_level",
     "new_session", "resume_session", "list_sessions", "get_messages",
     "compact", "get_tree", "switch_branch", "get_stats",
-    "approval_response"
+    "approval_response",
+    "set_plan_mode", "get_todos", "rewind", "export_session", "list_subagents"
   ],
   "capabilities": {
     "approval": true,
@@ -111,6 +112,8 @@ Response `data`:
   "cwd": "/absolute/path",
   "pendingMessageCount": 0,
   "pendingApprovalCount": 0,
+  "planMode": false,
+  "todoCount": 0,
   "securityMode": "compatibility",
   "sandboxMode": "off",
   "tools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
@@ -197,6 +200,11 @@ All commands below require the server to be idle (`AgentBusy` otherwise):
 | `get_tree` | optional `before` (entry id) | `{active, earlierId?, entries: [{id, parentId?, label, preview, isActive}]}` |
 | `switch_branch` | `targetId` (string), optional `summarize` (bool, default `false`) | `{status: "branched"\|"already_active", target, summarized, activeLeaf?}` |
 | `get_stats` | *(none)* | `{sessionFile?, provider, model, api, thinkingLevel, totalMessages, userMessages, assistantMessages, toolCalls, toolResults, activeLeaf?, contextTokensEstimate, contextWindow}` |
+| `set_plan_mode` | `enabled` (bool) | `{planMode, tools: [...]}` |
+| `get_todos` | *(none)* | `{todos: [{id, content, status}]}` |
+| `rewind` | optional `target` (string, e.g. `"list"`, `"last"`, `"#1"`), optional `branch` (bool) | `{message, activeLeaf?}` |
+| `export_session` | optional `path` (string) | `{path}` |
+| `list_subagents` | *(none)* | `{subagents: [{id, name, status, turns, toolCalls, durationMs, model?, sessionId?}]}` |
 
 ## Asynchronous turn events
 

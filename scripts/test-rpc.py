@@ -450,6 +450,7 @@ def check_schema_file():
         "new_session", "resume_session", "list_sessions", "get_messages",
         "compact", "get_tree", "switch_branch", "get_stats",
         "approval_response",
+        "set_plan_mode", "get_todos", "rewind", "export_session", "list_subagents",
     }
     assert req_cmds == expected_cmds, (req_cmds, expected_cmds)
     event_types = {item["properties"]["type"]["const"] for item in defs["Event"]["oneOf"]}

@@ -367,6 +367,26 @@ const Server = struct {
             .name = "goal",
             .description = "Run autonomous goal loop until verified (/goal [--max-iterations N] [--verify CMD] <objective> | status)",
         });
+        try commands.append(a, .{
+            .name = "plan",
+            .description = "Toggle read-only Plan Mode (/plan [on|off|toggle|status])",
+        });
+        try commands.append(a, .{
+            .name = "todo",
+            .description = "Show current session task list",
+        });
+        try commands.append(a, .{
+            .name = "diff",
+            .description = "Show workspace git diff (/diff [--staged|--stat])",
+        });
+        try commands.append(a, .{
+            .name = "history",
+            .description = "Inspect full active branch history including pre-compaction turns",
+        });
+        try commands.append(a, .{
+            .name = "rewind",
+            .description = "List or undo recent file edit checkpoints (/rewind [list|last|#id] [--branch])",
+        });
         for (self.h.discovered_skills) |skill| {
             if (skill.disable_model_invocation) continue;
             try commands.append(a, .{
@@ -440,6 +460,33 @@ const Server = struct {
                 return try self.h.goalStatusText(scratch);
             }
             return null;
+        }
+        if (std.mem.eql(u8, token, "/plan")) {
+            if (std.mem.eql(u8, arg, "status")) {
+                return try scratch.dupe(u8, if (self.h.plan_mode) "Plan Mode is active (read-only)." else "Plan Mode is inactive.");
+            }
+            const next_state = if (arg.len == 0 or std.mem.eql(u8, arg, "toggle"))
+                !self.h.plan_mode
+            else if (std.mem.eql(u8, arg, "on") or std.mem.eql(u8, arg, "enable"))
+                true
+            else if (std.mem.eql(u8, arg, "off") or std.mem.eql(u8, arg, "disable"))
+                false
+            else
+                return try scratch.dupe(u8, "Usage: /plan [on|off|toggle|status]");
+            self.h.setPlanMode(next_state);
+            return try scratch.dupe(u8, if (next_state) "Plan Mode enabled (read-only tools only)." else "Plan Mode disabled (full tool set restored).");
+        }
+        if (std.mem.eql(u8, token, "/todo")) {
+            return try self.h.formatTodoList(scratch);
+        }
+        if (std.mem.eql(u8, token, "/diff")) {
+            return try self.h.gitDiff(scratch, arg);
+        }
+        if (std.mem.eql(u8, token, "/history")) {
+            return try self.h.formatHistorySummary(scratch, arg);
+        }
+        if (std.mem.eql(u8, token, "/rewind")) {
+            return try self.h.rewind(scratch, arg);
         }
         if (std.mem.eql(u8, token, "/cost") or std.mem.eql(u8, token, "/context") or
             std.mem.eql(u8, token, "/session") or std.mem.eql(u8, token, "/jobs") or
@@ -551,7 +598,10 @@ const Server = struct {
             self.finishPrompt(job, err);
             return;
         };
-        const resolved_text = resolved orelse job.text;
+        const resolved_text = resolved orelse {
+            self.finishPrompt(job, .{ .handled = true, .final_text = "" });
+            return;
+        };
         const prepared = self.h.preparePrompt(scratch.allocator(), resolved_text, "acp") catch |err| {
             self.finishPrompt(job, err);
             return;

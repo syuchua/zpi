@@ -230,6 +230,56 @@ pub const AsyncManager = struct {
         }
     };
 
+    pub const JobSnapshot = struct {
+        id: []u8,
+        name: []u8,
+        status: []const u8,
+        turns: usize,
+        toolCalls: usize,
+        durationMs: u64,
+        model: ?[]u8 = null,
+        sessionId: ?[]u8 = null,
+    };
+
+    pub fn listSnapshotsAlloc(self: *AsyncManager, io: std.Io, a: std.mem.Allocator) ![]JobSnapshot {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const out = try a.alloc(JobSnapshot, self.jobs.items.len);
+        var built: usize = 0;
+        errdefer freeSnapshots(a, out[0..built]);
+        for (self.jobs.items) |job| {
+            const id_c = try a.dupe(u8, job.id);
+            errdefer a.free(id_c);
+            const name_c = try a.dupe(u8, job.name);
+            errdefer a.free(name_c);
+            const model_c = if (job.model) |m| try a.dupe(u8, m) else null;
+            errdefer if (model_c) |m| a.free(m);
+            const sid_c = if (job.session_id) |s| try a.dupe(u8, s) else null;
+            out[built] = .{
+                .id = id_c,
+                .name = name_c,
+                .status = @tagName(job.status),
+                .turns = job.turns,
+                .toolCalls = job.tool_calls,
+                .durationMs = job.duration_ms,
+                .model = model_c,
+                .sessionId = sid_c,
+            };
+            built += 1;
+        }
+        return out;
+    }
+
+    pub fn freeSnapshots(a: std.mem.Allocator, list: []JobSnapshot) void {
+        for (list) |item| {
+            a.free(item.id);
+            a.free(item.name);
+            if (item.model) |m| a.free(m);
+            if (item.sessionId) |s| a.free(s);
+        }
+        a.free(list);
+    }
+
     pub fn deinit(self: *AsyncManager, gpa: std.mem.Allocator, io: std.Io) void {
         self.mutex.lockUncancelable(io);
         for (self.jobs.items) |job| job.cancel.trigger();

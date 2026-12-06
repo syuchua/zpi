@@ -269,11 +269,39 @@ pub const Popup = struct {
         });
     }
 
+    const VirtualRef = struct {
+        label: []const u8,
+        match_key: []const u8,
+        description: []const u8,
+    };
+
+    const virtual_refs = [_]VirtualRef{
+        .{ .label = "@git:diff", .match_key = "git:diff", .description = "Unstaged workspace git diff" },
+        .{ .label = "@git:staged", .match_key = "git:staged", .description = "Staged workspace git diff" },
+    };
+
     fn populatePaths(self: *Popup, io: std.Io, token: []const u8, base_dir: []const u8) !void {
         const raw_prefix = token[1..];
         const slash_pos = std.mem.lastIndexOfScalar(u8, raw_prefix, '/');
         const dir_part = if (slash_pos) |idx| raw_prefix[0 .. idx + 1] else "";
         const leaf_part = if (slash_pos) |idx| raw_prefix[idx + 1 ..] else raw_prefix;
+
+        if (dir_part.len == 0) {
+            for (virtual_refs) |vref| {
+                const score: i32 = if (leaf_part.len == 0)
+                    -10
+                else blk: {
+                    const fuzzy = select_list.fuzzyMatch(leaf_part, vref.match_key) orelse continue;
+                    const boost: i32 = if (vref.match_key.len >= leaf_part.len and std.ascii.eqlIgnoreCase(vref.match_key[0..leaf_part.len], leaf_part)) 120 else 0;
+                    break :blk fuzzy + boost;
+                };
+                try self.items.append(self.allocator, .{
+                    .label = try self.allocator.dupe(u8, vref.label),
+                    .description = vref.description,
+                    .score = score,
+                });
+            }
+        }
 
         const scan_dir = if (dir_part.len == 0)
             try self.allocator.dupe(u8, base_dir)
@@ -321,12 +349,62 @@ pub const Popup = struct {
             if (self.items.items.len >= max_results) break;
         }
 
+        // When typing a workspace-wide fuzzy query (no `/`), enrich with `.gitignore`-aware
+        // `fd` results if available, bounded by a short timeout.
+        if (dir_part.len == 0 and leaf_part.len >= 2 and self.items.items.len < max_results) {
+            self.appendFdMatches(io, scan_dir, leaf_part) catch {};
+        }
+
         std.mem.sort(Candidate, self.items.items, {}, struct {
             fn less(_: void, l: Candidate, r: Candidate) bool {
                 if (l.score != r.score) return l.score > r.score;
                 return std.mem.order(u8, l.label, r.label) == .lt;
             }
         }.less);
+    }
+
+    fn appendFdMatches(self: *Popup, io: std.Io, base_dir: []const u8, query: []const u8) !void {
+        const res = std.process.run(self.allocator, io, .{
+            .argv = &.{ "fd", "--type", "f", "--max-results", "400", "--max-depth", "6", "--color", "never", "--exclude", ".git", "--exclude", ".zig-cache", "--exclude", "node_modules" },
+            .cwd = .{ .path = base_dir },
+            .stdout_limit = .limited(64 * 1024),
+            .stderr_limit = .limited(4096),
+            .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(250), .clock = .awake }) },
+        }) catch return;
+        defer {
+            self.allocator.free(res.stdout);
+            self.allocator.free(res.stderr);
+        }
+        if (res.term != .exited or res.term.exited != 0) return;
+        var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            const rel = if (std.mem.startsWith(u8, line, "./")) line[2..] else line;
+            if (rel.len == 0) continue;
+            const fuzzy = select_list.fuzzyMatch(query, rel) orelse continue;
+            const base = std.fs.path.basename(rel);
+            const base_boost: i32 = if (base.len >= query.len and std.ascii.eqlIgnoreCase(base[0..query.len], query)) 80 else 0;
+            const label = try std.fmt.allocPrint(self.allocator, "@{s}", .{rel});
+            errdefer self.allocator.free(label);
+            var dup = false;
+            for (self.items.items) |existing| {
+                if (std.mem.eql(u8, existing.label, label)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                self.allocator.free(label);
+                continue;
+            }
+            try self.items.append(self.allocator, .{
+                .label = label,
+                .score = fuzzy + base_boost,
+                .is_dir = false,
+            });
+            if (self.items.items.len >= max_results) break;
+        }
     }
 
     pub fn renderLinesAlloc(self: *const Popup, allocator: std.mem.Allocator, th: theme.Theme, cols_raw: usize) ![][]u8 {
@@ -422,11 +500,16 @@ test "AutocompletePopup filters /commands and @paths with fuzzy match and Up/Dow
     try std.testing.expectEqual(@as(usize, 1), popup.items.items.len);
     try std.testing.expectEqualStrings("/help", popup.items.items[0].label);
 
-    // `@` lists directory entries; `@sub/` drills into subdirectory.
+    // `@` lists directory entries + virtual git refs; `@git:` filters git refs; `@sub/` drills into subdirectory.
     try popup.refresh(std.testing.io, "read @", 6, &.{}, cwd);
     try std.testing.expect(popup.isOpen());
     try std.testing.expectEqual(Kind.path, popup.kind);
-    try std.testing.expect(popup.items.items.len == 3);
+    try std.testing.expectEqual(@as(usize, 5), popup.items.items.len);
+
+    try popup.refresh(std.testing.io, "review @git:", 12, &.{}, cwd);
+    try std.testing.expectEqual(@as(usize, 2), popup.items.items.len);
+    try std.testing.expectEqualStrings("@git:diff", popup.items.items[0].label);
+    try std.testing.expectEqualStrings("@git:staged", popup.items.items[1].label);
 
     try popup.refresh(std.testing.io, "read @sub/", 10, &.{}, cwd);
     try std.testing.expectEqual(@as(usize, 1), popup.items.items.len);

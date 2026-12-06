@@ -192,6 +192,7 @@ pub const Agent = struct {
         const definition_buffer = try self.allocator.alloc(model.ToolDefinition, self.tools.len);
         defer self.allocator.free(definition_buffer);
         var overflow_recovered = false;
+        var midstream_recovered = false;
         var pending_steering: ?[]u8 = null;
         defer if (pending_steering) |s| self.allocator.free(s);
         var turn: usize = 0;
@@ -219,6 +220,7 @@ pub const Agent = struct {
             }
             const definitions = definition_buffer[0..definition_count];
             var collected = Collector{ .allocator = turn_alloc, .sink = sink };
+            var continue_midstream = false;
             self.callProviderWithRetry(turn_alloc, definitions, &collected, sink) catch |err| {
                 const hint = self.provider.retryHint(err);
                 if (!overflow_recovered and hint != null and hint.?.context_overflow and self.compaction_hook != null and self.compaction_hook.?.recover_overflow != null) {
@@ -227,8 +229,34 @@ pub const Agent = struct {
                         collected = .{ .allocator = turn_alloc, .sink = sink };
                         try self.callProviderWithRetry(turn_alloc, definitions, &collected, sink);
                     } else return err;
+                } else if (self.retry.enabled and !midstream_recovered and collected.text.items.len > 0 and collected.calls.items.len == 0 and isMidStreamTruncatedError(err)) {
+                    midstream_recovered = true;
+                    continue_midstream = true;
+                    try sink.emit(sink.context, .{ .retry_scheduled = .{
+                        .attempt = 1,
+                        .max_attempts = 1,
+                        .delay_ms = 0,
+                        .error_code = @errorName(err),
+                    } });
                 } else return err;
             };
+            if (continue_midstream) {
+                var partial_content: std.ArrayList(model.Content) = .empty;
+                for (collected.thinking_blocks.items) |tb| try partial_content.append(turn_alloc, .{ .thinking = .{
+                    .text = tb.text,
+                    .signature = tb.signature,
+                    .redacted_data = tb.redacted_data,
+                    .item_id = tb.item_id,
+                    .encrypted_content = tb.encrypted_content,
+                } });
+                try partial_content.append(turn_alloc, .{ .text = collected.text.items });
+                try self.append(.{ .role = .assistant, .content = partial_content.items });
+                try self.notifyCommit(sink);
+                try self.append(.{ .role = .user, .content = &.{.{ .text = "Your previous response was interrupted mid-stream by a connection drop. Continue seamlessly from where you stopped without repeating." }} });
+                try self.notifyCommit(sink);
+                try sink.emit(sink.context, .{ .retry_finished = .{ .success = true, .attempt = 1 } });
+                continue;
+            }
             var reason = collected.reason orelse return error.MissingProviderCompletion;
             // Tool schemas are validated at registration, but a provider can
             // still emit arguments that violate them. Reject the whole batch
@@ -322,6 +350,20 @@ pub const Agent = struct {
             }
         }
         return error.TurnLimitExceeded;
+    }
+
+    fn isMidStreamTruncatedError(err: anyerror) bool {
+        return switch (err) {
+            error.TruncatedStream,
+            error.IncompleteStream,
+            error.StreamTruncated,
+            error.EndOfStream,
+            error.UnexpectedEndOfStream,
+            error.ResponseReadFailed,
+            error.TlsConnectionTruncated,
+            => true,
+            else => false,
+        };
     }
 
     fn callProviderWithRetry(self: *Agent, turn_alloc: std.mem.Allocator, definitions: []const model.ToolDefinition, collected: *Collector, sink: Sink) !void {

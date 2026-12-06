@@ -630,6 +630,43 @@ test "agent retries transient errors with backoff respects partial-output safety
     try std.testing.expectEqual(@as(usize, 1), partial.attempts);
     try std.testing.expectEqual(@as(usize, 0), cap3.scheduled);
 
+    // 3b. Mid-stream transport truncation recovers once via continuation without duplicating partial text.
+    const MidStreamFake = struct {
+        calls: usize = 0,
+        saw_continuation_prompt: bool = false,
+        fn run(context: *anyopaque, _: std.mem.Allocator, messages: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            try sink.emit(sink.context, .start);
+            if (self.calls == 1) {
+                try sink.emit(sink.context, .{ .text_delta = "first-half " });
+                return error.TruncatedStream;
+            }
+            if (messages.len >= 3 and messages[messages.len - 1].role == .user) {
+                for (messages[messages.len - 1].content) |part| {
+                    if (part == .text and std.mem.indexOf(u8, part.text, "Continue seamlessly") != null) {
+                        self.saw_continuation_prompt = true;
+                    }
+                }
+            }
+            try sink.emit(sink.context, .{ .text_delta = "second-half" });
+            try sink.emit(sink.context, .{ .done = .stop });
+        }
+        fn hint(_: *anyopaque, err: anyerror) ?model.RetryHint {
+            return .{ .retryable = err == error.TruncatedStream };
+        }
+    };
+    var mid = MidStreamFake{};
+    var rt_mid = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &mid, .run_fn = MidStreamFake.run, .retry_info_fn = MidStreamFake.hint }, &.{}, "/tmp");
+    defer rt_mid.deinit();
+    rt_mid.retry = .{ .enabled = true, .max_retries = 2, .base_delay_ms = 1, .max_delay_ms = 10 };
+    var cap_mid = RetryCapture{};
+    try rt_mid.prompt("stream-drop", .{ .context = &cap_mid, .emit = RetryCapture.emit });
+    try std.testing.expectEqual(@as(usize, 2), mid.calls);
+    try std.testing.expect(mid.saw_continuation_prompt);
+    try std.testing.expectEqual(@as(usize, 1), cap_mid.scheduled);
+    try std.testing.expectEqual(@as(usize, 1), cap_mid.finished_ok);
+
     // 4. Cancellation interrupts retry backoff immediately.
     var interrupt = try model.Interrupt.init();
     defer interrupt.deinit(std.testing.io);

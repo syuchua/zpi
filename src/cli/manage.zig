@@ -17,6 +17,7 @@ const oauth = @import("oauth");
 const settings_mod = @import("settings");
 const models_json = @import("models_json");
 const mcp_config = @import("mcp_config");
+const plugin_manifest = @import("plugin_manifest");
 
 const max_file_bytes: usize = 4 * 1024 * 1024;
 const max_secret_bytes: usize = 16 * 1024;
@@ -606,6 +607,233 @@ pub fn runMcp(
     return error.InvalidMcpArguments;
 }
 
+pub fn runPlugin(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    args: []const [:0]const u8,
+    writer: *std.Io.Writer,
+) !void {
+    if (hasHelpFlag(args)) {
+        try writer.writeAll(plugin_help);
+        return;
+    }
+    if (args.len == 0 or std.mem.eql(u8, args[0], "list")) {
+        if (args.len > 1) return error.InvalidPluginArguments;
+        const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+        const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
+        const root = try readJsonObjectOrEmpty(a, io, path);
+        const list_val = root.get("plugins");
+        if (list_val == null or list_val.? != .array or list_val.?.array.items.len == 0) {
+            try writer.writeAll("No plugins configured. Add one with: zpi plugin add <path> or scaffold with: zpi plugin init <dir>\n");
+            return;
+        }
+        try writer.print("Configured plugins ({s}):\n", .{path});
+        for (list_val.?.array.items) |item| {
+            if (item != .string) continue;
+            if (plugin_manifest.load(a, io, launch_cwd, item.string)) |m| {
+                try writer.print("  {s}  v{s}  ({s})  entry={s}\n", .{ m.id, m.version, m.directory, std.fs.path.basename(m.entry) });
+            } else |err| {
+                try writer.print("  <invalid: {s}>  {s}\n", .{ @errorName(err), item.string });
+            }
+        }
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "add")) {
+        if (args.len != 2 or args[1].len == 0 or args[1][0] == '-') return error.InvalidPluginArguments;
+        const manifest = try plugin_manifest.load(a, io, launch_cwd, args[1]);
+        const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+        const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
+        var root = try readJsonObjectOrEmpty(a, io, path);
+
+        var next = std.json.Array.init(a);
+        var updated = false;
+        if (root.get("plugins")) |existing| {
+            if (existing != .array) return error.InvalidSettings;
+            for (existing.array.items) |item| {
+                if (item != .string) continue;
+                const same_path = std.mem.eql(u8, item.string, manifest.directory);
+                const same_id = if (plugin_manifest.load(a, io, launch_cwd, item.string)) |prior|
+                    std.mem.eql(u8, prior.id, manifest.id)
+                else |_|
+                    false;
+                if (same_path or same_id) {
+                    if (!updated) {
+                        try next.append(.{ .string = manifest.directory });
+                        updated = true;
+                    }
+                } else {
+                    try next.append(item);
+                }
+            }
+        }
+        if (!updated) {
+            if (next.items.len >= plugin_manifest.max_plugins) return error.TooManyPlugins;
+            try next.append(.{ .string = manifest.directory });
+        }
+        try root.put(a, "plugins", .{ .array = next });
+        try mcp_config.writeJsonPrivateAtomic(a, io, path, .{ .object = root });
+        try writer.print("{s} plugin '{s}' v{s} ({s}) in {s}\n", .{
+            if (updated) "Updated" else "Added",
+            manifest.id,
+            manifest.version,
+            manifest.directory,
+            path,
+        });
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "remove")) {
+        if (args.len != 2 or args[1].len == 0 or args[1][0] == '-') return error.InvalidPluginArguments;
+        const needle = args[1];
+        const resolved_needle = std.Io.Dir.cwd().realPathFileAlloc(io, needle, a) catch null;
+        const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+        const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
+        var root = try readJsonObjectOrEmpty(a, io, path);
+        const existing = root.get("plugins") orelse return error.PluginNotFound;
+        if (existing != .array) return error.InvalidSettings;
+
+        var next = std.json.Array.init(a);
+        var removed = false;
+        for (existing.array.items) |item| {
+            if (item != .string) continue;
+            var matches = std.mem.eql(u8, item.string, needle);
+            if (!matches and resolved_needle != null) {
+                matches = std.mem.eql(u8, item.string, resolved_needle.?);
+            }
+            if (!matches) {
+                if (plugin_manifest.load(a, io, launch_cwd, item.string)) |m| {
+                    if (std.mem.eql(u8, m.id, needle) or
+                        (resolved_needle != null and std.mem.eql(u8, m.directory, resolved_needle.?)))
+                    {
+                        matches = true;
+                    }
+                } else |_| {}
+            }
+            if (matches) {
+                removed = true;
+            } else {
+                try next.append(item);
+            }
+        }
+        if (!removed) return error.PluginNotFound;
+        try root.put(a, "plugins", .{ .array = next });
+        try mcp_config.writeJsonPrivateAtomic(a, io, path, .{ .object = root });
+        try writer.print("Removed plugin '{s}' from {s}\n", .{ needle, path });
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "init")) {
+        if (args.len < 2) return error.InvalidPluginArguments;
+        const target_dir_raw = args[1];
+        if (target_dir_raw.len == 0 or target_dir_raw[0] == '-') return error.InvalidPluginArguments;
+        var id_override: ?[]const u8 = null;
+        var use_ts = false;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--ts")) {
+                use_ts = true;
+            } else if (std.mem.eql(u8, arg, "--id")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                id_override = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--id=")) {
+                id_override = arg["--id=".len..];
+            } else return error.InvalidPluginArguments;
+        }
+        const target_dir = try std.fs.path.resolveAlloc(a, &.{ launch_cwd, target_dir_raw });
+        const raw_base = std.fs.path.basename(target_dir);
+        const plugin_id = id_override orelse try sanitizePluginId(a, raw_base);
+        if (!plugin_manifest.validName(plugin_id)) return error.InvalidPluginManifest;
+
+        try std.Io.Dir.cwd().createDirPath(io, target_dir);
+        const entry_name = if (use_ts) "plugin.mts" else "plugin.mjs";
+        const manifest_path = try std.fs.path.join(a, &.{ target_dir, "zpi-plugin.json" });
+        const entry_path = try std.fs.path.join(a, &.{ target_dir, entry_name });
+
+        const manifest_json = try std.fmt.allocPrint(
+            a,
+            "{{\n  \"manifestVersion\": 1,\n  \"apiMajor\": 1,\n  \"id\": \"{s}\",\n  \"version\": \"0.1.0\",\n  \"entry\": \"./{s}\"\n}}\n",
+            .{ plugin_id, entry_name },
+        );
+        const entry_src = if (use_ts)
+            try std.fmt.allocPrint(a,
+                \\export default function setup(api: any): void {{
+                \\  api.tool({{
+                \\    name: 'ping',
+                \\    description: 'Example tool from {s}',
+                \\    parameters: {{
+                \\      type: 'object',
+                \\      properties: {{ message: {{ type: 'string' }} }},
+                \\      additionalProperties: false,
+                \\    }},
+                \\    run: ({{ message }}: {{ message?: string }}) => ({{
+                \\      text: `${{message ?? 'pong'}} (from {s})`,
+                \\    }}),
+                \\  }});
+                \\
+                \\  api.command({{
+                \\    name: 'status',
+                \\    description: 'Show status for {s}',
+                \\    run: (args: string) => ({{ text: `{s} ready${{args ? `: ${{args}}` : ''}}` }}),
+                \\  }});
+                \\}}
+                \\
+            , .{ plugin_id, plugin_id, plugin_id, plugin_id })
+        else
+            try std.fmt.allocPrint(a,
+                \\export default function setup(api) {{
+                \\  api.tool({{
+                \\    name: 'ping',
+                \\    description: 'Example tool from {s}',
+                \\    parameters: {{
+                \\      type: 'object',
+                \\      properties: {{ message: {{ type: 'string' }} }},
+                \\      additionalProperties: false,
+                \\    }},
+                \\    run: ({{ message }}) => ({{
+                \\      text: `${{message ?? 'pong'}} (from {s})`,
+                \\    }}),
+                \\  }});
+                \\
+                \\  api.command({{
+                \\    name: 'status',
+                \\    description: 'Show status for {s}',
+                \\    run: (args) => ({{ text: `{s} ready${{args ? `: ${{args}}` : ''}}` }}),
+                \\  }});
+                \\}}
+                \\
+            , .{ plugin_id, plugin_id, plugin_id, plugin_id });
+
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest_path, .data = manifest_json });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = entry_src });
+        try writer.print("Initialized Zpi plugin '{s}' in {s} (entry: {s})\nNext: zpi plugin add {s}\n", .{ plugin_id, target_dir, entry_name, target_dir });
+        return;
+    }
+    return error.InvalidPluginArguments;
+}
+
+fn sanitizePluginId(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (raw) |ch| {
+        const lower = std.ascii.toLower(ch);
+        if (out.items.len == 0) {
+            if (std.ascii.isLower(lower)) try out.append(a, lower);
+        } else if (std.ascii.isLower(lower) or std.ascii.isDigit(lower) or lower == '-') {
+            try out.append(a, lower);
+        } else if (lower == '_' or lower == ' ' or lower == '.') {
+            if (out.items[out.items.len - 1] != '-') try out.append(a, '-');
+        }
+        if (out.items.len >= 24) break;
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == '-') {
+        _ = out.pop();
+    }
+    if (out.items.len == 0) return a.dupe(u8, "my-plugin");
+    return out.toOwnedSlice(a);
+}
+
 /// Interactive first-run onboarding when launched in a TTY with no configured
 /// provider credentials. Saves credentials (mode 0600) and defaultProvider/Model.
 /// Returns true if setup completed, false if the user chose to cancel.
@@ -1093,6 +1321,17 @@ const mcp_help =
     \\
 ;
 
+const plugin_help =
+    \\Usage:
+    \\  zpi plugin list
+    \\  zpi plugin add <path-or-manifest>
+    \\  zpi plugin remove <id-or-path>
+    \\  zpi plugin init <dir> [--id NAME] [--ts]
+    \\
+    \\Plugins are stored in ~/.zpi/agent/settings.json ("plugins") and loaded in isolated Node workers.
+    \\
+;
+
 // -----------------------------------------------------------------------------
 // Unit tests
 // -----------------------------------------------------------------------------
@@ -1209,4 +1448,27 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     out.clearRetainingCapacity();
     try runModels(std.testing.io, a, ".", &env, &.{ "set-default", "--help" }, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi models set-default") != null);
+
+    // 9. plugin init / add / list / remove round-trip.
+    const plugin_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "demo-plugin" });
+    const plugin_dir_z = try a.dupeSentinel(u8, plugin_dir, 0);
+    out.clearRetainingCapacity();
+    try runPlugin(std.testing.io, a, ".", &env, &.{ "init", plugin_dir_z, "--id", "demo-plug" }, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Initialized Zpi plugin 'demo-plug'") != null);
+
+    out.clearRetainingCapacity();
+    try runPlugin(std.testing.io, a, ".", &env, &.{ "add", plugin_dir_z }, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Added plugin 'demo-plug'") != null);
+
+    out.clearRetainingCapacity();
+    try runPlugin(std.testing.io, a, ".", &env, &.{"list"}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "demo-plug  v0.1.0") != null);
+
+    out.clearRetainingCapacity();
+    try runPlugin(std.testing.io, a, ".", &env, &.{ "remove", "demo-plug" }, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Removed plugin 'demo-plug'") != null);
+
+    out.clearRetainingCapacity();
+    try runPlugin(std.testing.io, a, ".", &env, &.{"list"}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "No plugins configured") != null);
 }

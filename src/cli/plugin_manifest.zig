@@ -54,7 +54,7 @@ fn validEntry(path: []const u8) bool {
     return true;
 }
 
-fn load(a: std.mem.Allocator, io: std.Io, cwd: []const u8, input: []const u8) !Manifest {
+pub fn load(a: std.mem.Allocator, io: std.Io, cwd: []const u8, input: []const u8) !Manifest {
     if (!validPath(input)) return error.InvalidPluginManifest;
     const dir = std.Io.Dir.cwd();
     const path = if (std.fs.path.isAbsolute(input)) input else try std.fs.path.join(a, &.{ cwd, input });

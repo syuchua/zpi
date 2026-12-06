@@ -117,6 +117,33 @@ pub const Worker = struct {
         }
     }
 
+    pub fn turnEnd(self: *Worker, view: Session, reason: []const u8, has_tool_calls: bool) !void {
+        const reply = try self.request("turn_end", .{
+            .session = view,
+            .reason = reason,
+            .hasToolCalls = has_tool_calls,
+        }, 2000, null, null);
+        defer reply.deinit();
+        if (reply.result() != .null) {
+            self.quarantine();
+            return error.PluginProtocolFault;
+        }
+    }
+
+    pub fn toolResult(self: *Worker, view: Session, tool: []const u8, is_error: bool, summary: []const u8) !void {
+        const reply = try self.request("tool_result", .{
+            .session = view,
+            .tool = tool,
+            .isError = is_error,
+            .summary = summary,
+        }, 2000, null, null);
+        defer reply.deinit();
+        if (reply.result() != .null) {
+            self.quarantine();
+            return error.PluginProtocolFault;
+        }
+    }
+
     pub fn dispose(self: *Worker) !void {
         if (self.faulted or self.stopped_cleanly or !self.started_setup) return;
         const reply = try self.request("dispose", std.json.Value{ .object = .empty }, 2000, null, null);

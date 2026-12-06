@@ -5,6 +5,8 @@
 const std = @import("std");
 const agent = @import("agent");
 pub const program_status = @import("tui/program_status.zig");
+pub const approval_util = @import("tui/approval.zig");
+pub const commands_util = @import("tui/commands.zig");
 pub const terminal = @import("tui/terminal.zig");
 pub const theme = @import("tui/theme.zig");
 pub const renderer = @import("tui/renderer.zig");
@@ -1319,7 +1321,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 try tc.eraseSubmittedPromptLine();
                 pending_dialog = .hotkeys;
             } else {
-                try tc.write("Keyboard shortcuts\nEnter     Submit prompt (or queue follow-up while busy)\nCtrl-C    Cancel current turn or clear prompt\nCtrl-D    Exit on empty line / delete char\nCtrl-V    Attach an image from the clipboard\nUp/Down   Navigate history or lines\nLeft/Right Move cursor (Ctrl-A/E home/end)\nCtrl-W/U/K Delete word / to start / to end\nTab       Complete /command or @path\nAlt+Enter Insert newline (or trailing \\)\nAlt+Up    Edit queued follow-up messages\nCtrl-F    Search transcript (/search, or Esc on an empty prompt)\nCtrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\nEsc       Clear draft while busy / cancel selector / open search when empty\n/model    Fuzzy model picker (or /model [provider/id] | --list)\n/login    Interactive OAuth/provider login (/login [provider])\n/logout   Remove stored OAuth login (/logout [provider])\n/auth     Show provider credential & OAuth status\n/thinking Show or set thinking level (/thinking [off|minimal|low|medium|high|xhigh|max])\n/tree     Branch picker (/ filter, p prefill user msg, s summarize, Enter switch)\n/new      Start a fresh session\n/compact  Summarize older context (/compact [focus])\n/goal     Autonomous goal loop (/goal [--max-iterations N] [--verify CMD] <objective> | status)\n/rewind   Undo file edits from recent turns (/rewind [last|N|list] [--branch])\n/exit     Exit (/quit)\n/help     Show help\n/search   Search the fullscreen transcript (Ctrl-F)\n/session  Show current session summary\n/hotkeys  Show shortcuts\n");
+                try tc.write(commands_util.plain_hotkeys_text);
             }
             continue;
         }
@@ -3650,22 +3652,9 @@ const LiveScreen = struct {
         return self.approveOnce(request, cancel);
     }
 
-    fn isSafeApprovalTarget(target: []const u8) bool {
-        if (target.len > 4096) return false;
-        if (!std.unicode.utf8ValidateSlice(target)) return false;
-        const view = std.unicode.Utf8View.initUnchecked(target);
-        var it = view.iterator();
-        while (it.nextCodepoint()) |cp| {
-            // Reject C0/DEL/C1 control characters and Unicode BiDi override/isolate controls.
-            if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) return false;
-            if ((cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069)) return false;
-        }
-        return true;
-    }
-
     fn approveOnce(self: *LiveScreen, request: agent.security.Request, cancel: ?agent.model.Cancel) !agent.security.ApprovalOutcome {
         const target = request.target.value orelse @tagName(request.target.kind);
-        if (!isSafeApprovalTarget(target)) return .denied;
+        if (!approval_util.isSafeApprovalTarget(target)) return .denied;
         const token = cancel orelse return .unavailable;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -4047,18 +4036,7 @@ const LiveScreen = struct {
             try wrapped.append(self.allocator, question);
             var fits = question.len <= max_cols and max_label_lines > 0;
             if (fits) {
-                var offset: usize = 0;
-                while (offset < label.len) {
-                    if (wrapped.items.len - 1 >= max_label_lines) {
-                        fits = false;
-                        break;
-                    }
-                    var end = @min(label.len, offset + max_cols);
-                    while (end > offset and end < label.len and (label[end] & 0xc0) == 0x80) : (end -= 1) {}
-                    if (end == offset) end = @min(label.len, offset + 1);
-                    try wrapped.append(self.allocator, label[offset..end]);
-                    offset = end;
-                }
+                fits = try approval_util.wrapUtf8Slices(self.allocator, &wrapped, label, max_cols, max_label_lines);
             }
             const lines: []const []const u8 = if (fits) wrapped.items else &.{"Resize to review, or press n to deny"};
             if (self.conversation_view) |view| {
@@ -5149,4 +5127,9 @@ test "topVisibleLineId hides pinned user prompt when transcript fits within view
     try view.appendText("line 3\nline 4\nline 5\nline 6\nline 7\n");
     const top_small = (try topVisibleLineId(a, &view, 60, 4)).?;
     try std.testing.expect(candidate.row < top_small);
+}
+
+test {
+    _ = approval_util;
+    _ = commands_util;
 }

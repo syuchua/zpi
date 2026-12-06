@@ -6,10 +6,13 @@ import { isAbsolute } from 'node:path';
 import { Console } from 'node:console';
 
 const MAX_FRAME = 1024 * 1024;
-const [nodeMajor, nodeMinor, nodePatch] = process.versions.node.split('.').map(Number);
-if (nodeMajor !== 24 || nodeMinor < 22 || (nodeMinor === 22 && nodePatch < 1)) {
-  process.stderr.write('Zpi JS/TS plugins require Node 24.22.1 or newer within Node 24.x.\n');
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+if (nodeMajor < 20) {
+  process.stderr.write('Zpi JS plugins require Node 20.0.0 or newer (.mts plugins require Node 22.18+ / 24+).\n');
   process.exit(2);
+}
+function supportsNativeTypeScript() {
+  return nodeMajor >= 24 || (nodeMajor === 22 && nodeMinor >= 18);
 }
 const MAX_STRING = 256 * 1024;
 const NAME = /^[a-z][a-z0-9-]{0,23}$/;
@@ -182,7 +185,7 @@ const api = Object.freeze({
   tool: def => contribution(tools, def, true),
   command: def => contribution(commands, def, false),
   on: (event, fn) => register(() => {
-    requireValue(['session_open', 'session_close'].includes(event) && !hooks.has(event) && typeof fn === 'function');
+    requireValue(['session_open', 'session_close', 'turn_end', 'tool_result'].includes(event) && !hooks.has(event) && typeof fn === 'function');
     hooks.set(event, fn);
   }),
   onDispose: fn => register(() => { requireValue(dispose === null && typeof fn === 'function'); dispose = fn; }),
@@ -235,6 +238,19 @@ function validateRequest(op, p) {
       requireValue(['new', 'resume', 'exit'].includes(p.reason));
       sameSession(p.session);
       return;
+    case 'turn_end':
+      shape(p, ['session', 'reason', 'hasToolCalls']);
+      text(p.reason, 64, true);
+      requireValue(typeof p.hasToolCalls === 'boolean');
+      sameSession(p.session);
+      return;
+    case 'tool_result':
+      shape(p, ['session', 'tool', 'isError', 'summary']);
+      text(p.tool, 128, true);
+      requireValue(typeof p.isError === 'boolean');
+      text(p.summary, 4096);
+      sameSession(p.session);
+      return;
     case 'tool_execute':
       shape(p, ['name', 'callId', 'arguments', 'session']);
       text(p.callId, MAX_STRING, true);
@@ -259,6 +275,9 @@ async function invoke(call, op, p) {
   switch (op) {
     case 'setup': {
       setupStarted = true;
+      if (p.entry.endsWith('.mts') && !supportsNativeTypeScript()) {
+        throw new Error('TypeScriptPluginsRequireNode22_18Plus');
+      }
       const module = await import(pathToFileURL(p.entry).href);
       requireValue(typeof module.default === 'function');
       registering = true;
@@ -277,6 +296,12 @@ async function invoke(call, op, p) {
     case 'session_close':
       try { await hooks.get(op)?.(Object.freeze({ reason: p.reason }), ctx(call, false)); }
       finally { session = null; }
+      return null;
+    case 'turn_end':
+      await hooks.get(op)?.(Object.freeze({ reason: p.reason, hasToolCalls: p.hasToolCalls }), ctx(call, false));
+      return null;
+    case 'tool_result':
+      await hooks.get(op)?.(Object.freeze({ tool: p.tool, isError: p.isError, summary: p.summary }), ctx(call, false));
       return null;
     case 'dispose': {
       const callback = dispose;
