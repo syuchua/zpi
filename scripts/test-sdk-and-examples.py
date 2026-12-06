@@ -453,10 +453,10 @@ def test_completion_sessions_and_doctor(zpi_bin: Path, tmp: Path):
         r = subprocess.run([str(zpi_bin), "completion", sh], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
         assert r.returncode == 0 and marker in r.stdout, (sh, r.returncode, r.stderr)
 
-    # 2. `zpi doctor` reports plugins, hooks, and v0.3.1
+    # 2. `zpi doctor` reports plugins, hooks, and v0.3.2
     r = subprocess.run([str(zpi_bin), "doctor"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
     assert r.returncode == 0, r.stderr
-    assert "zpi doctor 0.3.1" in r.stdout, r.stdout
+    assert "zpi doctor 0.3.2" in r.stdout, r.stdout
     assert "plugins:" in r.stdout and "hooks:" in r.stdout, r.stdout
 
     # 2b. `zpi sessions --help` and `zpi doctor --help` print real subcommand help (P4)
@@ -715,6 +715,196 @@ export default function setup(api) {{
     print("[PASS] test_v031_p0_to_p4")
 
 
+def test_v032_harness_features(zpi_bin: Path, tmp: Path):
+    agent_dir = tmp / "agent_v032"
+    home_dir = tmp / "home_v032"
+    ws = tmp / "ws_v032"
+    for d in (agent_dir, home_dir, ws):
+        d.mkdir(parents=True, exist_ok=True)
+    env = base_env(agent_dir, home_dir)
+
+    # --- 1. `zpi plugin install` from local git repo (`file://...`) with `--subdir` + context_snippet + tool_result appendNote ---
+    repo_dir = tmp / "plugins-repo"
+    sub_plug = repo_dir / "plugins" / "lsp-mem-demo"
+    sub_plug.mkdir(parents=True, exist_ok=True)
+    (sub_plug / "zpi-plugin.json").write_text(
+        json.dumps({
+            "manifestVersion": 1,
+            "apiMajor": 1,
+            "id": "lsp-mem",
+            "version": "0.1.0",
+            "entry": "./plugin.mjs",
+        }),
+        encoding="utf-8",
+    )
+    (sub_plug / "plugin.mjs").write_text(
+        """export default function setup(api) {
+  api.on('context_snippet', ({ reason }) => ({
+    text: `Remembered project rule (${reason}): always use zig fmt.`,
+  }));
+  api.on('tool_result', ({ tool, path }) => {
+    if (tool === 'write' && path) {
+      return { appendNote: `LSP diagnostic for ${path}: 0 errors, 1 hint` };
+    }
+    return null;
+  });
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.email", "ci@zpi.invalid"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.name", "Zpi CI"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init plugin"], cwd=str(repo_dir), check=True)
+
+    r_inst = subprocess.run(
+        [str(zpi_bin), "plugin", "install", f"file://{repo_dir}", "--subdir", "plugins/lsp-mem-demo"],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert r_inst.returncode == 0, f"plugin install failed: {r_inst.stderr}\n{r_inst.stdout}"
+    assert "Installed plugin 'lsp-mem'" in r_inst.stdout, r_inst.stdout
+    managed_dir = agent_dir / "plugins" / "lsp-mem"
+    assert (managed_dir / "zpi-plugin.json").exists(), managed_dir
+
+    # Verify context_snippet injection + tool_result appendNote reach the model!
+    def plugin_loop_handler(h, body, idx):
+        sys_text = "\n".join(str(m.get("content", "")) for m in body["messages"] if m.get("role") == "system")
+        assert '<plugin-context id="lsp-mem">' in sys_text, sys_text
+        assert "Remembered project rule (startup): always use zig fmt." in sys_text, sys_text
+        if idx == 1:
+            send_tool_call(h, "call_w", "write", {"path": "demo.zig", "content": "pub fn main() void {}\n"})
+        else:
+            tool_msgs = [str(m.get("content", "")) for m in body["messages"] if m.get("role") == "tool"]
+            assert any("[plugin:lsp-mem note]" in t and "LSP diagnostic for demo.zig: 0 errors, 1 hint" in t for t in tool_msgs), tool_msgs
+            send_text(h, "plugin-hooks-v032-ok")
+
+    server = ScriptedServer(plugin_loop_handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        ep = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        r_run = subprocess.run(
+            [str(zpi_bin), "-p", "--no-session", "--provider", "openai", "--model", "gpt-test", "--endpoint", ep, "--api-key", "test", "write demo.zig"],
+            cwd=str(ws),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r_run.returncode == 0 and "plugin-hooks-v032-ok" in r_run.stdout, (r_run.stdout, r_run.stderr)
+    finally:
+        server.shutdown()
+
+    # Remove with `--purge` deletes managed directory cleanly
+    r_rm = subprocess.run([str(zpi_bin), "plugin", "remove", "lsp-mem", "--purge"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_rm.returncode == 0 and not managed_dir.exists(), (r_rm.stdout, r_rm.stderr)
+
+    # --- 2. Observation masking folds bulky old tool_results while keeping persisted session intact ---
+    settings_path = agent_dir / "settings.json"
+    sdata = json.loads(settings_path.read_text("utf-8")) if settings_path.exists() else {}
+    sdata["observationMasking"] = {
+        "enabled": True,
+        "keepRecentToolResults": 1,
+        "minTotalToolBytes": 2048,
+        "minEntryBytes": 512,
+    }
+    settings_path.write_text(json.dumps(sdata, indent=2), encoding="utf-8")
+    (ws / "big1.txt").write_text("HEADER_ONE\n" + ("A" * 2500) + "\n", encoding="utf-8")
+    (ws / "big2.txt").write_text("HEADER_TWO\n" + ("B" * 2500) + "\n", encoding="utf-8")
+    mask_sess = tmp / "mask-session.jsonl"
+
+    def mask_handler(h, body, idx):
+        if idx == 1:
+            send_tool_call(h, "call_r1", "read", {"path": "big1.txt"})
+        elif idx == 2:
+            send_tool_call(h, "call_r2", "read", {"path": "big2.txt"})
+        else:
+            tool_msgs = [str(m.get("content", "")) for m in body["messages"] if m.get("role") == "tool"]
+            assert len(tool_msgs) == 2, len(tool_msgs)
+            # First tool result should be masked in outbound payload, second kept full
+            assert "[earlier tool_result omitted: read" in tool_msgs[0], tool_msgs[0][:200]
+            assert "A" * 1000 not in tool_msgs[0], "first tool output was not masked"
+            assert "B" * 2000 in tool_msgs[1], "recent tool output should remain unmasked"
+            send_text(h, "observation-mask-ok")
+
+    server2 = ScriptedServer(mask_handler)
+    threading.Thread(target=server2.serve_forever, daemon=True).start()
+    try:
+        ep = f"http://127.0.0.1:{server2.server_port}/v1/chat/completions"
+        r_mask = subprocess.run(
+            [str(zpi_bin), "-p", "--session", str(mask_sess), "--provider", "openai", "--model", "gpt-test", "--endpoint", ep, "--api-key", "test", "read both"],
+            cwd=str(ws),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r_mask.returncode == 0 and "observation-mask-ok" in r_mask.stdout, (r_mask.stdout, r_mask.stderr)
+        # Persisted session JSONL MUST still contain full unmasked big1.txt output!
+        assert "A" * 2000 in mask_sess.read_text("utf-8"), "persisted session must remain unmasked"
+    finally:
+        server2.shutdown()
+
+    # --- 3. `--output-schema` structured output with self-repair and strict rejection ---
+    schema_file = tmp / "result.schema.json"
+    schema_file.write_text(
+        json.dumps({
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "summary": {"type": "string"},
+            },
+            "required": ["ok", "summary"],
+            "additionalProperties": False,
+        }),
+        encoding="utf-8",
+    )
+
+    def schema_repair_handler(h, body, idx):
+        if idx == 1:
+            # First reply violates schema -> should trigger self-repair without printing garbage to stdout
+            send_text(h, "Sorry, here is plain text instead of JSON.")
+        else:
+            send_text(h, '```json\n{"ok":true,"summary":"repaired"}\n```')
+
+    server3 = ScriptedServer(schema_repair_handler)
+    threading.Thread(target=server3.serve_forever, daemon=True).start()
+    try:
+        ep = f"http://127.0.0.1:{server3.server_port}/v1/chat/completions"
+        r_so = subprocess.run(
+            [str(zpi_bin), "-p", "--no-session", "--no-tools", "--output-schema", str(schema_file), "--provider", "openai", "--model", "gpt-test", "--endpoint", ep, "--api-key", "test", "summarize"],
+            cwd=str(ws),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r_so.returncode == 0, (r_so.returncode, r_so.stderr, r_so.stdout)
+        parsed_out = json.loads(r_so.stdout.strip())
+        assert parsed_out == {"ok": True, "summary": "repaired"}, parsed_out
+    finally:
+        server3.shutdown()
+
+    # Invalid schema file fails fast locally with InvalidOutputSchema (exit 2)
+    bad_schema = tmp / "bad.schema.json"
+    bad_schema.write_text('{"type":"object","unsupportedKeyword":123}', encoding="utf-8")
+    r_bad_schema = subprocess.run(
+        [str(zpi_bin), "-p", "--no-session", "--output-schema", str(bad_schema), "--provider", "openai", "--endpoint", "http://127.0.0.1:1/v1", "--api-key", "k", "hi"],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r_bad_schema.returncode == 2 and "InvalidOutputSchema" in r_bad_schema.stderr, (r_bad_schema.returncode, r_bad_schema.stderr)
+
+    print("[PASS] test_v032_harness_features")
+
+
 def main():
     zpi_bin = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "zig-out" / "bin" / "zpi"
     assert zpi_bin.exists(), f"zpi binary not found at {zpi_bin}"
@@ -726,6 +916,7 @@ def main():
         test_standalone_native_examples(zpi_bin, tmp)
         test_completion_sessions_and_doctor(zpi_bin, tmp)
         test_v031_p0_to_p4(zpi_bin, tmp)
+        test_v032_harness_features(zpi_bin, tmp)
     print("All protocol schema, SDK, and standalone native example checks passed.")
 
 

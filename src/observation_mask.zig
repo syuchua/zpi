@@ -1,0 +1,154 @@
+//! Non-destructive observation masking for bulky, older `tool_result` outputs.
+//! Operates purely on an ephemeral outbound message slice before a provider
+//! request; persisted session JSONL and in-memory Agent history remain intact.
+const std = @import("std");
+const model = @import("model");
+
+pub const Policy = struct {
+    enabled: bool = true,
+    /// Keep the most recent N tool_result messages completely unmasked.
+    keep_recent_tool_results: usize = 6,
+    /// Activate masking only once total tool_result text bytes reach this threshold.
+    min_total_tool_bytes: usize = 24 * 1024,
+    /// Only mask individual tool_result text payloads larger than this threshold.
+    min_entry_bytes: usize = 1536,
+    /// Leading UTF-8 preview bytes retained inside the folded placeholder.
+    preview_bytes: usize = 180,
+};
+
+pub const MaskedView = struct {
+    messages: []const model.Message,
+    masked_count: usize = 0,
+    bytes_saved: usize = 0,
+};
+
+pub fn apply(a: std.mem.Allocator, messages: []const model.Message, policy: Policy) !MaskedView {
+    if (!policy.enabled) return .{ .messages = messages };
+
+    var total_tr: usize = 0;
+    var total_tr_bytes: usize = 0;
+    for (messages) |msg| {
+        if (msg.role != .tool_result) continue;
+        total_tr += 1;
+        for (msg.content) |part| {
+            if (part == .text) total_tr_bytes += part.text.len;
+        }
+    }
+    if (total_tr <= policy.keep_recent_tool_results or total_tr_bytes < policy.min_total_tool_bytes) {
+        return .{ .messages = messages };
+    }
+
+    const mask_cutoff = total_tr - policy.keep_recent_tool_results;
+    var copy: ?[]model.Message = null;
+    var tr_idx: usize = 0;
+    var masked_count: usize = 0;
+    var bytes_saved: usize = 0;
+
+    for (messages, 0..) |msg, msg_idx| {
+        if (msg.role != .tool_result) continue;
+        const current_tr = tr_idx;
+        tr_idx += 1;
+        if (current_tr >= mask_cutoff) continue;
+        if (msg.is_error) continue;
+
+        var has_image = false;
+        var text_bytes: usize = 0;
+        var line_count: usize = 0;
+        var first_text: []const u8 = "";
+        for (msg.content) |part| switch (part) {
+            .text => |t| {
+                if (first_text.len == 0 and t.len > 0) first_text = t;
+                text_bytes += t.len;
+                line_count += std.mem.countScalar(u8, t, '\n') + @intFromBool(t.len > 0);
+            },
+            .image => has_image = true,
+            else => {},
+        };
+        if (has_image or text_bytes <= policy.min_entry_bytes) continue;
+
+        const trimmed_preview = std.mem.trim(u8, first_text, " \t\r\n");
+        var preview_len = @min(trimmed_preview.len, policy.preview_bytes);
+        while (preview_len > 0 and preview_len < trimmed_preview.len and (trimmed_preview[preview_len] & 0xc0) == 0x80) {
+            preview_len -= 1;
+        }
+        const preview = trimmed_preview[0..preview_len];
+        const tool_name = msg.tool_name orelse "tool";
+        const placeholder = if (preview.len > 0)
+            try std.fmt.allocPrint(
+                a,
+                "[earlier tool_result omitted: {s} ({d} bytes, {d} lines) — re-run tool if full output is needed]\n{s}{s}",
+                .{ tool_name, text_bytes, line_count, preview, if (preview_len < trimmed_preview.len) "..." else "" },
+            )
+        else
+            try std.fmt.allocPrint(
+                a,
+                "[earlier tool_result omitted: {s} ({d} bytes, {d} lines) — re-run tool if full output is needed]",
+                .{ tool_name, text_bytes, line_count },
+            );
+        if (placeholder.len >= text_bytes) continue;
+
+        if (copy == null) {
+            copy = try a.dupe(model.Message, messages);
+        }
+        const parts = try a.alloc(model.Content, 1);
+        parts[0] = .{ .text = placeholder };
+        copy.?[msg_idx].content = parts;
+        masked_count += 1;
+        bytes_saved += text_bytes - placeholder.len;
+    }
+
+    return .{
+        .messages = if (copy) |c| c else messages,
+        .masked_count = masked_count,
+        .bytes_saved = bytes_saved,
+    };
+}
+
+test "observation masking folds old bulky tool results while preserving recent, error, and small results" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const big_prefix = "line 1 of a huge log output\n";
+    const big_body = try a.alloc(u8, big_prefix.len + 4096);
+    @memcpy(big_body[0..big_prefix.len], big_prefix);
+    @memset(big_body[big_prefix.len..], 'x');
+
+    const err_prefix = "error trace:\n";
+    const err_body = try a.alloc(u8, err_prefix.len + 4096);
+    @memcpy(err_body[0..err_prefix.len], err_prefix);
+    @memset(err_body[err_prefix.len..], 'e');
+    const small_body = "short ok";
+
+    const msgs = [_]model.Message{
+        .{ .role = .user, .content = &.{.{ .text = "start" }} },
+        // Old bulky tool_result -> MUST be masked
+        .{ .role = .tool_result, .tool_call_id = "c1", .tool_name = "read", .content = &.{.{ .text = big_body }} },
+        // Old error tool_result -> MUST be preserved
+        .{ .role = .tool_result, .tool_call_id = "c2", .tool_name = "bash", .is_error = true, .content = &.{.{ .text = err_body }} },
+        // Old small tool_result -> MUST be preserved
+        .{ .role = .tool_result, .tool_call_id = "c3", .tool_name = "ls", .content = &.{.{ .text = small_body }} },
+        // Recent bulky tool_result -> MUST be preserved (within keep_recent_tool_results = 2)
+        .{ .role = .tool_result, .tool_call_id = "c4", .tool_name = "read", .content = &.{.{ .text = big_body }} },
+        .{ .role = .tool_result, .tool_call_id = "c5", .tool_name = "grep", .content = &.{.{ .text = big_body }} },
+    };
+
+    const view = try apply(a, &msgs, .{
+        .enabled = true,
+        .keep_recent_tool_results = 2,
+        .min_total_tool_bytes = 4096,
+        .min_entry_bytes = 512,
+    });
+    try std.testing.expectEqual(@as(usize, 1), view.masked_count);
+    try std.testing.expect(view.bytes_saved > 3000);
+    // Masked entry has informative placeholder + preview
+    try std.testing.expect(std.mem.indexOf(u8, view.messages[1].content[0].text, "[earlier tool_result omitted: read") != null);
+    try std.testing.expect(std.mem.indexOf(u8, view.messages[1].content[0].text, "line 1 of a huge log output") != null);
+    // Error, small, and recent tool_results stay intact
+    try std.testing.expectEqualStrings(err_body, view.messages[2].content[0].text);
+    try std.testing.expectEqualStrings(small_body, view.messages[3].content[0].text);
+    try std.testing.expectEqualStrings(big_body, view.messages[4].content[0].text);
+    try std.testing.expectEqualStrings(big_body, view.messages[5].content[0].text);
+    // Original slice is untouched
+    try std.testing.expectEqualStrings(big_body, msgs[1].content[0].text);
+}

@@ -44,7 +44,7 @@ const bash_script =
     \\      ;;
     \\    plugin)
     \\      if [[ $COMP_CWORD -eq 2 ]]; then
-    \\        COMPREPLY=( $(compgen -W "list add remove init --help" -- "$cur") )
+    \\        COMPREPLY=( $(compgen -W "list add install remove init --help" -- "$cur") )
     \\      fi
     \\      ;;
     \\    sessions)
@@ -66,7 +66,7 @@ const bash_script =
     \\        --sandbox) COMPREPLY=( $(compgen -W "off read-only workspace-write" -- "$cur") ); return 0 ;;
     \\        --subagent-isolation) COMPREPLY=( $(compgen -W "shared worktree auto" -- "$cur") ); return 0 ;;
     \\      esac
-    \\      COMPREPLY=( $(compgen -W "-p --print --mode --tui-mode --provider --model --thinking --show-thinking --models-file --endpoint --image --cwd --session --session-dir --continue --branch --no-session --tools --exclude-tools --no-tools --no-builtin-tools --plugin --no-plugins --native-plugin --mcp-stdio --mcp-http --mcp-sse --security --security-policy --audit-log --sandbox --sandbox-network --env-isolation --subagent-isolation --unattended --max-turns --enable-project-context --trust-project --verbose --help --version" -- "$cur") )
+    \\      COMPREPLY=( $(compgen -W "-p --print --mode --tui-mode --provider --model --thinking --show-thinking --models-file --endpoint --image --cwd --session --session-dir --continue --branch --no-session --tools --exclude-tools --no-tools --no-builtin-tools --plugin --no-plugins --native-plugin --mcp-stdio --mcp-http --mcp-sse --security --security-policy --audit-log --sandbox --sandbox-network --env-isolation --subagent-isolation --unattended --max-turns --output-schema --enable-project-context --trust-project --verbose --help --version" -- "$cur") )
     \\      ;;
     \\  esac
     \\}
@@ -113,7 +113,7 @@ const zsh_script =
     \\    auth) compadd status login logout set remove ;;
     \\    models) compadd list sync set-default ;;
     \\    mcp) compadd list add login remove ;;
-    \\    plugin) compadd list add remove init ;;
+    \\    plugin) compadd list add install remove init ;;
     \\    sessions) compadd list export ;;
     \\    completion) compadd bash zsh fish ;;
     \\    *) _files ;;
@@ -135,7 +135,7 @@ const fish_script =
     \\complete -c zpi -f -n "__fish_seen_subcommand_from auth" -a "status login logout set remove"
     \\complete -c zpi -f -n "__fish_seen_subcommand_from models" -a "list sync set-default"
     \\complete -c zpi -f -n "__fish_seen_subcommand_from mcp" -a "list add login remove"
-    \\complete -c zpi -f -n "__fish_seen_subcommand_from plugin" -a "list add remove init"
+    \\complete -c zpi -f -n "__fish_seen_subcommand_from plugin" -a "list add install remove init"
     \\complete -c zpi -f -n "__fish_seen_subcommand_from sessions" -a "list export"
     \\complete -c zpi -f -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
     \\complete -c zpi -s p -l print -d "Print final response and exit"

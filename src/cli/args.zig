@@ -70,6 +70,7 @@ pub const Options = struct {
     subagent_isolation: ?SubagentIsolation = null,
     unattended: bool = false,
     max_turns: ?usize = null,
+    output_schema: ?[]const u8 = null,
     context_files: bool = false,
     no_context_files: bool = false,
     doctor_subcommand: bool = false,
@@ -505,6 +506,10 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
                 .session => result.session = value,
                 .@"pi-sdk" => result.pi_sdk = value,
                 .@"extension-host" => result.extension_host = value,
+                .@"output-schema" => {
+                    if (value.len == 0) return error.InvalidOutputSchema;
+                    result.output_schema = value;
+                },
             }
             continue;
         }
@@ -555,6 +560,7 @@ const ValueOption = enum {
     session,
     @"pi-sdk",
     @"extension-host",
+    @"output-schema",
 };
 
 fn sameMcpNamespace(left: []const u8, right: []const u8) bool {

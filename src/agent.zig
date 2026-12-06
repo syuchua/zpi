@@ -4,6 +4,7 @@ const std = @import("std");
 pub const model = @import("model");
 pub const security = @import("security");
 pub const schema = @import("schema");
+pub const observation_mask = @import("observation_mask.zig");
 
 pub const ToolContext = struct {
     allocator: std.mem.Allocator,
@@ -95,6 +96,9 @@ pub const Agent = struct {
     cwd: []const u8,
     cancel: ?model.Cancel = null,
     retry: RetryPolicy = .{},
+    observation_masking: observation_mask.Policy = .{},
+    last_masked_tool_results: usize = 0,
+    last_masked_bytes_saved: usize = 0,
     compaction_hook: ?CompactionHook = null,
     steering_hook: ?SteeringHook = null,
     security_context: ?*anyopaque = null,
@@ -374,7 +378,10 @@ pub const Agent = struct {
                 return error.Canceled;
             };
             const provider_started = model.Timing.start(self.timing, self.io);
-            self.provider.run(self.allocator, self.messages.items, definitions, .{ .context = collected, .emit = Collector.emit }) catch |err| {
+            const masked = try observation_mask.apply(turn_alloc, self.messages.items, self.observation_masking);
+            self.last_masked_tool_results = masked.masked_count;
+            self.last_masked_bytes_saved = masked.bytes_saved;
+            self.provider.run(self.allocator, masked.messages, definitions, .{ .context = collected, .emit = Collector.emit }) catch |err| {
                 model.Timing.finish(self.timing, self.io, provider_started, "provider_call_including_decode_and_delivery");
                 if (err == error.Canceled or err == error.OutOfMemory) {
                     if (attempt > 0) sink.emit(sink.context, .{ .retry_finished = .{ .success = false, .attempt = attempt, .error_code = @errorName(err) } }) catch {};
@@ -677,6 +684,10 @@ fn authorizationDenied(a: std.mem.Allocator, authorization: ?security.Authorizat
         .is_error = true,
         .details = .{ .object = details },
     };
+}
+
+test {
+    _ = observation_mask;
 }
 
 const CollectedThinking = struct {

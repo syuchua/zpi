@@ -57,6 +57,7 @@ pub const Settings = struct {
     subagent_isolation: ?SubagentIsolation = null,
     compaction: zpi.compaction.Settings = .{},
     compaction_overrides: []const ModelCompactionEntry = &.{},
+    observation_masking: zpi.agent.observation_mask.Policy = .{},
     retry: zpi.agent.RetryPolicy = .{},
     max_turns: ?usize = null,
     session_dir: ?[]const u8 = null,
@@ -239,6 +240,28 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
         if (v.object.get("preToolUse")) |arr| out.hooks.pre_tool_use = try parseHookRules(allocator, arr);
         if (v.object.get("postToolUse")) |arr| out.hooks.post_tool_use = try parseHookRules(allocator, arr);
         if (v.object.get("stop")) |arr| out.hooks.stop = try parseHookRules(allocator, arr);
+    }
+    if (obj.get("observationMasking")) |v| {
+        if (v != .object) return error.InvalidSettings;
+        if (v.object.get("enabled")) |e| {
+            if (e != .bool) return error.InvalidSettings;
+            out.observation_masking.enabled = e.bool;
+        }
+        if (v.object.get("keepRecentToolResults")) |k| {
+            const val = try parseNonNegativeInt(k);
+            if (val > 256) return error.InvalidSettings;
+            out.observation_masking.keep_recent_tool_results = @intCast(val);
+        }
+        if (v.object.get("minTotalToolBytes")) |m| {
+            const val = try parseNonNegativeInt(m);
+            if (val > 64 * 1024 * 1024) return error.InvalidSettings;
+            out.observation_masking.min_total_tool_bytes = @intCast(val);
+        }
+        if (v.object.get("minEntryBytes")) |m| {
+            const val = try parseNonNegativeInt(m);
+            if (val > 4 * 1024 * 1024) return error.InvalidSettings;
+            out.observation_masking.min_entry_bytes = @intCast(val);
+        }
     }
     if (obj.get("transcriptMaxLines")) |v| {
         const lines = try parseNonNegativeInt(v);

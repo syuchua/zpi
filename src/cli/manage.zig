@@ -18,6 +18,7 @@ const settings_mod = @import("settings");
 const models_json = @import("models_json");
 const mcp_config = @import("mcp_config");
 const plugin_manifest = @import("plugin_manifest");
+const plugin_install = @import("plugin_install.zig");
 
 const max_file_bytes: usize = 4 * 1024 * 1024;
 const max_secret_bytes: usize = 16 * 1024;
@@ -686,8 +687,75 @@ pub fn runPlugin(
         });
         return;
     }
+    if (std.mem.eql(u8, args[0], "install")) {
+        if (args.len < 2 or args[1].len == 0 or args[1][0] == '-') return error.InvalidPluginArguments;
+        const raw_source = args[1];
+        var subdir_override: ?[]const u8 = null;
+        var ref_override: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--subdir")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                subdir_override = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--subdir=")) {
+                subdir_override = arg["--subdir=".len..];
+            } else if (std.mem.eql(u8, arg, "--ref")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                ref_override = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--ref=")) {
+                ref_override = arg["--ref=".len..];
+            } else return error.InvalidPluginArguments;
+        }
+        const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+        const installed = try plugin_install.install(a, io, launch_cwd, env, dir, raw_source, subdir_override, ref_override);
+        const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
+        var root = try readJsonObjectOrEmpty(a, io, path);
+
+        var next = std.json.Array.init(a);
+        var updated = false;
+        if (root.get("plugins")) |existing| {
+            if (existing != .array) return error.InvalidSettings;
+            for (existing.array.items) |item| {
+                if (item != .string) continue;
+                const same_path = std.mem.eql(u8, item.string, installed.stored_path) or
+                    std.mem.eql(u8, item.string, installed.installed_dir);
+                const same_id = if (plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), item.string)) |prior|
+                    std.mem.eql(u8, prior.id, installed.id)
+                else |_|
+                    false;
+                if (same_path or same_id) {
+                    if (!updated) {
+                        try next.append(.{ .string = installed.stored_path });
+                        updated = true;
+                    }
+                } else {
+                    try next.append(item);
+                }
+            }
+        }
+        if (!updated) {
+            if (next.items.len >= plugin_manifest.max_plugins) return error.TooManyPlugins;
+            try next.append(.{ .string = installed.stored_path });
+        }
+        try root.put(a, "plugins", .{ .array = next });
+        try mcp_config.writeJsonPrivateAtomic(a, io, path, .{ .object = root });
+        try writer.print("Installed plugin '{s}' v{s} to {s} (registered in {s})\n", .{
+            installed.id,
+            installed.version,
+            installed.stored_path,
+            path,
+        });
+        return;
+    }
     if (std.mem.eql(u8, args[0], "remove")) {
-        if (args.len != 2 or args[1].len == 0 or args[1][0] == '-') return error.InvalidPluginArguments;
+        if (args.len < 2 or args.len > 3 or args[1].len == 0 or args[1][0] == '-') return error.InvalidPluginArguments;
+        const purge = if (args.len == 3) blk: {
+            if (!std.mem.eql(u8, args[2], "--purge")) return error.InvalidPluginArguments;
+            break :blk true;
+        } else false;
         const needle = args[1];
         const expanded_needle = if (std.mem.eql(u8, needle, "~") or std.mem.startsWith(u8, needle, "~/")) blk: {
             if (env.get("HOME")) |home| {
@@ -697,6 +765,8 @@ pub fn runPlugin(
         } else needle;
         const resolved_needle = std.Io.Dir.cwd().realPathFileAlloc(io, expanded_needle, a) catch null;
         const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+        const managed_root = try std.fs.path.join(a, &.{ dir, "plugins" });
+        const managed_root_real = std.Io.Dir.cwd().realPathFileAlloc(io, managed_root, a) catch managed_root;
         const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
         var root = try readJsonObjectOrEmpty(a, io, path);
         const existing = root.get("plugins") orelse return error.PluginNotFound;
@@ -704,24 +774,31 @@ pub fn runPlugin(
 
         var next = std.json.Array.init(a);
         var removed = false;
+        var purge_dirs: std.ArrayList([]const u8) = .empty;
         for (existing.array.items) |item| {
             if (item != .string) continue;
             var matches = std.mem.eql(u8, item.string, needle);
+            var matched_dir: ?[]const u8 = null;
             if (!matches and resolved_needle != null) {
                 matches = std.mem.eql(u8, item.string, resolved_needle.?);
             }
-            if (!matches) {
-                if (plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), item.string)) |m| {
-                    if (std.mem.eql(u8, m.id, needle) or
-                        (resolved_needle != null and (std.mem.eql(u8, m.directory, resolved_needle.?) or
-                            std.mem.eql(u8, m.manifest_path, resolved_needle.?))))
-                    {
-                        matches = true;
-                    }
-                } else |_| {}
-            }
+            if (plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), item.string)) |m| {
+                if (std.mem.eql(u8, m.id, needle) or
+                    (resolved_needle != null and (std.mem.eql(u8, m.directory, resolved_needle.?) or
+                        std.mem.eql(u8, m.manifest_path, resolved_needle.?))))
+                {
+                    matches = true;
+                }
+                if (matches) matched_dir = m.directory;
+            } else |_| {}
             if (matches) {
                 removed = true;
+                if (purge) {
+                    const candidate = matched_dir orelse item.string;
+                    if (std.mem.startsWith(u8, candidate, managed_root_real) and candidate.len > managed_root_real.len and candidate[managed_root_real.len] == '/') {
+                        try purge_dirs.append(a, candidate);
+                    }
+                }
             } else {
                 try next.append(item);
             }
@@ -729,6 +806,9 @@ pub fn runPlugin(
         if (!removed) return error.PluginNotFound;
         try root.put(a, "plugins", .{ .array = next });
         try mcp_config.writeJsonPrivateAtomic(a, io, path, .{ .object = root });
+        for (purge_dirs.items) |pdir| {
+            std.Io.Dir.cwd().deleteTree(io, pdir) catch {};
+        }
         try writer.print("Removed plugin '{s}' from {s}\n", .{ needle, path });
         return;
     }
@@ -1341,10 +1421,17 @@ const plugin_help =
     \\Usage:
     \\  zpi plugin list
     \\  zpi plugin add <path-or-manifest>
-    \\  zpi plugin remove <id-or-path>
+    \\  zpi plugin install <github-url-or-local> [--subdir PATH] [--ref REF]
+    \\  zpi plugin remove <id-or-path> [--purge]
     \\  zpi plugin init <dir> [--id NAME] [--ts]
     \\
-    \\Plugins are stored in ~/.zpi/agent/settings.json ("plugins") and loaded in isolated Node workers.
+    \\Examples:
+    \\  zpi plugin install syuchua/zpi-plugins/plugins/memory
+    \\  zpi plugin install https://github.com/syuchua/zpi-plugins/tree/main/plugins/lsp
+    \\  zpi plugin install ./my-local-plugin
+    \\
+    \\Plugins are installed under ~/.zpi/agent/plugins/<id>, stored in ~/.zpi/agent/settings.json ("plugins"),
+    \\and loaded in isolated Node workers (never auto-discovered from project directories).
     \\
 ;
 
@@ -1369,14 +1456,18 @@ const plugin_dts_template =
     \\  run(argumentsText: string, context: OperationContext): CommandResult | Promise<CommandResult>;
     \\}
     \\export interface TurnEndEvent { readonly reason: string; readonly hasToolCalls: boolean; }
-    \\export interface ToolResultEvent { readonly tool: string; readonly isError: boolean; readonly summary: string; }
+    \\export interface ToolResultEvent { readonly tool: string; readonly isError: boolean; readonly summary: string; readonly path?: string; }
+    \\export interface ToolResultHookReturn { appendNote: string; }
+    \\export interface ContextSnippetEvent { readonly reason: 'startup' | 'compaction' | 'new' | 'resume'; }
+    \\export interface ContextSnippetHookReturn { text: string; }
     \\export interface PluginApi {
     \\  tool<Args extends Record<string, JsonValue> = Record<string, JsonValue>>(definition: ToolDefinition<Args>): void;
     \\  command(definition: CommandDefinition): void;
     \\  on(event: 'session_open', handler: (event: { readonly reason: 'startup' | 'new' | 'resume' }, context: SessionContext) => void | Promise<void>): void;
     \\  on(event: 'session_close', handler: (event: { readonly reason: 'new' | 'resume' | 'exit' }, context: SessionContext) => void | Promise<void>): void;
     \\  on(event: 'turn_end', handler: (event: TurnEndEvent, context: SessionContext) => void | Promise<void>): void;
-    \\  on(event: 'tool_result', handler: (event: ToolResultEvent, context: SessionContext) => void | Promise<void>): void;
+    \\  on(event: 'tool_result', handler: (event: ToolResultEvent, context: SessionContext) => void | null | ToolResultHookReturn | Promise<void | null | ToolResultHookReturn>): void;
+    \\  on(event: 'context_snippet', handler: (event: ContextSnippetEvent, context: SessionContext) => void | null | ContextSnippetHookReturn | Promise<void | null | ContextSnippetHookReturn>): void;
     \\  onDispose(handler: () => void | Promise<void>): void;
     \\}
     \\
@@ -1521,4 +1612,8 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     out.clearRetainingCapacity();
     try runPlugin(std.testing.io, a, ".", &env, &.{"list"}, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "No plugins configured") != null);
+}
+
+test {
+    _ = plugin_install;
 }

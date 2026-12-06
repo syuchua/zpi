@@ -185,7 +185,7 @@ const api = Object.freeze({
   tool: def => contribution(tools, def, true),
   command: def => contribution(commands, def, false),
   on: (event, fn) => register(() => {
-    requireValue(['session_open', 'session_close', 'turn_end', 'tool_result'].includes(event) && !hooks.has(event) && typeof fn === 'function');
+    requireValue(['session_open', 'session_close', 'turn_end', 'tool_result', 'context_snippet'].includes(event) && !hooks.has(event) && typeof fn === 'function');
     hooks.set(event, fn);
   }),
   onDispose: fn => register(() => { requireValue(dispose === null && typeof fn === 'function'); dispose = fn; }),
@@ -245,10 +245,16 @@ function validateRequest(op, p) {
       sameSession(p.session);
       return;
     case 'tool_result':
-      shape(p, ['session', 'tool', 'isError', 'summary']);
+      shape(p, ['session', 'tool', 'isError', 'summary'], ['path']);
       text(p.tool, 128, true);
       requireValue(typeof p.isError === 'boolean');
       text(p.summary, 4096);
+      if (Object.hasOwn(p, 'path')) text(p.path, 1024);
+      sameSession(p.session);
+      return;
+    case 'context_snippet':
+      shape(p, ['session', 'reason']);
+      requireValue(['startup', 'compaction', 'new', 'resume'].includes(p.reason));
       sameSession(p.session);
       return;
     case 'tool_execute':
@@ -304,9 +310,29 @@ async function invoke(call, op, p) {
     case 'turn_end':
       await hooks.get(op)?.(Object.freeze({ reason: p.reason, hasToolCalls: p.hasToolCalls }), ctx(call, false));
       return null;
-    case 'tool_result':
-      await hooks.get(op)?.(Object.freeze({ tool: p.tool, isError: p.isError, summary: p.summary }), ctx(call, false));
-      return null;
+    case 'tool_result': {
+      const ev = Object.hasOwn(p, 'path')
+        ? Object.freeze({ tool: p.tool, isError: p.isError, summary: p.summary, path: p.path })
+        : Object.freeze({ tool: p.tool, isError: p.isError, summary: p.summary });
+      const returned = await hooks.get(op)?.(ev, ctx(call, false));
+      if (returned === undefined || returned === null) return null;
+      try {
+        const result = snapshot(returned);
+        shape(result, ['appendNote']);
+        text(result.appendNote, 2048);
+        return result.appendNote.trim().length > 0 ? result : null;
+      } catch { call.invalidResult = true; throw new Error('InvalidPluginResult'); }
+    }
+    case 'context_snippet': {
+      const returned = await hooks.get(op)?.(Object.freeze({ reason: p.reason }), ctx(call, false));
+      if (returned === undefined || returned === null) return null;
+      try {
+        const result = snapshot(returned);
+        shape(result, ['text']);
+        text(result.text, 4096);
+        return result.text.trim().length > 0 ? result : null;
+      } catch { call.invalidResult = true; throw new Error('InvalidPluginResult'); }
+    }
     case 'dispose': {
       const callback = dispose;
       dispose = null;

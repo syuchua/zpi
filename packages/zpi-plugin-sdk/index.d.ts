@@ -47,6 +47,19 @@ export interface ToolResultEvent {
   readonly tool: string;
   readonly isError: boolean;
   readonly summary: string;
+  readonly path?: string;
+}
+
+export interface ToolResultHookReturn {
+  appendNote: string;
+}
+
+export interface ContextSnippetEvent {
+  readonly reason: 'startup' | 'compaction' | 'new' | 'resume';
+}
+
+export interface ContextSnippetHookReturn {
+  text: string;
 }
 
 export interface PluginApi {
@@ -55,7 +68,8 @@ export interface PluginApi {
   on(event: 'session_open', handler: (event: { readonly reason: 'startup' | 'new' | 'resume' }, context: SessionContext) => void | Promise<void>): void;
   on(event: 'session_close', handler: (event: { readonly reason: 'new' | 'resume' | 'exit' }, context: SessionContext) => void | Promise<void>): void;
   on(event: 'turn_end', handler: (event: TurnEndEvent, context: SessionContext) => void | Promise<void>): void;
-  on(event: 'tool_result', handler: (event: ToolResultEvent, context: SessionContext) => void | Promise<void>): void;
+  on(event: 'tool_result', handler: (event: ToolResultEvent, context: SessionContext) => void | null | ToolResultHookReturn | Promise<void | null | ToolResultHookReturn>): void;
+  on(event: 'context_snippet', handler: (event: ContextSnippetEvent, context: SessionContext) => void | null | ContextSnippetHookReturn | Promise<void | null | ContextSnippetHookReturn>): void;
   onDispose(handler: () => void | Promise<void>): void;
 }
 

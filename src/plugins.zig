@@ -15,6 +15,7 @@ pub const Hooks = struct {
     session_close: bool = true,
     turn_end: bool = true,
     tool_result: bool = true,
+    context_snippet: bool = false,
     known: bool = false,
 
     pub fn parse(value: ?std.json.Value) !Hooks {
@@ -25,6 +26,7 @@ pub const Hooks = struct {
             .session_close = false,
             .turn_end = false,
             .tool_result = false,
+            .context_snippet = false,
             .known = true,
         };
         for (raw.array.items) |item| {
@@ -37,6 +39,8 @@ pub const Hooks = struct {
                 out.turn_end = true;
             } else if (eql(item.string, "tool_result")) {
                 out.tool_result = true;
+            } else if (eql(item.string, "context_snippet")) {
+                out.context_snippet = true;
             } else return error.PluginInvalidCatalog;
         }
         return out;
@@ -255,20 +259,61 @@ pub const Worker = struct {
         }
     }
 
-    pub fn toolResult(self: *Worker, view: Session, tool: []const u8, is_error: bool, summary: []const u8) !void {
-        if (self.hooks.known and !self.hooks.tool_result) return;
+    pub fn toolResult(self: *Worker, a: std.mem.Allocator, view: Session, tool: []const u8, is_error: bool, summary: []const u8, path: ?[]const u8) !?[]u8 {
+        if (self.hooks.known and !self.hooks.tool_result) return null;
         if (!self.started) try self.ensureStarted(view, null);
-        const reply = try self.request("tool_result", .{
-            .session = view,
-            .tool = tool,
-            .isError = is_error,
-            .summary = summary,
-        }, 2000, null, null);
+        const reply = if (path) |p|
+            try self.request("tool_result", .{
+                .session = view,
+                .tool = tool,
+                .isError = is_error,
+                .summary = summary,
+                .path = p,
+            }, 2000, null, null)
+        else
+            try self.request("tool_result", .{
+                .session = view,
+                .tool = tool,
+                .isError = is_error,
+                .summary = summary,
+            }, 2000, null, null);
         defer reply.deinit();
-        if (reply.result() != .null) {
+        const res = reply.result();
+        if (res == .null) return null;
+        if (res != .object or res.object.count() != 1) {
             self.quarantine();
             return error.PluginProtocolFault;
         }
+        const note = textField(res.object, "appendNote", 2048) catch {
+            self.quarantine();
+            return error.PluginProtocolFault;
+        };
+        const trimmed = std.mem.trim(u8, note, " \t\r\n");
+        if (trimmed.len == 0) return null;
+        return try a.dupe(u8, trimmed);
+    }
+
+    pub fn contextSnippet(self: *Worker, a: std.mem.Allocator, view: Session, reason: []const u8) !?[]u8 {
+        if (!self.hooks.context_snippet) return null;
+        if (!self.started) try self.ensureStarted(view, null);
+        const reply = try self.request("context_snippet", .{
+            .session = view,
+            .reason = reason,
+        }, 2000, null, null);
+        defer reply.deinit();
+        const res = reply.result();
+        if (res == .null) return null;
+        if (res != .object or res.object.count() != 1) {
+            self.quarantine();
+            return error.PluginProtocolFault;
+        }
+        const snippet = textField(res.object, "text", 4096) catch {
+            self.quarantine();
+            return error.PluginProtocolFault;
+        };
+        const trimmed = std.mem.trim(u8, snippet, " \t\r\n");
+        if (trimmed.len == 0) return null;
+        return try a.dupe(u8, trimmed);
     }
 
     pub fn dispose(self: *Worker) !void {
