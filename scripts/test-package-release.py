@@ -11,6 +11,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGER = ROOT / 'scripts/package-release.py'
 EXAMPLE_DIR = ROOT / 'examples/zpi-plugin'
+MEMORY_DIR = ROOT / 'examples/zpi-memory-plugin'
+NATIVE_DIR = ROOT / 'examples/zpi-native-plugin'
+PACKAGES_DIR = ROOT / 'packages'
 
 
 def main():
@@ -29,6 +32,17 @@ def main():
         ]
         fixture_files.extend((f'share/zpi/examples/zpi-plugin/{name}', (EXAMPLE_DIR / name).read_bytes())
                              for name in ('zpi-plugin.json', 'typescript.json', 'plugin.mjs', 'plugin.mts', 'zpi-plugin.d.ts'))
+        fixture_files.extend((f'share/zpi/examples/zpi-memory-plugin/{name}', (MEMORY_DIR / name).read_bytes())
+                             for name in ('zpi-plugin.json', 'plugin.mjs'))
+        fixture_files.extend((f'share/zpi/examples/zpi-native-plugin/{name}', (NATIVE_DIR / name).read_bytes())
+                             for name in ('README.md', 'c/Makefile', 'c/hello_plugin.c', 'zig/build.zig', 'zig/hello_plugin.zig', 'zig/zpi_abi.zig'))
+        fixture_files.extend((f'share/zpi/packages/{name}', (PACKAGES_DIR / name).read_bytes())
+                             for name in (
+                                 'zpi-plugin-sdk/README.md', 'zpi-plugin-sdk/index.d.ts', 'zpi-plugin-sdk/index.mjs', 'zpi-plugin-sdk/package.json',
+                                 'zpi-rpc-sdk/README.md', 'zpi-rpc-sdk/index.d.ts', 'zpi-rpc-sdk/index.mjs', 'zpi-rpc-sdk/package.json',
+                                 'zpi-rpc-sdk-py/README.md', 'zpi-rpc-sdk-py/pyproject.toml', 'zpi-rpc-sdk-py/zpi_rpc_sdk/__init__.py', 'zpi-rpc-sdk-py/zpi_rpc_sdk/client.py',
+                             ))
+        expected_relatives = [rel for rel, _ in fixture_files]
         for relative, data in fixture_files:
             path = prefix / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,40 +60,18 @@ def main():
         assert first.stdout.split()[0] == hashlib.sha256(original).hexdigest()
         assert second.stdout.split()[0] == first.stdout.split()[0]
         assert output.stat().st_mode & 0o777 == 0o644
-        release_root = 'zpi-0.1.0-linux-x64-gnu'
+        release_root = 'zpi-0.3.0-linux-x64-gnu'
         release_output = root / 'release.tar.gz'
         subprocess.run([sys.executable, str(PACKAGER), str(prefix), str(release_output), '--root-name', release_root],
                        check=True, text=True, capture_output=True)
         with tarfile.open(output, 'r:gz') as archive:
             names = archive.getnames()
-            assert names == [
-                'zpi/bin/zpi',
-                'zpi/include/zpi_plugin.h',
-                'zpi/include/zpi_plugin_runtime.h',
-                'zpi/LICENSE',
-                'zpi/share/zpi/pi-sdk.mjs',
-                'zpi/share/zpi/ts-host.mjs',
-                'zpi/share/zpi/zpi-plugin-host.mjs',
-                'zpi/share/zpi/examples/zpi-plugin/zpi-plugin.json',
-                'zpi/share/zpi/examples/zpi-plugin/typescript.json',
-                'zpi/share/zpi/examples/zpi-plugin/plugin.mjs',
-                'zpi/share/zpi/examples/zpi-plugin/plugin.mts',
-                'zpi/share/zpi/examples/zpi-plugin/zpi-plugin.d.ts',
-            ], names
+            assert names == [f'zpi/{rel}' for rel in expected_relatives], names
             assert [member.mode for member in archive.getmembers()] == [0o755] + [0o644] * (len(fixture_files) - 1)
-            for relative in ('bin/zpi', 'include/zpi_plugin.h', 'include/zpi_plugin_runtime.h',
-                             'LICENSE', 'share/zpi/pi-sdk.mjs', 'share/zpi/ts-host.mjs', 'share/zpi/zpi-plugin-host.mjs',
-                             'share/zpi/examples/zpi-plugin/zpi-plugin.json', 'share/zpi/examples/zpi-plugin/typescript.json',
-                             'share/zpi/examples/zpi-plugin/plugin.mjs', 'share/zpi/examples/zpi-plugin/plugin.mts',
-                             'share/zpi/examples/zpi-plugin/zpi-plugin.d.ts'):
+            for relative in expected_relatives:
                 assert archive.extractfile(f'zpi/{relative}').read() == (prefix / relative).read_bytes()
         with tarfile.open(release_output, 'r:gz') as archive:
-            assert [m.name for m in archive.getmembers()] == [f'{release_root}/{name}' for name in (
-                'bin/zpi', 'include/zpi_plugin.h', 'include/zpi_plugin_runtime.h', 'LICENSE',
-                'share/zpi/pi-sdk.mjs', 'share/zpi/ts-host.mjs', 'share/zpi/zpi-plugin-host.mjs',
-                'share/zpi/examples/zpi-plugin/zpi-plugin.json', 'share/zpi/examples/zpi-plugin/typescript.json',
-                'share/zpi/examples/zpi-plugin/plugin.mjs', 'share/zpi/examples/zpi-plugin/plugin.mts',
-                'share/zpi/examples/zpi-plugin/zpi-plugin.d.ts')]
+            assert [m.name for m in archive.getmembers()] == [f'{release_root}/{rel}' for rel in expected_relatives]
         bad_root = subprocess.run([sys.executable, str(PACKAGER), str(prefix), str(root / 'bad-root.tar.gz'),
                                    '--root-name', '../escape'], text=True, capture_output=True)
         assert bad_root.returncode == 2 and not (root / 'bad-root.tar.gz').exists(), bad_root

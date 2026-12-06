@@ -56,6 +56,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     try mcpReport(io, a, writer, options);
     try searchReport(io, a, writer, options, &warnings);
     try nodeReport(io, a, writer, options, &warnings);
+    try pluginsAndHooksReport(io, a, writer, options);
     const sandbox_status = if (zpi.sandbox.detectBackend(io, .auto)) |backend| @tagName(backend) else |_| "unavailable";
     try writer.print("  sandbox:  {s} (opt-in via --sandbox or --security secure)\n", .{sandbox_status});
     try subagentReport(io, a, writer, options);
@@ -327,7 +328,7 @@ fn findExecutable(io: std.Io, a: std.mem.Allocator, path_env: []const u8, name: 
 }
 
 fn nodeReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options, warnings: *usize) !void {
-    try writer.print("  node:     {s}\n", .{if (try findExecutable(io, a, options.environ.get("PATH") orelse "", "node")) "available (not executed)" else "not found"});
+    try writer.print("  node:     {s} (.mjs requires Node 20+, .mts requires Node 22.18+/24+)\n", .{if (try findExecutable(io, a, options.environ.get("PATH") orelse "", "node")) "available (not executed)" else "not found"});
     const sdk = options.pi_sdk orelse {
         try writer.writeAll("  pi sdk:   not configured; --pi-sdk enables TypeScript extensions\n");
         return;
@@ -378,6 +379,20 @@ fn parsePackageVersion(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     if (text.len == 0 or text.len > 32) return error.InvalidSdkManifest;
     for (text) |c| if (!std.ascii.isDigit(c) and c != '.' and c != '-' and c != '+') return error.InvalidSdkManifest;
     return text;
+}
+
+fn pluginsAndHooksReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const settings = settings_mod.load(arena.allocator(), io, options.host_cwd, options.environ) catch settings_mod.Settings{};
+    try writer.print("  plugins:  {d} configured in user settings (manage via `zpi plugin list|add|remove|init`)\n", .{settings.plugins.len});
+    const total_hooks = settings.hooks.pre_tool_use.len + settings.hooks.post_tool_use.len + settings.hooks.stop.len;
+    try writer.print("  hooks:    {d} configured in user settings ({d} preToolUse, {d} postToolUse, {d} stop)\n", .{
+        total_hooks,
+        settings.hooks.pre_tool_use.len,
+        settings.hooks.post_tool_use.len,
+        settings.hooks.stop.len,
+    });
 }
 
 fn subagentReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {

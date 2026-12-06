@@ -250,6 +250,62 @@ fn appendCappedPart(out: *std.ArrayList(u8), a: std.mem.Allocator, text: []const
     try appendBounded(out, a, "...[truncated]");
 }
 
+pub const SummarizeResult = struct {
+    summary: []u8,
+    usage: model.Usage = .{},
+};
+
+fn collectTouchedFiles(allocator: std.mem.Allocator, messages: []const model.Message) !?[]u8 {
+    var read_files: std.ArrayList([]const u8) = .empty;
+    defer read_files.deinit(allocator);
+    var modified_files: std.ArrayList([]const u8) = .empty;
+    defer modified_files.deinit(allocator);
+
+    for (messages) |msg| {
+        if (msg.role != .assistant) continue;
+        for (msg.content) |part| {
+            if (part != .tool_call) continue;
+            const call = part.tool_call;
+            if (call.arguments != .object) continue;
+            const path_val = call.arguments.object.get("path") orelse continue;
+            if (path_val != .string or path_val.string.len == 0 or path_val.string.len > 512) continue;
+            if (std.mem.eql(u8, call.name, "write") or std.mem.eql(u8, call.name, "edit")) {
+                if (modified_files.items.len < 64) {
+                    var exists = false;
+                    for (modified_files.items) |p| if (std.mem.eql(u8, p, path_val.string)) {
+                        exists = true;
+                        break;
+                    };
+                    if (!exists) try modified_files.append(allocator, path_val.string);
+                }
+            } else if (std.mem.eql(u8, call.name, "read")) {
+                if (read_files.items.len < 64) {
+                    var exists = false;
+                    for (read_files.items) |p| if (std.mem.eql(u8, p, path_val.string)) {
+                        exists = true;
+                        break;
+                    };
+                    if (!exists) try read_files.append(allocator, path_val.string);
+                }
+            }
+        }
+    }
+    if (read_files.items.len == 0 and modified_files.items.len == 0) return null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "<touched-files>\n");
+    if (modified_files.items.len > 0) {
+        try out.appendSlice(allocator, "Modified:\n");
+        for (modified_files.items) |p| try out.print(allocator, "- {s}\n", .{p});
+    }
+    if (read_files.items.len > 0) {
+        try out.appendSlice(allocator, "Read:\n");
+        for (read_files.items) |p| try out.print(allocator, "- {s}\n", .{p});
+    }
+    try out.appendSlice(allocator, "</touched-files>\n\n");
+    return try out.toOwnedSlice(allocator);
+}
+
 pub fn summarize(
     allocator: std.mem.Allocator,
     provider: model.Provider,
@@ -257,14 +313,28 @@ pub fn summarize(
     previous_summary: ?[]const u8,
     custom_instructions: ?[]const u8,
 ) ![]u8 {
+    const res = try summarizeWithUsage(allocator, provider, messages_to_summarize, previous_summary, custom_instructions);
+    return res.summary;
+}
+
+pub fn summarizeWithUsage(
+    allocator: std.mem.Allocator,
+    provider: model.Provider,
+    messages_to_summarize: []const model.Message,
+    previous_summary: ?[]const u8,
+    custom_instructions: ?[]const u8,
+) !SummarizeResult {
     const transcript = try serializeMessages(allocator, messages_to_summarize);
     defer allocator.free(transcript);
+    const touched_files = try collectTouchedFiles(allocator, messages_to_summarize);
+    defer if (touched_files) |tf| allocator.free(tf);
 
     var prompt_buf: std.ArrayList(u8) = .empty;
     defer prompt_buf.deinit(allocator);
     try prompt_buf.appendSlice(allocator, "<conversation>\n");
     try prompt_buf.appendSlice(allocator, transcript);
     try prompt_buf.appendSlice(allocator, "</conversation>\n\n");
+    if (touched_files) |tf| try prompt_buf.appendSlice(allocator, tf);
     if (previous_summary) |prev| {
         try prompt_buf.appendSlice(allocator, "<previous-summary>\n");
         try prompt_buf.appendSlice(allocator, prev);
@@ -290,10 +360,18 @@ pub fn summarize(
         allocator: std.mem.Allocator,
         text: std.ArrayList(u8) = .empty,
         reason: ?model.StopReason = null,
+        usage: model.Usage = .{},
         fn emit(context: *anyopaque, event: model.Event) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(context));
             switch (event) {
                 .text_delta => |t| try self.text.appendSlice(self.allocator, t),
+                .usage => |u| {
+                    self.usage.input_tokens = u.input_tokens;
+                    self.usage.output_tokens = u.output_tokens;
+                    self.usage.cache_read_tokens = u.cache_read_tokens;
+                    self.usage.cache_write_tokens = u.cache_write_tokens;
+                    self.usage.total_tokens = if (u.total_tokens > 0) u.total_tokens else (u.input_tokens +| u.output_tokens);
+                },
                 .done => |r| self.reason = r,
                 else => {},
             }
@@ -307,7 +385,7 @@ pub fn summarize(
     if (reason != .stop) return error.CompactionFailed;
     const summary = std.mem.trim(u8, cap.text.items, " \t\r\n");
     if (summary.len == 0) return error.CompactionFailed;
-    return allocator.dupe(u8, summary);
+    return .{ .summary = try allocator.dupe(u8, summary), .usage = cap.usage };
 }
 
 test "compaction plan preserves tool pairs and respects token threshold" {
@@ -387,4 +465,42 @@ test "compaction summarize formats iterative updates and rejects incomplete stop
 
     fake.stop_reason = .length;
     try std.testing.expectError(error.CompactionFailed, summarize(a, .{ .context = &fake, .run_fn = FakeSummarizer.run }, &to_sum, null, null));
+}
+
+test "compaction summarizeWithUsage tracks touched files and returns token usage" {
+    const a = std.testing.allocator;
+    const FakeUsage = struct {
+        saw_touched: bool = false,
+        fn run(context: *anyopaque, _: std.mem.Allocator, msgs: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const text = msgs[1].content[0].text;
+            self.saw_touched = std.mem.indexOf(u8, text, "<touched-files>") != null and
+                std.mem.indexOf(u8, text, "- src/main.zig") != null and
+                std.mem.indexOf(u8, text, "- README.md") != null;
+            try sink.emit(sink.context, .start);
+            try sink.emit(sink.context, .{ .usage = .{ .input_tokens = 320, .output_tokens = 80, .total_tokens = 400 } });
+            try sink.emit(sink.context, .{ .text_delta = "## Goal\nDone" });
+            try sink.emit(sink.context, .{ .done = .stop });
+        }
+    };
+    var read_args: std.json.ObjectMap = .empty;
+    defer read_args.deinit(a);
+    try read_args.put(a, "path", .{ .string = "README.md" });
+    var edit_args: std.json.ObjectMap = .empty;
+    defer edit_args.deinit(a);
+    try edit_args.put(a, "path", .{ .string = "src/main.zig" });
+
+    const msgs = [_]model.Message{
+        .{ .role = .user, .content = &.{.{ .text = "edit main" }} },
+        .{ .role = .assistant, .content = &.{
+            .{ .tool_call = .{ .id = "c1", .name = "read", .arguments = .{ .object = read_args } } },
+            .{ .tool_call = .{ .id = "c2", .name = "edit", .arguments = .{ .object = edit_args } } },
+        } },
+    };
+    var fake = FakeUsage{};
+    const res = try summarizeWithUsage(a, .{ .context = &fake, .run_fn = FakeUsage.run }, &msgs, null, null);
+    defer a.free(res.summary);
+    try std.testing.expect(fake.saw_touched);
+    try std.testing.expectEqual(@as(u64, 320), res.usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 80), res.usage.output_tokens);
 }

@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const zpi = @import("zpi");
 const harness = @import("harness");
 const args_module = @import("cli/args.zig");
+const completion = @import("cli/completion.zig");
 const initial_prompt = @import("cli/initial_prompt.zig");
 const rpc = @import("rpc.zig");
 const acp = @import("acp");
@@ -26,6 +27,8 @@ const help =
     \\       zpi models list|sync|set-default         Browse/sync model catalog or set default
     \\       zpi mcp list|add|login|remove            Manage stdio/HTTP/SSE MCP servers
     \\       zpi plugin list|add|remove|init          Manage local Zpi JS/TS plugins
+    \\       zpi sessions list|export                 List workspace sessions or export to Markdown
+    \\       zpi completion bash|zsh|fish             Print shell completion script
     \\       zpi --import-pi-session SOURCE --session DESTINATION
     \\       zpi --fork-session SOURCE --session DESTINATION
     \\
@@ -180,8 +183,101 @@ fn runManageSubcommand(init: std.process.Init, a: std.mem.Allocator, sub: args_m
         .models => try manage.runModels(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
         .mcp => try manage.runMcp(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
         .plugin => try manage.runPlugin(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
+        .sessions => try runSessionsSubcommand(init, a, host_cwd, sub_args, &stdout.interface),
+        .completion => try completion.run(sub_args, &stdout.interface),
     }
     try stdout.interface.flush();
+}
+
+const sessions_help =
+    \\Usage:
+    \\  zpi sessions list [--cwd PATH] [--session-dir PATH] [--limit N]
+    \\  zpi sessions export <session.jsonl> [output.md | -]
+    \\
+;
+
+fn runSessionsSubcommand(
+    init: std.process.Init,
+    a: std.mem.Allocator,
+    host_cwd: []const u8,
+    args: []const [:0]const u8,
+    writer: *std.Io.Writer,
+) !void {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try writer.writeAll(sessions_help);
+            return;
+        }
+    }
+    if (args.len == 0 or std.mem.eql(u8, args[0], "list")) {
+        var cwd_opt: ?[]const u8 = null;
+        var session_dir_opt: ?[]const u8 = null;
+        var limit: usize = 30;
+        var i: usize = if (args.len > 0) 1 else 0;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--cwd")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                cwd_opt = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--cwd=")) {
+                cwd_opt = arg["--cwd=".len..];
+            } else if (std.mem.eql(u8, arg, "--session-dir")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                session_dir_opt = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--session-dir=")) {
+                session_dir_opt = arg["--session-dir=".len..];
+            } else if (std.mem.eql(u8, arg, "--limit")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                limit = std.fmt.parseInt(usize, args[i], 10) catch return error.InvalidSessionsArguments;
+                if (limit == 0 or limit > 500) return error.InvalidSessionsArguments;
+            } else if (std.mem.startsWith(u8, arg, "--limit=")) {
+                limit = std.fmt.parseInt(usize, arg["--limit=".len..], 10) catch return error.InvalidSessionsArguments;
+                if (limit == 0 or limit > 500) return error.InvalidSessionsArguments;
+            } else return error.InvalidSessionsArguments;
+        }
+        const target_cwd = if (cwd_opt) |c| try std.fs.path.resolveAlloc(a, &.{ host_cwd, c }) else host_cwd;
+        const user_settings = harness.loadSettings(a, init.io, host_cwd, init.environ_map) catch harness.Settings{};
+        const env_dir = init.environ_map.get("PI_CODING_AGENT_SESSION_DIR");
+        const fallback = if (env_dir != null and env_dir.?.len > 0) env_dir else user_settings.session_dir;
+        const dir = try harness.resolveSessionDirectory(a, host_cwd, init.environ_map.get("HOME"), session_dir_opt, fallback);
+        const list = try harness.listSessionsInDir(a, init.io, dir, target_cwd, limit);
+        defer harness.freeSessionList(a, list);
+        if (list.len == 0) {
+            try writer.print("No saved sessions for {s} in {s}\n", .{ target_cwd, dir });
+            return;
+        }
+        try writer.print("Sessions for {s} ({d}):\n", .{ target_cwd, list.len });
+        for (list) |s| {
+            try writer.print("  {s}  ({d} msgs)  {s}\n", .{ s.basename, s.message_count, s.preview });
+        }
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "export")) {
+        if (args.len < 2 or args.len > 3) return error.InvalidSessionsArguments;
+        const source = try std.fs.path.resolveAlloc(a, &.{ host_cwd, args[1] });
+        var store = try zpi.session.Store.open(init.gpa, init.io, source);
+        defer store.deinit();
+        const entries = try store.activePath(a);
+        const provider = if (store.session_config) |sc| sc.provider else "unknown";
+        const model = if (store.session_config) |sc| sc.model else "unknown";
+        const md = try harness.renderSessionMarkdown(a, provider, model, store.cwd, store.file_path, entries);
+        if (args.len == 3 and std.mem.eql(u8, args[2], "-")) {
+            try writer.writeAll(md);
+            return;
+        }
+        const out_raw = if (args.len == 3) args[2] else "zpi-session-export.md";
+        const out_path = try std.fs.path.resolveAlloc(a, &.{ host_cwd, out_raw });
+        if (std.fs.path.dirname(out_path)) |parent| {
+            std.Io.Dir.cwd().createDirPath(init.io, parent) catch {};
+        }
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = out_path, .data = md });
+        try writer.print("Exported session ({d} entries) to {s}\n", .{ entries.len, out_path });
+        return;
+    }
+    return error.InvalidSessionsArguments;
 }
 
 fn verbose_probe(init: std.process.Init) bool {
@@ -1591,11 +1687,12 @@ const CliAdapter = struct {
         const main_reqs = self.usage_requests;
         self.status_mutex.unlock(self.io);
         const sub = h.subagentUsageSummary();
-        const in_tok = main_in +| sub.usage.input_tokens;
-        const out_tok = main_out +| sub.usage.output_tokens;
-        const cache_r = main_cr +| sub.usage.cache_read_tokens;
-        const cache_w = main_cw +| sub.usage.cache_write_tokens;
-        const reqs = main_reqs +| sub.requests;
+        const comp = h.compactionUsageSummary();
+        const in_tok = main_in +| sub.usage.input_tokens +| comp.usage.input_tokens;
+        const out_tok = main_out +| sub.usage.output_tokens +| comp.usage.output_tokens;
+        const cache_r = main_cr +| sub.usage.cache_read_tokens +| comp.usage.cache_read_tokens;
+        const cache_w = main_cw +| sub.usage.cache_write_tokens +| comp.usage.cache_write_tokens;
+        const reqs = main_reqs +| sub.requests +| comp.requests;
         const total_tok = in_tok +| out_tok +| cache_r +| cache_w;
 
         var buf: std.ArrayList(u8) = .empty;
@@ -1606,6 +1703,9 @@ const CliAdapter = struct {
         }
         if (sub.requests > 0) {
             try buf.print(self.allocator, "Subagents: {d} request(s) ({d} in / {d} out tokens)\n", .{ sub.requests, sub.usage.input_tokens, sub.usage.output_tokens });
+        }
+        if (comp.requests > 0) {
+            try buf.print(self.allocator, "Compaction: {d} request(s) ({d} in / {d} out tokens)\n", .{ comp.requests, comp.usage.input_tokens, comp.usage.output_tokens });
         }
         try buf.print(self.allocator, "Total tokens: {d}\n", .{total_tok});
         if (cost_cfg) |pricing| {
@@ -2869,6 +2969,7 @@ test "copy text follows the active branch and preserves raw Markdown" {
 
 test {
     _ = args_module;
+    _ = completion;
     _ = initial_prompt;
     _ = rpc;
     _ = pi_session;

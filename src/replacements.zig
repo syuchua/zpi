@@ -28,9 +28,13 @@ pub fn applyWithDiff(allocator: std.mem.Allocator, original: []const u8, edits: 
     defer allocator.free(matches);
     for (edits, matches) |edit, *match| {
         if (edit.oldText.len == 0) return error.EmptyMatch;
-        const start = std.mem.indexOf(u8, original, edit.oldText) orelse return error.MatchNotFound;
-        if (std.mem.indexOf(u8, original[start + 1 ..], edit.oldText) != null) return error.AmbiguousMatch;
-        match.* = .{ .start = start, .end = start + edit.oldText.len, .replacement = edit.newText };
+        if (std.mem.indexOf(u8, original, edit.oldText)) |start| {
+            if (std.mem.indexOf(u8, original[start + 1 ..], edit.oldText) != null) return error.AmbiguousMatch;
+            match.* = .{ .start = start, .end = start + edit.oldText.len, .replacement = edit.newText };
+        } else {
+            const relaxed = try findUniqueRelaxedMatch(allocator, original, edit.oldText);
+            match.* = .{ .start = relaxed.start, .end = relaxed.end, .replacement = edit.newText };
+        }
     }
     std.mem.sort(Match, matches, {}, struct {
         fn less(_: void, left: Match, right: Match) bool {
@@ -67,6 +71,43 @@ pub fn applyWithDiff(allocator: std.mem.Allocator, original: []const u8, edits: 
 }
 
 const LineSlice = struct { start: usize, end: usize };
+
+/// Fallback matcher used only when exact byte matching finds zero hits.
+/// Matches line-by-line ignoring trailing spaces/tabs and CRLF vs LF differences.
+/// Fails closed with `AmbiguousMatch` if more than one unique span matches.
+fn findUniqueRelaxedMatch(allocator: std.mem.Allocator, original: []const u8, needle: []const u8) !LineSlice {
+    const trailing_nl = needle.len > 0 and needle[needle.len - 1] == '\n';
+    const orig_lines = try splitLineSlices(allocator, original);
+    defer allocator.free(orig_lines);
+    const needle_lines = try splitLineSlices(allocator, needle);
+    defer allocator.free(needle_lines);
+    if (needle_lines.len == 0 or needle_lines.len > orig_lines.len) return error.MatchNotFound;
+
+    var found: ?LineSlice = null;
+    const max_start = orig_lines.len - needle_lines.len;
+    for (0..max_start + 1) |i| {
+        var matched = true;
+        for (needle_lines, 0..) |nl, offset| {
+            const o_line = orig_lines[i + offset];
+            const o_norm = std.mem.trimEnd(u8, original[o_line.start..o_line.end], " \t\r");
+            const n_norm = std.mem.trimEnd(u8, needle[nl.start..nl.end], " \t\r");
+            if (!std.mem.eql(u8, o_norm, n_norm)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            if (found != null) return error.AmbiguousMatch;
+            const span_start = orig_lines[i].start;
+            var span_end = orig_lines[i + needle_lines.len - 1].end;
+            if (trailing_nl and span_end < original.len and original[span_end] == '\n') {
+                span_end += 1;
+            }
+            found = .{ .start = span_start, .end = span_end };
+        }
+    }
+    return found orelse error.MatchNotFound;
+}
 
 fn splitLineSlices(allocator: std.mem.Allocator, text: []const u8) ![]LineSlice {
     if (text.len == 0) return allocator.alloc(LineSlice, 0);
@@ -422,4 +463,23 @@ test "applyWithDiff formats numbered hunks trims unchanged edges and tracks firs
     try std.testing.expect(std.mem.indexOf(u8, multi.diff, " ...") != null);
     try std.testing.expect(std.mem.indexOf(u8, multi.diff, "- 2 l2\n+ 2 L2") != null);
     try std.testing.expect(std.mem.indexOf(u8, multi.diff, "-14 l14\n+14 L14") != null);
+}
+
+test "relaxed fallback matches unique trailing-whitespace and CRLF differences and rejects ambiguity" {
+    const a = std.testing.allocator;
+    // Trailing spaces + CRLF mismatch matches uniquely when exact match fails.
+    const orig = "fn main() {   \r\n    return 1;\t\r\n}\r\n";
+    const out = try apply(a, orig, &.{.{
+        .oldText = "fn main() {\n    return 1;\n}",
+        .newText = "fn main() {\n    return 2;\n}",
+    }});
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "return 2;") != null);
+
+    // Ambiguous relaxed matches must fail closed.
+    const dup = "alpha   \nbeta\nalpha\t\n";
+    try std.testing.expectError(error.AmbiguousMatch, apply(a, dup, &.{.{
+        .oldText = "alpha",
+        .newText = "gamma",
+    }}));
 }

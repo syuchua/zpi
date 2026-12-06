@@ -149,6 +149,9 @@ test "file tools accept the inclusive write limit and reject larger or nonregula
     try std.testing.expectEqual(@as(u64, 8 * 1024 * 1024), (try fixture.tmp.dir.statFile(std.testing.io, "boundary.txt", .{})).size);
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "oversized.txt", .data = bytes });
     try std.testing.expectError(error.FileTooLarge, Fixture.run(set.tools[0], fixture.context(), "{\"path\":\"oversized.txt\"}"));
+    // Streaming read succeeds on >8 MiB files when an explicit offset/limit range is given.
+    const streamed = try Fixture.run(set.tools[0], fixture.context(), "{\"path\":\"oversized.txt\",\"offset\":1,\"limit\":1}");
+    try std.testing.expect(std.mem.startsWith(u8, streamed.text, "marker\n\n[Showing lines 1-1 of large file"));
     try std.testing.expectError(error.FileTooLarge, Fixture.run(set.tools[2], fixture.context(), "{\"path\":\"oversized.txt\",\"oldText\":\"marker\",\"newText\":\"changed\"}"));
     try std.testing.expectError(error.NotRegularFile, Fixture.run(set.tools[0], fixture.context(), "{\"path\":\".\"}"));
     try std.testing.expectEqual(@as(u64, bytes.len), (try fixture.tmp.dir.statFile(std.testing.io, "oversized.txt", .{})).size);

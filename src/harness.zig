@@ -32,6 +32,9 @@ pub const Skill = skills.Skill;
 pub const Template = prompt_templates.Template;
 pub const SessionCandidate = recent_session.SessionCandidate;
 pub const freeSessionList = recent_session.freeList;
+pub const resolveSessionDirectory = recent_session.resolveDirectory;
+pub const listSessionsInDir = recent_session.list;
+pub const renderSessionMarkdown = harness_hooks.renderSessionMarkdown;
 
 pub fn diagnosticModel(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, cwd: []const u8, overrides: config.Overrides) !Selection {
     const settings = try settings_mod.load(a, io, cwd, environ);
@@ -346,6 +349,8 @@ pub const Harness = struct {
     subagent_usage_mutex: std.Io.Mutex = .init,
     subagent_usage: zpi.model.Usage = .{},
     subagent_requests: usize = 0,
+    compaction_usage: zpi.model.Usage = .{},
+    compaction_requests: usize = 0,
     subagent_manager: subagent.AsyncManager = .{},
     subagent_session_seq: std.atomic.Value(usize) = .init(1),
     approval: ?*const fn (?*anyopaque, zpi.security.Request) anyerror!zpi.security.ApprovalOutcome = null,
@@ -1442,6 +1447,8 @@ pub const Harness = struct {
         self.subagent_usage_mutex.lockUncancelable(self.io);
         self.subagent_usage = .{};
         self.subagent_requests = 0;
+        self.compaction_usage = .{};
+        self.compaction_requests = 0;
         self.subagent_usage_mutex.unlock(self.io);
         return self.statusSummary();
     }
@@ -1794,6 +1801,12 @@ pub const Harness = struct {
         self.subagent_usage_mutex.lockUncancelable(self.io);
         defer self.subagent_usage_mutex.unlock(self.io);
         return .{ .usage = self.subagent_usage, .requests = self.subagent_requests };
+    }
+
+    pub fn compactionUsageSummary(self: *Harness) struct { usage: zpi.model.Usage, requests: usize } {
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        defer self.subagent_usage_mutex.unlock(self.io);
+        return .{ .usage = self.compaction_usage, .requests = self.compaction_requests };
     }
 
     const ChildCompactor = struct {
@@ -3290,14 +3303,25 @@ pub const Harness = struct {
         if (plan.cut_index <= plan.summarize_start) return false;
 
         const tokens_before = try zpi.context_budget.estimateInputTokens(self.gpa, self.runtime.messages.items, defs);
-        const summary = try zpi.compaction.summarize(
+        const sum_res = try zpi.compaction.summarizeWithUsage(
             self.gpa,
             self.provider,
             msgs[plan.summarize_start..plan.cut_index],
             plan.previous_summary,
             custom_instructions,
         );
+        const summary = sum_res.summary;
         defer self.gpa.free(summary);
+        {
+            self.subagent_usage_mutex.lockUncancelable(self.io);
+            defer self.subagent_usage_mutex.unlock(self.io);
+            self.compaction_usage.input_tokens +|= sum_res.usage.input_tokens;
+            self.compaction_usage.output_tokens +|= sum_res.usage.output_tokens;
+            self.compaction_usage.cache_read_tokens +|= sum_res.usage.cache_read_tokens;
+            self.compaction_usage.cache_write_tokens +|= sum_res.usage.cache_write_tokens;
+            self.compaction_usage.total_tokens +|= sum_res.usage.total_tokens;
+            self.compaction_requests +|= 1;
+        }
 
         const first_kept_id: ?[]const u8 = if (plan.cut_index < projected.len) projected[plan.cut_index].id else null;
         _ = try self.store.appendCompaction(summary, first_kept_id, tokens_before);

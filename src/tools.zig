@@ -164,6 +164,15 @@ fn read(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
     const raw_path = try string(args, "path");
     const path = try resolve(context, ctx, raw_path, false);
     defer ctx.allocator.free(path);
+    const stat = try std.Io.Dir.cwd().statFile(ctx.io, path, .{});
+    if (stat.kind != .file) return error.NotRegularFile;
+    const has_range = args == .object and (args.object.contains("offset") or args.object.contains("limit"));
+    const offset = try positive(args, "offset", 1);
+    const limit = try nonnegative(args, "limit", std.math.maxInt(u32));
+    if (stat.size > 8 * 1024 * 1024) {
+        if (!has_range) return error.FileTooLarge;
+        return readLargeTextStreaming(ctx.allocator, ctx.io, path, stat.size, offset, limit);
+    }
     const bytes = try loadRaw(ctx, path);
     if (agent.model.Image.detectMime(bytes)) |mime| {
         if (bytes.len > agent.model.Image.max_message_bytes) return error.ImageAttachmentsTooLarge;
@@ -173,9 +182,128 @@ fn read(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
         return .{ .text = label, .images = imgs };
     }
     if (!std.unicode.utf8ValidateSlice(bytes) or std.mem.indexOfScalar(u8, bytes, 0) != null) return error.NotUtf8Text;
-    const offset = try positive(args, "offset", 1);
-    const limit = try nonnegative(args, "limit", std.math.maxInt(u32));
     return selectReadText(ctx.allocator, bytes, offset, limit);
+}
+
+fn readLargeTextStreaming(
+    a: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    file_size: u64,
+    offset: usize,
+    limit: usize,
+) !agent.ToolResult {
+    const max_lines: usize = 2000;
+    const max_bytes: usize = 50 * 1024;
+    const max_scan_bytes: u64 = 256 * 1024 * 1024;
+    if (file_size > max_scan_bytes) return error.FileTooLarge;
+
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+
+    var buf: [16 * 1024]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+
+    var current_line: usize = 1;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var output_lines: usize = 0;
+    var has_more = false;
+    var hit_byte_limit = false;
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(a);
+
+    var chunk_buf: [16 * 1024]u8 = undefined;
+    var scanned: u64 = 0;
+    outer: while (scanned < max_scan_bytes) {
+        const n = reader.interface.readSliceShort(&chunk_buf) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+        };
+        if (n == 0) break;
+        scanned += n;
+        const chunk = chunk_buf[0..n];
+        if (std.mem.indexOfScalar(u8, chunk, 0) != null) return error.NotUtf8Text;
+
+        var pos: usize = 0;
+        while (pos < chunk.len) {
+            const nl_opt = std.mem.indexOfScalarPos(u8, chunk, pos, '\n');
+            const seg_end = nl_opt orelse chunk.len;
+            const seg = chunk[pos..seg_end];
+
+            if (current_line >= offset) {
+                if (limit == 0) {
+                    has_more = true;
+                    break :outer;
+                }
+                if (line_buf.items.len <= max_bytes + 1) {
+                    const take = @min(seg.len, (max_bytes + 2) -| line_buf.items.len);
+                    try line_buf.appendSlice(a, seg[0..take]);
+                }
+            }
+
+            if (nl_opt) |nl_idx| {
+                if (current_line >= offset) {
+                    if (output_lines == 0 and line_buf.items.len > max_bytes) {
+                        const sz = try readSize(a, line_buf.items.len);
+                        defer a.free(sz);
+                        return .{ .text = try std.fmt.allocPrint(a, "[Line {d} is {s}, exceeds 50.0KB limit. Use bash with a safely quoted path to inspect part of this line.]", .{ offset, sz }) };
+                    }
+                    const add_len = line_buf.items.len + @intFromBool(output_lines > 0);
+                    if (output_lines >= @min(limit, max_lines) or out.items.len + add_len > max_bytes) {
+                        hit_byte_limit = out.items.len + add_len > max_bytes;
+                        has_more = true;
+                        break :outer;
+                    }
+                    if (!std.unicode.utf8ValidateSlice(line_buf.items)) return error.NotUtf8Text;
+                    if (output_lines > 0) try out.append(a, '\n');
+                    try out.appendSlice(a, line_buf.items);
+                    output_lines += 1;
+                    line_buf.clearRetainingCapacity();
+                    if (output_lines >= @min(limit, max_lines)) {
+                        has_more = nl_idx + 1 < chunk.len or scanned < file_size;
+                        break :outer;
+                    }
+                }
+                current_line += 1;
+                pos = nl_idx + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Handle trailing final line without newline.
+    if (!has_more and current_line >= offset and line_buf.items.len > 0) {
+        if (output_lines == 0 and line_buf.items.len > max_bytes) {
+            const sz = try readSize(a, line_buf.items.len);
+            defer a.free(sz);
+            return .{ .text = try std.fmt.allocPrint(a, "[Line {d} is {s}, exceeds 50.0KB limit. Use bash with a safely quoted path to inspect part of this line.]", .{ offset, sz }) };
+        }
+        const add_len = line_buf.items.len + @intFromBool(output_lines > 0);
+        if (output_lines < @min(limit, max_lines) and out.items.len + add_len <= max_bytes) {
+            if (!std.unicode.utf8ValidateSlice(line_buf.items)) return error.NotUtf8Text;
+            if (output_lines > 0) try out.append(a, '\n');
+            try out.appendSlice(a, line_buf.items);
+            output_lines += 1;
+        } else {
+            has_more = true;
+            hit_byte_limit = out.items.len + add_len > max_bytes;
+        }
+    }
+
+    if (offset > current_line and output_lines == 0) return error.OffsetBeyondEnd;
+    if (has_more) {
+        const size_str = try readSize(a, @intCast(@min(file_size, std.math.maxInt(usize))));
+        defer a.free(size_str);
+        const end_line = if (output_lines > 0) offset + output_lines - 1 else offset;
+        const suffix = if (hit_byte_limit)
+            try std.fmt.allocPrint(a, "\n\n[Showing lines {d}-{d} of large file ({s}, 50.0KB limit). Use offset={d} to continue.]", .{ offset, end_line, size_str, offset + output_lines })
+        else
+            try std.fmt.allocPrint(a, "\n\n[Showing lines {d}-{d} of large file ({s}). Use offset={d} to continue.]", .{ offset, end_line, size_str, offset + output_lines });
+        defer a.free(suffix);
+        try out.appendSlice(a, suffix);
+    }
+    return .{ .text = try out.toOwnedSlice(a) };
 }
 
 /// Match pi's text.split("\n") range selection before applying independent

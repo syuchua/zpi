@@ -436,6 +436,64 @@ def test_standalone_native_examples(zpi_bin: Path, tmp: Path):
     print("[PASS] test_standalone_native_examples")
 
 
+def test_completion_sessions_and_doctor(zpi_bin: Path, tmp: Path):
+    agent_dir = tmp / "agent_cli_v030"
+    home_dir = tmp / "home_cli_v030"
+    ws = tmp / "ws_cli_v030"
+    for d in (agent_dir, home_dir, ws):
+        d.mkdir(parents=True, exist_ok=True)
+    env = base_env(agent_dir, home_dir)
+
+    # 1. `zpi completion bash|zsh|fish`
+    for sh, marker in (
+        ("bash", "complete -F _zpi_completions zpi"),
+        ("zsh", "compdef _zpi zpi"),
+        ("fish", "complete -c zpi"),
+    ):
+        r = subprocess.run([str(zpi_bin), "completion", sh], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0 and marker in r.stdout, (sh, r.returncode, r.stderr)
+
+    # 2. `zpi doctor` reports plugins, hooks, and v0.3.0
+    r = subprocess.run([str(zpi_bin), "doctor"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0, r.stderr
+    assert "zpi doctor 0.3.0" in r.stdout, r.stdout
+    assert "plugins:" in r.stdout and "hooks:" in r.stdout, r.stdout
+
+    # 3. `zpi sessions list` and `zpi sessions export`
+    sess_dir = tmp / "sessions_v030"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    sess_file = sess_dir / "demo.jsonl"
+
+    def handler(h, body, idx):
+        send_text(h, "hello-session-export")
+
+    server = ScriptedServer(handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        ep = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        r = subprocess.run(
+            [str(zpi_bin), "-p", "--session", str(sess_file), "--provider", "openai", "--model", "gpt-test", "--endpoint", ep, "--api-key", "test", "hello export"],
+            cwd=str(ws),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r.returncode == 0, r.stderr
+    finally:
+        server.shutdown()
+
+    r = subprocess.run([str(zpi_bin), "sessions", "list", "--session-dir", str(sess_dir)], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0 and "demo.jsonl" in r.stdout, (r.stdout, r.stderr)
+
+    export_md = tmp / "exported-cli.md"
+    r = subprocess.run([str(zpi_bin), "sessions", "export", str(sess_file), str(export_md)], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0 and export_md.exists(), (r.stdout, r.stderr)
+    md_text = export_md.read_text("utf-8")
+    assert "hello export" in md_text and "hello-session-export" in md_text, md_text
+    print("[PASS] test_completion_sessions_and_doctor")
+
+
 def main():
     zpi_bin = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "zig-out" / "bin" / "zpi"
     assert zpi_bin.exists(), f"zpi binary not found at {zpi_bin}"
@@ -445,6 +503,7 @@ def main():
         test_ts_plugin_init_and_sdk(zpi_bin, tmp)
         test_ts_and_python_rpc_sdks(zpi_bin, tmp)
         test_standalone_native_examples(zpi_bin, tmp)
+        test_completion_sessions_and_doctor(zpi_bin, tmp)
     print("All protocol schema, SDK, and standalone native example checks passed.")
 
 
