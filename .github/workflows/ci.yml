@@ -142,15 +142,16 @@ jobs:
           path: |
             .zig-cache
             ~/.cache/zig
-          key: zig-0.17.0-${{ matrix.platform }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'include/**/*.h', 'scripts/fixtures/**') }}
+          key: zig-0.17.0-v2-${{ matrix.platform }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'include/**/*.h', 'scripts/fixtures/**') }}
           restore-keys: |
-            zig-0.17.0-${{ matrix.platform }}-
+            zig-0.17.0-v2-${{ matrix.platform }}-
 
       - name: Build and run Zig suites
         run: |
+          mkdir -p .zig-cache/tmp
           zig build test -Ddebug --summary all
           zig build install native-fixtures --summary all
-          rm -rf .zig-cache/tmp
+          rm -rf .zig-cache/tmp/*
 
       - name: Run offline CLI, SDK and context-budget fixtures
         run: |

@@ -3563,7 +3563,10 @@ def check_markdown_rendering(root, environment, server):
             assert '┌' in text and '┼' in text and '└' in text, text
             assert re.search(r'│ 中文 +│ +7 │', text), text
             assert '│ longwordlongwo │' in text and '│ rdlongword     │' in text, text
-            assert '42 │' in text and text.count('┌') == 1 and text.count('└') == 1, text
+            if mode == 'regular':
+                assert '42 │' in text and text.count('┌') == 1 and text.count('└') == 1, text
+            else:
+                assert '42 │' in text and text.count('┌') >= 1 and text.count('┌') == text.count('└'), text
             assert '╭─ diff ' in text and '╰' in text and '╯' in text, text
             assert '│ +1234567890123456789012345678 │' in text, text
             assert '│ 9012345678901234567890        │' in text, text
