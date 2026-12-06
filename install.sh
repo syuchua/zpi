@@ -3,13 +3,64 @@
 {
 set -eu
 
+# ANSI palette (enabled only on interactive TTY unless NO_COLOR is set)
+if [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ] && { [ -t 1 ] || [ -n "${CLICOLOR_FORCE:-}" ]; }; then
+    c_reset=$(printf '\033[0m')
+    c_bold=$(printf '\033[1m')
+    c_dim=$(printf '\033[2m')
+    c_green=$(printf '\033[32m')
+    c_cyan=$(printf '\033[36m')
+    c_red=$(printf '\033[31m')
+    case ${TERM:-} in
+        *256color*|*truecolor*|*direct*|xterm-ghostty|xterm-kitty|wezterm)
+            c_amber=$(printf '\033[38;5;214m')
+            ;;
+        *)
+            c_amber=$(printf '\033[33m')
+            ;;
+    esac
+else
+    c_reset=
+    c_bold=
+    c_dim=
+    c_green=
+    c_cyan=
+    c_red=
+    c_amber=
+fi
+
+banner() {
+    printf '\n'
+    printf '  %s____  ____  ___%s\n' "$c_amber$c_bold" "$c_reset"
+    printf ' %s|__ / |  _ \\|_ _|%s   %szpi installer%s\n' "$c_amber$c_bold" "$c_reset" "$c_bold" "$c_reset"
+    printf '  %s/ /  | |_) || |%s    %sNative Zig Terminal Coding Agent%s\n' "$c_amber$c_bold" "$c_reset" "$c_dim" "$c_reset"
+    printf ' %s/___| |  __/|___|%s   %shttps://zpi.yuchu.me%s\n' "$c_amber$c_bold" "$c_reset" "$c_dim" "$c_reset"
+    printf '       %s|_|%s\n\n' "$c_amber$c_bold" "$c_reset"
+}
+
+step() {
+    printf '  %s→%s %-12s %s\n' "$c_amber" "$c_reset" "$1" "$2"
+}
+
+ok() {
+    printf '  %s✓%s %-12s %s\n' "$c_green$c_bold" "$c_reset" "$1" "$2"
+}
+
+warn() {
+    printf '  %s!%s %-12s %s\n' "$c_amber$c_bold" "$c_reset" "$1" "$2"
+}
+
 usage() {
     printf '%s\n' 'Usage: install.sh [--with-search-tools | --without-search-tools]' \
         'Set ZPI_VERSION to select a release. The default is the latest stable release.'
 }
 
 fail() {
-    printf 'zpi installer: %s\n' "$1" >&2
+    if [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ] && [ -t 2 ]; then
+        printf '  \033[31;1m✗\033[0m zpi installer: %s\n' "$1" >&2
+    else
+        printf 'zpi installer: %s\n' "$1" >&2
+    fi
     exit 1
 }
 
@@ -24,6 +75,8 @@ case $# in
     esac ;;
     *) usage >&2; exit 2 ;;
 esac
+
+banner
 
 case $(uname -m) in
     arm64|aarch64) arch=arm64 ;;
@@ -65,6 +118,9 @@ get_https() {
     curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
         --connect-timeout 15 --max-time 300 "$@"
 }
+
+step 'Target' "${c_bold}${platform}${c_reset}"
+
 version=${ZPI_VERSION:-}
 if [ -z "$version" ]; then
     latest_url=$repo_url/releases/latest
@@ -77,6 +133,8 @@ fi
 version=${version#v}
 printf '%s\n' "$version" | awk 'NR != 1 || $0 !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$/ { bad = 1 } END { exit (NR != 1 || bad) }' ||
     fail 'Expected ZPI_VERSION in the form vMAJOR.MINOR.PATCH.'
+
+step 'Release' "${c_amber}v${version}${c_reset}"
 
 umask 077
 local_root=${HOME:?HOME must be set}/.local
@@ -94,12 +152,16 @@ tmp=$(mktemp -d "$opt_dir/.install.XXXXXX")
 link_stage=
 trap 'rm -rf "${tmp:?}"; if [ -n "$link_stage" ]; then rm -rf "$link_stage"; fi' EXIT
 trap 'exit 1' HUP INT TERM
+
+step 'Downloading' "${c_dim}${archive}${c_reset}"
 get_https "$base_url/$archive" -o "$tmp/$archive"
 get_https "$base_url/$archive.sha256" -o "$tmp/$archive.sha256"
 expected=$(awk -v archive="$archive" 'NR != 1 || NF != 2 || $2 != archive || length($1) != 64 || $1 ~ /[^0-9a-f]/ { bad = 1 } { digest = $1 } END { if (NR != 1 || bad) exit 1; print digest }' "$tmp/$archive.sha256") ||
     fail 'The release checksum file has an unexpected format.'
 actual=$(hash_archive "$tmp/$archive")
 [ "${actual%% *}" = "$expected" ] || fail 'Release archive checksum mismatch.'
+short_hash=$(printf '%s' "$expected" | awk '{ print substr($0, 1, 12) }')
+ok 'Verified' "SHA-256 ${c_dim}(${short_hash}…)${c_reset}"
 
 # Extract only known archive members into regular files we create ourselves.
 package=$tmp/runtime
@@ -146,19 +208,33 @@ case $os in
 esac
 install_committed=1
 
-printf 'Installed Zpi %s for %s at %s\n' "$version" "$platform" "$link"
+ok 'Installed' "Zpi ${c_bold}${version}${c_reset} (${platform}) → ${c_cyan}${link}${c_reset}"
+
 case :$PATH: in
     *:"$bin_dir":*) ;;
-    *) printf 'Add %s to PATH to run zpi.\n' "$bin_dir" ;;
+    *)
+        printf '\n'
+        warn 'PATH' "Add ${c_cyan}${bin_dir}${c_reset} to PATH to run zpi:"
+        printf '                 %sexport PATH="%s:$PATH"%s\n' "$c_dim" "$bin_dir" "$c_reset"
+        ;;
 esac
+
+printf '\n'
+printf '  %sNext steps%s\n' "$c_bold" "$c_reset"
+printf '    %s1.%s Authenticate  %szpi auth login anthropic%s\n' "$c_amber" "$c_reset" "$c_cyan" "$c_reset"
+printf '    %s2.%s Zig plugins   %szpi plugin install syuchua/zpi-plugins/plugins/lsp%s\n' "$c_amber" "$c_reset" "$c_cyan" "$c_reset"
+printf '                     %szpi plugin install syuchua/zpi-plugins/plugins/memory%s\n' "$c_cyan" "$c_reset"
+printf '    %s3.%s Verify & run  %szpi doctor && zpi%s\n' "$c_amber" "$c_reset" "$c_cyan" "$c_reset"
+printf '    %s*%s  Upgrade later %szpi update --plugins%s\n' "$c_dim" "$c_reset" "$c_dim" "$c_reset"
+printf '\n'
 
 need_rg=0
 need_fd=0
 command -v rg >/dev/null 2>&1 || need_rg=1
 command -v fd >/dev/null 2>&1 || command -v fdfind >/dev/null 2>&1 || need_fd=1
 if [ "$need_rg$need_fd" = 00 ]; then exit 0; fi
-[ "$need_rg" = 0 ] || printf '%s\n' 'Optional dependency missing: rg (ripgrep), used by grep.'
-[ "$need_fd" = 0 ] || printf '%s\n' 'Optional dependency missing: fd or fdfind, used by find.'
+[ "$need_rg" = 0 ] || warn 'Optional' 'Missing rg (ripgrep), used by grep.'
+[ "$need_fd" = 0 ] || warn 'Optional' 'Missing fd or fdfind, used by find.'
 
 case $os in
     Darwin) candidates=brew ;;
@@ -172,11 +248,11 @@ for candidate in $candidates; do
     fi
 done
 [ "$search_tools" != skip ] || exit 0
-[ -n "$manager" ] || { printf '%s\n' 'Install the missing tools with your system package manager.'; exit 0; }
+[ -n "$manager" ] || { printf '  %sInstall the missing tools with your system package manager.%s\n' "$c_dim" "$c_reset"; exit 0; }
 
 confirm_install() (
     { exec 3<> /dev/tty; } 2>/dev/null || exit 1
-    printf 'Install the missing search tools using %s? [y/N] ' "$manager" >&3
+    printf '  %s?%s Install missing search tools using %s? [y/N] ' "$c_amber$c_bold" "$c_reset" "$manager" >&3
     IFS= read -r answer <&3 || exit 1
     case $answer in y|Y|yes|YES) exit 0 ;; *) exit 1 ;; esac
 )
@@ -203,6 +279,6 @@ install_extras() {
     esac
 }
 if ! install_extras "$@"; then
-    printf '%s\n' 'Zpi is installed. The package manager could not install the optional search tools.' >&2
+    printf '  %s!%s Zpi is installed. The package manager could not install the optional search tools.\n' "$c_amber$c_bold" "$c_reset" >&2
 fi
 }

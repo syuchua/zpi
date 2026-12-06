@@ -1,6 +1,6 @@
 // Install command presets
 const installPresets = {
-  curl: "curl -fsSL https://raw.githubusercontent.com/syuchua/zpi/main/install.sh | bash",
+  curl: "curl -fsSL https://zpi.yuchu.me/install.sh | bash",
   source: "git clone https://github.com/syuchua/zpi && cd zpi && zig build",
   update: "zpi update --plugins",
 };

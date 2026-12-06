@@ -40,7 +40,7 @@
 Supports **macOS (`arm64` / `x64`)** and **Linux (`x64` / `arm64`, both `glibc` and `musl`)**. The installer verifies SHA-256 checksums, extracts under `~/.local/opt/zpi`, and updates `~/.local/bin/zpi` atomically:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/syuchua/zpi/main/install.sh | bash
+curl -fsSL https://zpi.yuchu.me/install.sh | bash
 ```
 
 > POSIX `sh`-compatible (`| sh` also works). Pass `--without-search-tools` or `--with-search-tools` to control optional `rg` / `fd` installation. Upgrade Zpi and all managed plugins anytime with `zpi update --plugins`.

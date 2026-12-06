@@ -4,8 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "sync:install": "cp ../install.sh public/install.sh",
+    "predev": "npm run sync:install",
     "dev": "cf dev",
+    "prebuild": "npm run sync:install",
     "build": "cf build",
+    "predeploy": "npm run sync:install",
     "deploy": "cf deploy"
   },
   "devDependencies": {
