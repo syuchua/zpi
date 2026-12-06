@@ -916,18 +916,29 @@ pub const Harness = struct {
         errdefer self.closePlugins();
         if (manifests.len > 0) {
             const first_plugin_tool = registered_tools.len;
-            const exe_dir = try std.process.executableDirPathAlloc(io, a);
-            const script = try std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", "zpi-plugin-host.mjs" });
-            if ((std.Io.Dir.cwd().statFile(io, script, .{}) catch return error.PluginHostMissing).kind != .file) return error.PluginHostMissing;
+            var needs_node = false;
+            for (manifests) |manifest| {
+                if (manifest.runtime == .node) {
+                    needs_node = true;
+                    break;
+                }
+            }
+            const script: ?[]const u8 = if (needs_node) blk: {
+                const exe_dir = try std.process.executableDirPathAlloc(io, a);
+                const resolved = try std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", "zpi-plugin-host.mjs" });
+                if ((std.Io.Dir.cwd().statFile(io, resolved, .{}) catch return error.PluginHostMissing).kind != .file) return error.PluginHostMissing;
+                break :blk resolved;
+            } else null;
             self.plugin_workers = try a.alloc(plugins.Worker, manifests.len);
             const authorizations = try a.alloc(struct { load: Authorization, process: Authorization }, manifests.len);
             for (manifests, authorizations) |manifest, *auth| {
                 auth.load = try self.authorizeTarget(.extension_load, .typescript, .plugin, manifest.id, null);
                 if (!auth.load.result.allowed()) return error.CapabilityDenied;
-                auth.process = try self.authorizeTarget(.process_exec, .typescript, .command, "node", auth.load.event_id);
+                const exec_target = if (manifest.runtime == .node) "node" else manifest.entry;
+                auth.process = try self.authorizeTarget(.process_exec, .typescript, .command, exec_target, auth.load.event_id);
                 if (!auth.process.result.allowed()) return error.CapabilityDenied;
             }
-            if (!plugins.nodeAvailable(io, environ)) return error.PluginNodeMissing;
+            if (needs_node and !plugins.nodeAvailable(io, environ)) return error.PluginNodeMissing;
             var plugin_cache = plugins.cache.Store.load(a, io, host_cwd, environ);
             for (manifests, authorizations, self.plugin_workers) |manifest, auth, *worker| {
                 const cached_catalog = plugin_cache.lookup(io, manifest);
@@ -955,7 +966,7 @@ pub const Harness = struct {
                 }
                 worker.* = plugins.Worker.start(gpa, io, "node", script, self.cwd, self.sandbox, manifest, auth.process, auth.load, options.cancel_token) catch |err| {
                     try self.auditOutcome(.failed, auth.process);
-                    return if (err == error.FileNotFound) error.PluginNodeMissing else err;
+                    return if (err == error.FileNotFound and manifest.runtime == .node) error.PluginNodeMissing else err;
                 };
                 self.plugin_count += 1;
                 try self.auditOutcome(.allowed, auth.process);

@@ -2,10 +2,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/syuchua/zpi/docs/spec/zpi-plugin-manifest.schema.json",
   "title": "Zpi Plugin Manifest v1",
-  "description": "Schema for zpi-plugin.json loaded by `zpi --plugin`, `zpi plugin add`, and user settings.json.",
+  "description": "Schema for zpi-plugin.json loaded by `zpi --plugin`, `zpi plugin add`, `zpi plugin install`, and user settings.json.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["manifestVersion", "apiMajor", "id", "version", "entry"],
+  "required": ["manifestVersion", "apiMajor", "id", "version"],
   "properties": {
     "manifestVersion": {
       "type": "integer",
@@ -31,15 +31,57 @@
       "maxLength": 64,
       "description": "Strict three-component SemVer string for diagnostics."
     },
+    "runtime": {
+      "type": "string",
+      "enum": ["node", "executable"],
+      "default": "node",
+      "description": "Worker runtime: `node` (default, runs .mjs/.mts via zpi-plugin-host.mjs) or `executable` (spawns a native NDJSON worker binary directly without Node.js)."
+    },
     "entry": {
       "type": "string",
-      "pattern": "^(\\./)?([A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\\.(mjs|mts)$",
-      "minLength": 5,
+      "minLength": 1,
       "maxLength": 1024,
       "not": {
-        "pattern": "(^|/)\\.\\.(/|$)|\\\\|%2[fF]|%5[cC]"
+        "pattern": "(^|/)\\.\\.(/|$)|\\\\|%2[fF]|%5[cC]|^/"
       },
-      "description": "Relative path to the plugin ESM (.mjs, Node 20+) or TypeScript (.mts, Node 22.18+/24+) entrypoint inside the manifest directory."
+      "description": "Relative path to the plugin entrypoint inside the manifest directory (.mjs/.mts for `node`; executable binary for `executable`)."
+    },
+    "entries": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "description": "Per-platform relative executable paths for `runtime: \"executable\"` plugins.",
+      "properties": {
+        "darwin-arm64": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "darwin-x64": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "macos-arm64": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "macos-x64": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "linux-x64": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "linux-arm64": { "type": "string", "minLength": 1, "maxLength": 1024 }
+      }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "runtime": { "const": "executable" } },
+        "required": ["runtime"]
+      },
+      "then": {
+        "anyOf": [
+          { "required": ["entry"] },
+          { "required": ["entries"] }
+        ]
+      },
+      "else": {
+        "required": ["entry"],
+        "not": { "required": ["entries"] },
+        "properties": {
+          "entry": {
+            "pattern": "^(\\./)?([A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\\.(mjs|mts)$"
+          }
+        }
+      }
+    }
+  ]
 }

@@ -118,11 +118,13 @@ def test_manifest_schema():
     schema = json.loads(schema_path.read_text("utf-8"))
     assert schema["$schema"].startswith("https://json-schema.org/"), schema
     required = set(schema["required"])
-    assert required == {"manifestVersion", "apiMajor", "id", "version", "entry"}, required
+    assert required == {"manifestVersion", "apiMajor", "id", "version"}, required
     props = schema["properties"]
+    assert set(props["runtime"]["enum"]) == {"node", "executable"}, props["runtime"]
+    assert "entries" in props and "darwin-arm64" in props["entries"]["properties"], props
     id_re = re.compile(props["id"]["pattern"])
     ver_re = re.compile(props["version"]["pattern"])
-    entry_re = re.compile(props["entry"]["pattern"])
+    node_entry_re = re.compile(schema["allOf"][0]["else"]["properties"]["entry"]["pattern"])
     entry_not_re = re.compile(props["entry"]["not"]["pattern"])
 
     for manifest_path in (
@@ -130,11 +132,11 @@ def test_manifest_schema():
         ROOT / "examples" / "zpi-memory-plugin" / "zpi-plugin.json",
     ):
         data = json.loads(manifest_path.read_text("utf-8"))
-        assert set(data.keys()) == required, (manifest_path, data)
+        assert required.issubset(set(data.keys())) and "entry" in data, (manifest_path, data)
         assert data["manifestVersion"] == 1 and data["apiMajor"] == 1
         assert id_re.match(data["id"]), data
         assert ver_re.match(data["version"]), data
-        assert entry_re.match(data["entry"]) and not entry_not_re.search(data["entry"]), data
+        assert node_entry_re.match(data["entry"]) and not entry_not_re.search(data["entry"]), data
 
     # Negative sanity checks
     assert not id_re.match("Bad_ID")
@@ -908,6 +910,127 @@ def test_v032_harness_features(zpi_bin: Path, tmp: Path):
     print("[PASS] test_v032_harness_features")
 
 
+def test_executable_worker_plugin(zpi_bin: Path, tmp: Path):
+    """Verify native executable worker plugins (`runtime: "executable"`) run with ZERO Node.js on PATH."""
+    agent_dir = tmp / "agent_exec"
+    home_dir = tmp / "home_exec"
+    ws = tmp / "ws_exec"
+    src_plug = tmp / "src_exec_plug"
+    for d in (agent_dir, home_dir, ws, src_plug / "bin"):
+        d.mkdir(parents=True, exist_ok=True)
+
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    os_key = "darwin" if sys_name == "darwin" else "linux"
+    arch_key = "arm64" if mach in ("arm64", "aarch64") else "x64"
+    plat_key = f"{os_key}-{arch_key}"
+
+    worker_bin = src_plug / "bin" / "binplug-worker"
+    worker_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "assert len(sys.argv) == 3 and sys.argv[1] == '--worker', sys.argv\n"
+        "plugin_id = sys.argv[2]\n"
+        "CAPS = ['tools', 'commands', 'session_hooks', 'cancel', 'progress']\n"
+        "def send(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "send({'type':'hello','protocolMajor':1,'protocolMinor':0,'pluginId':plugin_id,'pluginApiMajor':1,'capabilities':CAPS,'requires':CAPS})\n"
+        "ack = json.loads(sys.stdin.readline())\n"
+        "assert ack.get('type') == 'hello_ok'\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('type') != 'request': continue\n"
+        "    rid, op, p = req['id'], req['op'], req.get('payload', {})\n"
+        "    if op == 'setup':\n"
+        "        send({'type':'response','id':rid,'ok':True,'result':{\n"
+        "            'tools':[{'name':'ping','description':'Native worker ping','parameters':{'type':'object','properties':{'msg':{'type':'string'}},'required':['msg'],'additionalProperties':False}}],\n"
+        "            'commands':[{'name':'info','description':'Native worker info'}],\n"
+        "            'hooks':['context_snippet','tool_result']\n"
+        "        }})\n"
+        "    elif op == 'context_snippet':\n"
+        "        send({'type':'response','id':rid,'ok':True,'result':{'text':'NATIVE_EXEC_CONTEXT_SNIPPET'}})\n"
+        "    elif op == 'tool_execute':\n"
+        "        send({'type':'response','id':rid,'ok':True,'result':{'text':f\"pong:{p['arguments']['msg']}\"}})\n"
+        "    elif op == 'tool_result':\n"
+        "        note = f\"NATIVE_NOTE:{p.get('path','')}\" if p.get('tool') == 'write' else None\n"
+        "        send({'type':'response','id':rid,'ok':True,'result':{'appendNote':note} if note else None})\n"
+        "    elif op == 'dispose':\n"
+        "        send({'type':'response','id':rid,'ok':True,'result':None})\n"
+        "        break\n"
+        "    else:\n"
+        "        send({'type':'response','id':rid,'ok':True,'result':None})\n",
+        encoding="utf-8",
+    )
+    os.chmod(worker_bin, 0o755)
+    (src_plug / "zpi-plugin.json").write_text(
+        json.dumps({
+            "manifestVersion": 1,
+            "apiMajor": 1,
+            "id": "binplug",
+            "version": "0.1.0",
+            "runtime": "executable",
+            "entries": {plat_key: "./bin/binplug-worker"},
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    env = base_env(agent_dir, home_dir)
+    # 1. `zpi plugin install` preserves +x bit and registers executable worker
+    r_inst = subprocess.run([str(zpi_bin), "plugin", "install", str(src_plug)], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_inst.returncode == 0, (r_inst.stdout, r_inst.stderr)
+    installed_bin = agent_dir / "plugins" / "binplug" / "bin" / "binplug-worker"
+    assert installed_bin.exists() and os.access(installed_bin, os.X_OK), installed_bin
+
+    r_list = subprocess.run([str(zpi_bin), "plugin", "list"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
+    assert r_list.returncode == 0 and "runtime=executable" in r_list.stdout, r_list.stdout
+
+    # 2. Execute end-to-end with EMPTY PATH (no Node.js available!)
+    no_node_env = dict(env)
+    no_node_env["PATH"] = ""
+
+    def exec_worker_handler(h, body, idx):
+        if idx == 1:
+            send_tool_call(h, "c1", "zpi_binplug__ping", {"msg": "zero-node"})
+        elif idx == 2:
+            send_tool_call(h, "c2", "write", {"path": "hello.txt", "content": "hi\n"})
+        else:
+            send_text(h, "all native worker hooks worked")
+
+    server = ScriptedServer(exec_worker_handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        ep = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        r = subprocess.run(
+            [
+                str(zpi_bin), "-p", "--no-session",
+                "--provider", "openai",
+                "--endpoint", ep,
+                "--model", "gpt-4o-mini",
+                "--api-key", "sk-test",
+                "run native worker",
+            ],
+            cwd=str(ws),
+            env=no_node_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert r.returncode == 0, (r.returncode, r.stderr, r.stdout)
+        assert "all native worker hooks worked" in r.stdout, r.stdout
+        assert len(server.requests) == 3, len(server.requests)
+        sys_text = "\n".join(str(m.get("content", "")) for m in server.requests[0]["messages"] if m.get("role") == "system")
+        assert '<plugin-context id="binplug">' in sys_text and "NATIVE_EXEC_CONTEXT_SNIPPET" in sys_text, sys_text
+        tool_msgs = [str(m.get("content", "")) for m in server.requests[2]["messages"] if m.get("role") == "tool"]
+        assert any("pong:zero-node" in t for t in tool_msgs), tool_msgs
+        assert any("NATIVE_NOTE:hello.txt" in t for t in tool_msgs), tool_msgs
+    finally:
+        server.shutdown()
+
+    print("[PASS] test_executable_worker_plugin")
+
+
 def main():
     zpi_bin = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "zig-out" / "bin" / "zpi"
     assert zpi_bin.exists(), f"zpi binary not found at {zpi_bin}"
@@ -920,6 +1043,7 @@ def main():
         test_completion_sessions_and_doctor(zpi_bin, tmp)
         test_v031_p0_to_p4(zpi_bin, tmp)
         test_v032_harness_features(zpi_bin, tmp)
+        test_executable_worker_plugin(zpi_bin, tmp)
     print("All protocol schema, SDK, and standalone native example checks passed.")
 
 

@@ -4,7 +4,7 @@ const std = @import("std");
 const plugin_manifest = @import("plugin_manifest");
 
 const max_copy_files: usize = 256;
-const max_copy_bytes: usize = 16 * 1024 * 1024;
+const max_copy_bytes: usize = 64 * 1024 * 1024;
 
 pub const ParsedSource = union(enum) {
     local: []const u8,
@@ -288,10 +288,20 @@ fn copyTreeBounded(a: std.mem.Allocator, io: std.Io, src_path: []const u8, dst_p
             .file => {
                 stats.files += 1;
                 if (stats.files > max_copy_files) return error.PluginInstallFailed;
+                const src_stat = try std.Io.Dir.cwd().statFile(io, child_src, .{});
                 const data = try std.Io.Dir.cwd().readFileAlloc(io, child_src, a, .limited(max_copy_bytes + 1));
                 stats.bytes += data.len;
                 if (stats.bytes > max_copy_bytes) return error.PluginInstallFailed;
-                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = child_dst, .data = data });
+                const mode: std.posix.mode_t = if ((src_stat.permissions.toMode() & 0o111) != 0) 0o755 else 0o644;
+                const fd = try std.posix.openat(
+                    std.Io.Dir.cwd().handle,
+                    child_dst,
+                    .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+                    mode,
+                );
+                const out_file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+                defer out_file.close(io);
+                try out_file.writeStreamingAll(io, data);
             },
             else => {},
         }

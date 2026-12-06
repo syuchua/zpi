@@ -3,12 +3,18 @@ const std = @import("std");
 pub const max_plugins = 8;
 const max_bytes = 32 * 1024;
 
+pub const Runtime = enum {
+    node,
+    executable,
+};
+
 pub const Manifest = struct {
     id: []const u8,
     version: []const u8,
     directory: []const u8,
     entry: []const u8,
     manifest_path: []const u8 = "",
+    runtime: Runtime = .node,
 
     /// Returns the canonical absolute path to persist in user settings.json:
     /// the plugin directory when the manifest uses the standard `zpi-plugin.json`
@@ -21,6 +27,37 @@ pub const Manifest = struct {
         return self.directory;
     }
 };
+
+pub fn hostPlatformKeys() []const []const u8 {
+    return comptime switch (@import("builtin").os.tag) {
+        .macos => switch (@import("builtin").cpu.arch) {
+            .aarch64 => &.{ "darwin-arm64", "macos-arm64" },
+            .x86_64 => &.{ "darwin-x64", "macos-x64" },
+            else => &.{},
+        },
+        .linux => switch (@import("builtin").cpu.arch) {
+            .aarch64 => &.{"linux-arm64"},
+            .x86_64 => &.{"linux-x64"},
+            else => &.{},
+        },
+        else => &.{},
+    };
+}
+
+fn validPlatformKey(key: []const u8) bool {
+    const allowed = [_][]const u8{
+        "darwin-arm64",
+        "darwin-x64",
+        "macos-arm64",
+        "macos-x64",
+        "linux-x64",
+        "linux-arm64",
+    };
+    for (allowed) |item| {
+        if (std.mem.eql(u8, key, item)) return true;
+    }
+    return false;
+}
 
 /// The caller supplies an invocation arena for the selected manifests.
 pub fn loadAll(a: std.mem.Allocator, io: std.Io, cwd: []const u8, paths: []const []const u8) ![]const Manifest {
@@ -53,9 +90,9 @@ fn validPath(path: []const u8) bool {
     return true;
 }
 
-fn validEntry(path: []const u8) bool {
+fn validRelativeEntry(path: []const u8, require_js_ext: bool) bool {
     if (!validPath(path) or path.len > 1024 or std.fs.path.isAbsolute(path)) return false;
-    if (!std.mem.endsWith(u8, path, ".mjs") and !std.mem.endsWith(u8, path, ".mts")) return false;
+    if (require_js_ext and !std.mem.endsWith(u8, path, ".mjs") and !std.mem.endsWith(u8, path, ".mts")) return false;
     if (std.mem.findScalar(u8, path, '\\') != null) return false;
     var components = std.mem.splitScalar(u8, path, '/');
     while (components.next()) |part| {
@@ -68,6 +105,10 @@ fn validEntry(path: []const u8) bool {
         if (byte == '/' or byte == '\\') return false;
     }
     return true;
+}
+
+fn validEntry(path: []const u8) bool {
+    return validRelativeEntry(path, true);
 }
 
 pub fn load(a: std.mem.Allocator, io: std.Io, cwd: []const u8, input: []const u8) !Manifest {
@@ -102,22 +143,83 @@ pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]
         apiMajor: u32,
         id: []const u8,
         version: []const u8,
-        entry: []const u8,
+        runtime: ?[]const u8 = null,
+        entry: ?[]const u8 = null,
+        entries: ?std.json.Value = null,
     };
     const raw = std.json.parseFromSliceLeaky(Raw, a, storage[0..size], .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidPluginManifest,
     };
     if (raw.manifestVersion != 1 or raw.apiMajor != 1) return error.UnsupportedPluginVersion;
-    if (!validName(raw.id) or raw.version.len > 64 or !validEntry(raw.entry)) return error.InvalidPluginManifest;
+    if (!validName(raw.id) or raw.version.len > 64) return error.InvalidPluginManifest;
     _ = std.SemanticVersion.parse(raw.version) catch return error.InvalidPluginManifest;
-    const entry_path = try std.fs.path.join(a, &.{ directory, raw.entry });
+
+    const runtime: Runtime = if (raw.runtime) |rt| blk: {
+        if (std.mem.eql(u8, rt, "node")) break :blk .node;
+        if (std.mem.eql(u8, rt, "executable")) break :blk .executable;
+        return error.InvalidPluginManifest;
+    } else .node;
+
+    const selected_entry: []const u8 = switch (runtime) {
+        .node => blk: {
+            if (raw.entries != null) return error.InvalidPluginManifest;
+            const e = raw.entry orelse return error.InvalidPluginManifest;
+            if (!validEntry(e)) return error.InvalidPluginManifest;
+            break :blk e;
+        },
+        .executable => blk: {
+            if (raw.entry) |e| {
+                if (!validRelativeEntry(e, false)) return error.InvalidPluginManifest;
+            }
+            var platform_match: ?[]const u8 = null;
+            if (raw.entries) |entries_val| {
+                if (entries_val != .object or entries_val.object.count() == 0) return error.InvalidPluginManifest;
+                var it = entries_val.object.iterator();
+                while (it.next()) |kv| {
+                    if (!validPlatformKey(kv.key_ptr.*)) return error.InvalidPluginManifest;
+                    if (kv.value_ptr.* != .string or !validRelativeEntry(kv.value_ptr.string, false)) {
+                        return error.InvalidPluginManifest;
+                    }
+                }
+                for (hostPlatformKeys()) |host_key| {
+                    if (entries_val.object.get(host_key)) |v| {
+                        platform_match = v.string;
+                        break;
+                    }
+                }
+            }
+            if (platform_match) |matched| break :blk matched;
+            if (raw.entry) |fallback| break :blk fallback;
+            if (raw.entries != null) return error.PluginPlatformUnsupported;
+            return error.InvalidPluginManifest;
+        },
+    };
+
+    const entry_path = try std.fs.path.join(a, &.{ directory, selected_entry });
     const entry = try dir.realPathFileAlloc(io, entry_path, a);
     if (!validPath(entry) or !std.mem.startsWith(u8, entry, directory) or entry.len <= directory.len or
         (directory.len > 1 and entry[directory.len] != '/')) return error.InvalidPluginEntry;
-    if ((!std.mem.endsWith(u8, entry, ".mjs") and !std.mem.endsWith(u8, entry, ".mts")) or
-        (try dir.statFile(io, entry, .{})).kind != .file) return error.InvalidPluginEntry;
-    return .{ .id = raw.id, .version = raw.version, .directory = directory, .entry = entry, .manifest_path = canonical };
+    const entry_stat = try dir.statFile(io, entry, .{});
+    if (entry_stat.kind != .file) return error.InvalidPluginEntry;
+    switch (runtime) {
+        .node => {
+            if (!std.mem.endsWith(u8, entry, ".mjs") and !std.mem.endsWith(u8, entry, ".mts")) {
+                return error.InvalidPluginEntry;
+            }
+        },
+        .executable => {
+            if ((entry_stat.permissions.toMode() & 0o111) == 0) return error.InvalidPluginEntry;
+        },
+    }
+    return .{
+        .id = raw.id,
+        .version = raw.version,
+        .directory = directory,
+        .entry = entry,
+        .manifest_path = canonical,
+        .runtime = runtime,
+    };
 }
 
 test "canonicalStoragePath preserves non-default manifest filenames" {
@@ -162,4 +264,63 @@ test "entry syntax rejects traversal and URL separators" {
         try std.testing.expect(!validEntry(path));
     }
     try std.testing.expect(validEntry("./sub/example.mts"));
+    try std.testing.expect(validRelativeEntry("./bin/zpi-lsp", false));
+    try std.testing.expect(!validRelativeEntry("../bin/zpi-lsp", false));
+}
+
+test "executable worker manifests resolve platform entries and require execute bit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // Create executable file (0o755) and non-executable file (0o644)
+    try tmp.dir.createDirPath(io, "bin");
+    const exec_path = try std.fs.path.join(a, &.{ cwd, "bin", "worker" });
+    {
+        const fd = try std.posix.openat(std.Io.Dir.cwd().handle, exec_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o755);
+        const f: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        defer f.close(io);
+        try f.writeStreamingAll(io, "#!/bin/sh\nexit 0\n");
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/noexec", .data = "#!/bin/sh\nexit 0\n" });
+
+    const host_key = hostPlatformKeys()[0];
+    const plat_manifest = try std.fmt.allocPrint(
+        a,
+        "{{\"manifestVersion\":1,\"apiMajor\":1,\"id\":\"bin-plug\",\"version\":\"0.1.0\",\"runtime\":\"executable\",\"entries\":{{\"{s}\":\"./bin/worker\"}}}}",
+        .{host_key},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = "zpi-plugin.json", .data = plat_manifest });
+    const loaded = try load(a, io, cwd, ".");
+    try std.testing.expectEqual(Runtime.executable, loaded.runtime);
+    try std.testing.expectEqualStrings("bin-plug", loaded.id);
+    try std.testing.expect(std.mem.endsWith(u8, loaded.entry, "/bin/worker"));
+
+    // Missing execute permission is rejected.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "noexec.json",
+        .data = "{\"manifestVersion\":1,\"apiMajor\":1,\"id\":\"noexec\",\"version\":\"0.1.0\",\"runtime\":\"executable\",\"entry\":\"./bin/noexec\"}",
+    });
+    try std.testing.expectError(error.InvalidPluginEntry, load(a, io, cwd, "./noexec.json"));
+
+    // Node runtime rejects `entries`.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad-node.json",
+        .data = "{\"manifestVersion\":1,\"apiMajor\":1,\"id\":\"bad-node\",\"version\":\"0.1.0\",\"entries\":{\"linux-x64\":\"./bin/worker\"}}",
+    });
+    try std.testing.expectError(error.InvalidPluginManifest, load(a, io, cwd, "./bad-node.json"));
+
+    // Unsupported platform key-only map returns PluginPlatformUnsupported.
+    const other_key = if (std.mem.eql(u8, host_key, "linux-x64")) "darwin-arm64" else "linux-x64";
+    const unsupported = try std.fmt.allocPrint(
+        a,
+        "{{\"manifestVersion\":1,\"apiMajor\":1,\"id\":\"other-plat\",\"version\":\"0.1.0\",\"runtime\":\"executable\",\"entries\":{{\"{s}\":\"./bin/worker\"}}}}",
+        .{other_key},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = "other.json", .data = unsupported });
+    try std.testing.expectError(error.PluginPlatformUnsupported, load(a, io, cwd, "./other.json"));
 }

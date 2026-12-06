@@ -49,7 +49,7 @@ pub const Hooks = struct {
 
 pub const LazyConfig = struct {
     node: []const u8,
-    script: []const u8,
+    script: ?[]const u8,
     cwd: []const u8,
     sandbox: sandbox.Config,
     manifest: Manifest,
@@ -109,30 +109,50 @@ pub const Worker = struct {
         };
     }
 
-    pub fn start(a: std.mem.Allocator, io: std.Io, node: []const u8, script: []const u8, cwd: []const u8, sb: sandbox.Config, manifest: Manifest, process_auth: agent.security.Authorization, load_auth: agent.security.Authorization, cancel: ?agent.model.Cancel) !Worker {
+    pub fn start(a: std.mem.Allocator, io: std.Io, node: []const u8, script: ?[]const u8, cwd: []const u8, sb: sandbox.Config, manifest: Manifest, process_auth: agent.security.Authorization, load_auth: agent.security.Authorization, cancel: ?agent.model.Cancel) !Worker {
         if (isCanceled(cancel)) return error.Canceled;
         if (!process_auth.result.allowed() or !load_auth.result.allowed()) return error.CapabilityDenied;
-        if ((std.Io.Dir.cwd().statFile(io, script, .{}) catch return error.PluginHostMissing).kind != .file) return error.PluginHostMissing;
         var config = sb;
         config.env_isolation = .strict;
-        // Do not forward even explicitly allowed credential variables to Node.
+        // Do not forward even explicitly allowed credential variables to plugin workers.
         config.env_allow = &.{};
-        const script_dir = std.fs.path.dirname(script) orelse return error.PluginHostMissing;
+
+        const child = switch (manifest.runtime) {
+            .node => blk: {
+                const host_script = script orelse return error.PluginHostMissing;
+                if ((std.Io.Dir.cwd().statFile(io, host_script, .{}) catch return error.PluginHostMissing).kind != .file) return error.PluginHostMissing;
+                const script_dir = std.fs.path.dirname(host_script) orelse return error.PluginHostMissing;
+                break :blk try sandbox.spawn(a, io, config, .{
+                    .argv = &.{ node, host_script, "--worker", manifest.id },
+                    .cwd = cwd,
+                    .pgid = 0,
+                    .stdin = .pipe,
+                    .stdout = .pipe,
+                    // Discard raw diagnostics, without a pipe that could block the child.
+                    .stderr = .ignore,
+                    .extra_read_paths = &.{ script_dir, manifest.directory },
+                });
+            },
+            .executable => blk: {
+                const st = std.Io.Dir.cwd().statFile(io, manifest.entry, .{}) catch return error.InvalidPluginEntry;
+                if (st.kind != .file or (st.permissions.toMode() & 0o111) == 0) return error.InvalidPluginEntry;
+                break :blk try sandbox.spawn(a, io, config, .{
+                    .argv = &.{ manifest.entry, "--worker", manifest.id },
+                    .cwd = cwd,
+                    .pgid = 0,
+                    .stdin = .pipe,
+                    .stdout = .pipe,
+                    .stderr = .ignore,
+                    .extra_read_paths = &.{manifest.directory},
+                });
+            },
+        };
         var self: Worker = .{
             .a = a,
             .io = io,
             .id = manifest.id,
             .started = true,
-            .child = try sandbox.spawn(a, io, config, .{
-                .argv = &.{ node, script, "--worker", manifest.id },
-                .cwd = cwd,
-                .pgid = 0,
-                .stdin = .pipe,
-                .stdout = .pipe,
-                // Discard raw diagnostics, without a pipe that could block the child.
-                .stderr = .ignore,
-                .extra_read_paths = &.{ script_dir, manifest.directory },
-            }),
+            .child = child,
         };
         errdefer self.deinit();
         for ([_]std.Io.File{ self.child.?.stdin.?, self.child.?.stdout.? }) |file| {
@@ -150,7 +170,7 @@ pub const Worker = struct {
         const cfg = self.lazy_config orelse return error.PluginUnavailable;
         var live = Worker.start(self.a, self.io, cfg.node, cfg.script, cfg.cwd, cfg.sandbox, cfg.manifest, cfg.process_auth, cfg.load_auth, cancel) catch |err| {
             self.faulted = true;
-            return if (err == error.FileNotFound) error.PluginNodeMissing else err;
+            return if (err == error.FileNotFound and cfg.manifest.runtime == .node) error.PluginNodeMissing else err;
         };
         self.child = live.child;
         live.child = null;

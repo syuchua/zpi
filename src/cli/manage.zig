@@ -634,7 +634,8 @@ pub fn runPlugin(
         for (list_val.?.array.items) |item| {
             if (item != .string) continue;
             if (plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), item.string)) |m| {
-                try writer.print("  {s}  v{s}  ({s})  entry={s}\n", .{ m.id, m.version, m.canonicalStoragePath(), std.fs.path.basename(m.entry) });
+                const rt_suffix = if (m.runtime == .executable) "  runtime=executable" else "";
+                try writer.print("  {s}  v{s}  ({s})  entry={s}{s}\n", .{ m.id, m.version, m.canonicalStoragePath(), std.fs.path.basename(m.entry), rt_suffix });
             } else |err| {
                 try writer.print("  <invalid: {s}>  {s}\n", .{ @errorName(err), item.string });
             }
