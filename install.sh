@@ -31,11 +31,10 @@ fi
 
 banner() {
     printf '\n'
-    printf '  %s____  ____  ___%s\n' "$c_amber$c_bold" "$c_reset"
-    printf ' %s|__ / |  _ \\|_ _|%s   %szpi installer%s\n' "$c_amber$c_bold" "$c_reset" "$c_bold" "$c_reset"
-    printf '  %s/ /  | |_) || |%s    %sNative Zig Terminal Coding Agent%s\n' "$c_amber$c_bold" "$c_reset" "$c_dim" "$c_reset"
-    printf ' %s/___| |  __/|___|%s   %shttps://zpi.yuchu.me%s\n' "$c_amber$c_bold" "$c_reset" "$c_dim" "$c_reset"
-    printf '       %s|_|%s\n\n' "$c_amber$c_bold" "$c_reset"
+    printf '  %s▀▀▀▀▀█  █████▄  ▀█▀%s   %szpi installer%s\n' "$c_amber$c_bold" "$c_reset" "$c_bold" "$c_reset"
+    printf '  %s   ▄█▀  ██  ██   █ %s   %sNative Zig Terminal Coding Agent%s\n' "$c_amber$c_bold" "$c_reset" "$c_dim" "$c_reset"
+    printf '  %s ▄█▀    █████▀   █ %s   %shttps://zpi.yuchu.me%s\n' "$c_amber$c_bold" "$c_reset" "$c_dim" "$c_reset"
+    printf '  %s█▄▄▄▄▄  ██      ▄█▄%s\n\n' "$c_amber$c_bold" "$c_reset"
 }
 
 step() {

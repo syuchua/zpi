@@ -477,13 +477,12 @@ fn renderStartupBanner(io: std.Io, output: std.Io.File, submit: Submit, th: them
     lines += 1;
 
     const logo = [_][]const u8{
-        " ____  ____  ___",
-        "|__ / |  _ \\|_ _|",
-        " / /  | |_) || |",
-        "/___| |  __/|___|",
-        "      |_|",
+        "▀▀▀▀▀█  █████▄  ▀█▀",
+        "   ▄█▀  ██  ██   █ ",
+        " ▄█▀    █████▀   █ ",
+        "█▄▄▄▄▄  ██      ▄█▄",
     };
-    const logo_width = 16;
+    const logo_width = 19;
     if (sz.col > logo_width and sz.row >= 20) {
         for (logo) |row| {
             try th.paint(&out, a, theme.Theme.accent, row);

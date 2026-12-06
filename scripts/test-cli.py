@@ -2900,7 +2900,7 @@ def check_resume_picker(root, environment):
         expect(b'first task alpha')
         expect(b'alpha answer')
         ready = expect(b'\x1b[?2004h')
-        assert b'|__ / |  _ \\|_ _|' not in transcript[:ready], bytes(transcript[:ready])
+        assert '   ▄█▀  ██  ██   █ '.encode() not in transcript[:ready], bytes(transcript[:ready])
         assert b'[Tools]' not in transcript[:ready], bytes(transcript[:ready])
         s = len(transcript)
         os.write(master, b'/resume --list\n')
@@ -3804,7 +3804,7 @@ def check_fullscreen_viewport(root, environment, server):
             assert rem > 0, ('fresh fullscreen startup timed out', bytes(fresh_buf[-2000:]))
             if select.select([fresh_master], [], [], rem)[0]:
                 fresh_buf.extend(os.read(fresh_master, 16384))
-        assert b'____  ____  ___' in fresh_buf and b'fullscreen-fixture' in fresh_buf, fresh_buf
+        assert '▀▀▀▀▀█  █████▄  ▀█▀'.encode() in fresh_buf and b'fullscreen-fixture' in fresh_buf, fresh_buf
         assert b'Ctrl-C interrupt' in fresh_buf and b'[Tools]' in fresh_buf, fresh_buf
         assert b'\x1b]7501;state=idle:app=zpi\x1b\\' in fresh_buf, fresh_buf
     finally:
@@ -4025,7 +4025,7 @@ def check_fullscreen_viewport(root, environment, server):
         frame, pos = frame_with(b'initial assistant', 0, editor_row=36)
         # Resuming a session does not reprint the startup logo/hints, and when
         # the restored transcript fits on screen it does not pin a duplicate user header.
-        assert b'____  ____  ___' not in frame and b'[Skills]' not in frame, frame
+        assert '▀▀▀▀▀█  █████▄  ▀█▀'.encode() not in frame and b'[Skills]' not in frame, frame
         rows = frame.split(b'\n')
         assert '─'.encode() * 16 in rows[36], frame
         assert b'queue-fixture/queue-model' in rows[-2], frame
