@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/syuchua/zpi/docs/spec/zpi-plugin-manifest.schema.json",
+  "title": "Zpi Plugin Manifest v1",
+  "description": "Schema for zpi-plugin.json loaded by `zpi --plugin`, `zpi plugin add`, and user settings.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["manifestVersion", "apiMajor", "id", "version", "entry"],
+  "properties": {
+    "manifestVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Manifest format version. Must be 1."
+    },
+    "apiMajor": {
+      "type": "integer",
+      "const": 1,
+      "description": "Target Zpi Plugin API major version. Must be 1."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,23}$",
+      "minLength": 1,
+      "maxLength": 24,
+      "description": "Unique plugin identifier used to namespace tools (`zpi_<id>__<tool>`) and commands (`/plugin:<id>:<cmd>`)."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$",
+      "minLength": 5,
+      "maxLength": 64,
+      "description": "Strict three-component SemVer string for diagnostics."
+    },
+    "entry": {
+      "type": "string",
+      "pattern": "^(\\./)?([A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\\.(mjs|mts)$",
+      "minLength": 5,
+      "maxLength": 1024,
+      "not": {
+        "pattern": "(^|/)\\.\\.(/|$)|\\\\|%2[fF]|%5[cC]"
+      },
+      "description": "Relative path to the plugin ESM (.mjs, Node 20+) or TypeScript (.mts, Node 22.18+/24+) entrypoint inside the manifest directory."
+    }
+  }
+}

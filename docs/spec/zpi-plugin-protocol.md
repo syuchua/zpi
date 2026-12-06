@@ -1,6 +1,6 @@
 # Zpi plugin worker protocol v1
 
-**Status: proposed for the v0.2.5 plugin contract; implementation and conformance gates are still in progress. The protocol is not frozen.** The transport is for the first-party Zpi JS/TS API in [plugin contract](zpi-plugin-contract.md), not pi SDK wire compatibility. It is a local child-process protocol, not a sandbox. Use standard input and output only for protocol frames; child stderr is separately drained and never forwarded verbatim to users.
+**Status: v1.0 wire specification (active).** The transport serves the first-party Zpi JS/TS API in [plugin contract](zpi-plugin-contract.md), not pi SDK wire compatibility. It is a local child-process protocol, not a sandbox. Plain `.mjs` plugins require Node **20.0.0+**; native `.mts` TypeScript plugins require Node **22.18+ / 24+** (checked during `setup`). Use standard input and output only for protocol frames; child stderr is separately drained and never forwarded verbatim to users.
 
 ## Negotiation and framing
 
@@ -24,8 +24,10 @@ Host requests:
 {"type":"request","id":2,"op":"session_open","payload":{"session":{"id":"opaque-run-id","cwd":"/work"},"reason":"startup"}}
 {"type":"request","id":3,"op":"tool_execute","payload":{"name":"greet","callId":"call-1","arguments":{"name":"Ada"},"session":{"id":"opaque-run-id","cwd":"/work"}}}
 {"type":"request","id":4,"op":"command_execute","payload":{"name":"about","arguments":"details","session":{"id":"opaque-run-id","cwd":"/work"}}}
-{"type":"request","id":5,"op":"session_close","payload":{"session":{"id":"opaque-run-id","cwd":"/work"},"reason":"exit"}}
-{"type":"request","id":6,"op":"dispose","payload":{}}
+{"type":"request","id":5,"op":"tool_result","payload":{"session":{"id":"opaque-run-id","cwd":"/work"},"tool":"read","isError":false,"summary":"..."}}
+{"type":"request","id":6,"op":"turn_end","payload":{"session":{"id":"opaque-run-id","cwd":"/work"},"reason":"stop","hasToolCalls":true}}
+{"type":"request","id":7,"op":"session_close","payload":{"session":{"id":"opaque-run-id","cwd":"/work"},"reason":"exit"}}
+{"type":"request","id":8,"op":"dispose","payload":{}}
 ```
 
 Worker responses:
@@ -38,7 +40,7 @@ Worker responses:
 
 `setup` is the first operation and runs once. It executes the default export and returns buffered registration metadata on success. The parent validates the catalog before publication. Tool and command requests address local registration names and carry the currently open session ID. A successful setup permits one session at a time. The scope opens when `session_open` settles and clears when `session_close` settles, including when an observer throws. A missing observer returns `result:null`.
 
-The parent may send `dispose` after setup failure, registration rollback or session close. The worker attempts any registered disposal callback once, flushes its response and exits. Successful `session_open`, `session_close` and `dispose` responses carry `result:null`. Tool and command results follow the author API.
+The parent may send `dispose` after setup failure, registration rollback or session close. The worker attempts any registered disposal callback once, flushes its response and exits. Successful `session_open`, `session_close`, `turn_end`, `tool_result`, and `dispose` responses carry `result:null`. Concurrent host tool completions are serialized by the host before dispatching `tool_result` to a worker so at most one request is ever in flight per worker. Tool and command results follow the author API.
 
 A response carries either `ok:true` and `result` or `ok:false` and `error.code`. Worker error codes are `SETUP_FAILED`, `HANDLER_FAILED`, `INVALID_RESULT` and `CANCELED`. Map the first three to `PluginSetupFailed`, `PluginHandlerFailed` and `PluginInvalidResult`. Accept `CANCELED` only for a request the parent has canceled; it confirms draining, not a new user-visible outcome. Use `PluginProtocolFault` for invalid running-worker records, `PluginUnavailable` when a disabled contribution is addressed, and `PluginCleanupFailed` for a failed reap. The parent generates fixed user-facing messages from the operation and code.
 

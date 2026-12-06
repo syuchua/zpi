@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zpi-rpc-sdk"
+version = "0.1.0"
+description = "Zero-dependency Python client for Zpi JSONL RPC (v1.1+)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["zpi_rpc_sdk*"]

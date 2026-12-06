@@ -758,8 +758,10 @@ pub fn runPlugin(
         );
         const entry_src = if (use_ts)
             try std.fmt.allocPrint(a,
-                \\export default function setup(api: any): void {{
-                \\  api.tool({{
+                \\import type {{ PluginApi }} from './zpi-plugin.d.ts';
+                \\
+                \\export default function setup(api: PluginApi): void {{
+                \\  api.tool<{{ message?: string }}>({{
                 \\    name: 'ping',
                 \\    description: 'Example tool from {s}',
                 \\    parameters: {{
@@ -767,7 +769,7 @@ pub fn runPlugin(
                 \\      properties: {{ message: {{ type: 'string' }} }},
                 \\      additionalProperties: false,
                 \\    }},
-                \\    run: ({{ message }}: {{ message?: string }}) => ({{
+                \\    run: ({{ message }}) => ({{
                 \\      text: `${{message ?? 'pong'}} (from {s})`,
                 \\    }}),
                 \\  }});
@@ -775,7 +777,7 @@ pub fn runPlugin(
                 \\  api.command({{
                 \\    name: 'status',
                 \\    description: 'Show status for {s}',
-                \\    run: (args: string) => ({{ text: `{s} ready${{args ? `: ${{args}}` : ''}}` }}),
+                \\    run: (args) => ({{ text: `{s} ready${{args ? `: ${{args}}` : ''}}` }}),
                 \\  }});
                 \\}}
                 \\
@@ -807,6 +809,10 @@ pub fn runPlugin(
 
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest_path, .data = manifest_json });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = entry_src });
+        if (use_ts) {
+            const dts_path = try std.fs.path.join(a, &.{ target_dir, "zpi-plugin.d.ts" });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dts_path, .data = plugin_dts_template });
+        }
         try writer.print("Initialized Zpi plugin '{s}' in {s} (entry: {s})\nNext: zpi plugin add {s}\n", .{ plugin_id, target_dir, entry_name, target_dir });
         return;
     }
@@ -1329,6 +1335,40 @@ const plugin_help =
     \\  zpi plugin init <dir> [--id NAME] [--ts]
     \\
     \\Plugins are stored in ~/.zpi/agent/settings.json ("plugins") and loaded in isolated Node workers.
+    \\
+;
+
+const plugin_dts_template =
+    \\export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+    \\export type JsonSchema = { [key: string]: JsonValue };
+    \\export type SessionReason = 'startup' | 'new' | 'resume' | 'exit';
+    \\export interface SessionView { readonly id: string; readonly cwd: string; }
+    \\export interface SessionContext { readonly session: SessionView; }
+    \\export interface OperationContext extends SessionContext { readonly signal: AbortSignal; progress(text: string): void; }
+    \\export interface ToolResult { text: string; details?: JsonValue; }
+    \\export interface CommandResult { text: string; }
+    \\export interface ToolDefinition<Args extends Record<string, JsonValue> = Record<string, JsonValue>> {
+    \\  name: string;
+    \\  description: string;
+    \\  parameters: JsonSchema & { type: 'object' };
+    \\  run(args: Args, context: OperationContext): ToolResult | Promise<ToolResult>;
+    \\}
+    \\export interface CommandDefinition {
+    \\  name: string;
+    \\  description: string;
+    \\  run(argumentsText: string, context: OperationContext): CommandResult | Promise<CommandResult>;
+    \\}
+    \\export interface TurnEndEvent { readonly reason: string; readonly hasToolCalls: boolean; }
+    \\export interface ToolResultEvent { readonly tool: string; readonly isError: boolean; readonly summary: string; }
+    \\export interface PluginApi {
+    \\  tool<Args extends Record<string, JsonValue> = Record<string, JsonValue>>(definition: ToolDefinition<Args>): void;
+    \\  command(definition: CommandDefinition): void;
+    \\  on(event: 'session_open', handler: (event: { readonly reason: 'startup' | 'new' | 'resume' }, context: SessionContext) => void | Promise<void>): void;
+    \\  on(event: 'session_close', handler: (event: { readonly reason: 'new' | 'resume' | 'exit' }, context: SessionContext) => void | Promise<void>): void;
+    \\  on(event: 'turn_end', handler: (event: TurnEndEvent, context: SessionContext) => void | Promise<void>): void;
+    \\  on(event: 'tool_result', handler: (event: ToolResultEvent, context: SessionContext) => void | Promise<void>): void;
+    \\  onDispose(handler: () => void | Promise<void>): void;
+    \\}
     \\
 ;
 

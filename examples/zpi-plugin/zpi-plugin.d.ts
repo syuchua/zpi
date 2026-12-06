@@ -50,7 +50,7 @@ export interface ToolResultEvent {
 }
 
 export interface PluginApi {
-  tool(definition: ToolDefinition): void;
+  tool<Args extends Record<string, JsonValue> = Record<string, JsonValue>>(definition: ToolDefinition<Args>): void;
   command(definition: CommandDefinition): void;
   on(event: 'session_open', handler: (event: { readonly reason: 'startup' | 'new' | 'resume' }, context: SessionContext) => void | Promise<void>): void;
   on(event: 'session_close', handler: (event: { readonly reason: 'new' | 'resume' | 'exit' }, context: SessionContext) => void | Promise<void>): void;
@@ -58,3 +58,5 @@ export interface PluginApi {
   on(event: 'tool_result', handler: (event: ToolResultEvent, context: SessionContext) => void | Promise<void>): void;
   onDispose(handler: () => void | Promise<void>): void;
 }
+
+export type PluginSetup = (api: PluginApi) => void | Promise<void>;

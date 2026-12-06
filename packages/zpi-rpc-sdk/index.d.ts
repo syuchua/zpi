@@ -75,6 +75,97 @@ export interface SubagentSummary {
   sessionId?: string;
 }
 
+export interface UsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+export interface ApprovalRequestEvent {
+  type: 'approval_request';
+  requestId: string;
+  capability: string;
+  source: string;
+  targetKind: string;
+  target?: string;
+  scopeOptions: ApprovalDecision[];
+}
+
+export interface TurnStartEvent {
+  type: 'turn_start';
+  turnId: string;
+}
+
+export interface TurnEndEvent {
+  type: 'turn_end';
+  turnId: string;
+  aborted: boolean;
+  elapsedMs: number;
+  stopReason?: string;
+  usage: UsageSummary;
+}
+
+export interface ProviderEventFrame {
+  type: 'provider_event';
+  event: Record<string, unknown>;
+}
+
+export interface ToolExecutionStartEvent {
+  type: 'tool_execution_start';
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface ToolExecutionUpdateEvent {
+  type: 'tool_execution_update';
+  id: string;
+  name: string;
+  result: { text: string; is_error: boolean; details?: unknown };
+}
+
+export interface ToolExecutionEndEvent {
+  type: 'tool_execution_end';
+  id: string;
+  result: { text: string; is_error: boolean; details?: unknown };
+}
+
+export interface GoalUpdateEvent {
+  type: 'goal_update';
+  phase: string;
+  iteration: number;
+  maxIterations: number;
+  detail?: string;
+}
+
+export interface PluginDiagnosticEvent {
+  type: 'plugin_diagnostic';
+  pluginId: string;
+  phase: string;
+  code: string;
+}
+
+export type ZpiRpcEvent =
+  | ApprovalRequestEvent
+  | TurnStartEvent
+  | TurnEndEvent
+  | ProviderEventFrame
+  | ToolExecutionStartEvent
+  | ToolExecutionUpdateEvent
+  | ToolExecutionEndEvent
+  | GoalUpdateEvent
+  | PluginDiagnosticEvent
+  | { type: string; [key: string]: unknown };
+
+export interface PromptAndWaitResult {
+  response: Record<string, unknown>;
+  turnEnd: TurnEndEvent | { type: 'agent_settled'; aborted: boolean } | null;
+  text: string;
+  events: ZpiRpcEvent[];
+}
+
 export class ZpiRpcError extends Error {
   code: string;
   command: string;
@@ -110,7 +201,13 @@ export class ZpiRpcClient extends EventEmitter {
   rewind(options?: { target?: string; branch?: boolean }): Promise<{ message: string; activeLeaf?: string }>;
   exportSession(path?: string): Promise<{ path: string }>;
   listSubagents(): Promise<{ subagents: SubagentSummary[] }>;
-  waitForTurnEnd(timeoutMs?: number): Promise<Record<string, unknown>>;
+  onApproval(handler: (request: ApprovalRequestEvent) => ApprovalDecision | Promise<ApprovalDecision>): () => void;
+  promptAndWait(
+    message: string,
+    options?: { images?: Array<{ mimeType: string; data: string }>; streamingBehavior?: 'reject' | 'steer' },
+    timeoutMs?: number,
+  ): Promise<PromptAndWaitResult>;
+  waitForTurnEnd(timeoutMs?: number): Promise<TurnEndEvent | { type: 'agent_settled'; aborted: boolean }>;
   close(timeoutMs?: number): Promise<void>;
 }
 

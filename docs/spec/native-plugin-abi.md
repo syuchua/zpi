@@ -64,6 +64,19 @@ The first SDK targets Zig and C, with Rust supported by the same C contract. Cla
 6. Run fixtures on macOS and Linux. Cross-compilation is additional evidence, not a replacement for execution.
 7. Freeze ABI v1 after these tests pass; preserve compatible struct prefixes and reserve breaking changes for a major version. Binary IPC and shared-memory delivery remain separate optional gates; native ABI completion does not require them.
 
+## Stability & versioning boundaries
+
+Before freezing a long-term ABI v1, the table below records what is currently implemented and tested across macOS and Linux versus what remains provisional or deferred. Standalone minimal examples for C and Zig are published under [`examples/zpi-native-plugin`](../../examples/zpi-native-plugin/).
+
+| Area | Current status | Notes |
+| --- | --- | --- |
+| Headers (`include/zpi_plugin.h`, `include/zpi_plugin_runtime.h`) | Provisional v1 layout | Prefix-compatible struct size negotiation (`struct_size`, `reserved == 0`, `required_capabilities`) is enforced and tested |
+| Entry symbol (`zpi_plugin_descriptor_v1`) | Provisional v1 | Descriptor-first validation before `create`; optional trailing `name` span |
+| Typed values (`zpi_value`, `zpi_owned_value`) | Implemented & bounded | Producer-side `release(context)` ownership, UTF-8/duplicate-key/depth/node validation, exact JSON number lexeme support |
+| Serial tool execution (`start` / `poll` / `cancel` / `destroy`) | Implemented & tested | Cooperative cancel + drain; fail-closed module retention if an operation cannot be drained |
+| Commands, lifecycle hooks, providers, concurrent polling | Deferred | Outside the current tool-only ABI; use JS/TS plugins or MCP until a future native ABI RFC lands |
+| Rust interoperability | Unverified | Header is `#[repr(C)]`-compatible by design, but not claimed tested until a Rust fixture passes CI |
+
 ## Benchmark contract
 
 Compare host only, host plus an idle native plugin, and an equivalent optional TypeScript compatibility host. Measure cold start/load time, process-tree steady/peak memory, no-op invocation p50/p95, throughput, serialization/allocation counts, payload sizes and repeated load/shutdown behavior. Within the native host compare JSON-string callbacks against typed views using identical logical data, including tiny arguments, nested objects, text deltas and large byte buffers. For future IPC compare inline binary messages to shared blobs including mapping/control/synchronization overhead, concurrent load, backpressure and worker crash cleanup.

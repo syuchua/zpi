@@ -135,6 +135,58 @@ export class ZpiRpcClient extends EventEmitter {
   exportSession(path) { return this.request('export_session', path ? { path } : {}); }
   listSubagents() { return this.request('list_subagents'); }
 
+  /**
+   * Register an automatic handler for interactive `approval_request` events.
+   * Returns an unsubscribe function. Handler exceptions fail closed as `'deny'`.
+   */
+  onApproval(handler) {
+    const listener = async (req) => {
+      let decision = 'deny';
+      try {
+        const res = await handler(req);
+        if (res === 'allow_once' || res === 'allow_session' || res === 'deny') {
+          decision = res;
+        }
+      } catch {
+        decision = 'deny';
+      }
+      try {
+        await this.approvalResponse(req.requestId, decision);
+      } catch {
+        // Ignore if the request was already aborted or process closed.
+      }
+    };
+    this.on('approval_request', listener);
+    return () => this.off('approval_request', listener);
+  }
+
+  /**
+   * Submit a prompt and collect all events and streamed assistant text until
+   * `turn_end` or `agent_settled`.
+   */
+  async promptAndWait(message, options = {}, timeoutMs = 120000) {
+    const events = [];
+    let text = '';
+    const onEvent = (ev) => {
+      events.push(ev);
+      if (ev.type === 'provider_event' && ev.event && typeof ev.event.text_delta === 'string') {
+        text += ev.event.text_delta;
+      }
+    };
+    this.on('event', onEvent);
+    try {
+      const turnPromise = this.waitForTurnEnd(timeoutMs);
+      const response = await this.prompt(message, options);
+      if (response && (response.disposition === 'handled' || response.disposition === 'steered')) {
+        return { response, turnEnd: null, text, events };
+      }
+      const turnEnd = await turnPromise;
+      return { response, turnEnd, text, events };
+    } finally {
+      this.off('event', onEvent);
+    }
+  }
+
   /** Wait for the next terminal turn event (`turn_end` or `agent_settled`). */
   waitForTurnEnd(timeoutMs = 120000) {
     return new Promise((resolve, reject) => {

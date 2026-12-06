@@ -403,6 +403,10 @@ pub fn build(b: *std.Build) void {
     b.installFile("scripts/zpi-plugin-host.mjs", "share/zpi/zpi-plugin-host.mjs");
     b.installDirectory(.{ .source_dir = b.path("examples/zpi-plugin"), .install_dir = .{ .custom = "share/zpi/examples/zpi-plugin" }, .install_subdir = "" });
     b.installDirectory(.{ .source_dir = b.path("examples/zpi-memory-plugin"), .install_dir = .{ .custom = "share/zpi/examples/zpi-memory-plugin" }, .install_subdir = "" });
+    b.installDirectory(.{ .source_dir = b.path("examples/zpi-native-plugin"), .install_dir = .{ .custom = "share/zpi/examples/zpi-native-plugin" }, .install_subdir = "" });
+    b.installDirectory(.{ .source_dir = b.path("packages/zpi-plugin-sdk"), .install_dir = .{ .custom = "share/zpi/packages/zpi-plugin-sdk" }, .install_subdir = "" });
+    b.installDirectory(.{ .source_dir = b.path("packages/zpi-rpc-sdk"), .install_dir = .{ .custom = "share/zpi/packages/zpi-rpc-sdk" }, .install_subdir = "" });
+    b.installDirectory(.{ .source_dir = b.path("packages/zpi-rpc-sdk-py"), .install_dir = .{ .custom = "share/zpi/packages/zpi-rpc-sdk-py" }, .install_subdir = "" });
     b.installFile("include/zpi_plugin.h", "include/zpi_plugin.h");
     b.installFile("include/zpi_plugin_runtime.h", "include/zpi_plugin_runtime.h");
 
