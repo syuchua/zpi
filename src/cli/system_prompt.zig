@@ -9,10 +9,14 @@ pub fn resolve(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const
     if (input.len > max_bytes) return error.SystemPromptTooLarge;
     if (!std.unicode.utf8ValidateSlice(input) or std.mem.indexOfScalar(u8, input, 0) != null) return error.InvalidSystemPrompt;
     if (input.len == 0) return a.dupe(u8, "");
+    if (std.mem.indexOfAny(u8, input, "\r\n") != null) return a.dupe(u8, input);
     const expanded = if (std.mem.eql(u8, input, "~")) try a.dupe(u8, home orelse return error.MissingHome) else if (std.mem.startsWith(u8, input, "~/")) try std.fs.path.join(a, &.{ home orelse return error.MissingHome, input[2..] }) else try a.dupe(u8, input);
     defer a.free(expanded);
     const path = try std.fs.path.resolveAlloc(a, &.{ cwd, expanded });
     defer a.free(path);
+    // Avoid calling statFile on paths exceeding POSIX PATH_MAX or NAME_MAX:
+    // Zig 0.17's Linux dirStatFileLinux treats statx ENAMETOOLONG as error.Unexpected.
+    if (!isStatSafePath(path)) return a.dupe(u8, input);
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NameTooLong, error.NotDir => return a.dupe(u8, input),
         else => return err,
@@ -41,6 +45,15 @@ pub fn compose(a: std.mem.Allocator, base: []const u8, additions: []const []cons
     }
     return out.toOwnedSlice(a);
 }
+fn isStatSafePath(path: []const u8) bool {
+    if (path.len == 0 or path.len >= std.fs.max_path_bytes) return false;
+    var it = std.mem.splitScalar(u8, path, std.fs.path.sep);
+    while (it.next()) |component| {
+        if (component.len > 255) return false;
+    }
+    return true;
+}
+
 fn append(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
     if (text.len > max_bytes - out.items.len) return error.SystemPromptTooLarge;
     try out.appendSlice(a, text);
@@ -93,4 +106,27 @@ test "system prompts reject invalid files and excessive composed content" {
     defer a.free(oversized);
     @memset(oversized, 'x');
     try std.testing.expectError(error.SystemPromptTooLarge, resolve(a, std.testing.io, dir, null, oversized));
+}
+
+test "long single-segment and multiline literal prompts bypass statFile cleanly" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    defer a.free(cwd);
+    const dir = try std.fs.path.resolveAlloc(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir);
+
+    const long_segment = try a.alloc(u8, 320);
+    defer a.free(long_segment);
+    @memset(long_segment, 'a');
+    const resolved_long = try resolve(a, std.testing.io, dir, null, long_segment);
+    defer a.free(resolved_long);
+    try std.testing.expectEqualStrings(long_segment, resolved_long);
+
+    const schema_instruction =
+        "Structured output requirement: Your FINAL response must be a single valid JSON value conforming strictly to the following JSON Schema. Output ONLY raw JSON with no surrounding prose, commentary, or markdown fences.\n\n<output-schema>\n{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"}}}\n</output-schema>";
+    const resolved_multiline = try resolve(a, std.testing.io, dir, null, schema_instruction);
+    defer a.free(resolved_multiline);
+    try std.testing.expectEqualStrings(schema_instruction, resolved_multiline);
 }

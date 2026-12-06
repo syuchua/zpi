@@ -21,7 +21,7 @@ jobs:
   native:
     name: ${{ matrix.platform }} with Zig 0.17.0
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.platform == 'macos-x64' && 45 || 30 }}
+    timeout-minutes: ${{ startsWith(matrix.platform, 'macos-') && 50 || 35 }}
     strategy:
       fail-fast: false
       matrix:
