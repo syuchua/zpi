@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zpi — Native Zig Terminal Coding Agent</title>
+  <meta name="description" content="Zpi is a standalone terminal coding agent written in Zig 0.17.0. 2.73 ms startup, 2.16 MiB RSS, OS sandboxing, native TUI, and zero-Node Zig plugins." />
+  <meta property="og:title" content="Zpi — Native Zig Terminal Coding Agent" />
+  <meta property="og:description" content="4.17 MB single binary · 2.73 ms startup · 2.16 MiB RSS · Pure-Zig LSP & Memory plugins." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://zpi.yuchu.me/" />
+  <meta property="og:image" content="https://zpi.yuchu.me/og-card.svg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <div class="ambient"></div>
+
+  <header>
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <img class="brand-logo" src="/favicon.svg" alt="Zpi" width="30" height="30" />
+        <span>zpi</span>
+        <span class="brand-ver">v0.3.5</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#benchmarks" data-i18n="nav.bench">Benchmarks</a>
+        <a href="#features" data-i18n="nav.feat">Architecture</a>
+        <a href="#plugins" data-i18n="nav.plugins">Plugins</a>
+        <a href="#quickstart" data-i18n="nav.quickstart">Quickstart</a>
+        <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="btn-ghost" id="langToggle" type="button">中文</button>
+        <a class="btn-primary" href="#install" data-i18n="nav.cta">Install v0.3.5</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Hero -->
+    <section class="hero" id="install">
+      <a class="pill" href="https://github.com/syuchua/zpi/releases/tag/v0.3.5" target="_blank" rel="noopener">
+        <span class="pill-dot"></span>
+        <span data-i18n="hero.pill">v0.3.5 Released · Pure Zig 0.17.0 · Native Executable Worker Plugins</span>
+      </a>
+      <h1 data-i18n="hero.title">The terminal coding agent built for native speed.</h1>
+      <p class="hero-sub" data-i18n="hero.sub">
+        Single standalone Zig executable (4.17 MB). 2.73 ms startup, 2.16 MiB peak RSS, OS-level sandboxing, fullscreen Zig TUI, and zero-Node official LSP &amp; Memory plugins.
+      </p>
+
+      <div class="install-wrap">
+        <div class="install-tabs" role="tablist">
+          <button class="install-tab active" data-install="curl" type="button">curl (macOS / Linux)</button>
+          <button class="install-tab" data-install="source" type="button">Build from Source</button>
+          <button class="install-tab" data-install="update" type="button">Self-Update</button>
+        </div>
+        <div class="install-bar">
+          <div class="install-cmd">
+            <span class="prompt">$</span><code id="installCode">curl -fsSL https://raw.githubusercontent.com/syuchua/zpi/main/install.sh | bash</code>
+          </div>
+          <button class="copy-btn" id="copyInstallBtn" type="button">Copy</button>
+        </div>
+      </div>
+
+      <div class="hero-meta">
+        <span>macOS arm64 / x64</span>
+        <span>·</span>
+        <span>Linux glibc &amp; musl</span>
+        <span>·</span>
+        <span>SHA-256 Verified</span>
+        <span>·</span>
+        <span>Zero Node.js Runtime</span>
+      </div>
+
+      <!-- 4 Key Metric Highlights -->
+      <div class="kpi-row">
+        <div class="kpi-card">
+          <div class="kpi-value">2.73 <small>ms</small></div>
+          <div class="kpi-label" data-i18n="kpi.1.lbl">CLI --help Startup (p50)</div>
+          <div class="kpi-delta" data-i18n="kpi.1.delta">19.3× faster than Claude · 50.4× vs pi</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-value">2.16 <small>MiB</small></div>
+          <div class="kpi-label" data-i18n="kpi.2.lbl">Peak Memory RSS</div>
+          <div class="kpi-delta" data-i18n="kpi.2.delta">40×+ smaller than OpenCode &amp; Claude</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-value">4.17 <small>MB</small></div>
+          <div class="kpi-label" data-i18n="kpi.3.lbl">Standalone Binary Size</div>
+          <div class="kpi-delta" data-i18n="kpi.3.delta">64×–94× smaller than Codex / Claude</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-value">459 <small>KB</small></div>
+          <div class="kpi-label" data-i18n="kpi.4.lbl">Official Zig LSP Plugin</div>
+          <div class="kpi-delta" data-i18n="kpi.4.delta">Zero Node.js · SHA-256 verified</div>
+        </div>
+      </div>
+
+      <!-- Interactive TUI Showcase -->
+      <div class="terminal-shell">
+        <div class="terminal-topbar">
+          <div class="window-dots">
+            <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+            <span class="term-title">zpi — ~/workspace/zpi</span>
+          </div>
+          <div class="demo-tabs">
+            <button class="demo-tab active" data-demo="lsp" type="button">LSP Hook</button>
+            <button class="demo-tab" data-demo="memory" type="button">Native Memory</button>
+            <button class="demo-tab" data-demo="subagent" type="button">Subagents</button>
+            <button class="demo-tab" data-demo="sandbox" type="button">OS Sandbox</button>
+            <button class="demo-tab" data-demo="goal" type="button">/goal --verify</button>
+          </div>
+        </div>
+        <div class="terminal-body" id="terminalOutput"></div>
+        <div class="terminal-footer">
+          <div><span class="badge-plan">ZIG 0.17</span> &nbsp;anthropic/claude-sonnet-4-6 · thinking: medium</div>
+          <div>Shift+Tab thinking · Ctrl+O expand · Ctrl+S steer · 14.2k / 200k ctx</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Multi-Dimensional Benchmarks -->
+    <section class="section" id="benchmarks">
+      <div class="section-kicker" data-i18n="bench.kicker">Multi-Dimensional Benchmarks</div>
+      <h2 data-i18n="bench.title">Native startup, memory, and footprint pushed to the floor.</h2>
+      <p class="section-desc" data-i18n="bench.desc">
+        Same-host 20-sample measurements on Apple M4 (macOS arm64, isolated HOME) comparing Zpi against Codex, Claude Code, OpenCode, and pi.
+      </p>
+
+      <div class="bench-panel">
+        <div class="bench-controls">
+          <div class="metric-tabs" role="tablist">
+            <button class="metric-tab active" data-metric="help_ms" type="button" data-i18n="bench.tab.help">CLI --help Startup</button>
+            <button class="metric-tab" data-metric="version_ms" type="button" data-i18n="bench.tab.ver">Cold --version</button>
+            <button class="metric-tab" data-metric="rss_mib" type="button" data-i18n="bench.tab.rss">Peak RSS Memory</button>
+            <button class="metric-tab" data-metric="size_mb" type="button" data-i18n="bench.tab.size">Disk Footprint</button>
+          </div>
+          <span class="bench-host-tag">Apple M4 · macOS arm64 · 3 warmups + 20 samples</span>
+        </div>
+
+        <div class="bench-bars" id="benchBars"></div>
+
+        <div class="bench-footnote">
+          <span id="benchMetricNote"></span>
+          <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/performance-baseline.md" target="_blank" rel="noopener">Methodology &amp; scripts ↗</a>
+        </div>
+      </div>
+
+      <!-- Deep Workload & TUI Benchmarks -->
+      <div class="workload-grid">
+        <div class="card workload-card">
+          <h3><span data-i18n="bench.deep.1">Session Restore (RPC)</span><span>p50</span></h3>
+          <div class="mini-stat"><span>Load 128 msgs · Zpi</span><span class="w-zpi">3.45 ms</span></div>
+          <div class="mini-stat"><span>Load 128 msgs · rpi / pi</span><span class="w-other">26.00 / 125.69 ms</span></div>
+          <div class="mini-stat"><span>Load 8,192 msgs (2.28 MB) · Zpi</span><span class="w-zpi">11.90 ms</span></div>
+          <div class="mini-stat"><span>Load 8,192 msgs · rpi / pi</span><span class="w-other">70.00 / 133.47 ms</span></div>
+        </div>
+        <div class="card workload-card">
+          <h3><span data-i18n="bench.deep.2">Stream &amp; Tool Loop</span><span>loopback p50</span></h3>
+          <div class="mini-stat"><span>64 KiB SSE settled · Zpi</span><span class="w-zpi">1.81 ms</span></div>
+          <div class="mini-stat"><span>64 KiB SSE settled · rpi / pi</span><span class="w-other">2.22 / 21.78 ms</span></div>
+          <div class="mini-stat"><span>Read 4 KiB tool · Zpi</span><span class="w-zpi">0.91 ms (0.054 ms tool)</span></div>
+          <div class="mini-stat"><span>Read 4 KiB tool · rpi / pi</span><span class="w-other">1.38 / 21.85 ms</span></div>
+        </div>
+        <div class="card workload-card">
+          <h3><span data-i18n="bench.deep.3">Native TUI Readiness</span><span>80×24 PTY p50</span></h3>
+          <div class="mini-stat"><span>Launch → Editor Ready</span><span class="w-zpi">2.82 ms</span></div>
+          <div class="mini-stat"><span>Fullscreen 8,192-msg Restore</span><span class="w-zpi">38.10 ms (19.5 MiB)</span></div>
+          <div class="mini-stat"><span>Keypress → Frame Render</span><span class="w-zpi">0.050 ms</span></div>
+          <div class="mini-stat"><span>/tree Open (8,192 msgs)</span><span class="w-zpi">0.085 ms</span></div>
+        </div>
+      </div>
+
+      <!-- Full Multi-Dimensional Comparison Table -->
+      <div class="section-kicker" style="margin-top:34px;" data-i18n="bench.matrix.kicker">Multi-Dimensional Architecture &amp; Runtime Matrix</div>
+      <div class="table-wrap">
+        <table class="matrix">
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th class="col-zpi">Zpi 0.3.5</th>
+              <th>Codex 0.174.0</th>
+              <th>Claude Code 2.1</th>
+              <th>OpenCode 2.4.5</th>
+              <th>pi 1.7.0</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="dim-name">Runtime</td>
+              <td class="col-zpi"><span class="chip amber">Zig 0.17.0 Native</span></td>
+              <td>Rust (+ npm launcher)</td>
+              <td>Bun compiled JS</td>
+              <td>Bun compiled JS</td>
+              <td>Node.js 22+ (TS/JS)</td>
+            </tr>
+            <tr>
+              <td class="dim-name">Disk Footprint</td>
+              <td class="col-zpi"><strong>4.17 MB</strong></td>
+              <td>266.1 MB (347 MB npm)</td>
+              <td>393.3 MB</td>
+              <td>224.9 MB</td>
+              <td>121.0 MB (+ Node)</td>
+            </tr>
+            <tr>
+              <td class="dim-name">--help Startup</td>
+              <td class="col-zpi"><strong>2.73 ms</strong> (p95 3.24)</td>
+              <td>12.49 ms* (37.7 npm)</td>
+              <td>52.68 ms (p95 54.4)</td>
+              <td>40.92 ms (p95 43.1)</td>
+              <td>137.48 ms (p95 144)</td>
+            </tr>
+            <tr>
+              <td class="dim-name">Peak RSS (--help)</td>
+              <td class="col-zpi"><strong>2.16 MiB</strong></td>
+              <td>18.53 MiB</td>
+              <td>88.38 MiB</td>
+              <td>86.52 MiB</td>
+              <td>126.20 MiB</td>
+            </tr>
+            <tr>
+              <td class="dim-name">Providers</td>
+              <td class="col-zpi"><span class="chip good">Multi-Provider + OAuth</span></td>
+              <td>OpenAI-first (+ compat)</td>
+              <td>Anthropic-first</td>
+              <td>Multi-Provider</td>
+              <td>Multi-Provider</td>
+            </tr>
+            <tr>
+              <td class="dim-name">OS Sandbox</td>
+              <td class="col-zpi"><span class="chip good">Seatbelt / Landlock</span></td>
+              <td>Seatbelt / Landlock</td>
+              <td>Seatbelt / Bubblewrap</td>
+              <td>Permissions / Docker</td>
+              <td>Host permissions</td>
+            </tr>
+            <tr>
+              <td class="dim-name">Protocols</td>
+              <td class="col-zpi"><span class="chip good">MCP · RPC v1.1 · ACP</span></td>
+              <td>MCP · App Server</td>
+              <td>MCP · SDK</td>
+              <td>MCP · ACP · HTTP</td>
+              <td>RPC · Extensions</td>
+            </tr>
+            <tr>
+              <td class="dim-name">Plugin Workers</td>
+              <td class="col-zpi"><span class="chip amber">Pure Zig (~460 KB) + Node</span></td>
+              <td>MCP / Skills</td>
+              <td>Plugins / Hooks / MCP</td>
+              <td>JS/TS Plugins / MCP</td>
+              <td>TypeScript Extensions</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Core Architecture Bento -->
+    <section class="section" id="features">
+      <div class="section-kicker" data-i18n="feat.kicker">Core Architecture</div>
+      <h2 data-i18n="feat.title">Engineered from first principles in Zig.</h2>
+      <p class="section-desc" data-i18n="feat.desc">
+        Everything a modern coding agent needs—fullscreen TUI, multi-provider streaming, OS sandboxing, parallel subagents, MCP/ACP/RPC, and atomic self-updates—inside one lean binary.
+      </p>
+
+      <div class="bento">
+        <div class="card">
+          <h3><span class="icon-badge">UI</span> <span data-i18n="f1.title">Native Fullscreen TUI</span></h3>
+          <p data-i18n="f1.desc">Syntax-highlighted code blocks, reflowing CJK Markdown tables, /diff, /rewind filesystem checkpoints, /goal autonomous verification loops, and OSC 7501 status.</p>
+        </div>
+        <div class="card">
+          <h3><span class="icon-badge">AI</span> <span data-i18n="f2.title">Multi-Provider &amp; Model Catalog</span></h3>
+          <p data-i18n="f2.desc">Built-in OpenAI Responses/Chat, Anthropic prompt caching &amp; thinking, Google Gemini SSE, unified OAuth logins, and 3-layer Model Catalog with zpi models sync.</p>
+        </div>
+        <div class="card">
+          <h3><span class="icon-badge">OS</span> <span data-i18n="f3.title">Confinement &amp; Trust Boundaries</span></h3>
+          <p data-i18n="f3.desc">Opt-in OS sandboxing (--sandbox workspace-write|read-only), SSRF-hardened pure-Zig web_search/web_fetch, scoped 0600 approval rules, and untrusted AGENTS.md framing.</p>
+        </div>
+        <div class="card">
+          <h3><span class="icon-badge">//</span> <span data-i18n="f4.title">Parallel Worktree Subagents</span></h3>
+          <p data-i18n="f4.desc">Run up to 8 concurrent subagents in isolated git worktrees with strict tool subsetting, auto-compaction, unified diff capture, and aggregated /cost tracking.</p>
+        </div>
+        <div class="card">
+          <h3><span class="icon-badge">IO</span> <span data-i18n="f5.title">MCP, JSONL RPC &amp; Zed ACP</span></h3>
+          <p data-i18n="f5.desc">Stdio, Streamable HTTP, and Legacy SSE MCP clients; JSONL RPC v1.1 with zero-dependency TS/Python SDKs; native ACP v1 session integration for editors like Zed.</p>
+        </div>
+        <div class="card">
+          <h3><span class="icon-badge">UP</span> <span data-i18n="f6.title">Atomic Self-Update</span></h3>
+          <p data-i18n="f6.desc">Upgrade both the Zpi binary and every managed plugin in one command via zpi update --plugins—SHA-256 verified and atomically symlinked.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Official Pure-Zig Plugins -->
+    <section class="section" id="plugins">
+      <div class="section-kicker" data-i18n="plug.kicker">Official Plugin Ecosystem · syuchua/zpi-plugins</div>
+      <h2 data-i18n="plug.title">Pure-Zig native worker plugins. Zero Node.js.</h2>
+      <p class="section-desc" data-i18n="plug.desc">
+        Powered by Zpi's executable worker runtime. Prebuilt stripped binaries (~460 KB) are auto-downloaded and SHA-256 verified on install, running inside the Zpi sandbox over NDJSON.
+      </p>
+
+      <div class="plugin-grid">
+        <div class="card">
+          <div class="plugin-head">
+            <h3>zpi-lsp</h3>
+            <span class="tag">v0.1.0 · 459–572 KB · Static Zig</span>
+          </div>
+          <p class="plugin-desc" data-i18n="p1.desc">
+            Single-threaded poll() JSON-RPC 2.0 client supporting zls, typescript-language-server, pyright, ruff, gopls, rust-analyzer, and clangd. Automatically hooks edit/write to append live diagnostics.
+          </p>
+          <div class="plugin-caps">
+            <span class="chip">diagnostics</span>
+            <span class="chip">definition</span>
+            <span class="chip">references</span>
+            <span class="chip">hover</span>
+            <span class="chip">symbols</span>
+            <span class="chip amber">tool_result hook</span>
+          </div>
+          <div class="code-copy">
+            <code>zpi plugin install syuchua/zpi-plugins/plugins/lsp</code>
+            <button class="mini-copy" type="button" data-copy="zpi plugin install syuchua/zpi-plugins/plugins/lsp">Copy</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="plugin-head">
+            <h3>zpi-memory</h3>
+            <span class="tag">v0.1.0 · 475–601 KB · EN+CJK BM25</span>
+          </div>
+          <p class="plugin-desc" data-i18n="p2.desc">
+            Dual-scope (project + global) persistent memory backed by atomic 0600 JSON storage and bilingual English + CJK unigram/bigram BM25 ranking, injected silently on session open.
+          </p>
+          <div class="plugin-caps">
+            <span class="chip">remember</span>
+            <span class="chip">recall</span>
+            <span class="chip">forget</span>
+            <span class="chip">/plugin:memory:search</span>
+            <span class="chip amber">0600 atomic store</span>
+          </div>
+          <div class="code-copy">
+            <code>zpi plugin install syuchua/zpi-plugins/plugins/memory</code>
+            <button class="mini-copy" type="button" data-copy="zpi plugin install syuchua/zpi-plugins/plugins/memory">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sdk-banner">
+        <div>
+          <h4 data-i18n="sdk.title">Build your own native Zig worker plugin</h4>
+          <p data-i18n="sdk.desc">Scaffold a compilable Zig 0.17.0 worker project and zpi-plugin.json manifest in seconds.</p>
+        </div>
+        <div class="code-copy" style="min-width: 300px;">
+          <code>zpi plugin init my-plugin --zig</code>
+          <button class="mini-copy" type="button" data-copy="zpi plugin init my-plugin --zig">Copy</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quickstart -->
+    <section class="section" id="quickstart">
+      <div class="section-kicker" data-i18n="qs.kicker">First Five Minutes</div>
+      <h2 data-i18n="qs.title">From zero to a native agent workflow in four steps.</h2>
+
+      <div class="steps-grid" style="margin-top:28px;">
+        <div class="card step-card">
+          <div class="step-num">STEP 01</div>
+          <h3 data-i18n="qs.1.t">1. Install Zpi</h3>
+          <p data-i18n="qs.1.d">Detects macOS / Linux (x64, arm64, glibc, musl) and verifies SHA-256 automatically.</p>
+          <div class="step-code">curl -fsSL .../install.sh | bash</div>
+        </div>
+        <div class="card step-card">
+          <div class="step-num">STEP 02</div>
+          <h3 data-i18n="qs.2.t">2. Authenticate</h3>
+          <p data-i18n="qs.2.d">Use env vars, store API keys in mode 0600 auth.json, or run OAuth subscription login.</p>
+          <div class="step-code">zpi auth login anthropic</div>
+        </div>
+        <div class="card step-card">
+          <div class="step-num">STEP 03</div>
+          <h3 data-i18n="qs.3.t">3. Add Zig Plugins</h3>
+          <p data-i18n="qs.3.d">Install official zero-Node LSP diagnostics and cross-session BM25 memory.</p>
+          <div class="step-code">zpi plugin install syuchua/zpi-plugins/plugins/lsp</div>
+        </div>
+        <div class="card step-card">
+          <div class="step-num">STEP 04</div>
+          <h3 data-i18n="qs.4.t">4. Verify &amp; Launch</h3>
+          <p data-i18n="qs.4.d">Inspect credentials, sandbox backend, and tools with doctor, then launch Zpi.</p>
+          <div class="step-code">zpi doctor &amp;&amp; zpi</div>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div class="footer-inner">
+        <div data-i18n="footer.copy">Zpi · Native terminal coding agent written in Zig 0.17.0</div>
+        <div class="footer-links">
+          <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">zpi</a>
+          <a href="https://github.com/syuchua/zpi-plugins" target="_blank" rel="noopener">zpi-plugins</a>
+          <a href="https://github.com/syuchua/zpi/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/performance-baseline.md" target="_blank" rel="noopener">Benchmarks</a>
+          <a href="https://github.com/syuchua/zpi/blob/main/docs/security.md" target="_blank" rel="noopener">Security</a>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

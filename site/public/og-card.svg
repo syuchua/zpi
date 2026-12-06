@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" fill="none">
+  <defs>
+    <radialGradient id="g" cx="50%" cy="0%" r="70%">
+      <stop offset="0%" stop-color="#F7A41D" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#09090B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bgL" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181D"/>
+      <stop offset="100%" stop-color="#09090B"/>
+    </linearGradient>
+    <linearGradient id="rimL" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="ambL" x1="30" y1="34" x2="96" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCD34D"/>
+      <stop offset="52%" stop-color="#F7A41D"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="#09090B"/>
+  <rect width="1200" height="630" fill="url(#g)"/>
+  <g transform="translate(64 58) scale(0.56)">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bgL)"/>
+    <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="url(#rimL)" stroke-width="3"/>
+    <path d="M30 34H96L86 48H30V34Z" fill="url(#ambL)"/>
+    <path d="M96 34L48 94H30L78 34H96Z" fill="url(#ambL)"/>
+    <path d="M30 80H72L62 94H30V80Z" fill="url(#ambL)"/>
+    <rect x="76" y="80" width="20" height="14" rx="2.5" fill="#FAFAFA"/>
+  </g>
+  <text x="152" y="108" fill="#FAFAFA" font-family="Inter, -apple-system, sans-serif" font-size="42" font-weight="700" letter-spacing="-1.5">zpi</text>
+  <text x="64" y="242" fill="#FAFAFA" font-family="Inter, -apple-system, sans-serif" font-size="68" font-weight="700">The terminal coding agent</text>
+  <text x="64" y="322" fill="#F7A41D" font-family="Inter, -apple-system, sans-serif" font-size="68" font-weight="700">built for native speed.</text>
+  <text x="64" y="396" fill="#A1A1AA" font-family="Inter, -apple-system, sans-serif" font-size="28">Pure Zig 0.17.0 · OS Sandboxed · Native TUI · Zero-Node Plugins</text>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+    <rect x="64" y="456" width="240" height="96" rx="12" fill="#131317" stroke="rgba(255,255,255,0.12)"/>
+    <text x="90" y="502" fill="#F7A41D" font-size="34" font-weight="700">2.73 ms</text>
+    <text x="90" y="532" fill="#A1A1AA" font-size="16">CLI --help p50</text>
+    <rect x="328" y="456" width="240" height="96" rx="12" fill="#131317" stroke="rgba(255,255,255,0.12)"/>
+    <text x="354" y="502" fill="#F7A41D" font-size="34" font-weight="700">2.16 MiB</text>
+    <text x="354" y="532" fill="#A1A1AA" font-size="16">Peak RSS</text>
+    <rect x="592" y="456" width="240" height="96" rx="12" fill="#131317" stroke="rgba(255,255,255,0.12)"/>
+    <text x="618" y="502" fill="#F7A41D" font-size="34" font-weight="700">4.17 MB</text>
+    <text x="618" y="532" fill="#A1A1AA" font-size="16">Single Binary</text>
+    <rect x="856" y="456" width="280" height="96" rx="12" fill="#131317" stroke="rgba(255,255,255,0.12)"/>
+    <text x="882" y="502" fill="#10B981" font-size="34" font-weight="700">~460 KB</text>
+    <text x="882" y="532" fill="#A1A1AA" font-size="16">Zig LSP &amp; Memory</text>
+  </g>
+</svg>

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 148" fill="none" role="img" aria-label="Zpi — Native Zig Terminal Coding Agent">
+  <defs>
+    <linearGradient id="bgGradD" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1A21"/>
+      <stop offset="100%" stop-color="#09090B"/>
+    </linearGradient>
+    <linearGradient id="rimGradD" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.72"/>
+      <stop offset="55%" stop-color="#F7A41D" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="amberGradD" x1="30" y1="34" x2="96" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCD34D"/>
+      <stop offset="52%" stop-color="#F7A41D"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Logo mark -->
+  <g transform="translate(88 22) scale(0.82)">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bgGradD)"/>
+    <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="url(#rimGradD)" stroke-width="3"/>
+    <path d="M30 34H96L86 48H30V34Z" fill="url(#amberGradD)"/>
+    <path d="M96 34L48 94H30L78 34H96Z" fill="url(#amberGradD)"/>
+    <path d="M30 80H72L62 94H30V80Z" fill="url(#amberGradD)"/>
+    <rect x="76" y="80" width="20" height="14" rx="2.5" fill="#FAFAFA"/>
+  </g>
+
+  <!-- Wordmark -->
+  <text x="214" y="83" fill="#FAFAFA" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="62" font-weight="700" letter-spacing="-2.5">zpi</text>
+  <rect x="314" y="45" width="76" height="24" rx="12" fill="#F7A41D" fill-opacity="0.15" stroke="#F7A41D" stroke-opacity="0.45"/>
+  <text x="352" y="61" text-anchor="middle" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">ZIG 0.17</text>
+
+  <!-- Tagline -->
+  <text x="216" y="112" fill="#A1A1AA" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" letter-spacing="1.8">NATIVE TERMINAL CODING AGENT</text>
+</svg>

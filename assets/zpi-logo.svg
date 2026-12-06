@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none" role="img" aria-label="Zpi logo">
+  <defs>
+    <linearGradient id="bgGrad" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181D"/>
+      <stop offset="100%" stop-color="#09090B"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.7"/>
+      <stop offset="55%" stop-color="#F7A41D" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.1"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="30" y1="34" x2="96" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCD34D"/>
+      <stop offset="52%" stop-color="#F7A41D"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Obsidian squircle -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bgGrad)"/>
+  <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="url(#rimGrad)" stroke-width="3"/>
+
+  <!-- Mathematically aligned geometric Zig-cut Z (x: 30..96, y: 34..94) -->
+  <path d="M30 34H96L86 48H30V34Z" fill="url(#amberGrad)"/>
+  <path d="M96 34L48 94H30L78 34H96Z" fill="url(#amberGrad)"/>
+  <path d="M30 80H72L62 94H30V80Z" fill="url(#amberGrad)"/>
+
+  <!-- Terminal cursor block aligned to right edge x=96 -->
+  <rect x="76" y="80" width="20" height="14" rx="2.5" fill="#FAFAFA"/>
+</svg>
