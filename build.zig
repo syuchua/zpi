@@ -578,6 +578,7 @@ pub fn build(b: *std.Build) void {
     const native_value_tests = b.addTest(.{ .name = "native-value-tests", .root_module = native_plugin });
     const native_json_tests = b.addTest(.{ .name = "native-json-tests", .root_module = native_json });
     const test_step = b.step("test", "Run unit tests");
+    const native_fixtures = b.step("native-fixtures", "Install native plugin test fixture libraries");
     const test_binaries = b.step("test-binaries", "Install test executables for guest execution");
     for ([_][]const u8{ "c", "zig" }) |language| {
         const fixture_module = b.createModule(.{
@@ -613,6 +614,7 @@ pub fn build(b: *std.Build) void {
         const run_tests = b.addRunArtifact(runtime_tests);
         run_tests.addFileInput(library.getEmittedBin());
         test_step.dependOn(&run_tests.step);
+        native_fixtures.dependOn(&install_library.step);
         test_binaries.dependOn(&install_library.step);
         test_binaries.dependOn(&b.addInstallArtifact(runtime_tests, .{}).step);
     }

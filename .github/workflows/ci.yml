@@ -22,6 +22,9 @@ jobs:
     name: ${{ matrix.platform }} with Zig 0.17.0
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ startsWith(matrix.platform, 'macos-') && 50 || 35 }}
+    concurrency:
+      group: native-${{ github.ref }}-${{ matrix.platform }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
     strategy:
       fail-fast: false
       matrix:
@@ -114,7 +117,7 @@ jobs:
       - name: Check formatting and scripts
         run: |
           zig fmt --check build.zig build.zig.zon src
-          python3 -m py_compile scripts/*.py
+          python3 -m py_compile scripts/*.py scripts/_ci_site/sitecustomize.py
           for script in scripts/*.sh; do sh -n "$script"; done
           node --check scripts/ts-host.mjs
           node --check scripts/pi-sdk.mjs
@@ -133,30 +136,27 @@ jobs:
           rg --version
           if command -v fd >/dev/null; then fd --version; else fdfind --version; fi
 
+      - name: Restore Zig build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            .zig-cache
+            ~/.cache/zig
+          key: zig-0.17.0-${{ matrix.platform }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'include/**/*.h', 'scripts/fixtures/**') }}
+          restore-keys: |
+            zig-0.17.0-${{ matrix.platform }}-
+
       - name: Build and run Zig suites
-        run: zig build test install test-binaries --summary all
+        run: |
+          zig build test -Ddebug --summary all
+          zig build install native-fixtures --summary all
+          rm -rf .zig-cache/tmp
 
       - name: Run offline CLI, SDK and context-budget fixtures
         run: |
           if [ "$RUNNER_OS" = macOS ]; then extension=dylib; else extension=so; fi
           export ZPI_TEST_NATIVE_PLUGINS="$PWD/zig-out/lib/libzpi-native-c-fixture.$extension:$PWD/zig-out/lib/libzpi-native-zig-fixture.$extension"
-          python3 scripts/test-cli.py
-          python3 scripts/test-rpc.py "$(pwd)/zig-out/bin/zpi"
-          node scripts/test-rpc-client.mjs "$(pwd)/zig-out/bin/zpi"
-          python3 scripts/test-acp.py "$(pwd)/zig-out/bin/zpi"
-          python3 scripts/test-trusted-execution.py "$(pwd)/zig-out/bin/zpi"
-          python3 scripts/test-usability-upgrades.py "$(pwd)/zig-out/bin/zpi"
-          python3 scripts/test-subagent-goal.py "$(pwd)/zig-out/bin/zpi"
-          python3 scripts/test-waves-1-3.py "$(pwd)/zig-out/bin/zpi"
-          python3 scripts/test-ux-protocol-subagent.py "$(pwd)/zig-out/bin/zpi"
-          python3 scripts/test-opt4.py "$(pwd)/zig-out/bin/zpi"
-          python3 scripts/test-sdk-and-examples.py "$(pwd)/zig-out/bin/zpi"
-          ZPI_BIN="$(pwd)/zig-out/bin/zpi" python3 scripts/test-connectivity-extensibility.py
-          python3 scripts/test-ts-host.py "$ZPI_PI_SDK"
-          python3 scripts/test-context-budget.py
-          python3 scripts/test-zpi-plugin-host.py
-          python3 scripts/test-zpi-plugin-cli.py
-          python3 scripts/test-zpi-plugin-cli.py --examples-only
+          python3 scripts/run-e2e-suites.py --zpi "$(pwd)/zig-out/bin/zpi" --pi-sdk "$ZPI_PI_SDK"
 
   release-init:
     name: Prepare GitHub release
