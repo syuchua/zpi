@@ -25,7 +25,6 @@
       <a class="brand" href="#">
         <img class="brand-logo" src="/favicon.svg" alt="Zpi" width="30" height="30" />
         <span>zpi</span>
-        <span class="brand-ver">v0.4.0</span>
       </a>
       <nav class="nav-links">
         <a href="#benchmarks" data-i18n="nav.bench">Benchmarks</a>
@@ -36,7 +35,7 @@
       </nav>
       <div class="nav-actions">
         <button class="btn-ghost" id="langToggle" type="button">中文</button>
-        <a class="btn-primary" href="#install" data-i18n="nav.cta">Install v0.4.0</a>
+        <a class="btn-primary" href="#install" data-i18n="nav.cta">Install</a>
       </div>
     </div>
   </header>
@@ -44,13 +43,13 @@
   <main class="container">
     <!-- Hero -->
     <section class="hero" id="install">
-      <a class="pill" href="https://github.com/syuchua/zpi/releases/tag/v0.4.0" target="_blank" rel="noopener">
+      <a class="pill" href="https://github.com/syuchua/zpi/releases/latest" target="_blank" rel="noopener">
         <span class="pill-dot"></span>
-        <span data-i18n="hero.pill">v0.4.0 Released · zpi init · Usage-Anchored Context · Pure Zig 0.17.0</span>
+        <span data-i18n="hero.pill">Latest Release · Pure Zig 0.17.0 · Native TUI · OS Sandbox · Zero-Node Plugins</span>
       </a>
       <h1 data-i18n="hero.title">The terminal coding agent built for native speed.</h1>
       <p class="hero-sub" data-i18n="hero.sub">
-        Single standalone Zig executable (3.69 MB). 2.85 ms startup, 2.11 MiB peak RSS, OS-level sandboxing, fullscreen Zig TUI, and zero-Node official LSP &amp; Memory plugins.
+        Single standalone Zig executable (3.69 MB). 2.85 ms startup, 2.11 MiB peak RSS, OS-level sandboxing, themed fullscreen Zig TUI, and zero-Node official LSP, Memory &amp; Render plugins.
       </p>
 
       <div class="install-wrap">
@@ -309,7 +308,7 @@
         <div class="card">
           <div class="plugin-head">
             <h3>zpi-lsp</h3>
-            <span class="tag">v0.1.0 · 459–572 KB · Static Zig</span>
+            <span class="tag">459–572 KB · Static Zig</span>
           </div>
           <p class="plugin-desc" data-i18n="p1.desc">
             Single-threaded poll() JSON-RPC 2.0 client supporting zls, typescript-language-server, pyright, ruff, gopls, rust-analyzer, and clangd. Automatically hooks edit/write to append live diagnostics.
@@ -331,7 +330,7 @@
         <div class="card">
           <div class="plugin-head">
             <h3>zpi-memory</h3>
-            <span class="tag">v0.1.0 · 475–601 KB · EN+CJK BM25</span>
+            <span class="tag">475–601 KB · EN+CJK BM25</span>
           </div>
           <p class="plugin-desc" data-i18n="p2.desc">
             Dual-scope (project + global) persistent memory backed by atomic 0600 JSON storage and bilingual English + CJK unigram/bigram BM25 ranking, injected silently on session open.
@@ -346,6 +345,27 @@
           <div class="code-copy">
             <code>zpi plugin install syuchua/zpi-plugins/plugins/memory</code>
             <button class="mini-copy" type="button" data-copy="zpi plugin install syuchua/zpi-plugins/plugins/memory">Copy</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="plugin-head">
+            <h3>zpi-render</h3>
+            <span class="tag">457–567 KB · LaTeX &amp; Mermaid</span>
+          </div>
+          <p class="plugin-desc" data-i18n="p3.desc">
+            Lazy-loaded terminal block renderer via render_block: 2D Unicode LaTeX math (fractions, roots, sums, matrices), Mermaid diagrams (flowchart, sequence, state, pie), and 30+ language themed code cards.
+          </p>
+          <div class="plugin-caps">
+            <span class="chip">LaTeX 2D</span>
+            <span class="chip">Mermaid</span>
+            <span class="chip">30+ langs</span>
+            <span class="chip">/plugin:render:demo</span>
+            <span class="chip amber">render_block hook</span>
+          </div>
+          <div class="code-copy">
+            <code>zpi plugin install syuchua/zpi-plugins/plugins/render</code>
+            <button class="mini-copy" type="button" data-copy="zpi plugin install syuchua/zpi-plugins/plugins/render">Copy</button>
           </div>
         </div>
       </div>
