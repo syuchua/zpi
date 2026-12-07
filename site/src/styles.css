@@ -515,6 +515,7 @@ h2 {
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 24px;
+  min-width: 0;
   transition: border-color 0.2s, background 0.2s;
 }
 
@@ -831,9 +832,14 @@ table.matrix tbody tr:last-child td {
 /* Official Plugins */
 .plugin-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 20px;
   margin-bottom: 18px;
+}
+
+.plugin-grid .card {
+  display: flex;
+  flex-direction: column;
 }
 
 .plugin-head {
@@ -885,9 +891,17 @@ table.matrix tbody tr:last-child td {
   font-family: var(--font-mono);
   font-size: 12px;
   color: #fcd38d;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.plugin-grid .code-copy {
+  margin-top: auto;
 }
 
 .code-copy code {
+  min-width: 0;
+  flex: 1;
   overflow-x: auto;
   white-space: nowrap;
   scrollbar-width: none;
@@ -935,8 +949,13 @@ table.matrix tbody tr:last-child td {
 /* Quickstart */
 .steps-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 14px;
+}
+
+.step-card {
+  display: flex;
+  flex-direction: column;
 }
 
 .step-num {
@@ -954,10 +973,12 @@ table.matrix tbody tr:last-child td {
 .step-card p {
   font-size: 13px;
   color: var(--text-muted);
-  margin-bottom: 12px;
+  margin-bottom: 14px;
 }
 
 .step-code {
+  margin-top: auto;
+  min-width: 0;
   padding: 9px 11px;
   background: var(--bg-code);
   border: 1px solid var(--border);
@@ -967,6 +988,7 @@ table.matrix tbody tr:last-child td {
   color: #e4e4e7;
   overflow-x: auto;
   white-space: nowrap;
+  scrollbar-width: none;
 }
 
 /* Footer */
@@ -1004,14 +1026,14 @@ footer {
 }
 
 @media (max-width: 960px) {
-  .kpi-row, .steps-grid { grid-template-columns: repeat(2, 1fr); }
-  .bento, .workload-grid, .plugin-grid { grid-template-columns: 1fr; }
+  .kpi-row, .steps-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bento, .workload-grid, .plugin-grid { grid-template-columns: minmax(0, 1fr); }
   .bar-item { grid-template-columns: 145px 1fr 112px; gap: 10px; }
 }
 
 @media (max-width: 640px) {
   .nav-links, .brand-ver { display: none; }
-  .kpi-row, .steps-grid { grid-template-columns: 1fr; }
+  .kpi-row, .steps-grid { grid-template-columns: minmax(0, 1fr); }
   .bar-item { grid-template-columns: 1fr; gap: 6px; }
   .bar-val { text-align: left; }
 }
