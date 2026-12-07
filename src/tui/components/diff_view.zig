@@ -104,16 +104,24 @@ fn changedSpans(old: []const u8, new: []const u8) struct { old: Span, new: Span 
     return .{ .old = .{ .start = old_start + prefix, .end = old.len - suffix }, .new = .{ .start = new_start + prefix, .end = new.len - suffix } };
 }
 
-fn appendCell(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, text: []const u8, role: theme.ColorSpec, span: ?Span, width: usize, pad: bool) !void {
+fn appendCell(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, text: []const u8, role: theme.ColorSpec, emph_role: ?theme.ColorSpec, span: ?Span, width: usize, pad: bool) !void {
     var styled: std.ArrayList(u8) = .empty;
     defer styled.deinit(a);
     try th.appendOpen(&styled, a, role);
     if (span) |change| {
         if (change.start < change.end and th.mode != .none) {
             try styled.appendSlice(a, text[0..change.start]);
-            try styled.appendSlice(a, "\x1b[7m");
-            try styled.appendSlice(a, text[change.start..change.end]);
-            try styled.appendSlice(a, "\x1b[27m");
+            if (emph_role != null and (th.mode == .truecolor or th.mode == .ansi256)) {
+                try th.appendClose(&styled, a);
+                try th.appendOpen(&styled, a, emph_role.?);
+                try styled.appendSlice(a, text[change.start..change.end]);
+                try th.appendClose(&styled, a);
+                try th.appendOpen(&styled, a, role);
+            } else {
+                try styled.appendSlice(a, "\x1b[7m");
+                try styled.appendSlice(a, text[change.start..change.end]);
+                try styled.appendSlice(a, "\x1b[27m");
+            }
             try styled.appendSlice(a, text[change.end..]);
         } else try styled.appendSlice(a, text);
     } else try styled.appendSlice(a, text);
@@ -127,31 +135,32 @@ pub fn formatRow(a: std.mem.Allocator, th: theme.Theme, row: Row, width: usize) 
     errdefer out.deinit(a);
     const spans = if (row.emphasize and row.right != null) changedSpans(row.left, row.right.?) else null;
     const gutter: usize = if (width >= 3) 2 else 0;
+    const use_tint = row.kind == .change and (th.mode == .truecolor or th.mode == .ansi256);
     if (width >= min_split_width and (row.kind == .columns or row.kind == .change)) {
         const left_width = (width - 5) / 2;
         const right_width = width - 5 - left_width;
         const right = row.right orelse "";
-        var red = theme.Theme.diff_del;
-        var green = theme.Theme.diff_add;
+        var red = if (use_tint and row.left.len > 0) theme.Theme.diff_del_tinted else theme.Theme.diff_del;
+        var green = if (use_tint and right.len > 0) theme.Theme.diff_add_tinted else theme.Theme.diff_add;
         red.bold = row.kind == .columns;
         green.bold = row.kind == .columns;
         try th.paint(&out, a, theme.Theme.border, "│ ");
-        try appendCell(&out, a, th, row.left, red, if (spans) |value| value.old else null, left_width, true);
+        try appendCell(&out, a, th, row.left, red, if (use_tint) theme.Theme.diff_del_emph else null, if (spans) |value| value.old else null, left_width, true);
         try th.paint(&out, a, theme.Theme.border, " │ ");
-        try appendCell(&out, a, th, right, green, if (spans) |value| value.new else null, right_width, false);
+        try appendCell(&out, a, th, right, green, if (use_tint) theme.Theme.diff_add_emph else null, if (spans) |value| value.new else null, right_width, false);
     } else if (row.kind == .change) {
         if (row.left.len > 0) {
             if (width >= 3) try th.paint(&out, a, theme.Theme.border, "│ ");
-            try appendCell(&out, a, th, row.left, theme.Theme.diff_del, if (spans) |s| s.old else null, width - gutter, false);
+            try appendCell(&out, a, th, row.left, if (use_tint) theme.Theme.diff_del_tinted else theme.Theme.diff_del, if (use_tint) theme.Theme.diff_del_emph else null, if (spans) |s| s.old else null, width - gutter, false);
         }
         if (row.right) |right| {
             if (row.left.len > 0) try out.append(a, '\n');
             if (width >= 3) try th.paint(&out, a, theme.Theme.border, "│ ");
-            try appendCell(&out, a, th, right, theme.Theme.diff_add, if (spans) |s| s.new else null, width - gutter, false);
+            try appendCell(&out, a, th, right, if (use_tint) theme.Theme.diff_add_tinted else theme.Theme.diff_add, if (use_tint) theme.Theme.diff_add_emph else null, if (spans) |s| s.new else null, width - gutter, false);
         }
     } else {
         if (width >= 3) try th.paint(&out, a, theme.Theme.border, "│ ");
-        try appendCell(&out, a, th, row.left, if (row.kind == .hunk) theme.Theme.diff_hunk else theme.Theme.muted, null, width - gutter, false);
+        try appendCell(&out, a, th, row.left, if (row.kind == .hunk) theme.Theme.diff_hunk else theme.Theme.muted, null, null, width - gutter, false);
     }
     return out.toOwnedSlice(a);
 }
@@ -173,7 +182,7 @@ pub fn formatPreview(a: std.mem.Allocator, th: theme.Theme, text: []const u8, wi
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     if (parsed.rows.len == 0 and !parsed.truncated) return out.toOwnedSlice(a);
-    try appendCell(&out, a, th, "Diff", theme.Theme.tool_output, null, width, false);
+    try appendCell(&out, a, th, "Diff", theme.Theme.tool_output, null, null, width, false);
     try out.append(a, '\n');
     if (width >= min_split_width) {
         const header = try formatRow(a, th, columns, width);
@@ -184,7 +193,7 @@ pub fn formatPreview(a: std.mem.Allocator, th: theme.Theme, text: []const u8, wi
     var remaining = limit;
     for (parsed.rows) |row| {
         if (row.height(width) > remaining) {
-            try appendCell(&out, a, th, if (expanded) "│ … diff preview limit reached" else "│ … Ctrl+O to expand future diffs", theme.Theme.tool_hint, null, width, false);
+            try appendCell(&out, a, th, if (expanded) "│ … diff preview limit reached" else "│ … Ctrl+O to expand future diffs", theme.Theme.tool_hint, null, null, width, false);
             try out.append(a, '\n');
             return out.toOwnedSlice(a);
         }
@@ -202,7 +211,7 @@ pub fn formatPreview(a: std.mem.Allocator, th: theme.Theme, text: []const u8, wi
         try out.append(a, '\n');
     }
     if (parsed.truncated) {
-        try appendCell(&out, a, th, "│ … diff truncated", theme.Theme.tool_hint, null, width, false);
+        try appendCell(&out, a, th, "│ … diff truncated", theme.Theme.tool_hint, null, null, width, false);
         try out.append(a, '\n');
     }
     return out.toOwnedSlice(a);

@@ -46,6 +46,7 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
   },
 
   // Terminal UI
+  "theme": "amber",
   "hideThinkingBlock": false,
   "quietStartup": false
 }
@@ -121,6 +122,7 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `theme` | `string` | `"amber"` | Color palette preset for the TUI: `"amber"` (Obsidian × Zig Amber), `"default"` (Classic Dark), `"nord"`, or `"catppuccin"`. |
 | `hideThinkingBlock` | `boolean` | `false` | Completely hide model reasoning blocks in the TUI. |
 | `collapseThinking` | `boolean` | `null` | Initial collapsed state for reasoning blocks when visible. |
 | `collapseToolOutput` | `boolean` | `true` | Collapse long tool outputs by default (`Ctrl+O` toggles). |

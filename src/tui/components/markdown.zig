@@ -352,6 +352,379 @@ pub const MarkdownStyler = struct {
     }
 };
 
+pub const BlockRenderer = struct {
+    context: *anyopaque,
+    render: *const fn (
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        kind: []const u8,
+        lang: []const u8,
+        content: []const u8,
+        width: usize,
+        color_mode: []const u8,
+        theme_name: []const u8,
+    ) anyerror!?[]u8,
+};
+
+const max_plugin_block_bytes: usize = 64 * 1024;
+
+/// Sanitize plugin-rendered terminal output: keep valid UTF-8, newlines,
+/// expanded tabs, and SGR color sequences (`ESC [ ... m`), while stripping
+/// non-SGR escape sequences (OSC, DCS, cursor moves) and C0/C1 controls.
+pub fn sanitizeRenderedBlockAlloc(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    var sgr_open = false;
+    while (i < raw.len) {
+        const b = raw[i];
+        if (b == '\x1b') {
+            if (i + 1 < raw.len and raw[i + 1] == '[') {
+                // CSI sequence: allow strictly SGR (`ESC [ [0-9;:]* m`).
+                var j = i + 2;
+                var sgr_params_ok = true;
+                while (j < raw.len and raw[j] >= 0x20 and raw[j] <= 0x3f) : (j += 1) {
+                    const ch = raw[j];
+                    if (!((ch >= '0' and ch <= '9') or ch == ';' or ch == ':')) {
+                        sgr_params_ok = false;
+                    }
+                }
+                if (j < raw.len and raw[j] >= 0x40 and raw[j] <= 0x7e) {
+                    if (raw[j] == 'm' and sgr_params_ok and (j - i) <= 64) {
+                        const seq = raw[i .. j + 1];
+                        try out.appendSlice(a, seq);
+                        sgr_open = !(std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, "\x1b[m"));
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                i = j;
+                continue;
+            }
+            if (i + 1 < raw.len and (raw[i + 1] == ']' or raw[i + 1] == 'P' or raw[i + 1] == '_' or raw[i + 1] == '^')) {
+                // Skip OSC / DCS / APC / PM until BEL or ST (`ESC \`).
+                var j = i + 2;
+                while (j < raw.len) : (j += 1) {
+                    if (raw[j] == 0x07) {
+                        j += 1;
+                        break;
+                    }
+                    if (raw[j] == '\x1b' and j + 1 < raw.len and raw[j + 1] == '\\') {
+                        j += 2;
+                        break;
+                    }
+                }
+                i = j;
+                continue;
+            }
+            i += if (i + 1 < raw.len) @as(usize, 2) else 1;
+            continue;
+        }
+        if (b == '\n') {
+            if (sgr_open) {
+                try out.appendSlice(a, "\x1b[0m");
+                sgr_open = false;
+            }
+            try out.append(a, '\n');
+            i += 1;
+            continue;
+        }
+        if (b == '\r') {
+            i += 1;
+            continue;
+        }
+        if (b == '\t') {
+            try out.appendSlice(a, "    ");
+            i += 1;
+            continue;
+        }
+        if (b < 0x20 or b == 0x7f) {
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            try out.appendSlice(a, "\xef\xbf\xbd");
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > raw.len) {
+            try out.appendSlice(a, "\xef\xbf\xbd");
+            break;
+        }
+        const cp = std.unicode.utf8Decode(raw[i .. i + seq_len]) catch {
+            try out.appendSlice(a, "\xef\xbf\xbd");
+            i += 1;
+            continue;
+        };
+        if (cp >= 0x80 and cp <= 0x9f) {
+            i += seq_len;
+            continue;
+        }
+        try out.appendSlice(a, raw[i .. i + seq_len]);
+        i += seq_len;
+    }
+    if (sgr_open) try out.appendSlice(a, "\x1b[0m");
+    while (out.items.len > 0 and out.items[out.items.len - 1] == '\n') _ = out.pop();
+    return out.toOwnedSlice(a);
+}
+
+/// Optional wrapper around `MarkdownStyler` that buffers fenced `mermaid`,
+/// `latex`/`math`, and language-tagged code blocks as well as `$$...$$` display
+/// math blocks and delegates them to a `render_block` plugin with automatic
+/// fallback to built-in `MarkdownStyler`.
+pub const PluginBlockFilter = struct {
+    renderer: ?BlockRenderer = null,
+    mode: enum { none, fence, display_math } = .none,
+    fence_marker: u8 = 0,
+    fence_count: usize = 0,
+    fence_indent: usize = 0,
+    kind: []const u8 = "",
+    lang_buf: [64]u8 = undefined,
+    lang_len: usize = 0,
+    open_line: std.ArrayList(u8) = .empty,
+    body: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(self: *PluginBlockFilter, a: std.mem.Allocator) void {
+        self.open_line.deinit(a);
+        self.body.deinit(a);
+    }
+
+    pub fn isCapturing(self: *const PluginBlockFilter) bool {
+        return self.mode != .none;
+    }
+
+    pub fn wantsLine(self: *const PluginBlockFilter, md: *const MarkdownStyler, line: []const u8) bool {
+        if (self.mode != .none) return true;
+        if (md.wantsLine(line)) return true;
+        if (self.renderer == null) return false;
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        return std.mem.startsWith(u8, trimmed, "$$");
+    }
+
+    fn clearCapture(self: *PluginBlockFilter) void {
+        self.mode = .none;
+        self.fence_marker = 0;
+        self.fence_count = 0;
+        self.fence_indent = 0;
+        self.kind = "";
+        self.lang_len = 0;
+        self.open_line.clearRetainingCapacity();
+        self.body.clearRetainingCapacity();
+    }
+
+    fn classifyFenceInfo(info: []const u8) ?struct { kind: []const u8, lang: []const u8 } {
+        const trimmed = std.mem.trim(u8, info, " \t");
+        if (trimmed.len == 0) return null;
+        const end = std.mem.indexOfAny(u8, trimmed, " \t{") orelse trimmed.len;
+        const token = trimmed[0..end];
+        if (token.len == 0) return null;
+        if (std.ascii.eqlIgnoreCase(token, "mermaid")) return .{ .kind = "mermaid", .lang = "mermaid" };
+        if (std.ascii.eqlIgnoreCase(token, "latex") or std.ascii.eqlIgnoreCase(token, "tex") or std.ascii.eqlIgnoreCase(token, "math")) {
+            return .{ .kind = "latex", .lang = token };
+        }
+        return .{ .kind = "code", .lang = token };
+    }
+
+    fn invokeRenderer(
+        self: *const PluginBlockFilter,
+        a: std.mem.Allocator,
+        th: theme.Theme,
+        kind: []const u8,
+        lang: []const u8,
+        content: []const u8,
+        cols: usize,
+    ) !?[]u8 {
+        const r = self.renderer orelse return null;
+        const width = @min(@max(1, cols), max_block_width);
+        const rendered = (r.render(r.context, a, kind, lang, content, width, th.mode.name(), th.preset.name()) catch return null) orelse return null;
+        defer a.free(rendered);
+        const clean = try sanitizeRenderedBlockAlloc(a, rendered);
+        if (clean.len == 0) {
+            a.free(clean);
+            return null;
+        }
+        return clean;
+    }
+
+    fn replayFallback(
+        self: *PluginBlockFilter,
+        md: *MarkdownStyler,
+        a: std.mem.Allocator,
+        th: theme.Theme,
+        cols: usize,
+        wrap_prose: bool,
+        extra_line: ?[]const u8,
+    ) !?[]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        const open_copy = try a.dupe(u8, self.open_line.items);
+        defer a.free(open_copy);
+        const body_copy = try a.dupe(u8, self.body.items);
+        defer a.free(body_copy);
+        self.clearCapture();
+
+        if (try md.pushLine(a, th, open_copy, cols, wrap_prose)) |styled| {
+            defer a.free(styled);
+            try out.appendSlice(a, styled);
+        }
+        if (body_copy.len > 0) {
+            var it = std.mem.splitScalar(u8, body_copy, '\n');
+            while (it.next()) |bline| {
+                if (try md.pushLine(a, th, bline, cols, wrap_prose)) |styled| {
+                    defer a.free(styled);
+                    if (out.items.len > 0) try out.append(a, '\n');
+                    try out.appendSlice(a, styled);
+                }
+            }
+        }
+        if (extra_line) |closing| {
+            if (try md.pushLine(a, th, closing, cols, wrap_prose)) |styled| {
+                defer a.free(styled);
+                if (out.items.len > 0) try out.append(a, '\n');
+                try out.appendSlice(a, styled);
+            }
+        }
+        return if (out.items.len == 0) null else try out.toOwnedSlice(a);
+    }
+
+    pub fn pushLine(
+        self: *PluginBlockFilter,
+        md: *MarkdownStyler,
+        a: std.mem.Allocator,
+        th: theme.Theme,
+        raw: []const u8,
+        cols: usize,
+        wrap_prose: bool,
+    ) !?[]u8 {
+        if (self.renderer == null) return md.pushLine(a, th, raw, cols, wrap_prose);
+        const line = std.mem.trimEnd(u8, raw, "\r");
+
+        if (self.mode == .fence) {
+            if (Fence.scan(line)) |run| {
+                if (run.marker == self.fence_marker and run.count >= self.fence_count and run.info.len == 0) {
+                    const rendered = try self.invokeRenderer(a, th, self.kind, self.lang_buf[0..self.lang_len], self.body.items, cols);
+                    if (rendered) |text| {
+                        self.clearCapture();
+                        return text;
+                    }
+                    return self.replayFallback(md, a, th, cols, wrap_prose, line);
+                }
+            }
+            var indent: usize = 0;
+            while (indent < @min(self.fence_indent, line.len) and line[indent] == ' ') : (indent += 1) {}
+            const stripped = line[indent..];
+            if (self.body.items.len + stripped.len + 1 > max_plugin_block_bytes) {
+                return self.replayFallback(md, a, th, cols, wrap_prose, line);
+            }
+            if (self.body.items.len > 0) try self.body.append(a, '\n');
+            try self.body.appendSlice(a, stripped);
+            return null;
+        }
+
+        if (self.mode == .display_math) {
+            const trimmed = std.mem.trim(u8, line, " \t");
+            if (std.mem.endsWith(u8, trimmed, "$$")) {
+                const before = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 2], " \t");
+                if (before.len > 0) {
+                    if (self.body.items.len > 0) try self.body.append(a, '\n');
+                    try self.body.appendSlice(a, before);
+                }
+                const rendered = try self.invokeRenderer(a, th, "latex", "latex", self.body.items, cols);
+                if (rendered) |text| {
+                    self.clearCapture();
+                    return text;
+                }
+                return self.replayFallback(md, a, th, cols, wrap_prose, line);
+            }
+            if (self.body.items.len + line.len + 1 > max_plugin_block_bytes) {
+                return self.replayFallback(md, a, th, cols, wrap_prose, line);
+            }
+            if (self.body.items.len > 0) try self.body.append(a, '\n');
+            try self.body.appendSlice(a, line);
+            return null;
+        }
+
+        if (md.fence == null) {
+            if (Fence.scan(line)) |run| {
+                const valid_open = !(run.marker == '`' and std.mem.indexOfScalar(u8, run.info, '`') != null);
+                if (valid_open) {
+                    if (classifyFenceInfo(run.info)) |cls| {
+                        const prefix = if (md.header_len != 0 or md.table != null) try md.finish(a, th, cols, wrap_prose) else null;
+                        self.mode = .fence;
+                        self.fence_marker = run.marker;
+                        self.fence_count = run.count;
+                        self.fence_indent = run.indent;
+                        self.kind = cls.kind;
+                        const n = @min(cls.lang.len, self.lang_buf.len);
+                        @memcpy(self.lang_buf[0..n], cls.lang[0..n]);
+                        self.lang_len = n;
+                        self.open_line.clearRetainingCapacity();
+                        try self.open_line.appendSlice(a, line);
+                        self.body.clearRetainingCapacity();
+                        return prefix;
+                    }
+                }
+            }
+            const trimmed = std.mem.trim(u8, line, " \t");
+            if (std.mem.startsWith(u8, trimmed, "$$")) {
+                if (trimmed.len > 4 and std.mem.endsWith(u8, trimmed, "$$")) {
+                    const expr = std.mem.trim(u8, trimmed[2 .. trimmed.len - 2], " \t");
+                    if (expr.len > 0) {
+                        if (try self.invokeRenderer(a, th, "latex", "latex", expr, cols)) |rendered| {
+                            errdefer a.free(rendered);
+                            const prefix = if (md.header_len != 0 or md.table != null) try md.finish(a, th, cols, wrap_prose) else null;
+                            if (prefix) |p| {
+                                defer a.free(p);
+                                defer a.free(rendered);
+                                return try std.fmt.allocPrint(a, "{s}\n{s}", .{ p, rendered });
+                            }
+                            return rendered;
+                        }
+                    }
+                } else {
+                    const prefix = if (md.header_len != 0 or md.table != null) try md.finish(a, th, cols, wrap_prose) else null;
+                    self.mode = .display_math;
+                    self.kind = "latex";
+                    const lang = "latex";
+                    @memcpy(self.lang_buf[0..lang.len], lang);
+                    self.lang_len = lang.len;
+                    self.open_line.clearRetainingCapacity();
+                    try self.open_line.appendSlice(a, line);
+                    self.body.clearRetainingCapacity();
+                    const rest = std.mem.trimStart(u8, trimmed[2..], " \t");
+                    if (rest.len > 0) try self.body.appendSlice(a, rest);
+                    return prefix;
+                }
+            }
+        }
+        return md.pushLine(a, th, raw, cols, wrap_prose);
+    }
+
+    pub fn finish(
+        self: *PluginBlockFilter,
+        md: *MarkdownStyler,
+        a: std.mem.Allocator,
+        th: theme.Theme,
+        cols: usize,
+        wrap_prose: bool,
+    ) !?[]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        if (self.mode != .none) {
+            if (try self.replayFallback(md, a, th, cols, wrap_prose, null)) |replayed| {
+                defer a.free(replayed);
+                try out.appendSlice(a, replayed);
+            }
+        }
+        if (try md.finish(a, th, cols, wrap_prose)) |tail| {
+            defer a.free(tail);
+            if (out.items.len > 0) try out.append(a, '\n');
+            try out.appendSlice(a, tail);
+        }
+        return if (out.items.len == 0) null else try out.toOwnedSlice(a);
+    }
+};
+
 fn wrapProse(a: std.mem.Allocator, text: []const u8, cols: usize, wrap: bool) ![]u8 {
     return if (wrap) terminal.wrapAnsiAlloc(a, text, cols) else a.dupe(u8, text);
 }
@@ -734,7 +1107,7 @@ fn appendInlineStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.T
         if (i + 1 < text.len and text[i] == '~' and text[i + 1] == '~') {
             if (std.mem.indexOfPos(u8, text, i + 2, "~~")) |end| {
                 if (end > i + 2) {
-                    try th.paint(out, a, theme.Theme.muted, text[i + 2 .. end]);
+                    try th.paint(out, a, theme.Theme.md_strike, text[i + 2 .. end]);
                     i = end + 2;
                     continue;
                 }
@@ -926,4 +1299,61 @@ test "code fences match marker and length, preserve spaces and color on wrapped 
     defer a.free(bottom);
     try expectPlain(a, "╰──────────╯", bottom);
     try std.testing.expect(md.fence == null);
+}
+
+test "PluginBlockFilter delegates mermaid, display latex, and code blocks with safe SGR sanitization and fallback" {
+    const a = std.testing.allocator;
+    const th = theme.Theme.initWithPreset(.truecolor, .amber);
+
+    const Mock = struct {
+        calls: usize = 0,
+        last_kind: []const u8 = "",
+        fn render(ctx: *anyopaque, alloc: std.mem.Allocator, kind: []const u8, lang: []const u8, content: []const u8, width: usize, color_mode: []const u8, theme_name: []const u8) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.last_kind = kind;
+            if (std.mem.eql(u8, lang, "fallback")) return null;
+            return try std.fmt.allocPrint(alloc, "\x1b]0;evil\x07\x1b[38;2;247;164;29m[{s}:{s}:{s}:{s}:{d}] {s}\x1b[2J", .{ kind, lang, color_mode, theme_name, width, content });
+        }
+    };
+
+    var mock: Mock = .{};
+    var md: MarkdownStyler = .{};
+    var filter: PluginBlockFilter = .{ .renderer = .{ .context = &mock, .render = Mock.render } };
+    defer filter.deinit(a);
+
+    // 1. Fenced mermaid block
+    try std.testing.expect(try filter.pushLine(&md, a, th, "```mermaid", 80, false) == null);
+    try std.testing.expect(try filter.pushLine(&md, a, th, "graph TD", 80, false) == null);
+    try std.testing.expect(try filter.pushLine(&md, a, th, "  A --> B", 80, false) == null);
+    const rendered_mermaid = (try filter.pushLine(&md, a, th, "```", 80, false)).?;
+    defer a.free(rendered_mermaid);
+    // OSC title and CSI 2J clear must be stripped while SGR color is preserved and closed.
+    try std.testing.expect(std.mem.indexOf(u8, rendered_mermaid, "evil") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered_mermaid, "\x1b[2J") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered_mermaid, "\x1b[38;2;247;164;29m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered_mermaid, "\x1b[0m\n") != null);
+    try expectPlain(a, "[mermaid:mermaid:truecolor:amber:80] graph TD\n  A --> B", rendered_mermaid);
+
+    // 2. Single-line $$ display math (unclosed SGR is closed at end)
+    const rendered_math1 = (try filter.pushLine(&md, a, th, "$$ E = mc^2 $$", 80, false)).?;
+    defer a.free(rendered_math1);
+    try std.testing.expect(std.mem.endsWith(u8, rendered_math1, "\x1b[0m"));
+    try expectPlain(a, "[latex:latex:truecolor:amber:80] E = mc^2", rendered_math1);
+
+    // 3. Multi-line $$ display math
+    try std.testing.expect(try filter.pushLine(&md, a, th, "$$", 80, false) == null);
+    try std.testing.expect(try filter.pushLine(&md, a, th, "\\frac{a}{b}", 80, false) == null);
+    const rendered_math2 = (try filter.pushLine(&md, a, th, "$$", 80, false)).?;
+    defer a.free(rendered_math2);
+    try expectPlain(a, "[latex:latex:truecolor:amber:80] \\frac{a}{b}", rendered_math2);
+
+    // 4. Null response falls back seamlessly to built-in MarkdownStyler
+    try std.testing.expect(try filter.pushLine(&md, a, th, "```fallback", 40, false) == null);
+    try std.testing.expect(try filter.pushLine(&md, a, th, "plain body", 40, false) == null);
+    const fell_back = (try filter.pushLine(&md, a, th, "```", 40, false)).?;
+    defer a.free(fell_back);
+    try std.testing.expect(std.mem.indexOf(u8, fell_back, "fallback") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fell_back, "plain body") != null);
+    try std.testing.expectEqual(@as(usize, 4), mock.calls);
 }

@@ -1699,6 +1699,15 @@ const plugin_dts_template =
     \\export interface ToolResultHookReturn { appendNote: string; }
     \\export interface ContextSnippetEvent { readonly reason: 'startup' | 'compaction' | 'new' | 'resume'; }
     \\export interface ContextSnippetHookReturn { text: string; }
+    \\export interface RenderBlockEvent {
+    \\  readonly kind: 'mermaid' | 'latex' | 'code';
+    \\  readonly lang: string;
+    \\  readonly content: string;
+    \\  readonly width: number;
+    \\  readonly colorMode: 'truecolor' | 'ansi256' | 'ansi16' | 'none';
+    \\  readonly theme?: string;
+    \\}
+    \\export interface RenderBlockHookReturn { text: string; }
     \\export interface PluginApi {
     \\  tool<Args extends Record<string, JsonValue> = Record<string, JsonValue>>(definition: ToolDefinition<Args>): void;
     \\  command(definition: CommandDefinition): void;
@@ -1707,6 +1716,7 @@ const plugin_dts_template =
     \\  on(event: 'turn_end', handler: (event: TurnEndEvent, context: SessionContext) => void | Promise<void>): void;
     \\  on(event: 'tool_result', handler: (event: ToolResultEvent, context: SessionContext) => void | null | ToolResultHookReturn | Promise<void | null | ToolResultHookReturn>): void;
     \\  on(event: 'context_snippet', handler: (event: ContextSnippetEvent, context: SessionContext) => void | null | ContextSnippetHookReturn | Promise<void | null | ContextSnippetHookReturn>): void;
+    \\  on(event: 'render_block', handler: (event: RenderBlockEvent, context: SessionContext) => void | null | RenderBlockHookReturn | Promise<void | null | RenderBlockHookReturn>): void;
     \\  onDispose(handler: () => void | Promise<void>): void;
     \\}
     \\

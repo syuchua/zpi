@@ -68,6 +68,7 @@ pub const Settings = struct {
     hide_thinking_block: bool = false,
     tool_outputs_expanded: bool = false,
     quiet_startup: bool = false,
+    theme: []const u8 = "amber",
     /// Opt in to project context. Project settings require explicit project trust.
     load_project_context: bool = false,
     /// True when load() read `<project>/.zpi/agent/settings.json`.
@@ -325,6 +326,15 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
         if (v != .bool) return error.InvalidSettings;
         out.tool_outputs_expanded = v.bool;
     }
+    if (obj.get("theme")) |v| {
+        if (v != .string) return error.InvalidSettings;
+        if (!std.mem.eql(u8, v.string, "amber") and !std.mem.eql(u8, v.string, "default") and
+            !std.mem.eql(u8, v.string, "nord") and !std.mem.eql(u8, v.string, "catppuccin"))
+        {
+            return error.InvalidSettings;
+        }
+        out.theme = v.string;
+    }
     if (obj.get("loadProjectContext")) |v| {
         if (v != .bool) return error.InvalidSettings;
         out.load_project_context = v.bool;
@@ -447,6 +457,7 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
         \\  "hideThinkingBlock": true,
         \\  "toolOutputsExpanded": true,
         \\  "quietStartup": true,
+        \\  "theme": "nord",
         \\  "loadProjectContext": true,
         \\  "compaction": {
         \\    "enabled": true,
@@ -510,6 +521,8 @@ test "settings loads defaults, per-model overrides, tools, compaction, and retry
     try std.testing.expect(s.hide_thinking_block);
     try std.testing.expect(s.tool_outputs_expanded);
     try std.testing.expect(s.quiet_startup);
+    try std.testing.expectEqualStrings("nord", s.theme);
+    try std.testing.expectEqualStrings("amber", defaults.theme);
     try std.testing.expect(s.load_project_context);
 
     const comp_default = try s.compactionFor(arena.allocator(), "anthropic", "claude-sonnet-4-5");

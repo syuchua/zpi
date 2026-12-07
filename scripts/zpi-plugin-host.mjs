@@ -185,7 +185,7 @@ const api = Object.freeze({
   tool: def => contribution(tools, def, true),
   command: def => contribution(commands, def, false),
   on: (event, fn) => register(() => {
-    requireValue(['session_open', 'session_close', 'turn_end', 'tool_result', 'context_snippet'].includes(event) && !hooks.has(event) && typeof fn === 'function');
+    requireValue(['session_open', 'session_close', 'turn_end', 'tool_result', 'context_snippet', 'render_block'].includes(event) && !hooks.has(event) && typeof fn === 'function');
     hooks.set(event, fn);
   }),
   onDispose: fn => register(() => { requireValue(dispose === null && typeof fn === 'function'); dispose = fn; }),
@@ -255,6 +255,16 @@ function validateRequest(op, p) {
     case 'context_snippet':
       shape(p, ['session', 'reason']);
       requireValue(['startup', 'compaction', 'new', 'resume'].includes(p.reason));
+      sameSession(p.session);
+      return;
+    case 'render_block':
+      shape(p, ['session', 'kind', 'lang', 'content', 'width', 'colorMode'], ['theme']);
+      requireValue(['mermaid', 'latex', 'code'].includes(p.kind));
+      text(p.lang, 128);
+      text(p.content, 64 * 1024);
+      requireValue(Number.isSafeInteger(p.width) && p.width >= 1 && p.width <= 1024);
+      requireValue(['truecolor', 'ansi256', 'ansi16', 'none'].includes(p.colorMode));
+      if (Object.hasOwn(p, 'theme')) text(p.theme, 64);
       sameSession(p.session);
       return;
     case 'tool_execute':
@@ -331,6 +341,24 @@ async function invoke(call, op, p) {
         shape(result, ['text']);
         text(result.text, 4096);
         return result.text.trim().length > 0 ? result : null;
+      } catch { call.invalidResult = true; throw new Error('InvalidPluginResult'); }
+    }
+    case 'render_block': {
+      const ev = Object.freeze({
+        kind: p.kind,
+        lang: p.lang,
+        content: p.content,
+        width: p.width,
+        colorMode: p.colorMode,
+        ...(Object.hasOwn(p, 'theme') ? { theme: p.theme } : {}),
+      });
+      const returned = await hooks.get(op)?.(ev, ctx(call, false));
+      if (returned === undefined || returned === null) return null;
+      try {
+        const result = snapshot(returned);
+        shape(result, ['text']);
+        text(result.text, 128 * 1024);
+        return result.text.length > 0 ? result : null;
       } catch { call.invalidResult = true; throw new Error('InvalidPluginResult'); }
     }
     case 'dispose': {

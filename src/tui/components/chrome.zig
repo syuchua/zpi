@@ -152,6 +152,8 @@ pub const FooterInfo = struct {
     bg_running_count: usize = 0,
     mcp_count: usize = 0,
     secure_mode: bool = false,
+    sandbox_active: bool = false,
+    sandbox_degraded: bool = false,
     plan_mode: bool = false,
     expanded: bool = false,
     todo_buf: [96]u8 = undefined,
@@ -339,7 +341,15 @@ pub const Footer = struct {
         }
         if (info.secure_mode) {
             if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
-            try th.paint(&right, allocator, theme.Theme.badge_secure, "secure");
+            try th.paint(&right, allocator, theme.Theme.badge_secure, if (th.mode == .none) "secure" else "● secure");
+            has_badge = true;
+        } else if (info.sandbox_degraded) {
+            if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
+            try th.paint(&right, allocator, theme.Theme.warn, if (th.mode == .none) "! unconfined" else "▲ unconfined");
+            has_badge = true;
+        } else if (info.sandbox_active) {
+            if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
+            try th.paint(&right, allocator, theme.Theme.tool_ok, if (th.mode == .none) "sandbox" else "● sandbox");
             has_badge = true;
         }
         if (info.mcp_count > 0) {
@@ -428,6 +438,12 @@ pub const Footer = struct {
             if (has_left) try th.paint(&left, allocator, theme.Theme.muted, " · ");
             const role = if (pct >= 90) theme.Theme.tool_err else if (pct >= 70) theme.Theme.warn else theme.Theme.muted;
             try th.appendOpen(&left, allocator, role);
+            if (th.mode != .none and max_cols >= 68) {
+                const filled: usize = @intCast(@min(@as(u64, 5), (pct + 10) / 20));
+                for (0..filled) |_| try left.appendSlice(allocator, "▓");
+                for (filled..5) |_| try left.appendSlice(allocator, "░");
+                try left.append(allocator, ' ');
+            }
             try left.print(allocator, "{s}/{s} ({d}%)", .{
                 formatTokensBuf(&used_buf, info.context_tokens),
                 formatTokensBuf(&win_buf, info.context_window),
@@ -593,7 +609,7 @@ test "Loader and Footer clip to width and format model, thinking, git branch, us
         .context_window = 100000,
     }, 80);
     defer for (f_warn) |line| a.free(line);
-    try std.testing.expect(std.mem.indexOf(u8, f_warn[1], "\x1b[38;2;229;192;123m75k/100k (75%)\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f_warn[1], "\x1b[38;2;229;192;123m▓▓▓▓░ 75k/100k (75%)\x1b[0m") != null);
 
     const f_crit = try Footer.renderLinesAlloc(a, theme.Theme.init(.truecolor), .{
         .provider = "openai",
@@ -602,7 +618,7 @@ test "Loader and Footer clip to width and format model, thinking, git branch, us
         .context_window = 100000,
     }, 80);
     defer for (f_crit) |line| a.free(line);
-    try std.testing.expect(std.mem.indexOf(u8, f_crit[1], "\x1b[38;2;224;108;117m95k/100k (95%)\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f_crit[1], "\x1b[38;2;224;108;117m▓▓▓▓▓ 95k/100k (95%)\x1b[0m") != null);
 
     // Hermetic Git branch detection works inside parent directories without depending on repo .git.
     var tmp = std.testing.tmpDir(.{});

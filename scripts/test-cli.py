@@ -1549,7 +1549,7 @@ def terminal_cancel_check(common, environment, root, server):
         # 3. Ctrl-C during bash execution terminates the child group and reconciles the session.
         mark = len(transcript)
         os.write(master, b'cancel-bash\n')
-        read_until(b'[tool: bash]', mark)
+        read_until(b'Bash', mark)
         started_marker = root / 'cancel-started-marker'
         deadline = time.monotonic() + 5
         while not started_marker.exists() and time.monotonic() < deadline:
@@ -1679,7 +1679,7 @@ def terminal_editor_check(common, environment, root):
         os.write(master, b'edit-preview\n')
         p = read_prompt(read_until(b'preview complete', mark))
         snippet = transcript[mark:p]
-        assert b'[tool: edit]' in snippet and b'preview.txt' in snippet, snippet
+        assert b'Edit' in snippet and b'preview.txt' in snippet, snippet
         assert b'-2 beta' not in snippet and b'+2 BETA' not in snippet, snippet
         # `read_prompt` can match the newly persistent editor while the model
         # is still busy. Wait until the live turn disables bracketed paste and
@@ -2240,7 +2240,7 @@ def check_queued_followup_editing(root, environment, server):
         os.write(master, b'queue-slow\n')
         end = expect(b'working...', start)
         panel = transcript[start:end]
-        assert b'\x1b[44m> queue-slow' in panel or b'\x1b[48;2;25;43;61m> queue-slow' in panel, transcript[start:]
+        assert b'queue-slow' in panel and (b'\x1b[44m' in panel or b'\x1b[48;2;28;26;24m' in panel or b'\x1b[48;5;235m' in panel), transcript[start:]
 
         # The busy screen keeps an empty editor and the live footer visible.
         busy = end
@@ -2436,21 +2436,20 @@ def check_tui_components(root, environment, server):
         expect(b'Thinking...', start)
         expect('━'.encode(), start)
         expect(b'checking file', start)
-        expect(b'\xe2\x95\xad\xe2\x94\x80 ', start)
-        expect(b'[tool: edit]', start)
+        expect(b'\xe2\x97\x8f ', start)
+        expect(b'Edit', start)
         expect(b'comp.txt', start)
-        expect(b'38;2;224;108;117m-2 ', start)
-        expect(b'38;2;152;195;121m+2 ', start)
+        expect(b'38;2;238;135;143;48;2;48;22;28m-2 ', start)
+        expect(b'38;2;166;218;149;48;2;20;40;29m+2 ', start)
         expect(b'\xe2\x95\xb0\xe2\x94\x80 ', start)
         expect(b'\xe2\x9c\x93', start)
-        expect(b'\x1b[1;38;2;103;212;242mSummary\x1b[0m', start)
+        expect(b'\x1b[1;38;2;247;164;29mSummary\x1b[0m', start)
         expect(b'\xe2\x80\xa2 ', start)
         expect(b'\x1b[38;2;198;120;221mconst\x1b[0m', start)
         reply = expect(b'\x1b[38;2;198;120;221mtrue\x1b[0m', start)
         expect(b'\x1b[?2004h', reply)
         assert b'\x1b[48;2;36;39;48m' not in transcript[start:]
-        user_row = b'> update comp'.ljust(79)
-        assert b'\x1b[48;2;25;43;61m' + user_row + b'\x1b[0m' in transcript[start:]
+        assert b'\x1b[48;2;28;26;24m' in transcript[start:] and '▌ '.encode() in transcript[start:] and b'update comp' in transcript[start:]
         expect(b'comp-fixture/comp-model (medium)', reply)
         assert b'\x1b[?1049h' not in transcript, 'alt-screen triggered'
         assert b'\x1b[?1000h' not in transcript and b'\x1b[?1006h' not in transcript, 'mouse capture enabled'
@@ -2461,7 +2460,7 @@ def check_tui_components(root, environment, server):
         os.write(master, b's')
         expect(b'\x1b[0m s', start)
         os.write(master, b'tream-bash\n')
-        expect(b'[tool: bash]', start)
+        expect(b'Bash', start)
         expect(b'B1', start)
         expect(b'Ctrl+O to expand', start)
         expect(b'Command exited with code 1', start)
@@ -2522,7 +2521,7 @@ def check_tui_components(root, environment, server):
         wrap_end = expect(b'wrapend', wrap_mark)
         assert b'\nword' in transcript[wrap_mark:wrap_end + 16] or b'\r\nword' in transcript[wrap_mark:wrap_end + 16], transcript[wrap_mark:wrap_end + 16]
         expect(b'\xe2\x86\x917.5k \xe2\x86\x93500', wrap_mark)
-        expect(b'\x1b[38;2;229;192;123m8k/10k (80%)\x1b[0m', wrap_mark)
+        expect(b'\x1b[38;2;229;192;123m\xe2\x96\x93\xe2\x96\x93\xe2\x96\x93\xe2\x96\x93\xe2\x96\x91 8k/10k (80%)\x1b[0m', wrap_mark)
 
         # Resize PTY to 60 cols and type a key to verify clean rule/footer adaptation.
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 60, 0, 0))
@@ -3758,23 +3757,23 @@ def check_fullscreen_viewport(root, environment, server):
             assert remaining > 0, ('fullscreen diff replay timed out', bytes(diff_transcript[-2000:]))
             if select.select([diff_master], [], [], remaining)[0]:
                 diff_transcript.extend(os.read(diff_master, 16384))
-        assert b'38;2;224;108;117m-8 ' in diff_transcript and b'\x1b[7mold\x1b[27m-8' in diff_transcript, diff_transcript
-        assert b'38;2;152;195;121m+8 ' in diff_transcript and b'\x1b[7mnew\x1b[27m-8' in diff_transcript, diff_transcript
+        assert b'38;2;238;135;143;48;2;48;22;28m-8 ' in diff_transcript and b'48;2;92;35;45mold\x1b[0m' in diff_transcript, diff_transcript
+        assert b'38;2;166;218;149;48;2;20;40;29m+8 ' in diff_transcript and b'48;2;37;84;54mnew\x1b[0m' in diff_transcript, diff_transcript
         assert b'more diff' in diff_transcript, diff_transcript
         assert b'old-9' not in diff_transcript and b'new-9' not in diff_transcript, diff_transcript
-        assert b'38;2;224;108;117m-1 ' in diff_transcript
-        assert b'38;2;152;195;121m+1 ' in diff_transcript
-        assert b'\x1b[7mold\x1b[27m-1' in diff_transcript
-        assert b'\x1b[7mnew\x1b[27m-1' in diff_transcript
+        assert b'38;2;238;135;143;48;2;48;22;28m-1 ' in diff_transcript
+        assert b'38;2;166;218;149;48;2;20;40;29m+1 ' in diff_transcript
+        assert b'48;2;92;35;45mold\x1b[0m' in diff_transcript
+        assert b'48;2;37;84;54mnew\x1b[0m' in diff_transcript
         os.write(diff_master, b'\x0f')
         expanded_at = len(diff_transcript)
         diff_deadline = time.monotonic() + 5
-        while b'\x1b[7mold\x1b[27m-9' not in diff_transcript[expanded_at:]:
+        while b'38;2;238;135;143;48;2;48;22;28m-9 ' not in diff_transcript[expanded_at:]:
             remaining = diff_deadline - time.monotonic()
             assert remaining > 0, bytes(diff_transcript[-2000:])
             if select.select([diff_master], [], [], remaining)[0]:
                 diff_transcript.extend(os.read(diff_master, 16384))
-        assert b'\x1b[7mnew\x1b[27m-9' in diff_transcript[expanded_at:], diff_transcript[expanded_at:]
+        assert b'38;2;166;218;149;48;2;20;40;29m+9 ' in diff_transcript[expanded_at:], diff_transcript[expanded_at:]
         os.write(diff_master, b'/exit\r')
         assert wait_for_pty_exit(diff_process, diff_master, diff_transcript) == 0, diff_transcript
         diff_after = termios.tcgetattr(diff_master)
@@ -4031,10 +4030,9 @@ def check_fullscreen_viewport(root, environment, server):
         assert b'queue-fixture/queue-model' in rows[-2], frame
         assert '─'.encode() * 16 in rows[-1], frame
         assert frame.count(b'(click to show more)') == 2, frame
-        assert frame.count(b'Output') == 2, frame
-        assert b'48;2;40;43;50' in frame, frame
-        assert b'> initial user' in frame, frame
-        assert b'> initial user' not in rows[1], frame
+        assert b'48;2;24;25;30' in frame, frame
+        assert b'initial user' in frame, frame
+        assert b'initial user' not in rows[1], frame
         os.write(master, b'\x0f')
         frame, pos = frame_with(b'(click to collapse)', pos)
         assert b'(click to collapse)' in frame, frame
@@ -4042,27 +4040,25 @@ def check_fullscreen_viewport(root, environment, server):
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 58, 0, 0))
         os.write(master, b'/resume ' + os.fsencode(width_session) + b'\r')
         frame, pos = frame_with(b'(click to show more)', pos)
-        assert b'> width user' in frame and b'> width user' not in frame.split(b'\n')[1], frame
+        assert b'width user' in frame and b'width user' not in frame.split(b'\n')[1], frame
         assert '─'.encode() * 16 in frame.split(b'\n')[-1], frame
-        assert b'A' * 55 in frame and b'C' * 15 not in frame, frame
-        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 132, 0, 0))
-        frame, pos = frame_with(width_text.encode(), pos)
-        assert b'click to show more' not in frame, frame
-        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 58, 0, 0))
-        frame, pos = frame_with(b'(click to show more)', pos)
+        assert b'C' * 15 not in frame, frame
+        rows = frame.split(b'\n')
+        hint_row = next(row for row, line in enumerate(rows, 1) if b'(click to show more)' in line)
+        os.write(master, f'\x1b[<0;5;{hint_row}M\x1b[<0;5;{hint_row}m'.encode())
+        frame, pos = frame_with(b'(click to collapse)', pos)
         rows = frame.split(b'\n')
         assert any(b'A' * 55 in row for row in rows) and any(b'B' * 55 in row for row in rows), frame
-        assert b'C' * 15 not in frame, frame
+        assert b'C' * 15 in frame, frame
         if sys.platform in ('darwin', 'linux'):
             a_row = next(row for row, line in enumerate(rows, 1) if b'A' * 55 in line)
             b_row = next(row for row, line in enumerate(rows, 1) if b'B' * 55 in line)
             frame, pos = drag(pos, (55, a_row), (5, b_row), b'AAA', b'AAA\nBBB', b'A' * 55)
-            assert b'(click to show more)' in frame, frame
-            rows = frame.split(b'\n')
-        hint_row = next(row for row, line in enumerate(rows, 1) if b'(click to show more)' in line)
-        os.write(master, f'\x1b[<0;5;{hint_row}M\x1b[<0;5;{hint_row}m'.encode())
+            assert b'(click to collapse)' in frame, frame
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 132, 0, 0))
+        frame, pos = frame_with(width_text.encode(), pos)
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 58, 0, 0))
         frame, pos = frame_with(b'(click to collapse)', pos)
-        assert b'C' * 15 in frame, frame
 
         # A resize invalidates the retained rows, so the next paint is a full
         # repaint of the new geometry; its height is checked on that frame.
@@ -4081,12 +4077,12 @@ def check_fullscreen_viewport(root, environment, server):
         assert b'queue-fixture/queue-model' in frame.split(b'\n')[-2], frame
         assert '─'.encode() * 16 in frame.split(b'\n')[-1], frame
         assert b'initial assistant' not in frame, frame
-        assert frame.count(b'Input') == 2 and frame.count(b'Output') == 2, frame
         assert frame.count(b'(click to show more)') == 2, frame
-        assert frame.count(b'first result marker') == frame.count(b'second result marker') == 2, frame
+        # Successful non-diff tool is folded (0 body lines), while failed tool auto-expands 6 lines.
+        assert frame.count(b'first result marker') == 0 and frame.count(b'second result marker') == 6, frame
         assert frame.count(b'Command exited with code 1') == 1, frame
-        assert b'> restored user' in frame and b'> restored user' not in frame.split(b'\n')[1], frame
-        assert b'first result marker' in frame and b'second result marker' in frame, frame
+        assert b'restored user' in frame and b'restored user' not in frame.split(b'\n')[1], frame
+        assert b'second result marker' in frame, frame
         assert b'click to show more' in frame, frame
         assert b'\x1b[?2004h\x1b[?1006h\x1b[?1002h' in transcript
 
@@ -4105,7 +4101,7 @@ def check_fullscreen_viewport(root, environment, server):
         # subsequent mouse coordinates are calculated using the new geometry.
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 60, 0, 0))
         resized_mark = len(transcript)
-        frame, pos = frame_with(b'> restored user', resized_mark, editor_row=36)
+        frame, pos = frame_with(b'restored user', resized_mark, editor_row=36)
         assert b'queue-fixture/queue-model' in frame.split(b'\n')[-2], frame
         assert '─'.encode() * 16 in frame.split(b'\n')[-1], frame
         assert frame.count(b'\n') == 39, frame
@@ -4117,15 +4113,15 @@ def check_fullscreen_viewport(root, environment, server):
             frame, pos = frame_with(b'restored assistant', pos)
             assert b'\x1b[7mrestored' not in frame, frame
 
-        first_result_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'first result marker' in line)
-        os.write(master, f'\x1b[<0;5;{first_result_row}M\x1b[<0;5;{first_result_row}m'.encode())
+        first_hint_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'(click to show more)' in line)
+        os.write(master, f'\x1b[<0;5;{first_hint_row}M\x1b[<0;5;{first_hint_row}m'.encode())
         frame, pos = frame_with(b'first result marker', pos)
-        assert frame.count(b'first result marker') == 12 and frame.count(b'second result marker') == 2, frame
+        assert frame.count(b'first result marker') == 12 and frame.count(b'second result marker') == 6, frame
         assert frame.count(b'(click to collapse)') == 1 and frame.count(b'(click to show more)') == 1, frame
 
         second_result_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'second result marker' in line)
         os.write(master, f'\x1b[<0;5;{second_result_row}M\x1b[<0;5;{second_result_row}m'.encode())
-        frame, pos = frame_with(b'second result marker', pos)
+        frame, pos = frame_with(b'(click to collapse)', pos)
         assert frame.count(b'first result marker') >= 10 and frame.count(b'second result marker') == 12, frame
         assert frame.count(b'Command exited with code 1') == 1, frame
         assert frame.count(b'(click to collapse)') == 2, frame
@@ -4133,7 +4129,7 @@ def check_fullscreen_viewport(root, environment, server):
         second_hint_row = max(row for row, line in enumerate(frame.split(b'\n'), 1) if b'(click to collapse)' in line)
         os.write(master, f'\x1b[<0;5;{second_hint_row}M\x1b[<0;5;{second_hint_row}m'.encode())
         frame, pos = frame_with(b'(click to show more)', pos)
-        assert frame.count(b'first result marker') == 12 and frame.count(b'second result marker') == 2, frame
+        assert frame.count(b'first result marker') == 12 and frame.count(b'second result marker') == 6, frame
 
         # Ctrl+O applies one global state and clears individual overrides.
         os.write(master, b'\x0f')
@@ -4141,7 +4137,7 @@ def check_fullscreen_viewport(root, environment, server):
         assert frame.count(b'first result marker') >= 10 and frame.count(b'second result marker') == 12, frame
         os.write(master, b'\x0f')
         frame, pos = frame_with(b'(click to show more)', pos)
-        assert frame.count(b'first result marker') == frame.count(b'second result marker') == 2, frame
+        assert frame.count(b'first result marker') == 0 and frame.count(b'second result marker') == 6, frame
 
         os.write(master, b'/hot')
         frame, pos = frame_with(b'Show keyboard shortcuts', pos)
@@ -4216,7 +4212,7 @@ def check_fullscreen_viewport(root, environment, server):
         partial = [size for size in sizes[:-1] if size < len(first_full_paint) // 4]
         assert len(partial) >= 2, (sizes, len(first_full_paint))
         assert sum(partial) / len(partial) < len(first_full_paint) // 5, (partial, len(first_full_paint))
-        assert frame.count(b'live read marker') == 2, frame
+        assert frame.count(b'live read marker') == 0, frame
         assert b'(click to show more)' in frame, frame
         # The final text can be painted before the busy editor hands off to
         # the idle editor, where tool cards accept clicks.
@@ -4227,7 +4223,7 @@ def check_fullscreen_viewport(root, environment, server):
             frame = b'\n'.join(screen_rows())
         else:
             frame, pos = frame_with(b'fullscreen read complete', idle)
-        live_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'live read marker' in line)
+        live_row = max(row for row, line in enumerate(frame.split(b'\n'), 1) if b'(click to show more)' in line)
         os.write(master, mouse_report(0, 5, live_row) + mouse_report(0, 5, live_row, final='m'))
         frame, pos = frame_with(b'(click to collapse)', pos)
         assert frame.count(b'live read marker') == 12, frame
@@ -4236,7 +4232,7 @@ def check_fullscreen_viewport(root, environment, server):
         os.write(master, b'fullscreen-slow\n')
         frame, pos = frame_with(b'older-23', pos)
         assert b'\x1b]7501;state=working:app=zpi\x1b\\' in transcript[working_at:], transcript[working_at:]
-        assert b'> fullscreen-slow' in frame, frame
+        assert b'fullscreen-slow' in frame and '▌ '.encode() in frame, frame
         assert b'queue-fixture/queue-model' in frame, frame
         os.write(master, b'/hot')
         frame, pos = frame_with(b'Show keyboard shortcuts', pos)
@@ -4254,7 +4250,7 @@ def check_fullscreen_viewport(root, environment, server):
         pinned_click = next(row for row, line in enumerate(resized_live.split(b'\n'), 1) if b'> fullscreen-slow' in line)
         os.write(master, f'\x1b[<0;5;{pinned_click}M'.encode())
         frame, pos = frame_with(b'Jump to latest', pos)
-        assert b'> fullscreen-slow' in frame, frame
+        assert b'fullscreen-slow' in frame and '▌ '.encode() in frame, frame
         assert b'older-23' not in frame, frame
         button_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'Jump to latest' in line)
         os.write(master, f'\x1b[<0;5;{button_row}M'.encode())
@@ -4299,16 +4295,16 @@ def check_fullscreen_viewport(root, environment, server):
         # Jumping directly to a user message brings it into the visible body,
         # so the sticky header clears until the prompt scrolls off-screen again.
         os.write(master, b'\x1b[<0;5;1M')
-        frame, pos = frame_with(b'> fullscreen-slow', pos)
+        frame, pos = frame_with(b'fullscreen-slow', pos)
         assert b'Jump to latest' in frame and b'> fullscreen-slow' not in frame.split(b'\n')[1], frame
         os.write(master, b'\x1b[<64;10;4M')
         frame, pos = frame_with(b'Jump to latest', pos, pinned=b'> fullscreen-read')
         assert b'fullscreen-slow' not in frame, frame
         for row in (frame.split(b'\n')[0], frame.split(b'\n')[2]):
-            assert b'48;2;25;43;61' in row and not re.sub(rb'\x1b\[[0-9;]*m', b'', row).strip(), frame
+            assert b'48;2;28;26;24' in row and not re.sub(rb'\x1b\[[0-9;]*m', b'', row).strip(), frame
         assert '↑'.encode() not in frame.split(b'\n')[1], frame
         os.write(master, b'\x1b[<0;5;3M')
-        frame, pos = frame_with(b'> fullscreen-read', pos)
+        frame, pos = frame_with(b'fullscreen-read', pos)
         assert b'Jump to latest' in frame and b'> fullscreen-read' not in frame.split(b'\n')[1], frame
         os.write(master, b'\x1b[<64;10;4M')
         frame, pos = frame_with(b'Jump to latest', pos, pinned=b'> restored user')
@@ -4371,17 +4367,17 @@ def check_fullscreen_viewport(root, environment, server):
 
         # User-prompt navigation marks every user message and walks both ways.
         os.write(master, b'\x10')
-        frame, pos = frame_with(b'> fullscreen-slow', pos)
+        frame, pos = frame_with(b'fullscreen-slow', pos)
         assert b'Jump to latest' in frame and b'> fullscreen-slow' not in frame.split(b'\n')[1], frame
         os.write(master, b'\x10')
-        frame, pos = frame_with(b'> fullscreen-read', pos)
+        frame, pos = frame_with(b'fullscreen-read', pos)
         assert b'Jump to latest' in frame and b'fullscreen-new-output' not in frame, frame
         os.write(master, b'\x10')
-        frame, pos = frame_with(b'> restored user', pos)
+        frame, pos = frame_with(b'restored user', pos)
         assert b'Jump to latest' in frame and b'fullscreen-read' not in search_text(frame), frame
         # Forward navigation mirrors the backward walk and resumes following.
         os.write(master, b'\x0e')
-        frame, pos = frame_with(b'> fullscreen-read', pos)
+        frame, pos = frame_with(b'fullscreen-read', pos)
         assert b'Jump to latest' in frame, frame
         os.write(master, b'\x0e')
         frame, pos = frame_with(b'fullscreen-new-output', pos, pinned=b'> fullscreen-slow')

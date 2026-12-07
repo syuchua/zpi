@@ -26,8 +26,9 @@ Host requests:
 {"type":"request","id":4,"op":"command_execute","payload":{"name":"about","arguments":"details","session":{"id":"opaque-run-id","cwd":"/work"}}}
 {"type":"request","id":5,"op":"tool_result","payload":{"session":{"id":"opaque-run-id","cwd":"/work"},"tool":"read","isError":false,"summary":"..."}}
 {"type":"request","id":6,"op":"turn_end","payload":{"session":{"id":"opaque-run-id","cwd":"/work"},"reason":"stop","hasToolCalls":true}}
-{"type":"request","id":7,"op":"session_close","payload":{"session":{"id":"opaque-run-id","cwd":"/work"},"reason":"exit"}}
-{"type":"request","id":8,"op":"dispose","payload":{}}
+{"type":"request","id":7,"op":"render_block","payload":{"session":{"id":"opaque-run-id","cwd":"/work"},"kind":"mermaid","lang":"mermaid","content":"graph TD\n  A --> B","width":80,"colorMode":"truecolor","theme":"amber"}}
+{"type":"request","id":8,"op":"session_close","payload":{"session":{"id":"opaque-run-id","cwd":"/work"},"reason":"exit"}}
+{"type":"request","id":9,"op":"dispose","payload":{}}
 ```
 
 Worker responses:
@@ -40,7 +41,7 @@ Worker responses:
 
 `setup` is the first operation and runs once. It executes the default export and returns buffered registration metadata on success. The parent validates the catalog before publication. Tool and command requests address local registration names and carry the currently open session ID. A successful setup permits one session at a time. The scope opens when `session_open` settles and clears when `session_close` settles, including when an observer throws. A missing observer returns `result:null`.
 
-The parent may send `dispose` after setup failure, registration rollback or session close. The worker attempts any registered disposal callback once, flushes its response and exits. Successful `session_open`, `session_close`, `turn_end`, `tool_result`, and `dispose` responses carry `result:null`. Concurrent host tool completions are serialized by the host before dispatching `tool_result` to a worker so at most one request is ever in flight per worker. Tool and command results follow the author API.
+The parent may send `dispose` after setup failure, registration rollback or session close. The worker attempts any registered disposal callback once, flushes its response and exits. Successful `session_open`, `session_close`, `turn_end`, `tool_result`, and `dispose` responses carry `result:null` (or `{ appendNote }` for `tool_result`, `{ text }` up to 4 KiB for `context_snippet`, and `{ text }` up to 128 KiB for `render_block`, where `null` falls back to built-in TUI rendering). Host-side SGR sanitization strips non-SGR escape sequences from `render_block` output. Concurrent host tool completions are serialized by the host before dispatching `tool_result` to a worker so at most one request is ever in flight per worker. Tool and command results follow the author API.
 
 A response carries either `ok:true` and `result` or `ok:false` and `error.code`. Worker error codes are `SETUP_FAILED`, `HANDLER_FAILED`, `INVALID_RESULT` and `CANCELED`. Map the first three to `PluginSetupFailed`, `PluginHandlerFailed` and `PluginInvalidResult`. Accept `CANCELED` only for a request the parent has canceled; it confirms draining, not a new user-visible outcome. Use `PluginProtocolFault` for invalid running-worker records, `PluginUnavailable` when a disabled contribution is addressed, and `PluginCleanupFailed` for a failed reap. The parent generates fixed user-facing messages from the operation and code.
 

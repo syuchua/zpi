@@ -588,7 +588,8 @@ fn run(init: std.process.Init) !void {
     adapter.harness = h;
     if (comptime build_options.enable_tui) {
         const out_color = std.Io.File.stdout().supportsAnsiEscapeCodes(init.io) catch false;
-        adapter.tui_theme = tui.theme.Theme.init(tui.theme.Theme.detect(init.environ_map, out_color));
+        const theme_preset = tui.theme.Preset.parse(h.settings.theme) orelse .amber;
+        adapter.tui_theme = tui.theme.Theme.initWithPreset(tui.theme.Theme.detect(init.environ_map, out_color), theme_preset);
         adapter.expanded_details = h.settings.tool_outputs_expanded;
         adapter.thinking_expanded = if (h.settings.collapse_thinking) |collapse| !collapse else null;
         adapter.refreshCachedStats();
@@ -686,6 +687,11 @@ fn run(init: std.process.Init) !void {
                 .reset_bg_wake = CliAdapter.resetBgWakeErased,
                 .pop_bg_notifications = CliAdapter.popBgNotificationsErased,
                 .color_mode = adapter.tui_theme.mode,
+                .theme_preset = adapter.tui_theme.preset,
+                .block_renderer = if (h.hasBlockRenderer()) .{
+                    .context = &adapter,
+                    .render = CliAdapter.renderBlockErased,
+                } else null,
                 .quiet_startup = status.quiet_startup,
                 .status_transport = tui.program_status.Transport.detect(init.io, std.Io.File.stdout(), init.environ_map),
                 .startup_info = .{
@@ -917,6 +923,21 @@ const CliAdapter = struct {
         return if (error_hint.hintFor(@errorName(err))) |hint| hint.text else null;
     }
 
+    fn renderBlockErased(
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        kind: []const u8,
+        lang: []const u8,
+        content: []const u8,
+        width: usize,
+        color_mode: []const u8,
+        theme_name: []const u8,
+    ) anyerror!?[]u8 {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return null;
+        return h.renderBlock(a, kind, lang, content, width, color_mode, theme_name);
+    }
+
     fn statusInfoErased(context: *anyopaque) tui.components.chrome.FooterInfo {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness orelse return .{};
@@ -940,6 +961,8 @@ const CliAdapter = struct {
             .bg_running_count = h.bgRunningCount(),
             .mcp_count = h.mcp_server_names.len,
             .secure_mode = h.security_policy.mode == .secure,
+            .sandbox_active = h.sandbox.isConfined(),
+            .sandbox_degraded = h.sandbox_degraded,
             .plan_mode = h.plan_mode,
             .expanded = expanded,
         };
@@ -1838,6 +1861,13 @@ const CliAdapter = struct {
                         .text => |txt| if (txt.len > 0) {
                             if (comptime build_options.enable_tui) {
                                 var md: tui.components.markdown.MarkdownStyler = .{};
+                                var block_filter: tui.components.markdown.PluginBlockFilter = .{
+                                    .renderer = if (self.harness != null and self.harness.?.hasBlockRenderer()) .{
+                                        .context = self,
+                                        .render = CliAdapter.renderBlockErased,
+                                    } else null,
+                                };
+                                defer block_filter.deinit(self.allocator);
                                 const wrap_prose = self.fullscreen_view == null;
                                 var tbl_hdr: std.ArrayList(u8) = .empty;
                                 defer tbl_hdr.deinit(self.allocator);
@@ -1848,7 +1878,7 @@ const CliAdapter = struct {
                                 while (lines.next()) |line| {
                                     if (line.len == 0 and lines.index == null) break;
                                     if (self.fullscreen_view) |view| {
-                                        if (md.fence == null) {
+                                        if (md.fence == null and !block_filter.isCapturing()) {
                                             if (in_tbl) {
                                                 if (tui.components.markdown.MarkdownStyler.isPipeTableCandidate(line) and tbl_buf.items.len + line.len + 1 <= 64 * 1024) {
                                                     try tbl_buf.append(self.allocator, '\n');
@@ -1868,7 +1898,7 @@ const CliAdapter = struct {
                                                     in_tbl = true;
                                                     continue;
                                                 }
-                                                if (try md.pushLine(self.allocator, self.tui_theme, tbl_hdr.items, wrap_cols, wrap_prose)) |styled| {
+                                                if (try block_filter.pushLine(&md, self.allocator, self.tui_theme, tbl_hdr.items, wrap_cols, wrap_prose)) |styled| {
                                                     defer self.allocator.free(styled);
                                                     try output.text(styled, true);
                                                     try output.text("\n", true);
@@ -1880,7 +1910,7 @@ const CliAdapter = struct {
                                             }
                                         }
                                     }
-                                    if (try md.pushLine(self.allocator, self.tui_theme, line, wrap_cols, wrap_prose)) |styled| {
+                                    if (try block_filter.pushLine(&md, self.allocator, self.tui_theme, line, wrap_cols, wrap_prose)) |styled| {
                                         defer self.allocator.free(styled);
                                         try output.text(styled, true);
                                         try output.text("\n", true);
@@ -1890,14 +1920,14 @@ const CliAdapter = struct {
                                     if (in_tbl and tbl_buf.items.len > 0) {
                                         try view.appendMarkdownTable(tbl_buf.items);
                                     } else if (tbl_hdr.items.len > 0) {
-                                        if (try md.pushLine(self.allocator, self.tui_theme, tbl_hdr.items, wrap_cols, wrap_prose)) |styled| {
+                                        if (try block_filter.pushLine(&md, self.allocator, self.tui_theme, tbl_hdr.items, wrap_cols, wrap_prose)) |styled| {
                                             defer self.allocator.free(styled);
                                             try output.text(styled, true);
                                             try output.text("\n", true);
                                         }
                                     }
                                 }
-                                if (try md.finish(self.allocator, self.tui_theme, wrap_cols, wrap_prose)) |styled| {
+                                if (try block_filter.finish(&md, self.allocator, self.tui_theme, wrap_cols, wrap_prose)) |styled| {
                                     defer self.allocator.free(styled);
                                     try output.text(styled, true);
                                     try output.text("\n", true);
@@ -1949,26 +1979,29 @@ const CliAdapter = struct {
                                 null else null
                         else
                             null;
+                        const tool_name = entry.message.tool_name orelse "";
                         const id = entry.message.tool_call_id orelse "";
                         const failure = if (entry.message.is_error)
-                            tui.components.tool_card.splitFailure(entry.message.tool_name orelse "", result_text.items)
+                            tui.components.tool_card.splitFailure(tool_name, result_text.items)
                         else
                             null;
-                        const subagent_pretty = if (entry.message.tool_name != null and std.mem.eql(u8, entry.message.tool_name.?, "subagent"))
+                        const subagent_pretty = if (std.mem.eql(u8, tool_name, "subagent"))
                             try formatSubagentSummaryAlloc(self.allocator, entry.message.details)
                         else
                             null;
                         defer if (subagent_pretty) |s| self.allocator.free(s);
-                        const body_text = if (subagent_pretty) |s| s else if (failure) |parts| parts.body else result_text.items;
+                        const has_diff = diff != null and failure == null;
+                        const body_text = if (has_diff) "" else if (subagent_pretty) |s| s else if (failure) |parts| parts.body else result_text.items;
+                        const preview_rows: usize = if (failure != null or subagent_pretty != null) 6 else 0;
                         if (body_text.len > 0) {
                             if (self.fullscreen_view) |view| {
-                                try view.appendToolBody(body_text, id);
-                            } else {
+                                try view.appendToolBodyFolded(body_text, id, preview_rows, false);
+                            } else if (self.isExpanded() or preview_rows > 0) {
                                 const body = try tui.components.tool_card.formatBodyPreviewAlloc(
                                     self.allocator,
                                     self.tui_theme,
                                     body_text,
-                                    if (self.isExpanded()) 20 else tui.ConversationView.compact_tool_rows,
+                                    if (self.isExpanded()) 20 else preview_rows,
                                     cols,
                                 );
                                 defer self.allocator.free(body.text);
@@ -2003,7 +2036,9 @@ const CliAdapter = struct {
                                 try view.appendToolText(std.mem.trim(u8, err_line, "\r\n"), id);
                             } else try output.text(err_line, true);
                         } else {
-                            const ok_line = try tui.components.tool_card.formatEndOkAlloc(self.allocator, self.tui_theme);
+                            const summary_str = try tui.components.tool_card.summarizeResultAlloc(self.allocator, tool_name, result_text.items, entry.message.details, false);
+                            defer self.allocator.free(summary_str);
+                            const ok_line = try tui.components.tool_card.formatEndOkWithSummaryAlloc(self.allocator, self.tui_theme, summary_str, 0);
                             defer self.allocator.free(ok_line);
                             if (self.fullscreen_view) |view| {
                                 try view.appendToolText(std.mem.trim(u8, ok_line, "\r\n"), id);
@@ -2416,17 +2451,26 @@ const CliAdapter = struct {
                             else
                                 null;
                             defer if (subagent_pretty) |s| self.allocator.free(s);
-                            const body_text = if (subagent_pretty) |s| s else if (failure) |parts| parts.body else ended.result.text;
+                            const edit_diff: ?[]const u8 = if (std.mem.eql(u8, ended.call.name, "edit") and failure == null) blk: {
+                                if (ended.result.details) |details| {
+                                    if (details == .object) if (details.object.get("diff")) |diff| {
+                                        if (diff == .string and diff.string.len > 0) break :blk diff.string;
+                                    };
+                                }
+                                break :blk null;
+                            } else null;
+                            const body_text = if (edit_diff != null) "" else if (subagent_pretty) |s| s else if (failure) |parts| parts.body else ended.result.text;
+                            const preview_rows: usize = if (failure != null or subagent_pretty != null) 6 else 0;
                             const write_body = if (self.live_writer) |writer| writer.write_tool_body else null;
                             if (write_body) |write| {
-                                if (body_text.len > 0) try write(self.live_writer.?.context, body_text, ended.call.id);
-                            } else if ((failure != null or subagent_pretty != null) and body_text.len > 0 and self.live_tool_lines == 0) {
+                                if (body_text.len > 0) try write(self.live_writer.?.context, body_text, ended.call.id, preview_rows);
+                            } else if ((failure != null or subagent_pretty != null or self.isExpanded()) and body_text.len > 0 and self.live_tool_lines == 0) {
                                 const expanded = self.isExpanded();
                                 const preview = try tui.components.tool_card.formatBodyPreviewAlloc(
                                     self.allocator,
                                     self.tui_theme,
                                     body_text,
-                                    if (expanded) 20 else tui.ConversationView.compact_tool_rows,
+                                    if (expanded) 20 else @max(@as(usize, 1), preview_rows),
                                     tui.terminal.terminalColumns(.stdout()),
                                 );
                                 defer self.allocator.free(preview.text);
@@ -2437,35 +2481,31 @@ const CliAdapter = struct {
                                     try self.toolSegment(hint, ended.call.id);
                                 }
                             }
-                            if (ended.result.details) |details| {
-                                if (details == .object) {
-                                    if (std.mem.eql(u8, ended.call.name, "edit") and failure == null) {
-                                        if (details.object.get("diff")) |diff| {
-                                            if (diff == .string and diff.string.len > 0) {
-                                                try self.writeDiffPreview(diff.string, ended.call.id);
-                                            }
-                                        }
-                                    } else if (std.mem.eql(u8, ended.call.name, "bash")) {
-                                        if (details.object.get("fullOutputPath")) |path| {
-                                            if (path == .string and path.string.len > 0) {
-                                                const spill = try tui.components.tool_card.formatSpillLineAlloc(self.allocator, self.tui_theme, path.string);
-                                                defer self.allocator.free(spill);
-                                                try self.toolSegment(spill, ended.call.id);
-                                            }
+                            if (edit_diff) |diff_str| {
+                                try self.writeDiffPreview(diff_str, ended.call.id);
+                            } else if (ended.result.details) |details| {
+                                if (details == .object and std.mem.eql(u8, ended.call.name, "bash")) {
+                                    if (details.object.get("fullOutputPath")) |path| {
+                                        if (path == .string and path.string.len > 0) {
+                                            const spill = try tui.components.tool_card.formatSpillLineAlloc(self.allocator, self.tui_theme, path.string);
+                                            defer self.allocator.free(spill);
+                                            try self.toolSegment(spill, ended.call.id);
                                         }
                                     }
                                 }
                             }
+                            const elapsed_ms: u64 = if (self.tool_started_ms > 0) blk: {
+                                const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+                                break :blk if (now_ms > self.tool_started_ms) @intCast(now_ms - self.tool_started_ms) else 0;
+                            } else 0;
                             if (failure) |parts| {
-                                const line = try tui.components.tool_card.formatEndErrorAlloc(self.allocator, self.tui_theme, parts.status);
+                                const line = try tui.components.tool_card.formatEndErrorWithDurationAlloc(self.allocator, self.tui_theme, parts.status, elapsed_ms);
                                 defer self.allocator.free(line);
                                 try self.toolSegment(line, ended.call.id);
                             } else {
-                                const elapsed_ms: u64 = if (self.tool_started_ms > 0) blk: {
-                                    const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
-                                    break :blk if (now_ms > self.tool_started_ms) @intCast(now_ms - self.tool_started_ms) else 0;
-                                } else 0;
-                                const ok_line = try tui.components.tool_card.formatEndOkWithDurationAlloc(self.allocator, self.tui_theme, elapsed_ms);
+                                const summary_str = try tui.components.tool_card.summarizeResultAlloc(self.allocator, ended.call.name, ended.result.text, ended.result.details, false);
+                                defer self.allocator.free(summary_str);
+                                const ok_line = try tui.components.tool_card.formatEndOkWithSummaryAlloc(self.allocator, self.tui_theme, summary_str, elapsed_ms);
                                 defer self.allocator.free(ok_line);
                                 try self.toolSegment(ok_line, ended.call.id);
                             }

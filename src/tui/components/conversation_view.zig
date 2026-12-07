@@ -57,6 +57,7 @@ pub const ConversationView = struct {
         tool_id: ?[]u8 = null,
         fold: FoldRow = .always,
         compact_rows: usize = 0,
+        preview_budget: u8 = compact_tool_rows,
         foldable: bool = false,
         diff_right: ?[]u8 = null,
         diff_kind: diff_view.Kind = .text,
@@ -169,9 +170,14 @@ pub const ConversationView = struct {
 
     /// Keep logical lines so a resize can reflow results without changing row IDs.
     pub fn appendToolBody(self: *ConversationView, text: []const u8, id: []const u8) !void {
+        return self.appendToolBodyFolded(text, id, compact_tool_rows, true);
+    }
+
+    pub fn appendToolBodyFolded(self: *ConversationView, text: []const u8, id: []const u8, preview_rows: usize, show_output_title: bool) !void {
         if (self.pending.items.len > 0) try self.flush();
-        try self.appendLine("Output", id, .output_title);
+        if (show_output_title) try self.appendLine("Output", id, .output_title);
         if (text.len == 0) return;
+        const budget: u8 = @intCast(@min(preview_rows, 255));
         var rows = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\r\n"), '\n');
         var count: usize = 0;
         var truncated = false;
@@ -186,6 +192,8 @@ pub const ConversationView = struct {
             defer self.allocator.free(safe);
             truncated = truncated or prefix < line.len;
             try self.appendLine(safe, id, .body);
+            const appended = &self.lines.items[(self.first + self.lines.items.len - 1) % self.max_lines_cap];
+            appended.preview_budget = budget;
         }
         if (truncated) try self.appendLine("│ … output preview limit reached", id, .expanded_limit);
         try self.appendLine("", id, .hint);
@@ -196,9 +204,11 @@ pub const ConversationView = struct {
         if (self.pending.items.len > 0) try self.flush();
         const compact = !truncated and message.isThinkingSummary(text);
         const fold: FoldRow = if (compact) .always else .thinking_body;
-        const label = try message.formatThinkingDeltaAlloc(self.allocator, th, "· reasoning");
-        defer self.allocator.free(label);
-        try self.appendLine(label, null, .always);
+        if (compact) {
+            const label = try message.formatThinkingDeltaAlloc(self.allocator, th, "· reasoning");
+            defer self.allocator.free(label);
+            try self.appendLine(label, null, .always);
+        }
         var rows = std.mem.splitScalar(u8, text, '\n');
         var clipped = truncated;
         for (0..128) |_| {
@@ -210,7 +220,14 @@ pub const ConversationView = struct {
             clipped = clipped or prefix < line.len;
         }
         if (clipped or rows.next() != null) try self.appendLine("· reasoning preview limit reached", null, fold);
-        if (!compact) try self.appendLine(message.folded_thinking_hint, null, .thinking_hint);
+        if (!compact) {
+            var hint_buf: [96]u8 = undefined;
+            const est_tok = @max(@as(usize, 1), text.len / 4);
+            const hint = std.fmt.bufPrint(&hint_buf, "▸ Thought (~{d} tok · Ctrl+O to expand)", .{est_tok}) catch message.folded_thinking_hint;
+            const styled_hint = try message.formatThinkingDeltaAlloc(self.allocator, th, hint);
+            defer self.allocator.free(styled_hint);
+            try self.appendLine(styled_hint, null, .thinking_hint);
+        }
     }
 
     pub fn appendToolDiff(self: *ConversationView, text: []const u8, id: []const u8) !void {
@@ -250,6 +267,7 @@ pub const ConversationView = struct {
     /// Recompute previews on resize. New results are appended as whole blocks.
     pub fn layoutTools(self: *ConversationView, width: usize) !void {
         const start = if (width == self.tool_layout_width) @max(self.first_id, self.tool_layout_end) else self.first_id;
+        var in_body = false;
         var remaining: usize = compact_tool_rows;
         var overflow = false;
         var diff_remaining: usize = diff_view.compact_rows;
@@ -259,6 +277,11 @@ pub const ConversationView = struct {
             switch (line.fold) {
                 .always, .output_title, .thinking_body, .thinking_hint, .table_block => {},
                 .body => {
+                    if (!in_body) {
+                        remaining = line.preview_budget;
+                        overflow = false;
+                        in_body = true;
+                    }
                     line.compact_rows = 0;
                     if (remaining == 0) {
                         overflow = true;
@@ -276,6 +299,7 @@ pub const ConversationView = struct {
                     line.foldable = overflow;
                     remaining = compact_tool_rows;
                     overflow = false;
+                    in_body = false;
                 },
                 .diff_columns => {
                     diff_remaining = diff_view.compact_rows;
@@ -689,16 +713,32 @@ test "short reasoning summaries stay visible while long reasoning follows Ctrl+O
     const start = view.end();
     const long_reasoning = "First step.\nSecond step.";
     try view.appendThinking(th, long_reasoning, false);
-    try std.testing.expectEqualStrings("· reasoning", view.lineAt(start).?);
+    try std.testing.expect(view.lineAt(start) == null);
     try std.testing.expect(view.lineAt(start + 1) == null);
-    try std.testing.expect(view.lineAt(start + 2) == null);
-    try std.testing.expectEqualStrings(message.folded_thinking_hint, view.lineAt(start + 3).?);
+    try std.testing.expect(std.mem.indexOf(u8, view.lineAt(start + 2).?, "▸ Thought") != null);
     view.setToolsExpanded(true);
-    try std.testing.expectEqualStrings("First step.", view.lineAt(start + 1).?);
-    try std.testing.expectEqualStrings("Second step.", view.lineAt(start + 2).?);
-    try std.testing.expect(view.lineAt(start + 3) == null);
+    try std.testing.expectEqualStrings("First step.", view.lineAt(start).?);
+    try std.testing.expectEqualStrings("Second step.", view.lineAt(start + 1).?);
+    try std.testing.expect(view.lineAt(start + 2) == null);
     view.setToolsExpanded(false);
-    try std.testing.expect(view.lineAt(start + 1) == null);
+    try std.testing.expect(view.lineAt(start) == null);
+}
+
+test "zero-preview folded tool body hides all rows until expanded" {
+    var view = ConversationView.init(std.testing.allocator);
+    defer view.deinit();
+    try view.appendToolText("● Read foo.zig", "call-z");
+    const first_body = view.end();
+    try view.appendToolBodyFolded("line1\nline2\nline3\n", "call-z", 0, false);
+    try view.layoutTools(80);
+    const hint = view.end() - 1;
+    try std.testing.expect(view.lineAt(first_body) == null);
+    try std.testing.expect(view.lineAt(first_body + 1) == null);
+    try std.testing.expectEqualStrings("│ (click to show more)", view.lineAt(hint).?);
+    try view.toggleToolExpanded("call-z");
+    try std.testing.expectEqualStrings("line1", view.lineAt(first_body).?);
+    try std.testing.expectEqualStrings("line3", view.lineAt(first_body + 2).?);
+    try std.testing.expectEqualStrings("│ (click to collapse)", view.lineAt(hint).?);
 }
 
 test "tool text rows retain hit targets and result preview stays folded with an affordance" {

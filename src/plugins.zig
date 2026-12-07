@@ -16,17 +16,19 @@ pub const Hooks = struct {
     turn_end: bool = true,
     tool_result: bool = true,
     context_snippet: bool = false,
+    render_block: bool = false,
     known: bool = false,
 
     pub fn parse(value: ?std.json.Value) !Hooks {
         const raw = value orelse return .{};
-        if (raw != .array or raw.array.items.len > 8) return error.PluginInvalidCatalog;
+        if (raw != .array or raw.array.items.len > 12) return error.PluginInvalidCatalog;
         var out: Hooks = .{
             .session_open = false,
             .session_close = false,
             .turn_end = false,
             .tool_result = false,
             .context_snippet = false,
+            .render_block = false,
             .known = true,
         };
         for (raw.array.items) |item| {
@@ -41,6 +43,8 @@ pub const Hooks = struct {
                 out.tool_result = true;
             } else if (eql(item.string, "context_snippet")) {
                 out.context_snippet = true;
+            } else if (eql(item.string, "render_block")) {
+                out.render_block = true;
             } else return error.PluginInvalidCatalog;
         }
         return out;
@@ -338,6 +342,43 @@ pub const Worker = struct {
         const trimmed = std.mem.trim(u8, snippet, " \t\r\n");
         if (trimmed.len == 0) return null;
         return try a.dupe(u8, trimmed);
+    }
+
+    pub fn renderBlock(
+        self: *Worker,
+        a: std.mem.Allocator,
+        view: Session,
+        kind: []const u8,
+        lang: []const u8,
+        content: []const u8,
+        width: usize,
+        color_mode: []const u8,
+        theme_name: []const u8,
+    ) !?[]u8 {
+        if (!self.hooks.render_block) return null;
+        if (!self.started) try self.ensureStarted(view, null);
+        const reply = try self.request("render_block", .{
+            .session = view,
+            .kind = kind,
+            .lang = lang,
+            .content = content,
+            .width = width,
+            .colorMode = color_mode,
+            .theme = theme_name,
+        }, 1500, null, null);
+        defer reply.deinit();
+        const res = reply.result();
+        if (res == .null) return null;
+        if (res != .object or res.object.count() != 1) {
+            self.quarantine();
+            return error.PluginProtocolFault;
+        }
+        const rendered = textField(res.object, "text", 128 * 1024) catch {
+            self.quarantine();
+            return error.PluginProtocolFault;
+        };
+        if (rendered.len == 0) return null;
+        return try a.dupe(u8, rendered);
     }
 
     pub fn dispose(self: *Worker) !void {

@@ -241,7 +241,7 @@ pub const LiveWriter = struct {
     set_phase: ?*const fn (*anyopaque, components.chrome.Phase, []const u8) void = null,
     set_progress: ?*const fn (*anyopaque, ?u8, []const u8) void = null,
     write_tool_text: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
-    write_tool_body: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
+    write_tool_body: ?*const fn (*anyopaque, []const u8, []const u8, usize) anyerror!void = null,
     write_tool_diff: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
     write_notice: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     approve_once: ?*const fn (*anyopaque, agent.security.Request, ?agent.model.Cancel) anyerror!agent.security.ApprovalOutcome = null,
@@ -386,6 +386,8 @@ pub const Submit = struct {
     reset_bg_wake: ?*const fn (*anyopaque) void = null,
     pop_bg_notifications: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![]BgNotification = null,
     color_mode: ?theme.ColorMode = null,
+    theme_preset: theme.Preset = .amber,
+    block_renderer: ?components.markdown.BlockRenderer = null,
     quiet_startup: bool = false,
     startup_info: StartupInfo = .{},
     status_transport: program_status.Transport = .disabled,
@@ -628,7 +630,7 @@ pub fn run(io: std.Io, options: Submit) !void {
     const output = std.Io.File.stdout();
     if (!try input.isTty(io) or !try output.isTty(io)) return error.InteractiveTtyRequired;
     const color = try output.supportsAnsiEscapeCodes(io);
-    const th = theme.Theme.init(submit.color_mode orelse if (color) .ansi16 else .none);
+    const th = theme.Theme.initWithPreset(submit.color_mode orelse if (color) .ansi16 else .none, submit.theme_preset);
     const use_sgr = color and th.mode != .none;
     if (!color or submit.set_live_writer == null) submit.fullscreen = false;
     var fullscreen_view = ConversationView.init(submit.allocator);
@@ -2860,6 +2862,7 @@ const LiveScreen = struct {
     conversation_view: ?*ConversationView = null,
     painter: ?*renderer.FullscreenRenderer = null,
     md: components.markdown.MarkdownStyler = .{},
+    block_filter: components.markdown.PluginBlockFilter = .{},
     markdown_active: bool = false,
     markdown_open_line: bool = false,
     loader: components.chrome.Loader = .{},
@@ -2928,6 +2931,7 @@ const LiveScreen = struct {
     }
 
     fn deinit(self: *LiveScreen) void {
+        self.block_filter.deinit(self.allocator);
         self.pending_line.deinit(self.allocator);
         self.overlay_bytes.deinit(self.allocator);
         self.authorization_label.deinit(self.allocator);
@@ -3078,7 +3082,7 @@ const LiveScreen = struct {
         if (self.conversation_view) |view| {
             try self.flushPendingRawTableLocked(view, cols);
         }
-        if (try self.md.finish(self.allocator, self.th, cols, self.conversation_view == null)) |tail| {
+        if (try self.block_filter.finish(&self.md, self.allocator, self.th, cols, self.conversation_view == null)) |tail| {
             defer self.allocator.free(tail);
             if (self.conversation_view) |view| {
                 try view.appendText(tail);
@@ -3267,7 +3271,7 @@ const LiveScreen = struct {
                     view.pending_clipped = false;
 
                     // Capture pipe tables raw in fullscreen mode so terminal resize reflows columns dynamically.
-                    if (self.md.fence == null) {
+                    if (self.md.fence == null and !self.block_filter.isCapturing()) {
                         if (self.in_raw_table) {
                             if (components.markdown.MarkdownStyler.isPipeTableCandidate(line_owned) and self.raw_table_buf.items.len + line_owned.len + 1 <= 64 * 1024) {
                                 try self.raw_table_buf.append(self.allocator, '\n');
@@ -3295,7 +3299,7 @@ const LiveScreen = struct {
                         }
                     }
 
-                    const styled = try self.md.pushLine(self.allocator, self.th, line_owned, cols, false);
+                    const styled = try self.block_filter.pushLine(&self.md, self.allocator, self.th, line_owned, cols, false);
                     if (styled) |text| {
                         defer self.allocator.free(text);
                         try view.appendText(text);
@@ -3333,10 +3337,10 @@ const LiveScreen = struct {
             try full_line.appendSlice(self.allocator, seg);
 
             const wrap_cols = self.markdownWidth();
-            const needs_style = self.th.mode != .none and self.md.wantsLine(full_line.items);
+            const needs_style = self.th.mode != .none and self.block_filter.wantsLine(&self.md, full_line.items);
             const needs_wrap = self.color and terminal.visibleWidth(full_line.items) > wrap_cols;
             if (needs_style or needs_wrap) {
-                const styled = try self.md.pushLine(self.allocator, self.th, full_line.items, wrap_cols, true);
+                const styled = try self.block_filter.pushLine(&self.md, self.allocator, self.th, full_line.items, wrap_cols, true);
                 defer if (styled) |text| self.allocator.free(text);
                 if (had_pending) {
                     const p_rows = pendingLineRows(self.pending_line.items, self.overlay_cols);
@@ -3535,11 +3539,11 @@ const LiveScreen = struct {
         self.notifyLocked();
     }
 
-    fn writeToolBodyErased(context: *anyopaque, text: []const u8, id: []const u8) anyerror!void {
+    fn writeToolBodyErased(context: *anyopaque, text: []const u8, id: []const u8, preview_rows: usize) anyerror!void {
         const self: *LiveScreen = @ptrCast(@alignCast(context));
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.conversation_view.?.appendToolBody(text, id);
+        try self.conversation_view.?.appendToolBodyFolded(text, id, preview_rows, false);
         self.notifyLocked();
     }
 
@@ -3798,6 +3802,7 @@ fn runTurnWithLiveEditor(
     var cols = terminalColumns(output);
     var last_size = terminalSize(output);
     var screen = LiveScreen.init(submit.allocator, io, output, use_sgr, th, submit.conversation_view, painter, submit.status_transport);
+    screen.block_filter.renderer = submit.block_renderer;
     defer if (submit.conversation_view) |view| {
         view.mouse_gesture = null;
     };

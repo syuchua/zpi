@@ -52,7 +52,10 @@ pub fn formatUserEchoAlloc(allocator: std.mem.Allocator, th: theme.Theme, text: 
     while (lines.next()) |line| {
         if (!first) try out.append(allocator, '\n');
         try th.appendOpen(&out, allocator, theme.Theme.user_panel);
-        try out.appendSlice(allocator, if (first) "> " else "  ");
+        try th.appendOpen(&out, allocator, theme.Theme.user_badge);
+        try out.appendSlice(allocator, "▌ ");
+        try th.appendClose(&out, allocator);
+        try th.appendOpen(&out, allocator, theme.Theme.user_panel);
         // Markdown closes its own style with SGR 0, which also clears the panel background.
         var rest = line;
         while (std.mem.indexOf(u8, rest, "\x1b[0m")) |index| {
@@ -73,7 +76,11 @@ pub fn formatUserEchoAlloc(allocator: std.mem.Allocator, th: theme.Theme, text: 
 
 fn appendPanelPadding(out: *std.ArrayList(u8), allocator: std.mem.Allocator, th: theme.Theme, width: usize) !void {
     try th.appendOpen(out, allocator, theme.Theme.user_panel);
-    try out.appendNTimes(allocator, ' ', width);
+    try th.appendOpen(out, allocator, theme.Theme.user_badge);
+    try out.appendSlice(allocator, "▌");
+    try th.appendClose(out, allocator);
+    try th.appendOpen(out, allocator, theme.Theme.user_panel);
+    try out.appendNTimes(allocator, ' ', width -| 1);
     try th.appendClose(out, allocator);
     try out.append(allocator, '\n');
 }
@@ -95,7 +102,10 @@ pub fn formatThinkingBlockAlloc(allocator: std.mem.Allocator, th: theme.Theme, t
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     if (!expanded and (truncated or !isThinkingSummary(text))) {
-        try th.paint(&out, allocator, theme.Theme.thinking, "· reasoning folded (Ctrl+O for future replies)");
+        var hint_buf: [96]u8 = undefined;
+        const est_tok = @max(@as(usize, 1), text.len / 4);
+        const hint = std.fmt.bufPrint(&hint_buf, "▸ Thought (~{d} tok · Ctrl+O for future replies)", .{est_tok}) catch "· reasoning folded (Ctrl+O for future replies)";
+        try th.paint(&out, allocator, theme.Theme.thinking, hint);
     } else {
         try th.paint(&out, allocator, theme.Theme.thinking, "· reasoning");
         try out.append(allocator, '\n');
@@ -128,20 +138,16 @@ test "user panel wraps to terminal cells and closes its background on every row"
         const reset = "\x1b[0m";
         try std.testing.expect(std.mem.endsWith(u8, user, "\n"));
         var rows = std.mem.splitScalar(u8, user[0 .. user.len - 1], '\n');
-        var last: []const u8 = "";
         var count: usize = 0;
         while (rows.next()) |row| {
             try std.testing.expectEqual(cols - 1, terminal.visibleWidth(row));
             try std.testing.expect(std.mem.startsWith(u8, row, background));
             try std.testing.expect(std.mem.endsWith(u8, row, reset));
             try std.testing.expect(std.mem.indexOfScalar(u8, row, '\t') == null);
-            if (count == 0) try std.testing.expectEqual(@as(usize, 0), std.mem.trim(u8, row[background.len .. row.len - reset.len], " ").len);
-            if (count == 1) try std.testing.expect(std.mem.startsWith(u8, row[background.len..], "> "));
-            last = row;
+            try std.testing.expect(std.mem.indexOf(u8, row, "▌") != null);
             count += 1;
         }
         try std.testing.expect(count >= 3);
-        try std.testing.expectEqual(@as(usize, 0), std.mem.trim(u8, last[background.len .. last.len - reset.len], " ").len);
     }
 }
 

@@ -1194,6 +1194,43 @@ pub const Harness = struct {
         try self.replaceSystemPromptUnnotified(&self.runtime, &.{combined.items});
     }
 
+    pub fn hasBlockRenderer(self: *const Harness) bool {
+        if (self.plugin_count == 0 or self.plugin_scope.id.len == 0) return false;
+        for (self.plugin_workers[0..self.plugin_count]) |*worker| {
+            if (!worker.faulted and worker.hooks.render_block) return true;
+        }
+        return false;
+    }
+
+    /// Ask the first enabled plugin subscribing to `render_block` to render a
+    /// Markdown block (`mermaid`, `latex`, or `code`) into terminal ANSI/Unicode
+    /// text. Returns `null` when no plugin handles the block so the TUI falls
+    /// back seamlessly to built-in rendering.
+    pub fn renderBlock(
+        self: *Harness,
+        a: std.mem.Allocator,
+        kind: []const u8,
+        lang: []const u8,
+        content: []const u8,
+        width: usize,
+        color_mode: []const u8,
+        theme_name: []const u8,
+    ) !?[]u8 {
+        if (!self.hasBlockRenderer()) return null;
+        self.plugin_hook_mutex.lockUncancelable(self.io);
+        defer self.plugin_hook_mutex.unlock(self.io);
+        for (self.plugin_workers[0..self.plugin_count]) |*worker| {
+            if (worker.faulted or !worker.hooks.render_block) continue;
+            const rendered = worker.renderBlock(a, self.plugin_scope, kind, lang, content, width, color_mode, theme_name) catch |err| {
+                self.pluginDiagnostic(worker, "render_block", err);
+                continue;
+            } orelse continue;
+            if (rendered.len > 0) return rendered;
+            a.free(rendered);
+        }
+        return null;
+    }
+
     fn closePluginScope(self: *Harness, reason: []const u8) void {
         if (self.plugin_scope.id.len == 0) return;
         var i = self.plugin_count;
