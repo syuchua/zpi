@@ -290,6 +290,83 @@ pub const Manager = struct {
         return task;
     }
 
+    /// Adopt an already-running child process (e.g. a foreground `bash` detached
+    /// via Ctrl+B), preserving any output already captured before detach.
+    pub fn adoptChild(
+        self: *Manager,
+        name: []const u8,
+        command: []const u8,
+        child_in: std.process.Child,
+        initial_output: []const u8,
+        timeout_seconds: usize,
+    ) !*Task {
+        const child = child_in;
+        const pid = child.id orelse return error.ChildAlreadyTerminated;
+        const clean_name = if (name.len > 0) name[0..@min(name.len, 80)] else "detached-bash";
+        const timeout_clamped = @max(@as(usize, 60), @min(timeout_seconds, max_timeout_seconds));
+
+        self.mutex.lockUncancelable(self.io);
+        var unlock_needed = true;
+        errdefer if (unlock_needed) self.mutex.unlock(self.io);
+
+        const dir = try self.ensureRunDirLocked();
+        const id = try std.fmt.allocPrint(self.allocator, "bg_{d}", .{self.next_id});
+        errdefer self.allocator.free(id);
+        self.next_id += 1;
+
+        const output_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}.output", .{ dir, id });
+        errdefer self.allocator.free(output_path);
+        const meta_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}.json", .{ dir, id });
+        errdefer self.allocator.free(meta_path);
+
+        const out_file = try std.Io.Dir.cwd().createFile(self.io, output_path, .{
+            .exclusive = true,
+            .permissions = .fromMode(0o600),
+        });
+        errdefer {
+            out_file.close(self.io);
+            std.Io.Dir.cwd().deleteFile(self.io, output_path) catch {};
+        }
+
+        const take = @min(initial_output.len, max_log_bytes);
+        if (take > 0) {
+            try out_file.writePositionalAll(self.io, initial_output[0..take], 0);
+        }
+
+        const owned_name = try self.allocator.dupe(u8, clean_name);
+        errdefer self.allocator.free(owned_name);
+        const owned_cmd = try self.allocator.dupe(u8, command);
+        errdefer self.allocator.free(owned_cmd);
+
+        const task = try self.allocator.create(Task);
+        errdefer self.allocator.destroy(task);
+        task.* = .{
+            .manager = self,
+            .id = id,
+            .name = owned_name,
+            .command = owned_cmd,
+            .description = null,
+            .output_path = output_path,
+            .meta_path = meta_path,
+            .pid = pid,
+            .started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds(),
+            .output_bytes = take,
+            .truncated = take < initial_output.len,
+            .notify_on_completion = true,
+            .trigger_on_completion = true,
+            .timeout_seconds = timeout_clamped,
+            .child = child,
+            .output_file = out_file,
+        };
+        try self.tasks.append(self.allocator, task);
+        try writeMetaFile(self.allocator, self.io, task);
+
+        task.thread = try std.Thread.spawn(.{}, monitorTask, .{task});
+        self.mutex.unlock(self.io);
+        unlock_needed = false;
+        return task;
+    }
+
     fn findTaskLocked(self: *const Manager, prefix: []const u8) !*Task {
         var exact: ?*Task = null;
         var match: ?*Task = null;
@@ -398,6 +475,52 @@ pub const Manager = struct {
         }
         return task.id;
     }
+
+    pub fn killAll(self: *Manager) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var killed: usize = 0;
+        for (self.tasks.items) |task| {
+            if (task.status != .running) continue;
+            task.kill_requested.store(true, .release);
+            if (task.pid > 0) {
+                std.posix.kill(-task.pid, .TERM) catch {};
+            }
+            killed += 1;
+        }
+        return killed;
+    }
+
+    pub fn clearFinished(self: *Manager) usize {
+        var finished: std.ArrayList(*Task) = .empty;
+        defer finished.deinit(self.allocator);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            var write_idx: usize = 0;
+            for (self.tasks.items) |task| {
+                if (task.status.isTerminal()) {
+                    finished.append(self.allocator, task) catch {
+                        self.tasks.items[write_idx] = task;
+                        write_idx += 1;
+                        continue;
+                    };
+                } else {
+                    self.tasks.items[write_idx] = task;
+                    write_idx += 1;
+                }
+            }
+            self.tasks.items.len = write_idx;
+        }
+        for (finished.items) |task| {
+            if (task.thread) |th| {
+                th.join();
+                task.thread = null;
+            }
+            task.deinit(self.allocator);
+        }
+        return finished.items.len;
+    }
 };
 
 fn appendTaskLine(out: *std.ArrayList(u8), a: std.mem.Allocator, task: *const Task, now_ms: i64) !void {
@@ -425,7 +548,7 @@ fn monitorTask(task: *Task) void {
     const stdout = task.child.stdout;
     const deadline_ms = task.started_ms + @as(i64, @intCast(task.timeout_seconds)) * 1000;
     var term_sent_ms: ?i64 = null;
-    var file_offset: u64 = 0;
+    var file_offset: u64 = @intCast(task.output_bytes);
 
     if (stdout) |out_pipe| {
         var poll_fds = [_]std.posix.pollfd{.{
@@ -838,4 +961,10 @@ test "bg_run, bg_status, bg_logs, bg_kill persist .pi/tasks files and fire wake 
     try std.testing.expectEqual(@as(usize, 1), notes2.len);
     try std.testing.expectEqual(Status.killed, notes2[0].status);
     try std.testing.expectEqual(@as(usize, 0), mgr.runningCount());
+
+    // 3. clearFinished removes both terminal tasks and leaves status empty.
+    try std.testing.expectEqual(@as(usize, 2), mgr.clearFinished());
+    const after_clear = try mgr.formatStatusAlloc(a, null);
+    defer a.free(after_clear);
+    try std.testing.expectEqualStrings("No background tasks.", after_clear);
 }

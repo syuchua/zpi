@@ -202,19 +202,26 @@ pub fn list(a: std.mem.Allocator, io: std.Io, directory: []const u8, cwd: []cons
 
         var msg_count: usize = 0;
         var preview_text: []const u8 = "";
+        var title_text: []const u8 = "";
         var lines = std.mem.splitScalar(u8, content[end + 1 ..], '\n');
         while (lines.next()) |raw_line| {
             const line = std.mem.trimEnd(u8, raw_line, "\r");
             if (line.len == 0) continue;
             const LinePeek = struct {
                 type: []const u8,
+                title: ?[]const u8 = null,
                 message: ?struct {
                     role: []const u8,
                     content: []const struct { text: ?[]const u8 = null } = &.{},
                 } = null,
             };
             const lp = std.json.parseFromSlice(LinePeek, temporary, line, .{ .ignore_unknown_fields = true, .max_value_len = header_limit }) catch continue;
-            if (std.mem.eql(u8, lp.value.type, "message")) {
+            if (std.mem.eql(u8, lp.value.type, "title")) {
+                if (lp.value.title) |t| {
+                    const trimmed = std.mem.trim(u8, t, " \t\r\n");
+                    if (trimmed.len > 0) title_text = trimmed;
+                }
+            } else if (std.mem.eql(u8, lp.value.type, "message")) {
                 if (lp.value.message) |m| {
                     if (!std.mem.eql(u8, m.role, "system")) {
                         msg_count += 1;
@@ -233,8 +240,29 @@ pub fn list(a: std.mem.Allocator, io: std.Io, directory: []const u8, cwd: []cons
                 }
             }
         }
+        // For sessions larger than `header_limit`, also scan the last 8 KiB tail
+        // so late `/rename` records are reflected in `/resume` and `zpi sessions list`.
+        if (stat.size > content.len) {
+            var tail_buf: [8192]u8 = undefined;
+            const tail_start: u64 = stat.size -| tail_buf.len;
+            const tn = file.readPositionalAll(io, &tail_buf, tail_start) catch 0;
+            var tail_it = std.mem.splitScalar(u8, tail_buf[0..tn], '\n');
+            while (tail_it.next()) |raw_line| {
+                const line = std.mem.trimEnd(u8, raw_line, "\r");
+                if (line.len == 0 or std.mem.indexOf(u8, line, "\"title\"") == null) continue;
+                const TitlePeek = struct { type: []const u8, title: ?[]const u8 = null };
+                const tp = std.json.parseFromSlice(TitlePeek, temporary, line, .{ .ignore_unknown_fields = true, .max_value_len = 8192 }) catch continue;
+                if (std.mem.eql(u8, tp.value.type, "title")) {
+                    if (tp.value.title) |t| {
+                        const trimmed = std.mem.trim(u8, t, " \t\r\n");
+                        if (trimmed.len > 0) title_text = trimmed;
+                    }
+                }
+            }
+        }
+        if (title_text.len > 0) preview_text = title_text;
 
-        if (msg_count == 0) continue;
+        if (msg_count == 0 and title_text.len == 0) continue;
 
         const path = try std.fs.path.resolveAlloc(a, &.{ directory, entry.name });
         errdefer a.free(path);
@@ -358,4 +386,25 @@ test "recent session discovery is cwd-aware, bounded and read-only" {
     try std.testing.expectEqual(@as(usize, 1), listed[0].message_count);
     try std.testing.expectEqualStrings("first.jsonl", listed[1].basename);
     try std.testing.expectEqualStrings("older prompt", listed[1].preview);
+
+    // Custom title record overrides the first-user preview, including at the tail of >64 KiB sessions.
+    var big = std.ArrayList(u8).empty;
+    defer big.deinit(a);
+    try big.appendSlice(a, header);
+    try big.appendSlice(a, "{\"type\":\"message\",\"id\":\"1\",\"message\":{\"role\":\"user\",\"content\":[{\"text\":\"original big prompt\"}]}}\n");
+    var pad_idx: usize = 0;
+    while (big.items.len < header_limit + 2048) : (pad_idx += 1) {
+        try big.appendSlice(a, "{\"type\":\"message\",\"id\":\"p\",\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"padding padding padding padding padding padding padding padding padding padding\"}]}}\n");
+    }
+    try big.appendSlice(a, "{\"type\":\"title\",\"version\":1,\"format\":\"zpi\",\"title\":\"Renamed Late Session\"}\n");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "titled-big.jsonl", .data = big.items });
+    const f3 = try tmp.dir.openFile(std.testing.io, "titled-big.jsonl", .{});
+    defer f3.close(std.testing.io);
+    try f3.setTimestamps(std.testing.io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 5000000000 } } });
+
+    const listed2 = try list(a, std.testing.io, directory, "/project", 10);
+    defer freeList(a, listed2);
+    try std.testing.expectEqual(@as(usize, 3), listed2.len);
+    try std.testing.expectEqualStrings("titled-big.jsonl", listed2[0].basename);
+    try std.testing.expectEqualStrings("Renamed Late Session", listed2[0].preview);
 }

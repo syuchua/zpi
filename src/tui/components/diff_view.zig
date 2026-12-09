@@ -40,7 +40,11 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, limit: usize) !struct { row
             truncated = true;
             break;
         }
-        if (line.len > 0 and line[0] == '-') {
+        if (std.mem.startsWith(u8, line, "diff --git ") or std.mem.startsWith(u8, line, "--- ") or std.mem.startsWith(u8, line, "+++ ")) {
+            try rows.append(a, .{ .left = line, .kind = .hunk });
+        } else if (std.mem.startsWith(u8, line, "index ") or std.mem.startsWith(u8, line, "new file mode ") or std.mem.startsWith(u8, line, "deleted file mode ")) {
+            try rows.append(a, .{ .left = line, .kind = .text });
+        } else if (line.len > 0 and line[0] == '-') {
             var removed = lines;
             const old_count = 1 + advanceRun(&lines, '-');
             var added = lines;
@@ -73,6 +77,8 @@ fn advanceRun(lines: *std.mem.SplitIterator(u8, .scalar), marker: u8) usize {
     var count: usize = 0;
     while (lines.peek()) |line| {
         if (line.len == 0 or line[0] != marker) break;
+        if (marker == '-' and std.mem.startsWith(u8, line, "--- ")) break;
+        if (marker == '+' and std.mem.startsWith(u8, line, "+++ ")) break;
         _ = lines.next();
         count += 1;
     }

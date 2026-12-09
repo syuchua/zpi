@@ -391,6 +391,27 @@ pub fn runModels(
     return error.InvalidModelsArguments;
 }
 
+/// Persist `"theme"` in `<agent-dir>/settings.json` atomically and return the written path.
+pub fn saveTheme(
+    a: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    theme_name: []const u8,
+) ![]u8 {
+    const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
+    errdefer a.free(path);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var root = try readJsonObjectOrEmpty(sa, io, path);
+    try root.put(sa, "theme", .{ .string = theme_name });
+    try mcp_config.writeJsonPrivateAtomic(sa, io, path, .{ .object = root });
+    return path;
+}
+
 pub fn runMcp(
     io: std.Io,
     a: std.mem.Allocator,

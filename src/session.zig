@@ -50,7 +50,7 @@ const SessionConfigFile = struct {
 };
 
 const Record = struct {
-    type: enum { session, message, leaf, compaction, branch_summary, config },
+    type: enum { session, message, leaf, compaction, branch_summary, config, title },
     version: u32 = 1,
     format: []const u8 = "zpi",
     cwd: ?[]const u8 = null,
@@ -62,6 +62,7 @@ const Record = struct {
     tokens_before: ?u64 = null,
     from_id: ?[]const u8 = null,
     config: ?SessionConfig = null,
+    title: ?[]const u8 = null,
 };
 
 fn messageVersion(message: model.Message) !u32 {
@@ -123,6 +124,7 @@ pub const Store = struct {
     corrupt_line: ?usize = null,
     failed: bool = false,
     session_config: ?SessionConfig = null,
+    title: ?[]const u8 = null,
 
     pub fn memory(allocator: std.mem.Allocator, io: std.Io) Store {
         return .{ .allocator = allocator, .io = io, .arena = .init(allocator) };
@@ -471,6 +473,20 @@ pub const Store = struct {
         try self.writeRecord(.{ .type = .leaf, .id = target });
         self.active_leaf = if (target) |id| self.entries.items[self.find(id).?].id else null;
     }
+
+    pub fn setTitle(self: *Store, raw_title: []const u8) ![]const u8 {
+        if (self.failed) return error.SessionWriteFailed;
+        const trimmed = std.mem.trim(u8, raw_title, " \t\r\n");
+        if (trimmed.len == 0 or trimmed.len > 160) return error.InvalidSessionTitle;
+        if (!std.unicode.utf8ValidateSlice(trimmed) or std.mem.indexOfAny(u8, trimmed, "\r\n\x00") != null) {
+            return error.InvalidSessionTitle;
+        }
+        const owned = try self.arena.allocator().dupe(u8, trimmed);
+        try self.ensureMaterialized();
+        try self.writeRecord(.{ .type = .title, .title = owned });
+        self.title = owned;
+        return owned;
+    }
     pub fn activePath(self: *const Store, allocator: std.mem.Allocator) ![]EntryView {
         return self.pathFrom(allocator, self.active_leaf);
     }
@@ -573,7 +589,7 @@ pub const Store = struct {
             }) catch return error.CorruptSessionEntry;
             if (!std.mem.eql(u8, record.format, "zpi")) return error.UnsupportedSessionVersion;
             switch (record.type) {
-                .session, .leaf, .compaction, .branch_summary, .config => if (record.version != 1) return error.UnsupportedSessionVersion,
+                .session, .leaf, .compaction, .branch_summary, .config, .title => if (record.version != 1) return error.UnsupportedSessionVersion,
                 .message => {
                     if (record.version < 1 or record.version > 3) return error.UnsupportedSessionVersion;
                     const message = record.message orelse return error.InvalidSessionEntry;
@@ -671,6 +687,12 @@ pub const Store = struct {
                 .config => {
                     if (!header_seen) return error.MissingSessionHeader;
                     try self.updateSessionConfig(record.config orelse return error.InvalidSessionConfig, false);
+                },
+                .title => {
+                    if (!header_seen) return error.MissingSessionHeader;
+                    const t = record.title orelse return error.InvalidSessionEntry;
+                    if (t.len == 0 or t.len > 160 or !std.unicode.utf8ValidateSlice(t)) return error.InvalidSessionEntry;
+                    self.title = try self.arena.allocator().dupe(u8, t);
                 },
                 .leaf => {
                     if (!header_seen) return error.MissingSessionHeader;

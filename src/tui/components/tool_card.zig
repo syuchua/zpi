@@ -122,6 +122,8 @@ pub fn summarizeResultAlloc(
     return std.fmt.allocPrint(allocator, "{d} lines", .{lines});
 }
 
+pub const HeaderStatus = enum { running, ok, err };
+
 pub fn formatStartAlloc(allocator: std.mem.Allocator, th: theme.Theme, tool_name: []const u8, cols_raw: usize) ![]u8 {
     return formatStartWithArgAlloc(allocator, th, tool_name, "", cols_raw);
 }
@@ -133,20 +135,37 @@ pub fn formatStartWithArgAlloc(
     arg_summary: []const u8,
     cols_raw: usize,
 ) ![]u8 {
-    return formatHeaderAlloc(allocator, th, tool_name, arg_summary, cols_raw, false);
+    return formatHeaderStatusAlloc(allocator, th, tool_name, arg_summary, cols_raw, .running);
 }
 
 pub fn formatInputAlloc(allocator: std.mem.Allocator, th: theme.Theme, tool_name: []const u8, arg_summary: []const u8, cols: usize) ![]u8 {
-    return formatHeaderAlloc(allocator, th, tool_name, arg_summary, cols, true);
+    return formatHeaderStatusAlloc(allocator, th, tool_name, arg_summary, cols, .running);
 }
 
-fn formatHeaderAlloc(allocator: std.mem.Allocator, th: theme.Theme, tool_name: []const u8, arg_summary: []const u8, cols: usize, _: bool) ![]u8 {
+pub fn formatHeaderStatusAlloc(
+    allocator: std.mem.Allocator,
+    th: theme.Theme,
+    tool_name: []const u8,
+    arg_summary: []const u8,
+    cols: usize,
+    status: HeaderStatus,
+) ![]u8 {
     const max_cols = @max(cols, 8) -| 1;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     try out.append(allocator, '\n');
-    try th.paint(&out, allocator, theme.Theme.accent, if (th.mode == .none) "* " else "● ");
+    const dot_spec = switch (status) {
+        .running => theme.Theme.accent,
+        .ok => theme.Theme.tool_ok,
+        .err => theme.Theme.tool_err,
+    };
+    const dot_glyph: []const u8 = if (th.mode == .none) switch (status) {
+        .running => "* ",
+        .ok => "+ ",
+        .err => "! ",
+    } else "● ";
+    try th.paint(&out, allocator, dot_spec, dot_glyph);
     try th.appendOpen(&out, allocator, theme.Theme.tool_header);
     const label = displayName(tool_name);
     const name_budget = max_cols -| (terminal.visibleWidth(out.items) + 2);
@@ -401,4 +420,16 @@ test "ToolCard formats compact headers, summaries, durations, and diff colors" {
     try std.testing.expectEqual(@as(usize, 2), preview.lines_written);
     try std.testing.expect(preview.truncated);
     try std.testing.expectEqualStrings("│ 01234\n│ 56789\n", preview.text);
+
+    // Status-colored header dots: amber running, green ok, red err.
+    const tc_amber = theme.Theme.initWithPreset(.truecolor, .amber);
+    const hdr_run = try formatHeaderStatusAlloc(a, tc_amber, "read", "a.zig", 60, .running);
+    defer a.free(hdr_run);
+    try std.testing.expect(std.mem.indexOf(u8, hdr_run, "\x1b[38;2;247;164;29m● \x1b[0m") != null);
+    const hdr_ok = try formatHeaderStatusAlloc(a, tc_amber, "read", "a.zig", 60, .ok);
+    defer a.free(hdr_ok);
+    try std.testing.expect(std.mem.indexOf(u8, hdr_ok, "\x1b[38;2;152;195;121m● \x1b[0m") != null);
+    const hdr_err = try formatHeaderStatusAlloc(a, tc_amber, "read", "a.zig", 60, .err);
+    defer a.free(hdr_err);
+    try std.testing.expect(std.mem.indexOf(u8, hdr_err, "\x1b[38;2;224;108;117m● \x1b[0m") != null);
 }

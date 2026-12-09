@@ -642,6 +642,11 @@ fn run(init: std.process.Init) !void {
                 .render_fullscreen_history = CliAdapter.renderFullscreenHistoryErased,
                 .render_saved_session_on_exit = CliAdapter.renderSavedSessionOnExitErased,
                 .jobs_info = CliAdapter.jobsErased,
+                .detach_bash = CliAdapter.detachBashErased,
+                .set_theme = CliAdapter.setThemeErased,
+                .rename_session = CliAdapter.renameSessionErased,
+                .plugins_info = CliAdapter.pluginsInfoErased,
+                .mcp_info = CliAdapter.mcpInfoErased,
                 .goal_info = CliAdapter.goalInfoErased,
                 .rewind = CliAdapter.rewindErased,
                 .plan_cmd = CliAdapter.planErased,
@@ -730,6 +735,7 @@ const CliAdapter = struct {
     in_thinking: bool = false,
     turn_user_committed: bool = false,
     herdr_seq: std.atomic.Value(u64) = .init(0),
+    diff_seq: u64 = 0,
     live_thinking: std.ArrayList(u8) = .empty,
     live_thinking_truncated: bool = false,
     live_tool_lines: usize = 0,
@@ -1312,10 +1318,56 @@ const CliAdapter = struct {
         }
     }
 
+    fn setThemeErased(context: *anyopaque, preset: tui.theme.Preset, save: bool) anyerror!?[]u8 {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        if (comptime build_options.enable_tui) {
+            self.tui_theme.preset = preset;
+        }
+        if (save) {
+            const h = self.harness orelse return null;
+            return try manage.saveTheme(self.allocator, self.io, h.host_cwd, h.environ, preset.name());
+        }
+        return null;
+    }
+
+    fn renameSessionErased(context: *anyopaque, title: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const saved = try h.renameSession(title);
+        const msg = try std.fmt.allocPrint(self.allocator, "[session renamed: {s}]\n", .{saved});
+        defer self.allocator.free(msg);
+        try self.historyText(msg, false);
+    }
+
+    fn pluginsInfoErased(context: *anyopaque) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const text = try h.formatPluginsStatusAlloc(self.allocator);
+        defer self.allocator.free(text);
+        try self.historyText(text, false);
+        if (!std.mem.endsWith(u8, text, "\n")) try self.historyText("\n", false);
+    }
+
+    fn mcpInfoErased(context: *anyopaque, arg: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const probe = std.mem.eql(u8, arg, "ping") or std.mem.eql(u8, arg, "probe") or std.mem.eql(u8, arg, "reconnect");
+        const text = try h.formatMcpStatusAlloc(self.allocator, probe);
+        defer self.allocator.free(text);
+        try self.historyText(text, false);
+        if (!std.mem.endsWith(u8, text, "\n")) try self.historyText("\n", false);
+    }
+
+    fn detachBashErased(context: *anyopaque) bool {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return false;
+        return h.requestBashDetach();
+    }
+
     fn jobsErased(context: *anyopaque, arg: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness orelse return;
-        const text = try h.bgStatusText(self.allocator, if (arg.len > 0) arg else null);
+        const text = try h.runJobsCommand(self.allocator, arg);
         defer self.allocator.free(text);
         try self.historyText(text, false);
         try self.historyText("\n", false);
@@ -1381,11 +1433,38 @@ const CliAdapter = struct {
         const diff_text = try h.gitDiff(self.allocator, arg);
         defer self.allocator.free(diff_text);
         if (comptime build_options.enable_tui) {
-            if (self.fullscreen_view) |view| {
-                if (std.mem.indexOf(u8, diff_text, "@@") != null or std.mem.startsWith(u8, diff_text, "diff --git")) {
-                    try view.appendToolText("[git diff]", "cmd_git_diff");
-                    try view.appendToolDiff(diff_text, "cmd_git_diff");
+            const is_unified = std.mem.indexOf(u8, diff_text, "@@") != null or std.mem.startsWith(u8, diff_text, "diff --git");
+            if (is_unified) {
+                const cols = tui.terminal.terminalColumns(.stdout());
+                if (self.fullscreen_view) |view| {
+                    self.diff_seq += 1;
+                    var id_buf: [32]u8 = undefined;
+                    const diff_id = std.fmt.bufPrint(&id_buf, "cmd_git_diff_{d}", .{self.diff_seq}) catch "cmd_git_diff";
+                    const header = try tui.components.tool_card.formatHeaderStatusAlloc(
+                        self.allocator,
+                        self.tui_theme,
+                        "Diff",
+                        if (arg.len > 0) arg else "git diff",
+                        cols,
+                        .ok,
+                    );
+                    defer self.allocator.free(header);
+                    try view.appendToolText(std.mem.trim(u8, header, "\r\n"), diff_id);
+                    try view.appendToolDiff(diff_text, diff_id);
                     try view.appendText("\n");
+                    return;
+                }
+                const formatted = try tui.components.diff_view.formatPreview(
+                    self.allocator,
+                    self.tui_theme,
+                    diff_text,
+                    cols,
+                    tui.components.diff_view.max_rows,
+                    true,
+                );
+                defer self.allocator.free(formatted);
+                if (formatted.len > 0) {
+                    try self.historyText(formatted, true);
                     return;
                 }
             }
@@ -1461,11 +1540,17 @@ const CliAdapter = struct {
 
     fn sessionInfoErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
-        const stats = try self.harness.?.sessionStats();
+        const h = self.harness.?;
+        const stats = try h.sessionStats();
+        const title_line = if (h.sessionTitle()) |t|
+            try std.fmt.allocPrint(self.allocator, "Title: {s}\n", .{t})
+        else
+            try self.allocator.dupe(u8, "");
+        defer self.allocator.free(title_line);
         const info = try std.fmt.allocPrint(
             self.allocator,
-            "Session Info\n\nFile: {s}\nModel: {s}/{s} ({s}, thinking: {s})\nMessages: {d} total ({d} user, {d} assistant)\nTools: {d} calls, {d} results\nActive entry: {s}\n",
-            .{ stats.file_path orelse "In-memory", stats.provider, stats.model, @tagName(stats.api), @tagName(stats.thinking_level), stats.total_messages, stats.user_messages, stats.assistant_messages, stats.tool_calls, stats.tool_results, stats.active_leaf orelse "root" },
+            "Session Info\n\n{s}File: {s}\nModel: {s}/{s} ({s}, thinking: {s})\nMessages: {d} total ({d} user, {d} assistant)\nTools: {d} calls, {d} results\nActive entry: {s}\n",
+            .{ title_line, stats.file_path orelse "In-memory", stats.provider, stats.model, @tagName(stats.api), @tagName(stats.thinking_level), stats.total_messages, stats.user_messages, stats.assistant_messages, stats.tool_calls, stats.tool_results, stats.active_leaf orelse "root" },
         );
         defer self.allocator.free(info);
         try self.historyText(info, false);
@@ -1790,6 +1875,15 @@ const CliAdapter = struct {
         const hide_thinking = h.settings.hide_thinking_block;
         const expanded = if (comptime build_options.enable_tui) self.isExpanded() else false;
 
+        var tool_outcome: std.StringHashMapUnmanaged(bool) = .empty;
+        defer tool_outcome.deinit(self.allocator);
+        for (projected) |entry| {
+            if (entry.message.role != .tool_result) continue;
+            if (entry.message.tool_call_id) |tid| {
+                try tool_outcome.put(self.allocator, tid, entry.message.is_error);
+            }
+        }
+
         for (projected) |entry| {
             if (entry.message.role == .system) continue;
             has_visible = true;
@@ -1941,13 +2035,17 @@ const CliAdapter = struct {
                             if (comptime build_options.enable_tui) {
                                 var arg_buf: [160]u8 = undefined;
                                 const arg_summary = formatToolArgSummary(&arg_buf, call);
+                                const status: tui.components.tool_card.HeaderStatus = if (tool_outcome.get(call.id)) |is_err|
+                                    (if (is_err) .err else .ok)
+                                else
+                                    .running;
                                 if (self.fullscreen_view) |view| {
-                                    const input = try tui.components.tool_card.formatInputAlloc(self.allocator, self.tui_theme, call.name, arg_summary, cols);
+                                    const input = try tui.components.tool_card.formatHeaderStatusAlloc(self.allocator, self.tui_theme, call.name, arg_summary, cols, status);
                                     defer self.allocator.free(input);
                                     const line = std.mem.trim(u8, input, "\r\n");
                                     if (line.len > 0) try view.appendToolText(line, call.id);
                                 } else {
-                                    const header = try tui.components.tool_card.formatStartWithArgAlloc(self.allocator, self.tui_theme, call.name, arg_summary, cols);
+                                    const header = try tui.components.tool_card.formatHeaderStatusAlloc(self.allocator, self.tui_theme, call.name, arg_summary, cols, status);
                                     defer self.allocator.free(header);
                                     try output.text(header, true);
                                 }
@@ -2441,6 +2539,21 @@ const CliAdapter = struct {
                         if (comptime build_options.enable_tui) {
                             if (self.live_writer) |writer| {
                                 if (writer.set_phase) |set_phase| set_phase(writer.context, .streaming, "");
+                                if (writer.update_tool_header) |update_hdr| {
+                                    const cols = tui.terminal.terminalColumns(.stdout());
+                                    var arg_buf: [160]u8 = undefined;
+                                    const arg_summary = formatToolArgSummary(&arg_buf, ended.call);
+                                    const updated_hdr = try tui.components.tool_card.formatHeaderStatusAlloc(
+                                        self.allocator,
+                                        self.tui_theme,
+                                        ended.call.name,
+                                        arg_summary,
+                                        cols,
+                                        if (ended.result.is_error) .err else .ok,
+                                    );
+                                    defer self.allocator.free(updated_hdr);
+                                    try update_hdr(writer.context, ended.call.id, updated_hdr);
+                                }
                             }
                             const failure = if (ended.result.is_error)
                                 tui.components.tool_card.splitFailure(ended.call.name, ended.result.text)

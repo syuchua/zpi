@@ -25,6 +25,14 @@ pub const ToolSet = struct {
     web_fetch_store: *web_fetch.Store,
     web_search_config: web_search.Config = .{},
     bg_manager: ?*bg_tasks.Manager = null,
+    runtime_ctx: *RuntimeContext,
+
+    pub fn requestBashDetach(self: *ToolSet) bool {
+        if (self.bg_manager == null) return false;
+        if (!self.runtime_ctx.bash_active.load(.acquire)) return false;
+        self.runtime_ctx.detach_requested.store(true, .release);
+        return true;
+    }
 
     pub fn init(allocator: std.mem.Allocator) !ToolSet {
         return initWithOptions(allocator, .{});
@@ -53,6 +61,7 @@ pub const ToolSet = struct {
 
         const bg_mgr: ?*bg_tasks.Manager = if (opts.io) |io| try bg_tasks.Manager.initWithSandbox(allocator, io, opts.cwd, opts.sandbox) else null;
         errdefer if (bg_mgr) |mgr| mgr.deinit();
+        runtime_ctx.bg_manager = bg_mgr;
 
         const tool_count: usize = if (bg_mgr != null) 14 else 10;
         const definitions = try a.alloc(agent.Tool, tool_count);
@@ -73,7 +82,7 @@ pub const ToolSet = struct {
             definitions[12] = try definition(a, "bg_logs", "Read bounded head or tail output from a background task log file.", "{\"type\":\"object\",\"properties\":{\"taskId\":{\"type\":\"string\"},\"tail\":{\"type\":\"boolean\"},\"maxBytes\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":51200}},\"required\":[\"taskId\"],\"additionalProperties\":false}", mgr, bg_tasks.executeBgLogs);
             definitions[13] = try definition(a, "bg_kill", "Terminate a running background task process group by taskId.", "{\"type\":\"object\",\"properties\":{\"taskId\":{\"type\":\"string\"}},\"required\":[\"taskId\"],\"additionalProperties\":false}", mgr, bg_tasks.executeBgKill);
         }
-        return .{ .arena = arena, .tools = definitions, .temp_dir = owned_temp, .web_fetch_store = wf_store, .web_search_config = ws_cfg.*, .bg_manager = bg_mgr };
+        return .{ .arena = arena, .tools = definitions, .temp_dir = owned_temp, .web_fetch_store = wf_store, .web_search_config = ws_cfg.*, .bg_manager = bg_mgr, .runtime_ctx = runtime_ctx };
     }
     pub fn deinit(self: *ToolSet) void {
         const alloc = self.arena.child_allocator;
@@ -87,6 +96,9 @@ pub const ToolSet = struct {
 const RuntimeContext = struct {
     temp_dir: []const u8,
     sandbox: sandbox_mod.Config = .{},
+    bg_manager: ?*bg_tasks.Manager = null,
+    bash_active: std.atomic.Value(bool) = .init(false),
+    detach_requested: std.atomic.Value(bool) = .init(false),
 };
 
 fn sandboxFromContext(context: ?*anyopaque) sandbox_mod.Config {
@@ -529,7 +541,7 @@ fn ls(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerr
     return .{ .text = result.text };
 }
 fn bash(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
-    const rt: ?*const RuntimeContext = if (context) |ptr| @ptrCast(@alignCast(ptr)) else null;
+    const rt: ?*RuntimeContext = if (context) |ptr| @ptrCast(@alignCast(ptr)) else null;
     const temp_dir = if (rt) |r| r.temp_dir else "/tmp";
     const sb = if (rt) |r| r.sandbox else sandbox_mod.Config{};
     try validate(args, &.{ "command", "timeout" });
@@ -545,7 +557,7 @@ fn bash(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
     var select = std.Io.Select(Completion).init(ctx.io, &storage);
     defer select.cancelDiscard();
     try select.concurrent(.timer, shellTimer, .{ ctx.io, seconds });
-    try select.concurrent(.process, shellRun, .{ ctx, temp_dir, sb, command });
+    try select.concurrent(.process, shellRun, .{ ctx, rt, temp_dir, sb, command, seconds });
     if (ctx.cancel) |cancel| try select.concurrent(.cancel, shellCancel, .{ cancel, ctx.io });
     return switch (try select.await()) {
         .process => |result| result,
@@ -691,13 +703,32 @@ const BashAccumulator = struct {
     }
 };
 
-fn shellDrain(ctx: agent.ToolContext, temp_dir: []const u8, stdout: std.Io.File) anyerror!BashAccumulator {
+fn shellDrain(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, stdout: std.Io.File, detached: *bool) anyerror!BashAccumulator {
     var acc = BashAccumulator{ .allocator = ctx.allocator, .io = ctx.io, .temp_dir = temp_dir };
     errdefer acc.deinitAndCleanupOnError();
     var stream_buf: std.ArrayList(u8) = .empty;
     defer stream_buf.deinit(ctx.allocator);
     var emitted_bytes: usize = 0;
+    const can_detach = rt != null and rt.?.bg_manager != null;
+    var poll_fds = [_]std.posix.pollfd{.{
+        .fd = stdout.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
     while (true) {
+        if (can_detach) {
+            if (rt.?.detach_requested.swap(false, .acq_rel)) {
+                detached.* = true;
+                break;
+            }
+            poll_fds[0].revents = 0;
+            const ready = std.posix.poll(&poll_fds, 50) catch 0;
+            if (ready == 0) {
+                if (ctx.cancel) |c| if (c.isCanceled()) return error.Canceled;
+                continue;
+            }
+            if ((poll_fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) == 0) continue;
+        }
         var read_buf: [8192]u8 = undefined;
         const n = stdout.readStreaming(ctx.io, &.{&read_buf}) catch |err| switch (err) {
             error.EndOfStream => break,
@@ -822,7 +853,7 @@ fn truncateTailText(a: std.mem.Allocator, acc: *const BashAccumulator) !struct {
     };
 }
 
-fn shellRun(ctx: agent.ToolContext, temp_dir: []const u8, sb: sandbox_mod.Config, command: []const u8) anyerror!agent.ToolResult {
+fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, sb: sandbox_mod.Config, command: []const u8, timeout_seconds: usize) anyerror!agent.ToolResult {
     var child = try sandbox_mod.spawn(ctx.allocator, ctx.io, sb, .{
         .argv = &.{ "/bin/sh", "-c", "exec /bin/sh -c \"$1\" 2>&1", "zpi-bash", command },
         .cwd = ctx.cwd,
@@ -833,6 +864,14 @@ fn shellRun(ctx: agent.ToolContext, temp_dir: []const u8, sb: sandbox_mod.Config
     });
     const stdout = child.stdout orelse return error.MissingChildStdout;
     const pid = child.id orelse return error.ChildAlreadyTerminated;
+    if (rt) |r| {
+        r.detach_requested.store(false, .release);
+        r.bash_active.store(true, .release);
+    }
+    defer if (rt) |r| {
+        r.bash_active.store(false, .release);
+        r.detach_requested.store(false, .release);
+    };
     var completed = false;
     defer if (!completed) {
         // The direct child has not yet been reaped, so its PID and process-group
@@ -843,8 +882,42 @@ fn shellRun(ctx: agent.ToolContext, temp_dir: []const u8, sb: sandbox_mod.Config
     // Drain before waiting so a child blocked on a full pipe can make progress.
     // If the bounded drain fails or cancellation interrupts it, the defer above
     // kills and reaps the entire process group.
-    var acc = try shellDrain(ctx, temp_dir, stdout);
+    var detached = false;
+    var acc = try shellDrain(ctx, rt, temp_dir, stdout, &detached);
     errdefer acc.deinitAndCleanupOnError();
+    if (detached) {
+        if (rt) |r| if (r.bg_manager) |mgr| {
+            var name_buf: [64]u8 = undefined;
+            const trimmed_cmd = std.mem.trim(u8, command, " \t\r\n");
+            const first_nl = std.mem.indexOfScalar(u8, trimmed_cmd, '\n') orelse trimmed_cmd.len;
+            const take_name = @min(first_nl, name_buf.len);
+            @memcpy(name_buf[0..take_name], trimmed_cmd[0..take_name]);
+            const task_name = if (take_name > 0) name_buf[0..take_name] else "detached-bash";
+            const task = try mgr.adoptChild(task_name, command, child, acc.tail.items, @max(timeout_seconds, bg_tasks.default_timeout_seconds));
+            completed = true; // Ownership of `child` transferred to bg_tasks.Manager.
+            acc.closeSpillFile();
+            if (acc.spill_path) |sp| {
+                std.Io.Dir.cwd().deleteFile(ctx.io, sp) catch {};
+                ctx.allocator.free(sp);
+                acc.spill_path = null;
+            }
+            const preview = std.mem.trimEnd(u8, acc.tail.items, "\r\n");
+            defer acc.tail.deinit(ctx.allocator);
+            const msg = if (preview.len > 0)
+                try std.fmt.allocPrint(
+                    ctx.allocator,
+                    "[detached to background as {s} (output: {s}) — use bg_logs/bg_status/bg_kill or /jobs to manage]\n{s}",
+                    .{ task.id, task.output_path, preview },
+                )
+            else
+                try std.fmt.allocPrint(
+                    ctx.allocator,
+                    "[detached to background as {s} (output: {s}) — use bg_logs/bg_status/bg_kill or /jobs to manage]",
+                    .{ task.id, task.output_path },
+                );
+            return .{ .text = msg };
+        };
+    }
     const waited = try child.wait(ctx.io);
     completed = true;
     try acc.ensureSpilledIfTruncated();

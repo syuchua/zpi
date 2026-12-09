@@ -168,6 +168,36 @@ pub const ConversationView = struct {
         }
     }
 
+    /// Replace the first `.always` header line matching `id` in-place (e.g. to
+    /// transition the tool status dot from running amber to green ok / red err).
+    pub fn updateToolHeader(self: *ConversationView, id: []const u8, new_text: []const u8) !bool {
+        const clean = std.mem.trim(u8, new_text, "\r\n");
+        if (clean.len == 0 or id.len == 0) return false;
+        const len = self.lines.items.len;
+        if (len == 0) return false;
+        var match_slot: ?usize = null;
+        var offset: usize = len;
+        while (offset > 0) {
+            offset -= 1;
+            const slot = (self.first + offset) % self.max_lines_cap;
+            const line = &self.lines.items[slot];
+            if (line.fold == .always) {
+                if (line.tool_id) |tid| {
+                    if (std.mem.eql(u8, tid, id)) {
+                        // Keep walking backwards so if a tool has both header and end
+                        // `.always` lines, we update the opening header line!
+                        match_slot = slot;
+                    }
+                }
+            }
+        }
+        const slot = match_slot orelse return false;
+        const owned = try self.allocator.dupe(u8, clean);
+        self.allocator.free(self.lines.items[slot].text);
+        self.lines.items[slot].text = owned;
+        return true;
+    }
+
     /// Keep logical lines so a resize can reflow results without changing row IDs.
     pub fn appendToolBody(self: *ConversationView, text: []const u8, id: []const u8) !void {
         return self.appendToolBodyFolded(text, id, compact_tool_rows, true);
@@ -937,4 +967,16 @@ test "jumpToSearchRow keeps following when the match is inside the tail" {
     try std.testing.expectEqual(@as(usize, 1), view.pageEnd());
     // An evicted window no longer accepts a stale row.
     try std.testing.expect(!view.jumpToSearchRow(view.end() + 5));
+}
+
+test "updateToolHeader replaces opening header line without touching closing status line" {
+    var view = ConversationView.init(std.testing.allocator);
+    defer view.deinit();
+    try view.appendToolText("● Read foo.zig", "call_1");
+    try view.appendToolBodyFolded("line1\nline2", "call_1", 0, false);
+    try view.appendToolText("╰─ ✓ 2 lines", "call_1");
+    try std.testing.expect(try view.updateToolHeader("call_1", "● Read foo.zig [OK]"));
+    try std.testing.expectEqualStrings("● Read foo.zig [OK]", view.lineAt(0).?);
+    try std.testing.expectEqualStrings("╰─ ✓ 2 lines", view.lineAt(view.end() - 1).?);
+    try std.testing.expect(!try view.updateToolHeader("missing_call", "nope"));
 }

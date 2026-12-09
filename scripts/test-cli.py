@@ -733,6 +733,31 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         assert any('Requested termination' in r['content'] for r in results if r.get('tool_call_id') == 'bg-kill-2'), results
                         c = self.text('bg kill handled')
+                elif user == 'detach-bash':
+                    if not any(r.get('tool_call_id') == 'detach-bash-1' for r in results):
+                        c = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': 'detach-bash-1', 'type': 'function',
+                            'function': {'name': 'bash', 'arguments': json.dumps({
+                                'command': "printf 'pre-detach-marker\\n'; sleep 30",
+                            })},
+                        }]}, 'finish_reason': 'tool_calls'}]}
+                    else:
+                        tool_out = [r['content'] for r in results if r.get('tool_call_id') == 'detach-bash-1'][-1]
+                        assert 'detached to background as bg_' in tool_out, tool_out
+                        c = self.text('bash detached ok')
+                elif user == 'tool-dots':
+                    if not any(r.get('tool_call_id') == 'dot-ok-1' for r in results):
+                        c = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': 'dot-ok-1', 'type': 'function',
+                            'function': {'name': 'read', 'arguments': json.dumps({'path': 'ok.txt'})},
+                        }]}, 'finish_reason': 'tool_calls'}]}
+                    elif not any(r.get('tool_call_id') == 'dot-err-1' for r in results):
+                        c = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': 'dot-err-1', 'type': 'function',
+                            'function': {'name': 'read', 'arguments': json.dumps({'path': 'definitely-missing.txt'})},
+                        }]}, 'finish_reason': 'tool_calls'}]}
+                    else:
+                        c = self.text('tool dots complete')
                 else:
                     raise AssertionError(f'Unexpected bg prompt: {user}')
                 data = ('data: ' + json.dumps(c) + '\n\ndata: [DONE]\n\n').encode()
@@ -2563,8 +2588,9 @@ def check_tui_components(root, environment, server):
         down_mark = len(transcript)
         os.write(master, b'\x1b[B')
         expect(b'\xe2\x96\xb8 ', down_mark)  # ▸ highlight indicator
+        esc_mark = len(transcript)
         os.write(master, b'\x1b')  # Esc dismisses popup while keeping '/'
-        time.sleep(0.06)
+        expect(b'\x1b[J', esc_mark)
         os.write(master, b'\x15')  # Ctrl-U clears '/'
         at_mark = len(transcript)
         os.write(master, b'@c')
@@ -3086,6 +3112,37 @@ def check_bg_tasks_pty(root, environment, server):
         os.write(master, b'kill-bg\n')
         expect(b'bg kill handled', k)
 
+        # /jobs run, /jobs logs, /jobs kill, /jobs clear
+        jr = len(transcript)
+        os.write(master, b"/jobs run printf 'slash-job-marker\\n'\n")
+        expect(b'Started background job bg_3', jr)
+        expect(b'bg_3', jr)
+        time.sleep(0.2)
+        jl = len(transcript)
+        os.write(master, b'/jobs logs bg_3\n')
+        expect(b'slash-job-marker', jl)
+
+        # Ctrl+B detaches a foreground bash command into bg_manager while preserving pre-detach output.
+        d = len(transcript)
+        os.write(master, b'detach-bash\n')
+        expect(b'Bash', d)
+        time.sleep(0.25)
+        os.write(master, b'\x02')
+        expect(b'Detaching bash to background...', d)
+        expect(b'bash detached ok', d)
+
+        # Verify detached job captured pre-detach output and kill it cleanly via /jobs kill all + /jobs clear.
+        dj = len(transcript)
+        os.write(master, b'/jobs logs bg_4\n')
+        expect(b'pre-detach-marker', dj)
+        ka = len(transcript)
+        os.write(master, b'/jobs kill all\n')
+        expect(b'Requested stop for 1 running job(s)', ka)
+        time.sleep(0.15)
+        cl = len(transcript)
+        os.write(master, b'/jobs clear\n')
+        expect(b'Cleared', cl)
+
         os.write(master, b'/exit\n')
         while True:
             if not select.select([master], [], [], 5)[0]:
@@ -3111,6 +3168,142 @@ def check_bg_tasks_pty(root, environment, server):
     meta = json.loads(task_files[0].read_text())
     assert meta['status'] == 'completed' and meta['exit_code'] == 0, meta
     assert (task_files[0].parent / 'bg_1.output').read_text() == 'bg-done-marker\n'
+
+
+def check_v042_tui_ux(root, environment, server):
+    ux_dir = root / 'v042-ux'
+    ux_dir.mkdir()
+    (ux_dir / 'ok.txt').write_text('hello v042\n')
+    subprocess.run(['git', 'init', '-q'], cwd=ux_dir, check=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=ux_dir, check=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=ux_dir, check=True)
+    subprocess.run(['git', 'add', 'ok.txt'], cwd=ux_dir, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=ux_dir, check=True)
+    (ux_dir / 'ok.txt').write_text('hello v042\nupdated line\n')
+
+    agent_dir = root / 'v042-agent'
+    agent_dir.mkdir()
+    (agent_dir / 'models.json').write_text(json.dumps({'providers': {'bg-fixture': {
+        'api': 'openai-completions',
+        'baseUrl': f'http://127.0.0.1:{server.server_port}/bg-fixture',
+        'apiKey': 'bg-key',
+        'models': [{'id': 'bg-model', 'contextWindow': 16000}],
+    }}}))
+    (agent_dir / 'settings.json').write_text(json.dumps({
+        'defaultProvider': 'bg-fixture',
+        'defaultModel': 'bg-model',
+        'quietStartup': True,
+    }))
+    env = dict(environment, PI_CODING_AGENT_DIR=str(agent_dir), TERM='xterm-256color', COLORTERM='truecolor')
+    env.pop('NO_COLOR', None)
+
+    ok_dot = b'\x1b[38;2;152;195;121m\xe2\x97\x8f \x1b[0m'
+    err_dot = b'\x1b[38;2;224;108;117m\xe2\x97\x8f \x1b[0m'
+
+    def run_pty_session(extra_args, actions):
+        args = [str(BINARY), '--no-proxy', '--cwd', str(ux_dir), '--tui-mode', 'fullscreen'] + extra_args
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+        proc = subprocess.Popen(args, cwd=ux_dir, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        transcript = bytearray()
+
+        def expect(marker, start=0):
+            deadline = time.monotonic() + 10
+            while transcript.find(marker, start) == -1:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, ('v042 PTY timed out', marker, bytes(transcript[start:]))
+                if not select.select([master], [], [], remaining)[0]:
+                    continue
+                chunk = os.read(master, 16384)
+                assert chunk, bytes(transcript)
+                transcript.extend(chunk)
+            return transcript.find(marker, start)
+
+        try:
+            expect(b'bg-fixture/bg-model')
+            actions(master, transcript, expect)
+            os.write(master, b'/exit\n')
+            while True:
+                if not select.select([master], [], [], 5)[0]:
+                    break
+                try:
+                    chunk = os.read(master, 16384)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                transcript.extend(chunk)
+            assert proc.wait(timeout=5) == 0, bytes(transcript)
+        finally:
+            os.close(master)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        return bytes(transcript)
+
+    def session_one(master, transcript, expect):
+        # 1. Status-colored tool dots: green on success, red on failure
+        m = len(transcript)
+        os.write(master, b'tool-dots\n')
+        expect(b'tool dots complete', m)
+        assert ok_dot in transcript[m:], ('missing green ok dot', bytes(transcript[m:]))
+        assert err_dot in transcript[m:], ('missing red err dot', bytes(transcript[m:]))
+
+        # 2. /theme list & /theme nord --save
+        t = len(transcript)
+        os.write(master, b'/theme\n')
+        expect(b'amber', t)
+        expect(b'catppuccin', t)
+        ts = len(transcript)
+        os.write(master, b'/theme nord --save\n')
+        expect(b'nord', ts)
+
+        # 3. /rename & /session
+        r = len(transcript)
+        os.write(master, b'/rename Release 0.4.2 Polish\n')
+        expect(b'Release 0.4.2 Polish', r)
+        si = len(transcript)
+        os.write(master, b'/session\n')
+        expect(b'Title: Release 0.4.2 Polish', si)
+
+        # 4. /plugins & /mcp
+        p = len(transcript)
+        os.write(master, b'/plugins\n')
+        expect(b'No plugins loaded.', p)
+        mc = len(transcript)
+        os.write(master, b'/mcp\n')
+        expect(b'No MCP servers', mc)
+
+        # 5. /diff renders colorized git diff with diff --git hunk header
+        df = len(transcript)
+        os.write(master, b'/diff\n')
+        expect(b'diff --git', df)
+        expect(b'updated line', df)
+        # Hunk color (diff_hunk blue 97;175;239) used for diff --git instead of del/add color
+        assert b'38;2;97;175;239m' in transcript[df:], bytes(transcript[df:])
+
+    run_pty_session([], session_one)
+
+    # Verify /theme --save persisted to settings.json
+    saved_settings = json.loads((agent_dir / 'settings.json').read_text())
+    assert saved_settings.get('theme') == 'nord', saved_settings
+
+    # Verify zpi sessions list reflects custom /rename title
+    listed = run_repo_cli([str(BINARY), 'sessions', 'list', '--cwd', str(ux_dir)],
+                          text=True, capture_output=True, env=env, timeout=15)
+    assert listed.returncode == 0, listed.stderr
+    assert 'Release 0.4.2 Polish' in listed.stdout, listed.stdout
+
+    # Verify restored session renders green/red tool dots on startup
+    def session_two(master, transcript, expect):
+        expect(b'tool dots complete')
+        assert ok_dot in transcript, ('missing green ok dot on restore', bytes(transcript))
+        assert err_dot in transcript, ('missing red err dot on restore', bytes(transcript))
+
+    run_pty_session(['--continue'], session_two)
 
 
 def check_pi_import(root, resume_args, environment, server):
@@ -5791,6 +5984,7 @@ for line in sys.stdin:
             check_tree_navigation(root, environment, server)
             check_queued_followup_editing(root, environment, server)
             check_bg_tasks_pty(root, environment, server)
+            check_v042_tui_ux(root, environment, server)
             check_tui_components(root, environment, server)
             check_markdown_rendering(root, environment, server)
             check_fullscreen_viewport(root, environment, server)

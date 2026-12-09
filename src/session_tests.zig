@@ -454,3 +454,28 @@ test "session config tracks latest model and thinking selection through reload" 
     try std.testing.expectEqual(model.ThinkingLevel.minimal, config.thinking);
     try std.testing.expect(config.explicit_thinking);
 }
+
+test "session title persists across reload and tracks latest rename" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    defer a.free(cwd);
+    const path = try std.fs.path.resolveAlloc(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path, "titled.jsonl" });
+    defer a.free(path);
+
+    {
+        var store = try session.Store.create(a, std.testing.io, path, "/workspace");
+        defer store.deinit();
+        try std.testing.expect(store.title == null);
+        _ = try store.appendMessage(.{ .role = .user, .content = &.{.{ .text = "initial prompt" }} });
+        try std.testing.expectEqualStrings("Draft Title", try store.setTitle("  Draft Title  "));
+        try std.testing.expectEqualStrings("Draft Title", store.title.?);
+        try std.testing.expectEqualStrings("Final Release Plan", try store.setTitle("Final Release Plan"));
+        try std.testing.expectEqualStrings("Final Release Plan", store.title.?);
+    }
+
+    var reopened = try session.Store.open(a, std.testing.io, path);
+    defer reopened.deinit();
+    try std.testing.expectEqualStrings("Final Release Plan", reopened.title.?);
+}

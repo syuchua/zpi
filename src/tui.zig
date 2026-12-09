@@ -241,6 +241,7 @@ pub const LiveWriter = struct {
     set_phase: ?*const fn (*anyopaque, components.chrome.Phase, []const u8) void = null,
     set_progress: ?*const fn (*anyopaque, ?u8, []const u8) void = null,
     write_tool_text: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
+    update_tool_header: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
     write_tool_body: ?*const fn (*anyopaque, []const u8, []const u8, usize) anyerror!void = null,
     write_tool_diff: ?*const fn (*anyopaque, []const u8, []const u8) anyerror!void = null,
     write_notice: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
@@ -340,6 +341,11 @@ pub const Submit = struct {
     render_initial_history: ?*const fn (*anyopaque) anyerror!bool = null,
     render_fullscreen_history: ?*const fn (*anyopaque, *ConversationView) anyerror!bool = null,
     jobs_info: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    detach_bash: ?*const fn (*anyopaque) bool = null,
+    set_theme: ?*const fn (*anyopaque, theme.Preset, bool) anyerror!?[]u8 = null,
+    rename_session: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    plugins_info: ?*const fn (*anyopaque) anyerror!void = null,
+    mcp_info: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     goal_info: ?*const fn (*anyopaque) anyerror!void = null,
     rewind: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     plan_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
@@ -630,7 +636,7 @@ pub fn run(io: std.Io, options: Submit) !void {
     const output = std.Io.File.stdout();
     if (!try input.isTty(io) or !try output.isTty(io)) return error.InteractiveTtyRequired;
     const color = try output.supportsAnsiEscapeCodes(io);
-    const th = theme.Theme.initWithPreset(submit.color_mode orelse if (color) .ansi16 else .none, submit.theme_preset);
+    var th = theme.Theme.initWithPreset(submit.color_mode orelse if (color) .ansi16 else .none, submit.theme_preset);
     const use_sgr = color and th.mode != .none;
     if (!color or submit.set_live_writer == null) submit.fullscreen = false;
     var fullscreen_view = ConversationView.init(submit.allocator);
@@ -1231,6 +1237,119 @@ pub fn run(io: std.Io, options: Submit) !void {
                 };
             } else {
                 try tc.writeStderr("zpi: /jobs unavailable\n");
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/theme") or std.mem.startsWith(u8, text, "/theme ")) {
+            const raw_arg = if (text.len > "/theme".len) std.mem.trim(u8, text["/theme".len..], " \t") else "";
+            if (raw_arg.len == 0 or std.mem.eql(u8, raw_arg, "list") or std.mem.eql(u8, raw_arg, "--list")) {
+                const presets = [_]struct { p: theme.Preset, desc: []const u8 }{
+                    .{ .p = .amber, .desc = "Obsidian × Zig Amber (default)" },
+                    .{ .p = .default, .desc = "Classic Dark Cyan" },
+                    .{ .p = .nord, .desc = "Arctic Nord" },
+                    .{ .p = .catppuccin, .desc = "Catppuccin Mocha" },
+                };
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(submit.allocator);
+                try buf.appendSlice(submit.allocator, "Themes:\n");
+                for (presets) |item| {
+                    const mark: []const u8 = if (th.preset == item.p) "*" else " ";
+                    try buf.print(submit.allocator, "  {s} {s:<12} {s}\n", .{ mark, item.p.name(), item.desc });
+                }
+                try buf.appendSlice(submit.allocator, "Usage: /theme <amber|default|nord|catppuccin> [--save]\n");
+                try writeConversationText(io, output, submit.conversation_view, buf.items);
+                continue;
+            }
+            var tok = std.mem.tokenizeAny(u8, raw_arg, " \t");
+            var target_preset: ?theme.Preset = null;
+            var save_flag = false;
+            var invalid = false;
+            while (tok.next()) |part| {
+                if (std.mem.eql(u8, part, "--save")) {
+                    save_flag = true;
+                } else if (theme.Preset.parse(part)) |parsed_p| {
+                    target_preset = parsed_p;
+                } else {
+                    invalid = true;
+                    break;
+                }
+            }
+            if (invalid or target_preset == null) {
+                try writeConversationText(io, output, submit.conversation_view, "Usage: /theme <amber|default|nord|catppuccin> [--save]\n");
+                continue;
+            }
+            const next_preset = target_preset.?;
+            th.preset = next_preset;
+            submit.theme_preset = next_preset;
+            var saved_path: ?[]u8 = null;
+            defer if (saved_path) |sp| submit.allocator.free(sp);
+            if (submit.set_theme) |apply_theme| {
+                tc.invalidate();
+                saved_path = apply_theme(submit.context, next_preset, save_flag) catch |err| blk: {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                    break :blk null;
+                };
+            }
+            if (submit.fullscreen) {
+                if (submit.conversation_view) |view| {
+                    if (submit.render_fullscreen_history) |rerender| {
+                        view.clear();
+                        _ = rerender(submit.context, view) catch false;
+                    }
+                }
+            }
+            var notice_buf: [256]u8 = undefined;
+            const msg = if (saved_path) |sp|
+                try std.fmt.bufPrint(&notice_buf, "[theme: {s} (saved to {s})]\n", .{ next_preset.name(), sp })
+            else
+                try std.fmt.bufPrint(&notice_buf, "[theme: {s}]\n", .{next_preset.name()});
+            try writeConversationText(io, output, submit.conversation_view, msg);
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/rename") or std.mem.startsWith(u8, text, "/rename ")) {
+            const arg = if (text.len > "/rename".len) std.mem.trim(u8, text["/rename".len..], " \t") else "";
+            if (arg.len == 0) {
+                try writeConversationText(io, output, submit.conversation_view, "Usage: /rename <session title>\n");
+                continue;
+            }
+            if (submit.rename_session) |do_rename| {
+                tc.invalidate();
+                do_rename(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else {
+                try tc.writeStderr("zpi: /rename unavailable\n");
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/plugins") or std.mem.startsWith(u8, text, "/plugins ")) {
+            if (submit.plugins_info) |show_plugins| {
+                tc.invalidate();
+                show_plugins(submit.context) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else {
+                try tc.writeStderr("zpi: /plugins unavailable\n");
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/mcp") or std.mem.startsWith(u8, text, "/mcp ")) {
+            const arg = if (text.len > "/mcp".len) std.mem.trim(u8, text["/mcp".len..], " \t") else "";
+            if (submit.mcp_info) |show_mcp| {
+                tc.invalidate();
+                show_mcp(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else {
+                try tc.writeStderr("zpi: /mcp unavailable\n");
             }
             continue;
         }
@@ -2954,6 +3073,7 @@ const LiveScreen = struct {
             .set_phase = setPhaseErased,
             .set_progress = setProgressErased,
             .write_tool_text = if (self.conversation_view != null) writeToolTextErased else null,
+            .update_tool_header = if (self.conversation_view != null) updateToolHeaderErased else null,
             .write_tool_body = if (self.conversation_view != null) writeToolBodyErased else null,
             .write_tool_diff = if (self.conversation_view != null) writeToolDiffErased else null,
             .write_notice = writeNoticeErased,
@@ -3068,6 +3188,13 @@ const LiveScreen = struct {
         defer self.mutex.unlock(self.io);
         try self.conversation_view.?.appendThinking(self.th, text, truncated);
         self.notifyLocked();
+    }
+
+    fn updateToolHeaderErased(context: *anyopaque, id: []const u8, new_text: []const u8) anyerror!void {
+        const self: *LiveScreen = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (try self.conversation_view.?.updateToolHeader(id, new_text)) self.notifyLocked();
     }
 
     fn finishMarkdownErased(context: *anyopaque) anyerror!void {
@@ -4076,6 +4203,17 @@ fn runTurnWithLiveEditor(
                 dirty = true;
             },
             0x02 => {
+                if (editor.buf.items.len == 0) {
+                    if (submit.detach_bash) |detach| {
+                        if (detach(submit.context)) {
+                            try LiveScreen.writeNoticeErased(&screen, "Detaching bash to background...");
+                        } else {
+                            try LiveScreen.writeNoticeErased(&screen, "No foreground bash running");
+                        }
+                        dirty = true;
+                        continue;
+                    }
+                }
                 editor.moveLeft();
                 dirty = true;
             },

@@ -158,11 +158,12 @@ zpi plugin update                 # or: zpi update --plugins
 <summary><strong>Interactive Commands, Keybindings &amp; Subagent Example</strong></summary>
 
 ### Slash Commands
-`/help`, `/hotkeys`, `/model`, `/login`, `/logout`, `/auth`, `/thinking`, `/cost`, `/context [trust [--save]]`, `/plan [on|off|toggle|status]`, `/todo`, `/diff [--staged|--stat]`, `/export [path.md]`, `/history [N|full|compact]`, `/rewind [list|last|<N>] [--branch]`, `/resume`, `/new`, `/tree`, `/compact`, `/goal [--max-iterations N] [--verify "<cmd>"] <objective>`, `/copy`, `/session`, `/jobs`, `/search`, `/exit`.
+`/help`, `/hotkeys`, `/model`, `/login`, `/logout`, `/auth`, `/thinking`, `/theme [amber|default|nord|catppuccin] [--save]`, `/cost`, `/context [trust [--save]]`, `/plan [on|off|toggle|status]`, `/todo`, `/diff [--staged|--stat]`, `/export [path.md]`, `/history [N|full|compact]`, `/rewind [list|last|<N>] [--branch]`, `/resume`, `/rename <title>`, `/new`, `/tree`, `/compact`, `/goal [--max-iterations N] [--verify "<cmd>"] <objective>`, `/copy`, `/session`, `/jobs [list|run|logs|kill|clear]`, `/plugins`, `/mcp [ping]`, `/search`, `/exit`.
 
 ### Keybindings
 - `Shift+Tab` — cycle thinking levels
 - `Ctrl+O` — toggle compact/expanded tool outputs
+- `Ctrl+B` — detach a running foreground `bash` command to background (when prompt is empty)
 - `Ctrl+S` — steer an active turn
 - `Ctrl+F` — search retained transcript rows (`Ctrl+P` / `Ctrl+N` cycle matches or jump between user prompts)
 - `Ctrl+V` — paste clipboard image (`pbcopy`/`wl-paste`/`xclip`)
@@ -206,7 +207,7 @@ Zpi is a daily-usable native coding agent with automated 4-platform CI (`macos-a
 - **Guides & Operations**: [Install, upgrade & remove](docs/install.md) · [Configuration (`settings.json`)](docs/settings.md) · [Security notes](docs/security.md) · [Capability & audit contract](docs/spec/security-capabilities.md) · [Execution boundaries](docs/spec/security-boundaries.md)
 - **Specs & Benchmarks**: [Compatibility matrix](docs/spec/compatibility-matrix.md) · [Performance baseline](docs/spec/performance-baseline.md) · [Platform verification](docs/spec/platform-verification.md) · [Implementation spec](docs/spec/implementation-spec.md)
 - **Plugins & Protocols**: [Zpi plugin contract](docs/spec/zpi-plugin-contract.md) · [Manifest schema](docs/spec/zpi-plugin-manifest.schema.json) · [Worker protocol](docs/spec/zpi-plugin-protocol.md) · [JSONL RPC v1](docs/spec/zpi-rpc-v1.md) · [Native C/Zig ABI](docs/spec/native-plugin-abi.md) · [TypeScript extension host](docs/spec/typescript-extension-host.md)
-- **Recent Releases**: [v0.4.1](docs/releases/v0.4.1.md) · [v0.4.0](docs/releases/v0.4.0.md) · [v0.3.7](docs/releases/v0.3.7.md) · [v0.3.6](docs/releases/v0.3.6.md) · [v0.3.5](docs/releases/v0.3.5.md) · [v0.3.4](docs/releases/v0.3.4.md) · [v0.3.3](docs/releases/v0.3.3.md) · [v0.3.2](docs/releases/v0.3.2.md) · [v0.3.1](docs/releases/v0.3.1.md) · [v0.3.0](docs/releases/v0.3.0.md) · [All releases](https://github.com/syuchua/zpi/releases)
+- **Recent Releases**: [v0.4.2](docs/releases/v0.4.2.md) · [v0.4.1](docs/releases/v0.4.1.md) · [v0.4.0](docs/releases/v0.4.0.md) · [v0.3.7](docs/releases/v0.3.7.md) · [v0.3.6](docs/releases/v0.3.6.md) · [v0.3.5](docs/releases/v0.3.5.md) · [v0.3.4](docs/releases/v0.3.4.md) · [v0.3.3](docs/releases/v0.3.3.md) · [v0.3.2](docs/releases/v0.3.2.md) · [v0.3.1](docs/releases/v0.3.1.md) · [v0.3.0](docs/releases/v0.3.0.md) · [All releases](https://github.com/syuchua/zpi/releases)
 
 ## Development Checks
 

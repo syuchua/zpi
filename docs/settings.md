@@ -122,7 +122,7 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `theme` | `string` | `"amber"` | Color palette preset for the TUI: `"amber"` (Obsidian × Zig Amber), `"default"` (Classic Dark), `"nord"`, or `"catppuccin"`. |
+| `theme` | `string` | `"amber"` | Color palette preset for the TUI: `"amber"` (Obsidian × Zig Amber), `"default"` (Classic Dark), `"nord"`, or `"catppuccin"`. Switch live in the TUI with `/theme <preset> [--save]`. |
 | `hideThinkingBlock` | `boolean` | `false` | Completely hide model reasoning blocks in the TUI. |
 | `collapseThinking` | `boolean` | `null` | Initial collapsed state for reasoning blocks when visible. |
 | `collapseToolOutput` | `boolean` | `true` | Collapse long tool outputs by default (`Ctrl+O` toggles). |

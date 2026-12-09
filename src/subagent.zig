@@ -447,6 +447,56 @@ pub const AsyncManager = struct {
         }, .{});
     }
 
+    pub fn cancelAll(self: *AsyncManager, io: std.Io) usize {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var count: usize = 0;
+        for (self.jobs.items) |job| {
+            if (job.status == .running) {
+                job.cancel.trigger();
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    pub fn clearFinished(self: *AsyncManager, gpa: std.mem.Allocator, io: std.Io) usize {
+        var finished: std.ArrayList(*BgJob) = .empty;
+        defer finished.deinit(gpa);
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            var write_idx: usize = 0;
+            for (self.jobs.items) |job| {
+                if (job.status != .running) {
+                    finished.append(gpa, job) catch {
+                        self.jobs.items[write_idx] = job;
+                        write_idx += 1;
+                        continue;
+                    };
+                } else {
+                    self.jobs.items[write_idx] = job;
+                    write_idx += 1;
+                }
+            }
+            self.jobs.items.len = write_idx;
+        }
+        for (finished.items) |job| job.deinit();
+        return finished.items.len;
+    }
+
+    pub fn formatOutputText(self: *AsyncManager, a: std.mem.Allocator, io: std.Io, agent_id: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const job = self.findLocked(agent_id) orelse return error.UnknownSubagentId;
+        if (job.status == .running) {
+            return std.fmt.allocPrint(a, "Subagent {s} ({s}) is still running ({d} turns, {d} tool calls).", .{ job.id, job.name, job.turns, job.tool_calls });
+        }
+        if (job.output_text.len > 0) return a.dupe(u8, job.output_text);
+        if (job.error_code) |ec| return std.fmt.allocPrint(a, "Subagent {s} failed: {s}", .{ job.id, ec });
+        return a.dupe(u8, "(no output)");
+    }
+
     pub fn waitJob(self: *AsyncManager, a: std.mem.Allocator, io: std.Io, agent_id: []const u8, timeout_seconds: usize, parent_cancel: ?agent.model.Cancel) ![]u8 {
         self.mutex.lockUncancelable(io);
         const job = self.findLocked(agent_id) orelse {
