@@ -3174,12 +3174,14 @@ def check_v042_tui_ux(root, environment, server):
     ux_dir = root / 'v042-ux'
     ux_dir.mkdir()
     (ux_dir / 'ok.txt').write_text('hello v042\n')
-    subprocess.run(['git', 'init', '-q'], cwd=ux_dir, check=True)
-    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=ux_dir, check=True)
-    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=ux_dir, check=True)
-    subprocess.run(['git', 'add', 'ok.txt'], cwd=ux_dir, check=True)
-    subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=ux_dir, check=True)
-    (ux_dir / 'ok.txt').write_text('hello v042\nupdated line\n')
+    has_git = shutil.which('git') is not None
+    if has_git:
+        subprocess.run(['git', 'init', '-q'], cwd=ux_dir, check=True)
+        subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=ux_dir, check=True)
+        subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=ux_dir, check=True)
+        subprocess.run(['git', 'add', 'ok.txt'], cwd=ux_dir, check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=ux_dir, check=True)
+        (ux_dir / 'ok.txt').write_text('hello v042\nupdated line\n')
 
     agent_dir = root / 'v042-agent'
     agent_dir.mkdir()
@@ -3277,13 +3279,14 @@ def check_v042_tui_ux(root, environment, server):
         os.write(master, b'/mcp\n')
         expect(b'No MCP servers', mc)
 
-        # 5. /diff renders colorized git diff with diff --git hunk header
-        df = len(transcript)
-        os.write(master, b'/diff\n')
-        expect(b'diff --git', df)
-        expect(b'updated line', df)
-        # Hunk color (diff_hunk blue 97;175;239) used for diff --git instead of del/add color
-        assert b'38;2;97;175;239m' in transcript[df:], bytes(transcript[df:])
+        # 5. /diff renders colorized git diff with diff --git hunk header (when git is installed)
+        if has_git:
+            df = len(transcript)
+            os.write(master, b'/diff\n')
+            expect(b'diff --git', df)
+            expect(b'updated line', df)
+            # Hunk color (diff_hunk blue 97;175;239) used for diff --git instead of del/add color
+            assert b'38;2;97;175;239m' in transcript[df:], bytes(transcript[df:])
 
     run_pty_session([], session_one)
 
