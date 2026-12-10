@@ -758,6 +758,35 @@ class Handler(BaseHTTPRequestHandler):
                         }]}, 'finish_reason': 'tool_calls'}]}
                     else:
                         c = self.text('tool dots complete')
+                elif user == 'binary-bash':
+                    if not any(r.get('tool_call_id') == 'bin-bash-1' for r in results):
+                        c = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': 'bin-bash-1', 'type': 'function',
+                            'function': {'name': 'bash', 'arguments': json.dumps({
+                                'command': "printf 'cipher\\377\\376\\000end\\n'",
+                            })},
+                        }]}, 'finish_reason': 'tool_calls'}]}
+                    else:
+                        tool_out = [r['content'] for r in results if r.get('tool_call_id') == 'bin-bash-1'][-1]
+                        assert 'cipher' in tool_out and 'end' in tool_out and '\ufffd' in tool_out, repr(tool_out)
+                        c = self.text('binary bash sanitized')
+                elif user == 'length-continue':
+                    c = {'choices': [{'index': 0, 'delta': {'content': 'chunk-one '}, 'finish_reason': 'length'}]}
+                elif 'max_tokens' in user and any(m.get('content') == 'chunk-one ' for m in messages if m['role'] == 'assistant'):
+                    c = self.text('chunk-two')
+                elif user == 'retry-408':
+                    count = getattr(self.server, 'v043_408_attempts', 0) + 1
+                    self.server.v043_408_attempts = count
+                    if count == 1:
+                        body = b'{"error":{"message":"request timeout"}}'
+                        self.send_response(408)
+                        self.send_header('Content-Type', 'application/json')
+                        self.send_header('Retry-After-Ms', '10')
+                        self.send_header('Content-Length', str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    c = self.text('retry 408 recovered')
                 else:
                     raise AssertionError(f'Unexpected bg prompt: {user}')
                 data = ('data: ' + json.dumps(c) + '\n\ndata: [DONE]\n\n').encode()
@@ -3309,6 +3338,110 @@ def check_v042_tui_ux(root, environment, server):
     run_pty_session(['--continue'], session_two)
 
 
+def check_v043_resilience_and_changelog(root, environment, server):
+    res_dir = root / 'v043-work'
+    res_dir.mkdir()
+    agent_dir = root / 'v043-agent'
+    agent_dir.mkdir()
+    (agent_dir / 'models.json').write_text(json.dumps({'providers': {'bg-fixture': {
+        'api': 'openai-completions',
+        'baseUrl': f'http://127.0.0.1:{server.server_port}/bg-fixture',
+        'apiKey': 'bg-key',
+        'models': [{'id': 'bg-model', 'contextWindow': 16000}],
+    }}}))
+    (agent_dir / 'settings.json').write_text(json.dumps({
+        'defaultProvider': 'bg-fixture',
+        'defaultModel': 'bg-model',
+        'quietStartup': False,
+        'retry': {'enabled': True, 'maxRetries': 3, 'baseDelayMs': 10, 'maxDelayMs': 50},
+    }))
+    env = dict(environment, PI_CODING_AGENT_DIR=str(agent_dir), TERM='xterm-256color', COLORTERM='truecolor')
+    env.pop('NO_COLOR', None)
+
+    # 1. Binary/non-UTF-8 bash output does not trigger InvalidContextUtf8.
+    bin_run = run_repo_cli([str(BINARY), '--no-proxy', '--no-session', '--cwd', str(res_dir), '-p', 'binary-bash'],
+                           text=True, capture_output=True, env=env, timeout=20)
+    assert bin_run.returncode == 0 and bin_run.stdout == 'binary bash sanitized\n', (bin_run.returncode, bin_run.stdout, bin_run.stderr)
+
+    # 2. finish_reason == "length" automatically continues instead of failing with OutputLimitExceeded.
+    len_run = run_repo_cli([str(BINARY), '--no-proxy', '--no-session', '--cwd', str(res_dir), '--mode', 'json', 'length-continue'],
+                           text=True, capture_output=True, env=env, timeout=20)
+    assert len_run.returncode == 0, (len_run.returncode, len_run.stdout, len_run.stderr)
+    len_events = [json.loads(line) for line in len_run.stdout.splitlines()]
+    assistants = [
+        e['message']['content'][0]['text']
+        for e in len_events
+        if e.get('type') == 'message_end' and e.get('message', {}).get('role') == 'assistant'
+    ]
+    assert assistants == ['chunk-one ', 'chunk-two'], assistants
+
+    # 3. HTTP 408 Request Timeout is automatically retried and succeeds.
+    r408 = run_repo_cli([str(BINARY), '--no-proxy', '--no-session', '--cwd', str(res_dir), '-p', 'retry-408'],
+                        text=True, capture_output=True, env=env, timeout=20)
+    assert r408.returncode == 0 and r408.stdout == 'retry 408 recovered\n', (r408.returncode, r408.stdout, r408.stderr)
+
+    # 4. Post-upgrade Markdown What's New renders once on upgrade, stays silent on 2nd launch, and /changelog works on demand.
+    (agent_dir / 'last-seen-version').write_text('0.4.2\n')
+
+    def open_tui_and_run(actions):
+        args = [str(BINARY), '--no-proxy', '--no-session', '--cwd', str(res_dir), '--tui-mode', 'regular']
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 36, 100, 0, 0))
+        proc = subprocess.Popen(args, cwd=res_dir, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        transcript = bytearray()
+
+        def expect(marker, start=0):
+            deadline = time.monotonic() + 10
+            while transcript.find(marker, start) == -1:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, ('v043 PTY timed out', marker, bytes(transcript[start:]))
+                if not select.select([master], [], [], remaining)[0]:
+                    continue
+                chunk = os.read(master, 16384)
+                assert chunk, bytes(transcript)
+                transcript.extend(chunk)
+            return transcript.find(marker, start)
+
+        try:
+            expect(b'bg-fixture/bg-model')
+            actions(master, transcript, expect)
+            os.write(master, b'/exit\n')
+            while True:
+                if not select.select([master], [], [], 5)[0]:
+                    break
+                try:
+                    chunk = os.read(master, 16384)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                transcript.extend(chunk)
+            assert proc.wait(timeout=5) == 0, bytes(transcript)
+        finally:
+            os.close(master)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        return bytes(transcript)
+
+    first_out = open_tui_and_run(lambda m, t, expect: None)
+    assert b"What's New (v0.4.2 -> v0.4.3)" in first_out, first_out
+    assert b'Highlights' in first_out, first_out
+    assert (agent_dir / 'last-seen-version').read_text().strip() == '0.4.3'
+
+    def second_actions(master, transcript, expect):
+        assert b"What's New" not in transcript, bytes(transcript)
+        mark = len(transcript)
+        os.write(master, b'/changelog\n')
+        expect(b'Zpi v0.4.3', mark)
+        expect(b'Highlights', mark)
+
+    open_tui_and_run(second_actions)
+
+
 def check_pi_import(root, resume_args, environment, server):
     project = root / 'pi-import-project'
     project.mkdir()
@@ -4921,7 +5054,8 @@ def main():
             assert retried.returncode == 0, (retried.stderr, retried.stdout)
             retry_events = [json.loads(line) for line in retried.stdout.splitlines()]
             assert [e.get('attempt') for e in retry_events if e.get('type') == 'auto_retry_start'] == [1, 2], retry_events
-            assert [e.get('delay_ms') for e in retry_events if e.get('type') == 'auto_retry_start'] == [2000, 2000], retry_events
+            delays = [e.get('delay_ms') for e in retry_events if e.get('type') == 'auto_retry_start']
+            assert len(delays) == 2 and delays[0] == 2000 and 2000 <= delays[1] <= 2500, retry_events
             assert any(e.get('type') == 'auto_retry_end' and e.get('success') is True and e.get('attempt') == 2
                        for e in retry_events), retry_events
             assert any(e.get('type') == 'message_end' and
@@ -5988,6 +6122,7 @@ for line in sys.stdin:
             check_queued_followup_editing(root, environment, server)
             check_bg_tasks_pty(root, environment, server)
             check_v042_tui_ux(root, environment, server)
+            check_v043_resilience_and_changelog(root, environment, server)
             check_tui_components(root, environment, server)
             check_markdown_rendering(root, environment, server)
             check_fullscreen_viewport(root, environment, server)

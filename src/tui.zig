@@ -320,6 +320,8 @@ pub const StartupInfo = struct {
     sandbox_summary: []const u8 = "",
     sandbox_degraded: bool = false,
     untrusted_project_context_count: usize = 0,
+    whats_new_markdown: []const u8 = "",
+    whats_new_from: []const u8 = "",
 };
 
 pub const Submit = struct {
@@ -396,6 +398,7 @@ pub const Submit = struct {
     block_renderer: ?components.markdown.BlockRenderer = null,
     quiet_startup: bool = false,
     startup_info: StartupInfo = .{},
+    changelog_markdown: []const u8 = "",
     status_transport: program_status.Transport = .disabled,
 
     fn hintFor(self: Submit, err: anyerror) ?[]const u8 {
@@ -591,6 +594,69 @@ fn renderStartupBanner(io: std.Io, output: std.Io.File, submit: Submit, th: them
     return lines;
 }
 
+fn renderChangelogBlock(
+    io: std.Io,
+    output: std.Io.File,
+    a: std.mem.Allocator,
+    th: theme.Theme,
+    view: ?*ConversationView,
+    heading: ?[]const u8,
+    markdown_text: []const u8,
+) !usize {
+    if (markdown_text.len == 0) return 0;
+    const sz = terminalSize(output);
+    const max_cols = @max(@as(usize, 24), @as(usize, sz.col) -| 2);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var lines: usize = 0;
+
+    const rule_len = @min(max_cols, 60);
+    try th.appendOpen(&out, a, theme.Theme.border);
+    var r: usize = 0;
+    while (r < rule_len) : (r += 1) try out.appendSlice(a, "─");
+    try th.appendClose(&out, a);
+    try out.append(a, '\n');
+    lines += 1;
+
+    if (heading) |hdr| {
+        try th.paint(&out, a, theme.Theme.accent, hdr);
+        try out.appendSlice(a, "\n\n");
+        lines += 2;
+    }
+
+    var md: components.markdown.MarkdownStyler = .{};
+    var it = std.mem.splitScalar(u8, markdown_text, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (try md.pushLine(a, th, line, max_cols, true)) |styled| {
+            defer a.free(styled);
+            try out.appendSlice(a, styled);
+            try out.append(a, '\n');
+            lines += std.mem.countScalar(u8, styled, '\n') + 1;
+        }
+    }
+    if (try md.finish(a, th, max_cols, true)) |tail| {
+        defer a.free(tail);
+        try out.appendSlice(a, tail);
+        try out.append(a, '\n');
+        lines += std.mem.countScalar(u8, tail, '\n') + 1;
+    }
+
+    try th.appendOpen(&out, a, theme.Theme.border);
+    r = 0;
+    while (r < rule_len) : (r += 1) try out.appendSlice(a, "─");
+    try th.appendClose(&out, a);
+    try out.appendSlice(a, "\n\n");
+    lines += 2;
+
+    if (view) |conversation| {
+        try conversation.appendText(out.items);
+    } else {
+        try output.writeStreamingAll(io, out.items);
+    }
+    return lines;
+}
+
 fn runLocalCommand(io: std.Io, input_fd: std.posix.fd_t, queue: *InputQueue, submit: Submit, allocator: std.mem.Allocator, plugin_name: ?[]const u8, command: []const u8) !agent.ToolResult {
     const original = try enterRawMode(input_fd);
     defer terminal.setTermiosNow(input_fd, original) catch {};
@@ -665,6 +731,24 @@ pub fn run(io: std.Io, options: Submit) !void {
     } else if (submit.render_initial_history) |render_init| try render_init(submit.context) else false;
     if (!submit.quiet_startup and !had_initial_history) {
         header_lines = try renderStartupBanner(io, output, submit, th, if (submit.fullscreen) &fullscreen_view else null);
+    }
+    if (!submit.quiet_startup and submit.startup_info.whats_new_markdown.len > 0) {
+        var hdr_buf: [128]u8 = undefined;
+        const hdr = if (submit.startup_info.whats_new_from.len > 0 and !std.mem.eql(u8, submit.startup_info.whats_new_from, "previous"))
+            std.fmt.bufPrint(&hdr_buf, "What's New (v{s} -> v{s})", .{ submit.startup_info.whats_new_from, submit.startup_info.version }) catch "What's New"
+        else if (submit.startup_info.version.len > 0)
+            std.fmt.bufPrint(&hdr_buf, "What's New in v{s}", .{submit.startup_info.version}) catch "What's New"
+        else
+            "What's New";
+        header_lines += try renderChangelogBlock(
+            io,
+            output,
+            submit.allocator,
+            th,
+            if (submit.fullscreen) &fullscreen_view else null,
+            hdr,
+            submit.startup_info.whats_new_markdown,
+        );
     }
     if (!submit.fullscreen and !had_initial_history and !submit.quiet_startup and th.mode != .none) {
         const sz = terminalSize(output);
@@ -1323,6 +1407,16 @@ pub fn run(io: std.Io, options: Submit) !void {
                 };
             } else {
                 try tc.writeStderr("zpi: /rename unavailable\n");
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/changelog") or std.mem.startsWith(u8, text, "/changelog ")) {
+            const md_notes = if (submit.changelog_markdown.len > 0) submit.changelog_markdown else submit.startup_info.whats_new_markdown;
+            if (md_notes.len == 0) {
+                try writeConversationText(io, output, submit.conversation_view, "No embedded release notes available for this build.\n");
+            } else {
+                tc.invalidate();
+                _ = try renderChangelogBlock(io, output, submit.allocator, th, submit.conversation_view, null, md_notes);
             }
             continue;
         }

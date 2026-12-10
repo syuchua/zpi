@@ -829,3 +829,136 @@ test "contiguous read-only tools execute concurrently and commit results in dete
     try std.testing.expectEqualStrings("res:second", rt.messages.items[3].content[0].text);
     try std.testing.expectEqualStrings("parallel done", rt.messages.items[4].content[0].text);
 }
+
+test "agent auto-continues on output token limit, skips truncated tool calls, and bounds consecutive recoveries" {
+    const LengthProvider = struct {
+        calls: usize = 0,
+        mode: enum { text_then_stop, tool_then_stop, always_length },
+        saw_continuation: bool = false,
+
+        fn run(context: *anyopaque, a: std.mem.Allocator, messages: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            const last = messages[messages.len - 1];
+            if (last.role == .user and last.content.len > 0 and last.content[0] == .text) {
+                if (std.mem.indexOf(u8, last.content[0].text, "max_tokens") != null) {
+                    self.saw_continuation = true;
+                }
+            }
+            try sink.emit(sink.context, .start);
+            switch (self.mode) {
+                .text_then_stop => {
+                    if (self.calls == 1) {
+                        try sink.emit(sink.context, .{ .text_delta = "part-1 " });
+                        try sink.emit(sink.context, .{ .done = .length });
+                    } else {
+                        try sink.emit(sink.context, .{ .text_delta = "part-2" });
+                        try sink.emit(sink.context, .{ .done = .stop });
+                    }
+                },
+                .tool_then_stop => {
+                    if (self.calls == 1) {
+                        const parsed = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+                        defer parsed.deinit();
+                        try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{
+                            .id = "trunc-1",
+                            .name = "never_run",
+                            .arguments = parsed.value,
+                            .arguments_error = .invalid_json_object,
+                        } } });
+                        try sink.emit(sink.context, .{ .done = .length });
+                    } else {
+                        try sink.emit(sink.context, .{ .text_delta = "split ok" });
+                        try sink.emit(sink.context, .{ .done = .stop });
+                    }
+                },
+                .always_length => {
+                    try sink.emit(sink.context, .{ .text_delta = "looping" });
+                    try sink.emit(sink.context, .{ .done = .length });
+                },
+            }
+        }
+    };
+    const NeverTool = struct {
+        ran: bool = false,
+        fn exec(ctx: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.ran = true;
+            return .{ .text = "should not run" };
+        }
+    };
+
+    // 1. Text truncated at max_tokens automatically continues and succeeds.
+    var p1 = LengthProvider{ .mode = .text_then_stop };
+    var rt1 = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &p1, .run_fn = LengthProvider.run }, &.{}, "/tmp");
+    defer rt1.deinit();
+    var ev1 = Events{};
+    try rt1.prompt("analyze", .{ .context = &ev1, .emit = Events.emit });
+    try std.testing.expectEqual(@as(usize, 2), p1.calls);
+    try std.testing.expect(p1.saw_continuation);
+    try std.testing.expectEqualStrings("part-1 ", rt1.messages.items[1].content[0].text);
+    try std.testing.expectEqualStrings("part-2", rt1.messages.items[3].content[0].text);
+
+    // 2. Tool call truncated at max_tokens is NOT executed; model is guided to split/spill.
+    var p2 = LengthProvider{ .mode = .tool_then_stop };
+    var nt = NeverTool{};
+    const tools = [_]agent.Tool{.{
+        .definition = .{ .name = "never_run", .description = "test", .parameters = .null },
+        .context = &nt,
+        .execute = NeverTool.exec,
+    }};
+    var rt2 = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &p2, .run_fn = LengthProvider.run }, &tools, "/tmp");
+    defer rt2.deinit();
+    var ev2 = Events{};
+    try rt2.prompt("dump", .{ .context = &ev2, .emit = Events.emit });
+    try std.testing.expect(!nt.ran);
+    try std.testing.expectEqual(@as(usize, 2), p2.calls);
+    try std.testing.expect(p2.saw_continuation);
+    try std.testing.expectEqualStrings("split ok", rt2.messages.items[3].content[0].text);
+
+    // 3. Consecutive .length truncations are bounded and return OutputLimitExceeded.
+    var p3 = LengthProvider{ .mode = .always_length };
+    var rt3 = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &p3, .run_fn = LengthProvider.run }, &.{}, "/tmp");
+    defer rt3.deinit();
+    var ev3 = Events{};
+    try std.testing.expectError(error.OutputLimitExceeded, rt3.prompt("infinite", .{ .context = &ev3, .emit = Events.emit }));
+    try std.testing.expectEqual(@as(usize, 5), p3.calls);
+}
+
+test "agent sanitizes non-UTF8 tool output so context stays valid UTF-8" {
+    const DirtyTool = struct {
+        fn exec(_: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            return .{ .text = "raw:\xff\xfe\x00ok" };
+        }
+    };
+    const Provider = struct {
+        calls: usize = 0,
+        fn run(context: *anyopaque, a: std.mem.Allocator, messages: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            try sink.emit(sink.context, .start);
+            if (self.calls == 1) {
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+                defer parsed.deinit();
+                try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "d1", .name = "dirty", .arguments = parsed.value } } });
+                try sink.emit(sink.context, .{ .done = .tool_use });
+            } else {
+                const tool_msg = messages[messages.len - 1];
+                try std.testing.expect(model.isCleanUtf8(tool_msg.content[0].text));
+                try sink.emit(sink.context, .{ .text_delta = "clean ok" });
+                try sink.emit(sink.context, .{ .done = .stop });
+            }
+        }
+    };
+    var p = Provider{};
+    const tools = [_]agent.Tool{.{
+        .definition = .{ .name = "dirty", .description = "dirty", .parameters = .null },
+        .execute = DirtyTool.exec,
+    }};
+    var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &p, .run_fn = Provider.run }, &tools, "/tmp");
+    defer rt.deinit();
+    var ev = Events{};
+    try rt.prompt("go", .{ .context = &ev, .emit = Events.emit });
+    try std.testing.expectEqual(@as(usize, 2), p.calls);
+    try std.testing.expect(model.isCleanUtf8(rt.messages.items[2].content[0].text));
+}

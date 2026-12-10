@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const VERSION = @import("version").VERSION;
+pub const RELEASE_NOTES = @embedFile("release_notes");
 pub const sse = @import("sse");
 pub const model = @import("model");
 pub const openai = @import("openai");

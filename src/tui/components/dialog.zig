@@ -50,6 +50,7 @@ pub const hotkeys_lines = [_][]const u8{
     "/theme      Switch TUI palette (/theme [amber|default|nord|catppuccin] [--save])",
     "/rename     Name current session for /resume (/rename <title>)",
     "/plugins    Show loaded plugins & hooks  ·  /mcp  MCP status (/mcp ping)",
+    "/changelog  Show release notes for this version  ·  /help  Help",
     "/resume     Resume a previous session (/resume [path] | --list)",
     "/new        Start a fresh session without leaving Zpi",
     "/cost       Token usage & cost  ·  /context  Context breakdown",

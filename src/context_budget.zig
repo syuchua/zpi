@@ -17,25 +17,47 @@ fn charsToTokens(chars: u64) u64 {
 }
 
 /// JavaScript String.length counts astral code points as two code units.
-/// Validate UTF-8 before iterating; borrowed native inputs may be malformed.
-fn utf16Length(text: []const u8) !u64 {
-    const view = std.unicode.Utf8View.init(text) catch return error.InvalidContextUtf8;
-    var iterator = view.iterator();
+/// Uses a fast path for valid UTF-8 and falls back to lossy byte decoding
+/// (counting malformed bytes as U+FFFD = 1 UTF-16 code unit) so binary/raw
+/// output in context never aborts token estimation.
+fn utf16Length(text: []const u8) u64 {
+    if (std.unicode.Utf8View.init(text)) |view| {
+        var iterator = view.iterator();
+        var units: u64 = 0;
+        while (iterator.nextCodepoint()) |codepoint| units += if (codepoint > 0xffff) @as(u64, 2) else 1;
+        return units;
+    } else |_| {}
     var units: u64 = 0;
-    while (iterator.nextCodepoint()) |codepoint| units += if (codepoint > 0xffff) @as(u64, 2) else 1;
+    var i: usize = 0;
+    while (i < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            units += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len <= text.len) {
+            if (std.unicode.utf8Decode(text[i .. i + seq_len])) |cp| {
+                units += if (cp > 0xffff) @as(u64, 2) else 1;
+                i += seq_len;
+                continue;
+            } else |_| {}
+        }
+        units += 1;
+        i += 1;
+    }
     return units;
 }
 
 fn addContentChars(allocator: std.mem.Allocator, total: *u64, contents: []const model.Content) !void {
     for (contents) |content| switch (content) {
-        .text => |text| total.* = saturatingAdd(total.*, try utf16Length(text)),
-        .thinking => |thinking| total.* = saturatingAdd(total.*, try utf16Length(thinking.text)),
+        .text => |text| total.* = saturatingAdd(total.*, utf16Length(text)),
+        .thinking => |thinking| total.* = saturatingAdd(total.*, utf16Length(thinking.text)),
         .image => total.* = saturatingAdd(total.*, 4800),
         .tool_call => |call| {
-            total.* = saturatingAdd(total.*, try utf16Length(call.name));
+            total.* = saturatingAdd(total.*, utf16Length(call.name));
             const json = try std.json.Stringify.valueAlloc(allocator, call.arguments, .{});
             defer allocator.free(json);
-            total.* = saturatingAdd(total.*, try utf16Length(json));
+            total.* = saturatingAdd(total.*, utf16Length(json));
         },
     };
 }
@@ -61,7 +83,7 @@ pub const Breakdown = struct {
 };
 
 pub fn estimateTextTokens(text: []const u8) !u64 {
-    return charsToTokens(try utf16Length(text));
+    return charsToTokens(utf16Length(text));
 }
 
 pub fn estimateBreakdown(allocator: std.mem.Allocator, messages: []const model.Message, tools: []const model.ToolDefinition) !Breakdown {
@@ -93,7 +115,7 @@ pub fn estimateBreakdown(allocator: std.mem.Allocator, messages: []const model.M
     if (tools.len > 0) {
         const json = try std.json.Stringify.valueAlloc(allocator, tools, .{});
         defer allocator.free(json);
-        out.tool_definition_tokens = charsToTokens(try utf16Length(json));
+        out.tool_definition_tokens = charsToTokens(utf16Length(json));
         out.total_tokens = saturatingAdd(out.total_tokens, out.tool_definition_tokens);
     }
     return out;
@@ -134,7 +156,7 @@ pub fn estimateInputTokens(allocator: std.mem.Allocator, messages: []const model
     if (tools.len > 0) {
         const json = try std.json.Stringify.valueAlloc(allocator, tools, .{});
         defer allocator.free(json);
-        total = saturatingAdd(total, charsToTokens(try utf16Length(json)));
+        total = saturatingAdd(total, charsToTokens(utf16Length(json)));
     }
     return total;
 }
@@ -165,14 +187,15 @@ test "context estimate rounds each message and includes image and tool payload e
     try std.testing.expectEqual(expected, try estimateInputTokens(std.testing.allocator, &messages, &tools));
 }
 
-test "UTF16 lengths cover BMP astral combining characters and invalid UTF8" {
-    try std.testing.expectEqual(@as(u64, 0), try utf16Length(""));
-    try std.testing.expectEqual(@as(u64, 4), try utf16Length("你好🙂"));
-    try std.testing.expectEqual(@as(u64, 2), try utf16Length("e\u{0301}"));
-    try std.testing.expectEqual(@as(u64, 5), try utf16Length("👩‍💻"));
-    for ([_][]const u8{ "\xff", "\xf0\x9f", "\xed\xa0\x80", "\xc0\xaf" }) |invalid| {
+test "UTF16 lengths cover BMP astral combining characters and lossy invalid UTF8" {
+    try std.testing.expectEqual(@as(u64, 0), utf16Length(""));
+    try std.testing.expectEqual(@as(u64, 4), utf16Length("你好🙂"));
+    try std.testing.expectEqual(@as(u64, 2), utf16Length("e\u{0301}"));
+    try std.testing.expectEqual(@as(u64, 5), utf16Length("👩‍💻"));
+    for ([_][]const u8{ "\xff", "\xf0\x9f", "\xed\xa0\x80", "\xc0\xaf", "ok\xff你好" }) |invalid| {
         const messages = [_]model.Message{.{ .role = .user, .content = &.{.{ .text = invalid }} }};
-        try std.testing.expectError(error.InvalidContextUtf8, estimateInputTokens(std.testing.allocator, &messages, &.{}));
+        const tokens = try estimateInputTokens(std.testing.allocator, &messages, &.{});
+        try std.testing.expect(tokens >= 1);
     }
     const arguments = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"text\":\"你好🙂\"}", .{});
     defer arguments.deinit();
@@ -182,7 +205,7 @@ test "UTF16 lengths cover BMP astral combining characters and invalid UTF8" {
     const tools = [_]model.ToolDefinition{.{ .name = "read", .description = "你好🙂", .parameters = .{ .object = .empty } }};
     const json = try std.json.Stringify.valueAlloc(std.testing.allocator, &tools, .{});
     defer std.testing.allocator.free(json);
-    try std.testing.expectEqual(charsToTokens(try utf16Length(json)), try estimateInputTokens(std.testing.allocator, &.{}, &tools));
+    try std.testing.expectEqual(charsToTokens(utf16Length(json)), try estimateInputTokens(std.testing.allocator, &.{}, &tools));
 }
 
 test "context clamp applies pi margins, configured ceiling and one-token floor" {

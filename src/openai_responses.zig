@@ -38,6 +38,7 @@ pub const Client = struct {
     timing: ?model.Timing = null,
     status: ?std.http.Status = null,
     retry_after_ms: ?u64 = null,
+    error_flags: http_transport.ErrorBodyFlags = .{},
 
     pub fn provider(self: *Client) model.Provider {
         return .{ .context = self, .run_fn = runErased, .retry_info_fn = retryInfoErased };
@@ -54,7 +55,7 @@ pub const Client = struct {
     }
 
     pub fn retryHint(self: *const Client, err: anyerror) model.RetryHint {
-        return http_transport.retryHint(err, self.status, self.retry_after_ms);
+        return http_transport.retryHintWithFlags(err, self.status, self.retry_after_ms, self.error_flags);
     }
 
     pub fn run(self: *Client, allocator: std.mem.Allocator, messages: []const model.Message, tools: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
@@ -62,6 +63,7 @@ pub const Client = struct {
         if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
         self.status = null;
         self.retry_after_ms = null;
+        self.error_flags = .{};
         var cancel_socket: model.CancelSocket = .{};
         const Completion = union(enum) { request: anyerror!void, timer: std.Io.Cancelable!void, cancel: std.Io.Cancelable!void };
         var results: [3]Completion = undefined;
@@ -121,7 +123,7 @@ pub const Client = struct {
         var decoder = Decoder.init(allocator, sink);
         defer decoder.deinit();
         const transport_started = model.Timing.start(self.timing, self.io);
-        try http_transport.postSse(allocator, self.io, .{
+        try http_transport.postSseWithFlags(allocator, self.io, .{
             .uri = uri,
             .authorization = if (auth_override) |value| value else if (self.config.api_key.len == 0) null else authorization,
             .extra_headers = extra_headers[0..extra_count],
@@ -131,7 +133,7 @@ pub const Client = struct {
             .pool = self.http_pool,
             .cancel_socket = cancel_socket,
             .timing = self.timing,
-        }, decoder.sseSink(), &decoder.done, &self.status, &self.retry_after_ms);
+        }, decoder.sseSink(), &decoder.done, &self.status, &self.retry_after_ms, &self.error_flags);
         model.Timing.finish(self.timing, self.io, transport_started, "http_sse_transport");
     }
 };
@@ -633,7 +635,14 @@ pub const Decoder = struct {
             const scratch = arena.allocator();
             var complete = try std.ArrayList(model.ToolCall).initCapacity(scratch, self.calls.items.len);
             for (self.calls.items) |call| {
-                if (!call.finished or call.combined_id.items.len == 0 or call.name.items.len == 0) return error.IncompleteToolCall;
+                if (!call.finished or call.combined_id.items.len == 0 or call.name.items.len == 0) {
+                    if (reason == .length) {
+                        try self.emit(.{ .done = .length });
+                        self.done = true;
+                        return;
+                    }
+                    return error.IncompleteToolCall;
+                }
                 for (complete.items) |prior| if (std.mem.eql(u8, prior.id, call.combined_id.items)) return error.DuplicateToolCallId;
                 const pending: model.ToolCall = .{ .id = call.combined_id.items, .name = call.name.items, .arguments = .null };
                 try complete.append(scratch, try pending.parseArguments(scratch, call.arguments.items));

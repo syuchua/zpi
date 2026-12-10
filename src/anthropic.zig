@@ -73,6 +73,7 @@ pub const Client = struct {
     timing: ?model.Timing = null,
     status: ?std.http.Status = null,
     retry_after_ms: ?u64 = null,
+    error_flags: http_transport.ErrorBodyFlags = .{},
 
     pub fn provider(self: *Client) model.Provider {
         return .{ .context = self, .run_fn = runErased, .retry_info_fn = retryInfoErased };
@@ -86,13 +87,14 @@ pub const Client = struct {
         return self.retryHint(err);
     }
     pub fn retryHint(self: *const Client, err: anyerror) model.RetryHint {
-        return http_transport.retryHint(err, self.status, self.retry_after_ms);
+        return http_transport.retryHintWithFlags(err, self.status, self.retry_after_ms, self.error_flags);
     }
     pub fn run(self: *Client, allocator: std.mem.Allocator, messages: []const model.Message, tools: []const model.ToolDefinition, sink: model.EventSink) !void {
         if (self.config.timeout_ms <= 0) return error.InvalidTimeout;
         if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
         self.status = null;
         self.retry_after_ms = null;
+        self.error_flags = .{};
         var cancel_socket: model.CancelSocket = .{};
         const Completion = union(enum) { request: anyerror!void, timer: std.Io.Cancelable!void, cancel: std.Io.Cancelable!void };
         var results: [3]Completion = undefined;
@@ -191,7 +193,7 @@ pub const Client = struct {
         var decoder = Decoder.init(allocator, sink);
         defer decoder.deinit();
         const transport_started = model.Timing.start(self.timing, self.io);
-        try http_transport.postSse(allocator, self.io, .{
+        try http_transport.postSseWithFlags(allocator, self.io, .{
             .uri = uri,
             .authorization = auth_override orelse bearer_auth,
             .extra_headers = extra_headers[0..header_count],
@@ -201,7 +203,7 @@ pub const Client = struct {
             .pool = self.http_pool,
             .cancel_socket = cancel_socket,
             .timing = self.timing,
-        }, decoder.sseSink(), &decoder.done, &self.status, &self.retry_after_ms);
+        }, decoder.sseSink(), &decoder.done, &self.status, &self.retry_after_ms, &self.error_flags);
         model.Timing.finish(self.timing, self.io, transport_started, "http_sse_transport");
     }
 };

@@ -4,6 +4,7 @@ const zpi = @import("zpi");
 const harness = @import("harness");
 const args_module = @import("cli/args.zig");
 const completion = @import("cli/completion.zig");
+const changelog = @import("cli/changelog.zig");
 const sessions_cli = @import("cli/sessions_cli.zig");
 const tool_summary = @import("cli/tool_summary.zig");
 const herdr_integration = @import("cli/herdr_integration.zig");
@@ -622,6 +623,13 @@ fn run(init: std.process.Init) !void {
                 const probe_rep = context_files.probe(init.io, a, h.cwd) catch break :blk 0;
                 break :blk probe_rep.present;
             } else 0;
+            const release_notes_md = changelog.trimForDisplay(zpi.RELEASE_NOTES);
+            const upgrade_from: ?[]u8 = if (!status.quiet_startup and release_notes_md.len > 0) blk: {
+                const agent_dir = (changelog.resolveAgentDir(a, init.environ_map) catch break :blk null) orelse break :blk null;
+                defer a.free(agent_dir);
+                break :blk changelog.checkUpgrade(a, init.io, agent_dir, zpi.VERSION) catch null;
+            } else null;
+            defer if (upgrade_from) |prev| a.free(prev);
             try adapter.reportHerdrState("idle");
             try tui.run(init.io, .{
                 .context = &adapter,
@@ -698,6 +706,7 @@ fn run(init: std.process.Init) !void {
                     .render = CliAdapter.renderBlockErased,
                 } else null,
                 .quiet_startup = status.quiet_startup,
+                .changelog_markdown = release_notes_md,
                 .status_transport = tui.program_status.Transport.detect(init.io, std.Io.File.stdout(), init.environ_map),
                 .startup_info = .{
                     .version = startup_res.version,
@@ -710,6 +719,8 @@ fn run(init: std.process.Init) !void {
                     .sandbox_summary = startup_res.sandbox_summary,
                     .sandbox_degraded = startup_res.sandbox_degraded,
                     .untrusted_project_context_count = untrusted_ctx_count,
+                    .whats_new_markdown = if (upgrade_from != null) release_notes_md else "",
+                    .whats_new_from = upgrade_from orelse "",
                 },
             });
             try adapter.releaseHerdrAgent();

@@ -62,13 +62,95 @@ pub const ConnectionPool = struct {
     }
 };
 
+pub const ErrorBodyFlags = struct {
+    context_overflow: bool = false,
+    transient: bool = false,
+};
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// Classify a bounded non-200 HTTP error body into two safe booleans without
+/// retaining or reflecting any upstream response text.
+pub fn classifyErrorBody(body: []const u8) ErrorBodyFlags {
+    if (body.len == 0) return .{};
+    const overflow_markers = [_][]const u8{
+        "context_length_exceeded",
+        "maximum context length",
+        "prompt is too long",
+        "input is too long",
+        "request too large",
+        "exceeds the maximum number of tokens",
+        "exceeds the context window",
+        "too many tokens",
+        "token count exceeds",
+        "context window exceeded",
+        "context_window_exceeded",
+    };
+    var overflow = false;
+    for (overflow_markers) |marker| {
+        if (containsIgnoreCase(body, marker)) {
+            overflow = true;
+            break;
+        }
+    }
+    const transient_markers = [_][]const u8{
+        "overloaded_error",
+        "overloaded",
+        "rate_limit",
+        "rate limit",
+        "too many requests",
+        "try again later",
+        "temporarily unavailable",
+        "service unavailable",
+        "upstream error",
+        "bad gateway",
+        "server_error",
+    };
+    var transient = false;
+    for (transient_markers) |marker| {
+        if (containsIgnoreCase(body, marker)) {
+            transient = true;
+            break;
+        }
+    }
+    return .{ .context_overflow = overflow, .transient = transient };
+}
+
+fn classifyErrorReader(body_reader: *std.Io.Reader) ErrorBodyFlags {
+    var buf: [4096]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = body_reader.readSliceShort(buf[total..]) catch break;
+        if (n == 0) break;
+        total += n;
+    }
+    return classifyErrorBody(buf[0..total]);
+}
+
 pub fn retryHint(err: anyerror, status: ?std.http.Status, retry_after_ms: ?u64) model.RetryHint {
+    return retryHintWithFlags(err, status, retry_after_ms, .{});
+}
+
+pub fn retryHintWithFlags(err: anyerror, status: ?std.http.Status, retry_after_ms: ?u64, flags: ErrorBodyFlags) model.RetryHint {
     return switch (err) {
-        error.HttpRequestFailed => if (status) |code| .{
-            .retryable = http_headers.isRetryableHttpStatus(code),
-            .retry_after_ms = retry_after_ms,
-            .context_overflow = code == .payload_too_large,
-        } else .{ .retryable = false },
+        error.HttpRequestFailed => if (status) |code| blk: {
+            const is_auth_or_missing = code == .unauthorized or code == .not_found or code == .method_not_allowed;
+            const retryable = http_headers.isRetryableHttpStatus(code) or (!is_auth_or_missing and flags.transient);
+            const overflow = code == .payload_too_large or
+                ((code == .bad_request or code == .unprocessable_entity) and flags.context_overflow);
+            break :blk .{
+                .retryable = retryable,
+                .retry_after_ms = retry_after_ms,
+                .context_overflow = overflow,
+            };
+        } else .{ .retryable = flags.transient },
         error.RequestTimeout,
         error.TruncatedStream,
         error.IncompleteStream,
@@ -77,9 +159,12 @@ pub fn retryHint(err: anyerror, status: ?std.http.Status, retry_after_ms: ?u64) 
         error.EndOfStream,
         error.UnexpectedEndOfStream,
         error.ResponseReadFailed,
+        error.ReadFailed,
         error.ConnectionRefused,
         error.ConnectionResetByPeer,
         error.ConnectionTimedOut,
+        error.ConnectionAborted,
+        error.NotConnected,
         error.NetworkUnreachable,
         error.HostUnreachable,
         error.TemporaryNameServerFailure,
@@ -87,12 +172,16 @@ pub fn retryHint(err: anyerror, status: ?std.http.Status, retry_after_ms: ?u64) 
         error.NameServerFailure,
         error.NoAddressReturned,
         error.NetworkDown,
+        error.NetworkSubsystemFailed,
         error.Timeout,
         error.HttpConnectionClosing,
         error.HttpRequestTruncated,
+        error.HttpChunkInvalid,
+        error.HttpHeadersInvalid,
         error.WriteFailed,
         error.BrokenPipe,
         error.TlsConnectionTruncated,
+        error.TlsAlert,
         => .{ .retryable = true },
         else => .{ .retryable = false },
     };
@@ -123,6 +212,20 @@ pub fn postSse(
     out_status: *?std.http.Status,
     out_retry_after_ms: *?u64,
 ) !void {
+    return postSseWithFlags(allocator, io, req_opts, sse_sink, done_flag, out_status, out_retry_after_ms, null);
+}
+
+pub fn postSseWithFlags(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    req_opts: Request,
+    sse_sink: sse.Sink,
+    done_flag: *const bool,
+    out_status: *?std.http.Status,
+    out_retry_after_ms: *?u64,
+    out_error_flags: ?*ErrorBodyFlags,
+) !void {
+    if (out_error_flags) |f| f.* = .{};
     const uri = req_opts.uri;
     const is_https = std.mem.eql(u8, uri.scheme, "https");
     const request_started = model.Timing.start(req_opts.timing, io);
@@ -165,6 +268,7 @@ pub fn postSse(
                     done_flag,
                     out_status,
                     out_retry_after_ms,
+                    out_error_flags,
                 );
             }
         }
@@ -241,6 +345,10 @@ pub fn postSse(
         out_status.* = response.head.status;
         if (response.head.status != .ok) {
             out_retry_after_ms.* = http_headers.parseRetryAfterMs(response.head);
+            if (out_error_flags) |flags| {
+                var err_buf: [4096]u8 = undefined;
+                flags.* = classifyErrorReader(response.reader(&err_buf));
+            }
             return error.HttpRequestFailed;
         }
         if (response.head.content_encoding != .identity) return error.UnsupportedContentEncoding;
@@ -300,6 +408,7 @@ fn runTunneledPost(
     done_flag: *const bool,
     out_status: *?std.http.Status,
     out_retry_after_ms: *?u64,
+    out_error_flags: ?*ErrorBodyFlags,
 ) !void {
     const request_started = model.Timing.start(req_opts.timing, io);
     const tls_buf_len = std.crypto.tls.Client.min_buffer_len;
@@ -485,6 +594,10 @@ fn runTunneledPost(
     out_status.* = head.status;
     if (head.status != .ok) {
         out_retry_after_ms.* = http_headers.parseRetryAfterMs(head);
+        if (out_error_flags) |flags| {
+            var err_buf: [4096]u8 = undefined;
+            flags.* = classifyErrorReader(resp_http.bodyReader(&err_buf, head.transfer_encoding, head.content_length));
+        }
         return error.HttpRequestFailed;
     }
     if (head.content_encoding != .identity) return error.UnsupportedContentEncoding;

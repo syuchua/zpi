@@ -349,4 +349,11 @@ test "read tool returns multimodal Image payload for PNG files while still rejec
 
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "raw.bin", .data = "\x00\x01\x02\x03" });
     try std.testing.expectError(error.NotUtf8Text, Fixture.run(set.tools[0], fixture.context(), "{\"path\":\"raw.bin\"}"));
+
+    // bash sanitizes invalid UTF-8 and NUL bytes into clean UTF-8 instead of poisoning context.
+    const bin_res = try Fixture.run(set.tools[3], fixture.context(), "{\"command\":\"printf 'ok\\\\377\\\\376\\\\000end\\\\n'\"}");
+    try std.testing.expect(agent.model.isCleanUtf8(bin_res.text));
+    try std.testing.expect(std.mem.indexOf(u8, bin_res.text, "ok") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bin_res.text, "end") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bin_res.text, "\xef\xbf\xbd") != null);
 }

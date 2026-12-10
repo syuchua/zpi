@@ -51,7 +51,7 @@ pub const Tool = struct {
 };
 pub const RetryPolicy = struct {
     enabled: bool = true,
-    max_retries: u8 = 3,
+    max_retries: u8 = 5,
     base_delay_ms: u64 = 1000,
     max_delay_ms: u64 = 60_000,
 };
@@ -197,6 +197,8 @@ pub const Agent = struct {
         defer self.allocator.free(definition_buffer);
         var overflow_recovered = false;
         var midstream_recovered = false;
+        var length_recoveries: u8 = 0;
+        const max_length_recoveries: u8 = 4;
         var pending_steering: ?[]u8 = null;
         defer if (pending_steering) |s| self.allocator.free(s);
         var turn: usize = 0;
@@ -266,7 +268,7 @@ pub const Agent = struct {
             // still emit arguments that violate them. Reject the whole batch
             // before any side effect and answer every call, so history stays paired.
             const rejected_batch = try self.validateCallBatch(turn_alloc, collected.calls.items);
-            if (reason == .length and collected.text.items.len == 0 and collected.calls.items.len == 0 and !overflow_recovered) {
+            if (reason == .length and collected.text.items.len == 0 and collected.calls.items.len == 0 and collected.thinking_blocks.items.len == 0 and !overflow_recovered) {
                 if (self.compaction_hook) |hook| {
                     if (hook.recover_overflow) |recover| {
                         if (try recover(hook.context)) {
@@ -281,7 +283,38 @@ pub const Agent = struct {
             if (reason == .aborted) return error.Canceled;
             if (reason == .error_response) return error.ProviderFailed;
             if (reason == .deferred) return error.DeferredResponseUnsupported;
-            if (reason == .length) return error.OutputLimitExceeded;
+            if (reason == .length) {
+                if (length_recoveries >= max_length_recoveries) return error.OutputLimitExceeded;
+                length_recoveries += 1;
+                var partial_content: std.ArrayList(model.Content) = .empty;
+                for (collected.thinking_blocks.items) |tb| try partial_content.append(turn_alloc, .{ .thinking = .{
+                    .text = tb.text,
+                    .signature = tb.signature,
+                    .redacted_data = tb.redacted_data,
+                    .item_id = tb.item_id,
+                    .encrypted_content = tb.encrypted_content,
+                } });
+                const had_calls = collected.calls.items.len > 0;
+                if (collected.text.items.len > 0) {
+                    try partial_content.append(turn_alloc, .{ .text = collected.text.items });
+                } else if (had_calls) {
+                    try partial_content.append(turn_alloc, .{ .text = "[Tool call truncated at output token limit]" });
+                } else {
+                    try partial_content.append(turn_alloc, .{ .text = "[Response truncated at output token limit]" });
+                }
+                try self.append(.{ .role = .assistant, .content = partial_content.items });
+                try self.notifyCommit(sink);
+                const continuation_prompt = if (had_calls)
+                    "Your previous tool call was truncated because the response hit the single-turn output token limit (max_tokens), so it was NOT executed. Break the operation into smaller chunks or write/append large scripts and intermediate data to files in the workspace incrementally, then continue."
+                else if (collected.text.items.len > 0)
+                    "Your previous response hit the single-turn output token limit (max_tokens) and was truncated. Continue seamlessly from where you stopped without repeating. If you need to produce large scripts or intermediate data, write or append them incrementally to a file in the workspace instead of printing everything inline."
+                else
+                    "Your previous turn exhausted the single-turn output token limit (max_tokens) before emitting a complete response or tool call. Proceed concisely with the next concrete tool call or answer; write large intermediate calculations or data to a workspace file using bash/write.";
+                try self.append(.{ .role = .user, .content = &.{.{ .text = continuation_prompt }} });
+                try self.notifyCommit(sink);
+                continue;
+            }
+            length_recoveries = 0;
             if (collected.calls.items.len > 0 and reason != .tool_use) return error.InvalidProviderCompletion;
             if (reason == .tool_use and collected.calls.items.len == 0) return error.MissingToolCalls;
             var content: std.ArrayList(model.Content) = .empty;
@@ -365,6 +398,14 @@ pub const Agent = struct {
             error.UnexpectedEndOfStream,
             error.ResponseReadFailed,
             error.TlsConnectionTruncated,
+            error.ConnectionResetByPeer,
+            error.ConnectionTimedOut,
+            error.BrokenPipe,
+            error.HttpConnectionClosing,
+            error.HttpChunkInvalid,
+            error.ReadFailed,
+            error.Timeout,
+            error.RequestTimeout,
             => true,
             else => false,
         };
@@ -399,7 +440,14 @@ pub const Agent = struct {
                 }
                 const shift: u6 = @intCast(@min(attempt, 30));
                 const exp_delay = std.math.mul(u64, self.retry.base_delay_ms, @as(u64, 1) << shift) catch self.retry.max_delay_ms;
-                const delay_ms = @min(self.retry.max_delay_ms, @max(hint.?.retry_after_ms orelse 0, exp_delay));
+                const jittered_exp = if (hint.?.retry_after_ms == null and exp_delay >= 100) blk: {
+                    var rand_byte: [1]u8 = undefined;
+                    self.io.random(&rand_byte);
+                    // Add 0..25% positive jitter to avoid synchronized retry storms.
+                    const extra = (exp_delay / 4) * @as(u64, rand_byte[0]) / 255;
+                    break :blk exp_delay +| extra;
+                } else exp_delay;
+                const delay_ms = @min(self.retry.max_delay_ms, @max(hint.?.retry_after_ms orelse 0, jittered_exp));
                 attempt += 1;
                 try sink.emit(sink.context, .{ .retry_scheduled = .{
                     .attempt = attempt,
@@ -757,9 +805,9 @@ pub fn cloneValue(allocator: std.mem.Allocator, value: std.json.Value, depth: us
 pub fn cloneMessage(allocator: std.mem.Allocator, message: model.Message) !model.Message {
     const content = try allocator.alloc(model.Content, message.content.len);
     for (message.content, content) |part, *owned| owned.* = switch (part) {
-        .text => |text| .{ .text = try allocator.dupe(u8, text) },
+        .text => |text| .{ .text = try model.sanitizeUtf8Lossy(allocator, text) },
         .thinking => |thinking| .{ .thinking = .{
-            .text = try allocator.dupe(u8, thinking.text),
+            .text = try model.sanitizeUtf8Lossy(allocator, thinking.text),
             .signature = if (thinking.signature) |s| try allocator.dupe(u8, s) else null,
             .redacted_data = if (thinking.redacted_data) |d| try allocator.dupe(u8, d) else null,
             .item_id = if (thinking.item_id) |id| try allocator.dupe(u8, id) else null,

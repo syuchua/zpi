@@ -25,6 +25,7 @@ pub const BuiltinCommandDesc = struct {
 pub const builtin_commands = [_]BuiltinCommandDesc{
     .{ .name = "/help", .description = "Show help" },
     .{ .name = "/hotkeys", .description = "Show keyboard shortcuts" },
+    .{ .name = "/changelog", .description = "Show release notes for this Zpi version" },
     .{ .name = "/search", .description = "Search transcript (Ctrl-F / Esc)" },
     .{ .name = "/session", .description = "Show session info" },
     .{ .name = "/rename", .description = "Rename current session (/rename <title>)" },

@@ -186,8 +186,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "model", .module = model }},
     });
+    const version_str = @import("build.zig.zon").version;
     const version_options = b.addOptions();
-    version_options.addOption([]const u8, "VERSION", @import("build.zig.zon").version);
+    version_options.addOption([]const u8, "VERSION", version_str);
     const version = version_options.createModule();
     const mcp = b.addModule("mcp", .{
         .root_source_file = b.path("src/mcp.zig"),
@@ -245,6 +246,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "audit", .module = audit },
             .{ .name = "version", .module = version },
         },
+    });
+    core.addAnonymousImport("release_notes", .{
+        .root_source_file = b.path(b.fmt("docs/releases/v{s}.md", .{version_str})),
     });
     const skills = b.createModule(.{ .root_source_file = b.path("src/cli/skills.zig"), .target = target, .optimize = optimize });
     const prompt_templates = b.createModule(.{ .root_source_file = b.path("src/cli/prompt_templates.zig"), .target = target, .optimize = optimize });
@@ -732,6 +736,15 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(web_fetch_tests).step);
     test_step.dependOn(&b.addRunArtifact(web_search_tests).step);
     test_step.dependOn(&b.addRunArtifact(bg_tasks_tests).step);
+    const changelog_tests = b.addTest(.{
+        .name = "changelog-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli/changelog.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(changelog_tests).step);
 
     // Compile/install target tests without executing them on the build host.
     test_binaries.dependOn(&b.addInstallArtifact(native_tests, .{}).step);

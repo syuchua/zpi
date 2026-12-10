@@ -519,7 +519,7 @@ fn grep(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
     } else 0;
     const limit = @min(try positive(args, "limit", 100), 100000);
     const result = try search.grep(ctx.allocator, ctx.io, .{ .pattern = pattern, .path = resolved, .glob = glob, .ignore_case = ignore_case, .literal = literal, .context = context_lines, .limit = limit, .sandbox = sandboxFromContext(context) });
-    return .{ .text = result.text };
+    return .{ .text = if (agent.model.isCleanUtf8(result.text)) result.text else try agent.model.sanitizeUtf8Lossy(ctx.allocator, result.text) };
 }
 fn find(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     try validate(args, &.{ "pattern", "path", "limit" });
@@ -529,7 +529,7 @@ fn find(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
     defer ctx.allocator.free(resolved);
     const limit = @min(try positive(args, "limit", 1000), 100000);
     const result = try search.find(ctx.allocator, ctx.io, .{ .pattern = pattern, .path = resolved, .limit = limit, .sandbox = sandboxFromContext(context) });
-    return .{ .text = result.text };
+    return .{ .text = if (agent.model.isCleanUtf8(result.text)) result.text else try agent.model.sanitizeUtf8Lossy(ctx.allocator, result.text) };
 }
 fn ls(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     try validate(args, &.{ "path", "limit" });
@@ -538,7 +538,7 @@ fn ls(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerr
     defer ctx.allocator.free(resolved);
     const limit = @min(try positive(args, "limit", 500), 100000);
     const result = try search.ls(ctx.allocator, ctx.io, .{ .path = resolved, .limit = limit, .sandbox = sandboxFromContext(context) });
-    return .{ .text = result.text };
+    return .{ .text = if (agent.model.isCleanUtf8(result.text)) result.text else try agent.model.sanitizeUtf8Lossy(ctx.allocator, result.text) };
 }
 fn bash(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     const rt: ?*RuntimeContext = if (context) |ptr| @ptrCast(@alignCast(ptr)) else null;
@@ -676,9 +676,11 @@ const BashAccumulator = struct {
 
         try self.tail.appendSlice(self.allocator, chunk);
         if (self.tail.items.len > bash_tail_compact_threshold) {
-            const drop = self.tail.items.len - bash_tail_keep_bytes;
-            std.mem.copyForwards(u8, self.tail.items[0..bash_tail_keep_bytes], self.tail.items[drop..]);
-            self.tail.items.len = bash_tail_keep_bytes;
+            var drop = self.tail.items.len - bash_tail_keep_bytes;
+            while (drop < self.tail.items.len and (self.tail.items[drop] & 0xc0) == 0x80) : (drop += 1) {}
+            const keep = self.tail.items.len - drop;
+            std.mem.copyForwards(u8, self.tail.items[0..keep], self.tail.items[drop..]);
+            self.tail.items.len = keep;
         }
     }
 
@@ -743,10 +745,12 @@ fn shellDrain(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8
                 const take = @min(chunk.len, remain);
                 try stream_buf.appendSlice(ctx.allocator, chunk[0..take]);
                 if (std.mem.lastIndexOfScalar(u8, stream_buf.items, '\n')) |last_nl| {
-                    const text = stream_buf.items[0..last_nl];
-                    if (text.len > 0) {
-                        try emit(ctx.update_context, .{ .text = text });
-                        emitted_bytes += text.len;
+                    const raw_text = stream_buf.items[0..last_nl];
+                    if (raw_text.len > 0) {
+                        const clean = if (agent.model.isCleanUtf8(raw_text)) null else try agent.model.sanitizeUtf8Lossy(ctx.allocator, raw_text);
+                        defer if (clean) |c| ctx.allocator.free(c);
+                        try emit(ctx.update_context, .{ .text = clean orelse raw_text });
+                        emitted_bytes += raw_text.len;
                     }
                     const tail_len = stream_buf.items.len - (last_nl + 1);
                     if (tail_len > 0) {
@@ -757,7 +761,10 @@ fn shellDrain(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8
                     var cut = stream_buf.items.len;
                     while (cut > 0 and (stream_buf.items[cut - 1] & 0xc0) == 0x80) : (cut -= 1) {}
                     if (cut == 0) cut = stream_buf.items.len;
-                    try emit(ctx.update_context, .{ .text = stream_buf.items[0..cut] });
+                    const raw_text = stream_buf.items[0..cut];
+                    const clean = if (agent.model.isCleanUtf8(raw_text)) null else try agent.model.sanitizeUtf8Lossy(ctx.allocator, raw_text);
+                    defer if (clean) |c| ctx.allocator.free(c);
+                    try emit(ctx.update_context, .{ .text = clean orelse raw_text });
                     emitted_bytes += cut;
                     const tail_len = stream_buf.items.len - cut;
                     if (tail_len > 0) {
@@ -771,7 +778,11 @@ fn shellDrain(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8
     if (ctx.on_update) |emit| {
         if (stream_buf.items.len > 0 and emitted_bytes < bash_stream_preview_cap) {
             const trimmed = std.mem.trimEnd(u8, stream_buf.items, "\n");
-            if (trimmed.len > 0) try emit(ctx.update_context, .{ .text = trimmed });
+            if (trimmed.len > 0) {
+                const clean = if (agent.model.isCleanUtf8(trimmed)) null else try agent.model.sanitizeUtf8Lossy(ctx.allocator, trimmed);
+                defer if (clean) |c| ctx.allocator.free(c);
+                try emit(ctx.update_context, .{ .text = clean orelse trimmed });
+            }
         }
     }
     return acc;
@@ -901,7 +912,10 @@ fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, 
                 ctx.allocator.free(sp);
                 acc.spill_path = null;
             }
-            const preview = std.mem.trimEnd(u8, acc.tail.items, "\r\n");
+            const raw_preview = std.mem.trimEnd(u8, acc.tail.items, "\r\n");
+            const clean_preview = if (agent.model.isCleanUtf8(raw_preview)) null else try agent.model.sanitizeUtf8Lossy(ctx.allocator, raw_preview);
+            defer if (clean_preview) |cp| ctx.allocator.free(cp);
+            const preview = clean_preview orelse raw_preview;
             defer acc.tail.deinit(ctx.allocator);
             const msg = if (preview.len > 0)
                 try std.fmt.allocPrint(
@@ -932,12 +946,24 @@ fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, 
     defer if (trunc.truncated) ctx.allocator.free(trunc.content);
 
     var text_out: []const u8 = undefined;
+    var text_out_owned = false;
     var details: std.json.Value = .null;
 
     if (!trunc.truncated) {
-        text_out = if (acc.tail.items.len == 0) "(no output)" else acc.tail.items;
+        if (acc.tail.items.len == 0) {
+            text_out = "(no output)";
+        } else if (agent.model.isCleanUtf8(acc.tail.items)) {
+            text_out = acc.tail.items;
+        } else {
+            text_out = try agent.model.sanitizeUtf8Lossy(ctx.allocator, acc.tail.items);
+            text_out_owned = true;
+        }
     } else {
         const spill_path = acc.spill_path orelse return error.TempFileExhausted;
+        const clean_trunc = if (agent.model.isCleanUtf8(trunc.content)) null else try agent.model.sanitizeUtf8Lossy(ctx.allocator, trunc.content);
+        defer if (clean_trunc) |ct| ctx.allocator.free(ct);
+        const safe_content = clean_trunc orelse trunc.content;
+
         const start_line = trunc.total_lines - trunc.output_lines + 1;
         const end_line = trunc.total_lines;
         const notice = if (trunc.last_line_partial) blk: {
@@ -952,14 +978,15 @@ fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, 
             try std.fmt.allocPrint(ctx.allocator, "[Showing lines {d}-{d} of {d} (50.0KB limit). Full output: {s}]", .{ start_line, end_line, trunc.total_lines, spill_path });
         defer ctx.allocator.free(notice);
 
-        text_out = if (trunc.content.len == 0)
+        text_out = if (safe_content.len == 0)
             try ctx.allocator.dupe(u8, notice)
         else
-            try std.fmt.allocPrint(ctx.allocator, "{s}\n\n{s}", .{ trunc.content, notice });
+            try std.fmt.allocPrint(ctx.allocator, "{s}\n\n{s}", .{ safe_content, notice });
+        text_out_owned = true;
 
         const encoded = try std.json.Stringify.valueAlloc(ctx.allocator, .{
             .truncation = .{
-                .content = trunc.content,
+                .content = safe_content,
                 .truncated = true,
                 .truncatedBy = trunc.truncated_by.?,
                 .totalLines = trunc.total_lines,
@@ -976,7 +1003,7 @@ fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, 
         defer ctx.allocator.free(encoded);
         details = try std.json.parseFromSliceLeaky(std.json.Value, ctx.allocator, encoded, .{ .allocate = .alloc_always });
     }
-    defer if (trunc.truncated) ctx.allocator.free(text_out);
+    defer if (text_out_owned) ctx.allocator.free(text_out);
     defer {
         if (acc.spill_path) |p| ctx.allocator.free(p);
         acc.tail.deinit(ctx.allocator);

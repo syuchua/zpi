@@ -75,12 +75,8 @@ pub fn parseRetryAfterMs(head: std.http.Client.Response.Head) ?u64 {
 
 pub fn isRetryableHttpStatus(status: std.http.Status) bool {
     const code = @backingInt(status);
-    return status == .too_many_requests or
-        status == .internal_server_error or
-        status == .bad_gateway or
-        status == .service_unavailable or
-        status == .gateway_timeout or
-        (code >= 520 and code <= 529);
+    if (status == .request_timeout or code == 425 or status == .too_many_requests) return true;
+    return code >= 500 and code <= 599 and code != 501 and code != 505;
 }
 
 test "header validation rejects malformed and reserved request fields" {

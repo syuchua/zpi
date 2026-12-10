@@ -488,3 +488,50 @@ pub const Provider = struct {
         return query(self.context, err);
     }
 };
+
+/// Returns true when `bytes` is valid UTF-8 and contains no embedded NUL bytes.
+pub fn isCleanUtf8(bytes: []const u8) bool {
+    return std.mem.indexOfScalar(u8, bytes, 0) == null and std.unicode.utf8ValidateSlice(bytes);
+}
+
+/// Replace any invalid UTF-8 byte sequences or embedded NUL bytes with U+FFFD.
+/// Fast-path duplicates clean UTF-8 directly without per-byte scanning.
+pub fn sanitizeUtf8Lossy(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    if (isCleanUtf8(raw)) return allocator.dupe(u8, raw);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == 0) {
+            try out.appendSlice(allocator, "\xef\xbf\xbd");
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
+            try out.appendSlice(allocator, "\xef\xbf\xbd");
+            i += 1;
+            continue;
+        };
+        if (i + seq_len <= raw.len and std.unicode.utf8ValidateSlice(raw[i .. i + seq_len])) {
+            try out.appendSlice(allocator, raw[i .. i + seq_len]);
+            i += seq_len;
+        } else {
+            try out.appendSlice(allocator, "\xef\xbf\xbd");
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "sanitizeUtf8Lossy preserves valid UTF-8 and replaces invalid sequences and NUL" {
+    const clean = try sanitizeUtf8Lossy(std.testing.allocator, "hello 你好🙂");
+    defer std.testing.allocator.free(clean);
+    try std.testing.expectEqualStrings("hello 你好🙂", clean);
+
+    const dirty = "ab\xff\xfe\x00cd\xf0\x9f";
+    const fixed = try sanitizeUtf8Lossy(std.testing.allocator, dirty);
+    defer std.testing.allocator.free(fixed);
+    try std.testing.expect(isCleanUtf8(fixed));
+    try std.testing.expectEqualStrings("ab\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbdcd\xef\xbf\xbd\xef\xbf\xbd", fixed);
+}

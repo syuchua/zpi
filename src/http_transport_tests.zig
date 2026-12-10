@@ -42,6 +42,26 @@ test "shared retry hints cover transport failures and transient HTTP statuses" {
     const overflow = http_transport.retryHint(error.HttpRequestFailed, .payload_too_large, null);
     try std.testing.expect(overflow.context_overflow);
     try std.testing.expect(!overflow.retryable);
+
+    // 408 / 425 / 5xx (excluding 501/505) and extended transport errors are retryable.
+    try std.testing.expect(http_transport.retryHint(error.HttpRequestFailed, .request_timeout, null).retryable);
+    try std.testing.expect(http_transport.retryHint(error.HttpRequestFailed, @fromBackingInt(@intCast(425)), null).retryable);
+    try std.testing.expect(http_transport.retryHint(error.HttpRequestFailed, @fromBackingInt(@intCast(530)), null).retryable);
+    try std.testing.expect(!http_transport.retryHint(error.HttpRequestFailed, .not_implemented, null).retryable);
+    try std.testing.expect(http_transport.retryHint(error.HttpChunkInvalid, null, null).retryable);
+    try std.testing.expect(http_transport.retryHint(error.ReadFailed, null, null).retryable);
+
+    // HTTP 400 body classification detects context overflow and transient overload without retaining body.
+    const ctx_flags = http_transport.classifyErrorBody("{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"This model's maximum context length is 128000 tokens\"}}");
+    try std.testing.expect(ctx_flags.context_overflow);
+    const hint_400_ctx = http_transport.retryHintWithFlags(error.HttpRequestFailed, .bad_request, null, ctx_flags);
+    try std.testing.expect(hint_400_ctx.context_overflow);
+    try std.testing.expect(!hint_400_ctx.retryable);
+
+    const ov_flags = http_transport.classifyErrorBody("{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}");
+    try std.testing.expect(ov_flags.transient);
+    try std.testing.expect(http_transport.retryHintWithFlags(error.HttpRequestFailed, .bad_request, null, ov_flags).retryable);
+    try std.testing.expect(!http_transport.retryHintWithFlags(error.HttpRequestFailed, .unauthorized, null, ov_flags).retryable);
 }
 
 test "NO_PROXY matching supports wildcards, subdomains, ports, and IPv6 literals" {

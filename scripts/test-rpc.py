@@ -250,10 +250,16 @@ def check_denial_event(event, policy_source="validation", reason="missing-grant"
 
 def check_failure_audit(command, env, root, server):
     audit = root / "failure-rpc-audit.jsonl"
+    fast_agent_dir = root / "failure-rpc-agent"
+    fast_agent_dir.mkdir(exist_ok=True)
+    (fast_agent_dir / "settings.json").write_text(json.dumps({
+        "retry": {"enabled": True, "maxRetries": 5, "baseDelayMs": 5, "maxDelayMs": 50},
+    }))
+    fast_env = dict(env, PI_CODING_AGENT_DIR=str(fast_agent_dir))
     secure = command + ["--security=secure", "--audit-log", str(audit),
                         "--allow-capability=rpc.control"]
     with subprocess.Popen(secure, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, env=env, bufsize=0) as process:
+                          stderr=subprocess.PIPE, env=fast_env, bufsize=0) as process:
         pending = bytearray()
         send(process, {"id": "failure", "type": "prompt", "message": "fail"})
         accepted = read_record(process, pending)
