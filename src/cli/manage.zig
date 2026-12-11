@@ -412,6 +412,83 @@ pub fn saveTheme(
     return path;
 }
 
+/// Atomically persist an extra sandbox directory to `sandboxExtraReadPaths` or
+/// `sandboxExtraWritePaths` in `<agent-dir>/settings.json` (deduplicated, <= 32 entries).
+pub fn saveSandboxExtraPath(
+    a: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    write_access: bool,
+    canonical_dir: []const u8,
+) ![]u8 {
+    if (canonical_dir.len == 0 or !std.fs.path.isAbsolute(canonical_dir) or std.mem.indexOfScalar(u8, canonical_dir, 0) != null or !std.unicode.utf8ValidateSlice(canonical_dir)) {
+        return error.InvalidPath;
+    }
+    const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
+    errdefer a.free(path);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var root = try readJsonObjectOrEmpty(sa, io, path);
+    const key = if (write_access) "sandboxExtraWritePaths" else "sandboxExtraReadPaths";
+    var list = std.json.Array.init(sa);
+    if (root.get(key)) |existing| {
+        if (existing != .array) return error.InvalidSettings;
+        for (existing.array.items) |item| {
+            if (item == .string and std.mem.eql(u8, item.string, canonical_dir)) {
+                return path; // Already persisted.
+            }
+            try list.append(item);
+        }
+    }
+    if (list.items.len >= 32) return error.TooManySandboxPaths;
+    try list.append(.{ .string = canonical_dir });
+    try root.put(sa, key, .{ .array = list });
+    try mcp_config.writeJsonPrivateAtomic(sa, io, path, .{ .object = root });
+    return path;
+}
+
+/// Atomically remove a path from `sandboxExtraReadPaths` and/or
+/// `sandboxExtraWritePaths` in `<agent-dir>/settings.json`.
+pub fn removeSandboxExtraPath(
+    a: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    canonical_dir: []const u8,
+) !struct { settings_path: []u8, removed: bool } {
+    const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
+    errdefer a.free(path);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var root = try readJsonObjectOrEmpty(sa, io, path);
+    var removed = false;
+    for ([_][]const u8{ "sandboxExtraReadPaths", "sandboxExtraWritePaths" }) |key| {
+        if (root.get(key)) |existing| {
+            if (existing != .array) continue;
+            var filtered = std.json.Array.init(sa);
+            for (existing.array.items) |item| {
+                if (item == .string and std.mem.eql(u8, item.string, canonical_dir)) {
+                    removed = true;
+                    continue;
+                }
+                try filtered.append(item);
+            }
+            if (removed) try root.put(sa, key, .{ .array = filtered });
+        }
+    }
+    if (removed) {
+        try mcp_config.writeJsonPrivateAtomic(sa, io, path, .{ .object = root });
+    }
+    return .{ .settings_path = path, .removed = removed };
+}
+
 pub fn runMcp(
     io: std.Io,
     a: std.mem.Allocator,
@@ -1882,6 +1959,24 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     out.clearRetainingCapacity();
     try runPlugin(std.testing.io, a, ".", &env, &.{"list"}, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "No plugins configured") != null);
+
+    // 10. saveSandboxExtraPath / removeSandboxExtraPath round-trip in settings.json.
+    const saved_r = try saveSandboxExtraPath(a, std.testing.io, ".", &env, false, "/Users/demo/docs");
+    defer a.free(saved_r);
+    const saved_w = try saveSandboxExtraPath(a, std.testing.io, ".", &env, true, "/Users/demo/out");
+    defer a.free(saved_w);
+    const loaded_s = try settings_mod.load(a, std.testing.io, ".", &env);
+    try std.testing.expectEqual(@as(usize, 1), loaded_s.sandbox_extra_read_paths.len);
+    try std.testing.expectEqualStrings("/Users/demo/docs", loaded_s.sandbox_extra_read_paths[0]);
+    try std.testing.expectEqual(@as(usize, 1), loaded_s.sandbox_extra_write_paths.len);
+    try std.testing.expectEqualStrings("/Users/demo/out", loaded_s.sandbox_extra_write_paths[0]);
+
+    const rem = try removeSandboxExtraPath(a, std.testing.io, ".", &env, "/Users/demo/docs");
+    defer a.free(rem.settings_path);
+    try std.testing.expect(rem.removed);
+    const loaded_after = try settings_mod.load(a, std.testing.io, ".", &env);
+    try std.testing.expectEqual(@as(usize, 0), loaded_after.sandbox_extra_read_paths.len);
+    try std.testing.expectEqual(@as(usize, 1), loaded_after.sandbox_extra_write_paths.len);
 }
 
 test {

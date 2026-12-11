@@ -23,8 +23,9 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 
   // Sandbox & subagents
   // By default, compatibility mode enables workspace-write + /tmp writes when supported.
-  // Uncomment to disable the default sandbox or add extra writable directories:
+  // Uncomment to disable the default sandbox or add extra readable/writable directories:
   // "sandboxMode": "off",
+  "sandboxExtraReadPaths": ["~/docs-reference"],
   "sandboxExtraWritePaths": ["~/shared-cache"],
   "subagentIsolation": "auto",
 
@@ -83,7 +84,8 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 | `sandboxMode` | `string` | `null` (implicit `workspace-write`) | OS confinement mode: `"off"`, `"read-only"`, or `"workspace-write"`. When omitted in `compatibility` mode, Zpi enables `workspace-write` + `/tmp` writes whenever Seatbelt/Landlock/`bwrap` is available and falls back gracefully if unavailable. Setting an explicit value fails closed if no backend is available. Overridden by `--sandbox`. |
 | `sandboxNetwork` | `string` | `null` | Child process network policy under sandbox: `"on"` or `"off"`. Defaults to `"on"` in implicit `compatibility` mode and `"off"` in `secure` mode or when `sandboxMode` / `--sandbox` is set explicitly. Overridden by `--sandbox-network`. |
 | `sandboxRequired` | `boolean` | `false` | When `true`, fail closed (`SandboxUnavailable` / `SandboxRequired`) if no OS sandbox backend is available or if `--sandbox off` is passed, while keeping `compatibility` ergonomics (reads, `/tmp`, network, inherited env). Overridden by `--require-sandbox`. |
-| `sandboxExtraWritePaths` | `string[]` | `[]` | Up to 32 additional writable directories under `workspace-write` confinement (`~/` and paths relative to `settings.json` are supported). Applies to both built-in file tools and sandboxed child processes. |
+| `sandboxExtraReadPaths` | `string[]` | `[]` | Up to 32 additional readable directories under confinement (`~/` and paths relative to `settings.json` are supported). Can also be granted interactively on demand or via `/sandbox allow read <path> --save`. |
+| `sandboxExtraWritePaths` | `string[]` | `[]` | Up to 32 additional writable (and readable) directories under `workspace-write` confinement (`~/` and paths relative to `settings.json` are supported). Can also be granted interactively on demand or via `/sandbox allow write <path> --save`. |
 | `subagentIsolation` | `string` | `null` (`"auto"`) | Subagent workspace isolation: `"auto"` (isolates parallel batches in git worktrees), `"shared"`, or `"worktree"`. Overridden by `--subagent-isolation`. |
 | `maxTurns` | `integer \| null` | `null` (unlimited) | Maximum agent turns per prompt (`1`–`10000`, or `null` for unlimited). Overridden by `--max-turns`. |
 | `sessionDir` | `string` | `~/.zpi/agent/sessions` | Directory for persisted JSONL sessions. Overridden by `PI_CODING_AGENT_SESSION_DIR` or `--session-dir`. |
@@ -140,6 +142,7 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 | Workspace writes | Allowed | Allowed (`workspace-write`) / Denied (`read-only`) |
 | `/tmp` & safe `$TMPDIR` writes | **Allowed** (Seatbelt, Landlock, `bwrap`, and file tools) | **Denied** (host `/tmp` protected; child `TMPDIR` isolated to workspace) |
 | `$HOME` & system writes | **Denied** (`~/.ssh`, `~/.aws`, other repos protected) | **Denied** |
+| `sandboxExtraReadPaths` | Allowed | Denied |
 | `sandboxExtraWritePaths` | Allowed | Allowed (`workspace-write`) |
 | Network | On (unless `sandboxNetwork: "off"`) | Off (unless `sandboxNetwork: "on"`) |
 | Environment variables | Inherited | Strict allowlist (`PATH`, `TERM`, etc.; secrets stripped) |

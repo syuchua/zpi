@@ -787,6 +787,31 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(body)
                         return
                     c = self.text('retry 408 recovered')
+                elif user == 'ask-arrow':
+                    if not any(r.get('tool_call_id') == 'ask-arrow-1' for r in results):
+                        c = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': 'ask-arrow-1', 'type': 'function',
+                            'function': {'name': 'ask_user', 'arguments': json.dumps({
+                                'question': 'Pick one option',
+                                'options': ['Alpha', 'Beta', 'Gamma'],
+                                'allowOther': True,
+                            })},
+                        }]}, 'finish_reason': 'tool_calls'}]}
+                    else:
+                        ans = [r['content'] for r in results if r.get('tool_call_id') == 'ask-arrow-1'][-1]
+                        assert 'Beta' in ans, repr(ans)
+                        c = self.text('picked beta ok')
+                elif user.startswith('read-outside:'):
+                    target = user.split(':', 1)[1]
+                    if not any(r.get('tool_call_id') == 'ext-read-1' for r in results):
+                        c = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': 'ext-read-1', 'type': 'function',
+                            'function': {'name': 'read', 'arguments': json.dumps({'path': target})},
+                        }]}, 'finish_reason': 'tool_calls'}]}
+                    else:
+                        tool_out = [r['content'] for r in results if r.get('tool_call_id') == 'ext-read-1'][-1]
+                        assert 'outside-secret-payload' in tool_out, repr(tool_out)
+                        c = self.text('outside read ok')
                 else:
                     raise AssertionError(f'Unexpected bg prompt: {user}')
                 data = ('data: ' + json.dumps(c) + '\n\ndata: [DONE]\n\n').encode()
@@ -3381,6 +3406,9 @@ def check_v043_resilience_and_changelog(root, environment, server):
     assert r408.returncode == 0 and r408.stdout == 'retry 408 recovered\n', (r408.returncode, r408.stdout, r408.stderr)
 
     # 4. Post-upgrade Markdown What's New renders once on upgrade, stays silent on 2nd launch, and /changelog works on demand.
+    ver_out = run_repo_cli([str(BINARY), '--version'], text=True, capture_output=True, env=env, timeout=10)
+    assert ver_out.returncode == 0
+    cur_ver = ver_out.stdout.strip().split()[-1]
     (agent_dir / 'last-seen-version').write_text('0.4.2\n')
 
     def open_tui_and_run(actions):
@@ -3428,18 +3456,144 @@ def check_v043_resilience_and_changelog(root, environment, server):
         return bytes(transcript)
 
     first_out = open_tui_and_run(lambda m, t, expect: None)
-    assert b"What's New (v0.4.2 -> v0.4.3)" in first_out, first_out
+    assert f"What's New (v0.4.2 -> v{cur_ver})".encode() in first_out, first_out
     assert b'Highlights' in first_out, first_out
-    assert (agent_dir / 'last-seen-version').read_text().strip() == '0.4.3'
+    assert (agent_dir / 'last-seen-version').read_text().strip() == cur_ver
 
     def second_actions(master, transcript, expect):
         assert b"What's New" not in transcript, bytes(transcript)
         mark = len(transcript)
         os.write(master, b'/changelog\n')
-        expect(b'Zpi v0.4.3', mark)
+        expect(f'Zpi v{cur_ver}'.encode(), mark)
         expect(b'Highlights', mark)
 
     open_tui_and_run(second_actions)
+
+
+def check_v044_modal_and_external_path(root, environment, server):
+    work_dir = root / 'v044-work'
+    work_dir.mkdir()
+    outside_dir = root / 'v044-outside'
+    outside_dir.mkdir()
+    outside_file = outside_dir / 'note.txt'
+    outside_file.write_text('outside-secret-payload\n')
+    outside_canon = str(outside_dir.resolve())
+
+    agent_dir = root / 'v044-agent'
+    agent_dir.mkdir()
+    (agent_dir / 'models.json').write_text(json.dumps({'providers': {'bg-fixture': {
+        'api': 'openai-completions',
+        'baseUrl': f'http://127.0.0.1:{server.server_port}/bg-fixture',
+        'apiKey': 'bg-key',
+        'models': [{'id': 'bg-model', 'contextWindow': 16000}],
+    }}}))
+    (agent_dir / 'settings.json').write_text(json.dumps({
+        'defaultProvider': 'bg-fixture',
+        'defaultModel': 'bg-model',
+        'quietStartup': True,
+    }))
+    env = dict(environment, PI_CODING_AGENT_DIR=str(agent_dir), TERM='xterm-256color', COLORTERM='truecolor')
+    env.pop('NO_COLOR', None)
+
+    # Probe whether this host supports an explicit workspace-write OS sandbox backend.
+    probe = run_repo_cli([str(BINARY), '--no-proxy', '--no-session', '--sandbox', 'workspace-write', '--cwd', str(work_dir), '--version'],
+                         text=True, capture_output=True, env=env, timeout=10)
+    # Use `doctor` or a real confined run check to see if sandbox backend is available.
+    doc = run_repo_cli([str(BINARY), 'doctor', '--cwd', str(work_dir)], text=True, capture_output=True, env=env, timeout=10)
+    has_sandbox = probe.returncode == 0 and ('unavailable' not in doc.stdout.lower() or 'seatbelt' in doc.stdout.lower() or 'landlock' in doc.stdout.lower() or 'bwrap' in doc.stdout.lower())
+
+    args = [str(BINARY), '--no-proxy', '--no-session', '--cwd', str(work_dir), '--tui-mode', 'fullscreen']
+    if has_sandbox:
+        args += ['--sandbox', 'workspace-write']
+
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 34, 100, 0, 0))
+    proc = subprocess.Popen(args, cwd=work_dir, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+    os.close(slave)
+    transcript = bytearray()
+
+    def expect(marker, start=0):
+        deadline = time.monotonic() + 10
+        while transcript.find(marker, start) == -1:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, ('v044 PTY timed out', marker, bytes(transcript[start:]))
+            if not select.select([master], [], [], remaining)[0]:
+                continue
+            chunk = os.read(master, 16384)
+            assert chunk, bytes(transcript)
+            transcript.extend(chunk)
+        return transcript.find(marker, start)
+
+    try:
+        expect(b'bg-fixture/bg-model')
+        # Verify OSC 0 window title emitted on idle startup.
+        assert b'\x1b]0;zpi \xc2\xb7 v044-work\x1b\\' in transcript, bytes(transcript)
+
+        # 1. Framed ask_user modal: arrow Down (\x1b[B) + Enter picks "Beta" (no accidental Esc cancel!).
+        m1 = len(transcript)
+        os.write(master, b'ask-arrow\n')
+        expect(b'? Question', m1)
+        expect(b'Pick one option', m1)
+        expect(b'2) Beta', m1)
+        time.sleep(0.05)
+        os.write(master, b'\x1b[B\r')
+        expect(b'picked beta ok', m1)
+
+        # 2. Automatic External Path Access modal + save to settings.json (when OS sandbox active).
+        if has_sandbox:
+            m2 = len(transcript)
+            os.write(master, f'read-outside:{outside_file}\n'.encode())
+            expect(b'External Path Access', m2)
+            expect(b'sandboxExtraReadPaths', m2)
+            assert b'\x07' in transcript[m2:], ('missing BEL alert on permission prompt', bytes(transcript[m2:]))
+            time.sleep(0.05)
+            # Arrow Down moves to option 2 ("Allow read & save to settings.json"), Enter confirms.
+            os.write(master, b'\x1b[B\r')
+            expect(b'outside read ok', m2)
+
+            saved = json.loads((agent_dir / 'settings.json').read_text())
+            assert outside_canon in saved.get('sandboxExtraReadPaths', []), saved
+
+            # /sandbox lists the granted directory; /sandbox remove --save removes it.
+            s1 = len(transcript)
+            os.write(master, b'/sandbox\n')
+            expect(outside_canon.encode(), s1)
+
+            s2 = len(transcript)
+            os.write(master, f'/sandbox remove {outside_canon} --save\n'.encode())
+            expect(b'Removed', s2)
+            saved_after = json.loads((agent_dir / 'settings.json').read_text())
+            assert outside_canon not in saved_after.get('sandboxExtraReadPaths', []), saved_after
+
+        # 3. /settings prints active resolved settings & Ctrl-L triggers full redraw cleanly.
+        st = len(transcript)
+        os.write(master, b'/settings\n')
+        expect(b'Settings', st)
+        expect(b'Subagent isolation:', st)
+
+        cl = len(transcript)
+        os.write(master, b'\x0c')
+        expect(b'\x1b[?2026h', cl)
+
+        os.write(master, b'/exit\n')
+        while True:
+            if not select.select([master], [], [], 5)[0]:
+                break
+            try:
+                chunk = os.read(master, 16384)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            transcript.extend(chunk)
+        assert proc.wait(timeout=5) == 0, bytes(transcript)
+    finally:
+        os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def check_pi_import(root, resume_args, environment, server):
@@ -6123,6 +6277,7 @@ for line in sys.stdin:
             check_bg_tasks_pty(root, environment, server)
             check_v042_tui_ux(root, environment, server)
             check_v043_resilience_and_changelog(root, environment, server)
+            check_v044_modal_and_external_path(root, environment, server)
             check_tui_components(root, environment, server)
             check_markdown_rendering(root, environment, server)
             check_fullscreen_viewport(root, environment, server)

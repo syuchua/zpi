@@ -187,6 +187,43 @@ pub fn canonicalizePath(
     }
 }
 
+/// Returns true when `canonical_dir` is safe to persist as a user-approved
+/// extra sandbox directory. Rejects `/`, `$HOME` itself, critical OS roots,
+/// and credential subdirectories under `$HOME`.
+pub fn isSafeUserGrantDir(canonical_dir: []const u8, home: ?[]const u8) bool {
+    if (canonical_dir.len <= 1 or !std.fs.path.isAbsolute(canonical_dir)) return false;
+    if (std.mem.eql(u8, canonical_dir, "/")) return false;
+    const blocked_roots = [_][]const u8{
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/System",
+        "/Library",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot",
+        "/root",
+    };
+    for (blocked_roots) |root| {
+        if (isWithinSubtree(canonical_dir, root)) return false;
+    }
+    if (home) |raw_home| {
+        const trimmed_home = std.mem.trimEnd(u8, raw_home, "/");
+        if (trimmed_home.len > 0) {
+            if (std.mem.eql(u8, canonical_dir, trimmed_home)) return false;
+            var cred_buf: [std.fs.max_path_bytes]u8 = undefined;
+            for (credential_home_entries) |rel| {
+                const cred_path = std.fmt.bufPrint(&cred_buf, "{s}/{s}", .{ trimmed_home, rel }) catch continue;
+                if (isWithinSubtree(canonical_dir, cred_path)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 pub fn isWithinSubtree(path: []const u8, root: []const u8) bool {
     if (!std.fs.path.isAbsolute(path) or !std.fs.path.isAbsolute(root)) return false;
     if (std.mem.eql(u8, path, root)) return true;
@@ -240,20 +277,7 @@ pub fn resolveToolPath(
             if (isWithinSubtree(canonical, extra_canon)) return canonical;
         }
         if (config.mode == .workspace_write and !config.restrict_reads) {
-            if (canonicalizePath(a, io, cwd, "/tmp", false)) |tmp_canon| {
-                defer a.free(tmp_canon);
-                if (isSafeSystemTempDir(tmp_canon) and isWithinSubtree(canonical, tmp_canon)) return canonical;
-            } else |_| {}
-            if (config.parent_environ) |env| {
-                if (env.get("TMPDIR")) |tmpdir| {
-                    if (tmpdir.len > 0) {
-                        if (canonicalizePath(a, io, cwd, tmpdir, false)) |td_canon| {
-                            defer a.free(td_canon);
-                            if (isSafeSystemTempDir(td_canon) and isWithinSubtree(canonical, td_canon)) return canonical;
-                        } else |_| {}
-                    }
-                }
-            }
+            if (isWithinSafeSystemTemp(a, io, cwd, canonical, config.parent_environ)) return canonical;
         }
     } else {
         for (config.extra_read_paths) |extra| {
@@ -261,8 +285,41 @@ pub fn resolveToolPath(
             defer a.free(extra_canon);
             if (isWithinSubtree(canonical, extra_canon)) return canonical;
         }
+        // Any writable extra root also grants read access for read/edit/grep/ls.
+        for (config.extra_write_paths) |extra| {
+            const extra_canon = canonicalizePath(a, io, cwd, extra, false) catch continue;
+            defer a.free(extra_canon);
+            if (isWithinSubtree(canonical, extra_canon)) return canonical;
+        }
+        if (config.mode == .workspace_write and !config.restrict_reads) {
+            if (isWithinSafeSystemTemp(a, io, cwd, canonical, config.parent_environ)) return canonical;
+        }
     }
     return error.PathOutsideWorkspace;
+}
+
+fn isWithinSafeSystemTemp(
+    a: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    canonical: []const u8,
+    parent_environ: ?*const std.process.Environ.Map,
+) bool {
+    if (canonicalizePath(a, io, cwd, "/tmp", false)) |tmp_canon| {
+        defer a.free(tmp_canon);
+        if (isSafeSystemTempDir(tmp_canon) and isWithinSubtree(canonical, tmp_canon)) return true;
+    } else |_| {}
+    if (parent_environ) |env| {
+        if (env.get("TMPDIR")) |tmpdir| {
+            if (tmpdir.len > 0) {
+                if (canonicalizePath(a, io, cwd, tmpdir, false)) |td_canon| {
+                    defer a.free(td_canon);
+                    if (isSafeSystemTempDir(td_canon) and isWithinSubtree(canonical, td_canon)) return true;
+                } else |_| {}
+            }
+        }
+    }
+    return false;
 }
 
 /// Detect an available OS confinement backend for the current host and requested policy.
@@ -1401,4 +1458,25 @@ test "system temp dir guard and compatibility /tmp tool path policy" {
     const resolved = try resolveToolPath(a, io, compat_cfg, ws, "/tmp/zpi-compat-allowed.txt", true);
     defer a.free(resolved);
     try std.testing.expect(std.mem.endsWith(u8, resolved, "/zpi-compat-allowed.txt"));
+
+    // /tmp reads are also allowed in compatibility workspace-write, and extra_write_paths implies read access.
+    var ext_tmp = std.testing.tmpDir(.{});
+    defer ext_tmp.cleanup();
+    try ext_tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "hi" });
+    const ext_dir = try ext_tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(ext_dir);
+    const ext_file = try std.fs.path.join(a, &.{ ext_dir, "note.txt" });
+    defer a.free(ext_file);
+    const with_write: Config = .{ .mode = .workspace_write, .workspace = ws, .extra_write_paths = &.{ext_dir} };
+    const read_via_write = try resolveToolPath(a, io, with_write, ws, ext_file, false);
+    defer a.free(read_via_write);
+    try std.testing.expectEqualStrings(ext_file, read_via_write);
+
+    // User-grant directory safety guard blocks /, $HOME itself, OS roots, and credential dirs.
+    try std.testing.expect(!isSafeUserGrantDir("/", "/Users/alice"));
+    try std.testing.expect(!isSafeUserGrantDir("/Users/alice", "/Users/alice"));
+    try std.testing.expect(!isSafeUserGrantDir("/Users/alice/.ssh", "/Users/alice"));
+    try std.testing.expect(!isSafeUserGrantDir("/Users/alice/.zpi/agent", "/Users/alice"));
+    try std.testing.expect(!isSafeUserGrantDir("/etc", "/Users/alice"));
+    try std.testing.expect(isSafeUserGrantDir("/Users/alice/workspace/other-repo", "/Users/alice"));
 }

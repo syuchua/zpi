@@ -107,6 +107,7 @@ pub const Options = struct {
     sandbox_network: ?zpi.sandbox.Network = null,
     sandbox_backend: zpi.sandbox.Backend = .auto,
     require_sandbox: bool = false,
+    sandbox_extra_read_paths: []const []const u8 = &.{},
     sandbox_extra_write_paths: []const []const u8 = &.{},
     env_isolation: ?zpi.sandbox.EnvIsolation = null,
     env_allow: []const []const u8 = &.{},
@@ -297,6 +298,7 @@ pub const Harness = struct {
     request_grants: []bool,
     authorization_mutex: std.Io.Mutex = .init,
     audit_sink: zpi.audit.Sink,
+    sandbox_mutex: std.Io.Mutex = .init,
     sandbox: zpi.sandbox.Config = .{},
     sandbox_summary: []const u8 = "",
     sandbox_degraded: bool = false,
@@ -639,6 +641,10 @@ pub const Harness = struct {
             if (!zpi.sandbox.validateEnvVarName(entry)) return error.InvalidEnvAllowlist;
             dst.* = try a.dupe(u8, entry);
         }
+        const extra_reads = try a.alloc([]const u8, options.sandbox_extra_read_paths.len);
+        for (options.sandbox_extra_read_paths, extra_reads) |entry, *dst| {
+            dst.* = try a.dupe(u8, entry);
+        }
         const extra_writes = try a.alloc([]const u8, options.sandbox_extra_write_paths.len);
         for (options.sandbox_extra_write_paths, extra_writes) |entry, *dst| {
             dst.* = try a.dupe(u8, entry);
@@ -651,6 +657,7 @@ pub const Harness = struct {
             .env_isolation = effective_env_isolation,
             .restrict_reads = strict_sandbox,
             .workspace = canonical_workspace,
+            .extra_read_paths = extra_reads,
             .extra_write_paths = extra_writes,
             .env_allow = env_allow,
             .parent_environ = environ,
@@ -2897,6 +2904,165 @@ pub const Harness = struct {
     pub fn setAskUserCallback(self: *Harness, context: ?*anyopaque, cb: ?plan_tools.AskUserFn) void {
         self.ask_ctx.ask_context = context;
         self.ask_ctx.ask_fn = cb;
+    }
+
+    pub fn setPathAccessCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.PathAccessCallback) void {
+        self.tool_set.setPathAccessCallback(ctx, cb);
+    }
+
+    /// Resolve a user-supplied or tool-supplied path into the canonical directory
+    /// suitable for granting extra sandbox read/write access.
+    pub fn resolveGrantDirectory(self: *Harness, a: std.mem.Allocator, raw_path: []const u8, allow_missing: bool) ![]u8 {
+        const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidPath;
+        const expanded = blk: {
+            if (std.mem.eql(u8, trimmed, "~") or std.mem.startsWith(u8, trimmed, "~/")) {
+                const home = self.environ.get("HOME") orelse return error.MissingHome;
+                if (trimmed.len == 1) break :blk try a.dupe(u8, home);
+                break :blk try std.fs.path.join(a, &.{ home, trimmed[2..] });
+            }
+            break :blk try a.dupe(u8, trimmed);
+        };
+        defer a.free(expanded);
+        const canonical = try zpi.sandbox.canonicalizePath(a, self.io, self.cwd, expanded, allow_missing);
+        errdefer a.free(canonical);
+        if (std.Io.Dir.cwd().statFile(self.io, canonical, .{})) |stat| {
+            if (stat.kind == .directory) return canonical;
+            const parent = std.fs.path.dirname(canonical) orelse return canonical;
+            const dup = try a.dupe(u8, parent);
+            a.free(canonical);
+            return dup;
+        } else |_| {
+            const parent = std.fs.path.dirname(canonical) orelse return canonical;
+            const dup = try a.dupe(u8, parent);
+            a.free(canonical);
+            return dup;
+        }
+    }
+
+    /// Hot-grant an extra canonical directory for read or read+write access in the live sandbox.
+    pub fn grantSandboxPath(self: *Harness, a: std.mem.Allocator, canonical_dir: []const u8, write_access: bool) ![]u8 {
+        self.sandbox_mutex.lockUncancelable(self.io);
+        defer self.sandbox_mutex.unlock(self.io);
+        const arena = self.arena.allocator();
+        const existing = if (write_access) self.sandbox.extra_write_paths else self.sandbox.extra_read_paths;
+        for (existing) |p| {
+            if (std.mem.eql(u8, p, canonical_dir)) return a.dupe(u8, canonical_dir);
+        }
+        if (existing.len >= 32) return error.TooManySandboxPaths;
+        const next = try arena.alloc([]const u8, existing.len + 1);
+        @memcpy(next[0..existing.len], existing);
+        next[existing.len] = try arena.dupe(u8, canonical_dir);
+        if (write_access) {
+            self.sandbox.extra_write_paths = next;
+        } else {
+            self.sandbox.extra_read_paths = next;
+        }
+        self.tool_set.updateSandbox(self.sandbox);
+        return a.dupe(u8, canonical_dir);
+    }
+
+    /// Remove a directory from live extra read/write sandbox paths.
+    pub fn revokeSandboxPath(self: *Harness, canonical_dir: []const u8) !bool {
+        self.sandbox_mutex.lockUncancelable(self.io);
+        defer self.sandbox_mutex.unlock(self.io);
+        const arena = self.arena.allocator();
+        var removed = false;
+        if (self.sandbox.extra_read_paths.len > 0) {
+            var kept: std.ArrayList([]const u8) = .empty;
+            for (self.sandbox.extra_read_paths) |p| {
+                if (std.mem.eql(u8, p, canonical_dir)) {
+                    removed = true;
+                } else {
+                    try kept.append(arena, p);
+                }
+            }
+            if (removed) self.sandbox.extra_read_paths = try kept.toOwnedSlice(arena);
+        }
+        if (self.sandbox.extra_write_paths.len > 0) {
+            var removed_w = false;
+            var kept: std.ArrayList([]const u8) = .empty;
+            for (self.sandbox.extra_write_paths) |p| {
+                if (std.mem.eql(u8, p, canonical_dir)) {
+                    removed_w = true;
+                    removed = true;
+                } else {
+                    try kept.append(arena, p);
+                }
+            }
+            if (removed_w) self.sandbox.extra_write_paths = try kept.toOwnedSlice(arena);
+        }
+        if (removed) self.tool_set.updateSandbox(self.sandbox);
+        return removed;
+    }
+
+    pub fn formatSandboxStatusAlloc(self: *Harness, a: std.mem.Allocator) ![]u8 {
+        self.sandbox_mutex.lockUncancelable(self.io);
+        defer self.sandbox_mutex.unlock(self.io);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.print(a, "Sandbox: {s}\n", .{self.sandbox_summary});
+        try out.print(a, "  Mode: {s}  ·  Network: {s}  ·  Restrict reads: {s}\n", .{
+            self.sandbox.mode.name(),
+            @tagName(self.sandbox.network),
+            if (self.sandbox.restrict_reads) "yes" else "no",
+        });
+        try out.print(a, "  Workspace: {s}\n", .{self.sandbox.workspace});
+        try out.appendSlice(a, "  Extra readable paths (sandboxExtraReadPaths):\n");
+        if (self.sandbox.extra_read_paths.len == 0) {
+            try out.appendSlice(a, "    (none)\n");
+        } else {
+            for (self.sandbox.extra_read_paths) |p| try out.print(a, "    - {s}\n", .{p});
+        }
+        try out.appendSlice(a, "  Extra writable paths (sandboxExtraWritePaths):\n");
+        if (self.sandbox.extra_write_paths.len == 0) {
+            try out.appendSlice(a, "    (none)\n");
+        } else {
+            for (self.sandbox.extra_write_paths) |p| try out.print(a, "    - {s}\n", .{p});
+        }
+        try out.appendSlice(a, "\nUsage: /sandbox allow <read|write> <path> [--save]\n       /sandbox remove <path> [--save]\n");
+        return out.toOwnedSlice(a);
+    }
+
+    pub fn formatSettingsStatusAlloc(self: *Harness, a: std.mem.Allocator) ![]u8 {
+        self.sandbox_mutex.lockUncancelable(self.io);
+        defer self.sandbox_mutex.unlock(self.io);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        const settings_path = settings_mod.settingsFilePath(a, self.host_cwd, self.environ) catch null;
+        defer if (settings_path) |p| a.free(p);
+        try out.print(a, "Settings ({s}):\n", .{settings_path orelse "default / not created"});
+        try out.print(a, "  Model: {s}/{s} (thinking: {s})\n", .{
+            self.selection.provider,
+            self.selection.model,
+            @tagName(self.thinking_level),
+        });
+        try out.print(a, "  Theme: {s}  ·  Quiet startup: {s}  ·  Collapse tools: {s}\n", .{
+            if (self.settings.theme.len > 0) self.settings.theme else "amber",
+            if (self.settings.quiet_startup) "yes" else "no",
+            if (self.settings.collapse_tool_output) "yes" else "no",
+        });
+        try out.print(a, "  Security: {s}  ·  Sandbox: {s}\n", .{
+            @tagName(self.security_policy.mode),
+            self.sandbox_summary,
+        });
+        try out.print(a, "  Extra read paths: {d}  ·  Extra write paths: {d}\n", .{
+            self.sandbox.extra_read_paths.len,
+            self.sandbox.extra_write_paths.len,
+        });
+        try out.print(a, "  Compaction: {s} (reserve {d} tok, keep {d} tok)\n", .{
+            if (self.settings.compaction.enabled) "on" else "off",
+            self.settings.compaction.reserve_tokens,
+            self.settings.compaction.keep_recent_tokens,
+        });
+        try out.print(a, "  Retry: {s} (max {d}, base {d}ms, cap {d}ms)\n", .{
+            if (self.runtime.retry.enabled) "on" else "off",
+            self.runtime.retry.max_retries,
+            self.runtime.retry.base_delay_ms,
+            self.runtime.retry.max_delay_ms,
+        });
+        try out.print(a, "  Subagent isolation: {s}\n", .{@tagName(self.subagent_isolation)});
+        return out.toOwnedSlice(a);
     }
 
     pub fn isPlanModeSafeTool(tool: agent.Tool) bool {

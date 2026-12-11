@@ -18,6 +18,34 @@ pub const Transport = enum {
         if (self == .disabled) return;
         output.writeStreamingAll(io, frame(state, self == .tmux)) catch {};
     }
+
+    /// Update the terminal window/tab title via OSC 0 (with tmux DCS passthrough
+    /// when inside tmux). Control characters are stripped defensively.
+    pub fn setTitle(self: Transport, io: std.Io, output: std.Io.File, title: []const u8) void {
+        if (self == .disabled) return;
+        var buf: [256]u8 = undefined;
+        const prefix = if (self == .tmux) "\x1bPtmux;\x1b\x1b]0;" else "\x1b]0;";
+        const suffix = if (self == .tmux) "\x1b\x1b\\\x1b\\" else "\x1b\\";
+        if (prefix.len + suffix.len >= buf.len) return;
+        @memcpy(buf[0..prefix.len], prefix);
+        var n: usize = prefix.len;
+        const cap = buf.len - suffix.len;
+        for (title) |ch| {
+            if (n >= cap) break;
+            if (ch < 0x20 or ch == 0x7f) continue;
+            buf[n] = ch;
+            n += 1;
+        }
+        @memcpy(buf[n .. n + suffix.len], suffix);
+        n += suffix.len;
+        output.writeStreamingAll(io, buf[0..n]) catch {};
+    }
+
+    /// Emit a single terminal bell (BEL) when user interaction is required.
+    pub fn alert(self: Transport, io: std.Io, output: std.Io.File) void {
+        if (self == .disabled) return;
+        output.writeStreamingAll(io, "\x07") catch {};
+    }
 };
 
 pub const State = enum { idle, working, permission, question, auth, clear };

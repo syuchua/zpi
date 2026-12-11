@@ -230,6 +230,7 @@ pub const AskPrompt = struct {
     question: []const u8,
     options: []const []const u8 = &.{},
     allow_other: bool = true,
+    is_permission: bool = false,
 };
 
 pub const LiveWriter = struct {
@@ -348,6 +349,8 @@ pub const Submit = struct {
     rename_session: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     plugins_info: ?*const fn (*anyopaque) anyerror!void = null,
     mcp_info: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    sandbox_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    settings_info: ?*const fn (*anyopaque) anyerror!void = null,
     goal_info: ?*const fn (*anyopaque) anyerror!void = null,
     rewind: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     plan_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
@@ -713,6 +716,9 @@ pub fn run(io: std.Io, options: Submit) !void {
     defer if (alternate_screen) output.writeStreamingAll(io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l") catch {};
     submit.status_transport.report(io, output, .idle);
     defer submit.status_transport.report(io, output, .clear);
+    const project_name = titleProjectName(submit.cwd);
+    reportWindowTitle(submit.status_transport, io, output, .idle, project_name);
+    defer submit.status_transport.setTitle(io, output, "");
     var painter = renderer.FullscreenRenderer.init(submit.allocator, use_sgr);
     defer painter.deinit();
     if (submit.fullscreen) {
@@ -1417,6 +1423,33 @@ pub fn run(io: std.Io, options: Submit) !void {
             } else {
                 tc.invalidate();
                 _ = try renderChangelogBlock(io, output, submit.allocator, th, submit.conversation_view, null, md_notes);
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/sandbox") or std.mem.startsWith(u8, text, "/sandbox ")) {
+            const arg = if (text.len > "/sandbox".len) std.mem.trim(u8, text["/sandbox".len..], " \t") else "";
+            if (submit.sandbox_cmd) |run_sandbox| {
+                tc.invalidate();
+                run_sandbox(submit.context, arg) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else {
+                try tc.writeStderr("zpi: /sandbox unavailable\n");
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/settings") or std.mem.startsWith(u8, text, "/settings ")) {
+            if (submit.settings_info) |show_settings| {
+                tc.invalidate();
+                show_settings(submit.context) catch |err| {
+                    var msg: [256]u8 = undefined;
+                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+                    try tc.writeStderr(line);
+                };
+            } else {
+                try tc.writeStderr("zpi: /settings unavailable\n");
             }
             continue;
         }
@@ -2735,6 +2768,15 @@ fn readPromptLine(
                 }
                 dirty = true;
             },
+            0x0c => {
+                if (painter) |p| {
+                    p.invalidate();
+                } else {
+                    try output.writeStreamingAll(io, "\x1b[2J\x1b[H");
+                    editor.rendered_cursor_row = 0;
+                }
+                dirty = true;
+            },
             0x0f => {
                 if (submit.toggle_expand) |toggle| {
                     const expanded = toggle(submit.context);
@@ -3088,15 +3130,20 @@ const LiveScreen = struct {
     event_wake: ?*agent.model.Interrupt = null,
     authorization_condition: std.Io.Condition = .init,
     status_transport: program_status.Transport = .disabled,
+    title_project: []const u8 = "",
     authorization_waiting: bool = false,
     authorization_visible: bool = false,
     authorization_decision: ?agent.security.ApprovalOutcome = null,
+    auth_selected: usize = 3,
     authorization_label: std.ArrayList(u8) = .empty,
     ask_condition: std.Io.Condition = .init,
     ask_waiting: bool = false,
     ask_done: bool = false,
+    ask_is_permission: bool = false,
     ask_typing_other: bool = false,
     ask_allow_other: bool = true,
+    ask_selected: usize = 0,
+    ask_cursor: usize = 0,
     ask_question: std.ArrayList(u8) = .empty,
     ask_options: std.ArrayList([]u8) = .empty,
     ask_input: std.ArrayList(u8) = .empty,
@@ -3197,18 +3244,27 @@ const LiveScreen = struct {
             const safe_opt = try terminal.safeUtf8Alloc(self.allocator, opt);
             try self.ask_options.append(self.allocator, safe_opt);
         }
+        self.ask_is_permission = prompt.is_permission;
         self.ask_allow_other = prompt.allow_other or self.ask_options.items.len == 0;
         self.ask_typing_other = self.ask_options.items.len == 0;
+        self.ask_selected = 0;
+        self.ask_cursor = 0;
         self.ask_input.clearRetainingCapacity();
         if (self.ask_answer) |old| self.allocator.free(old);
         self.ask_answer = null;
         self.ask_done = false;
         self.ask_waiting = true;
-        self.status_transport.report(self.io, self.output, .permission);
+        const blocked_state: program_status.State = if (prompt.is_permission) .permission else .question;
+        self.status_transport.report(self.io, self.output, blocked_state);
+        reportWindowTitle(self.status_transport, self.io, self.output, blocked_state, self.title_project);
+        self.status_transport.alert(self.io, self.output);
         defer {
             self.ask_waiting = false;
             self.ask_done = false;
+            self.ask_is_permission = false;
             self.ask_typing_other = false;
+            self.ask_selected = 0;
+            self.ask_cursor = 0;
             self.ask_question.clearRetainingCapacity();
             for (self.ask_options.items) |opt| self.allocator.free(opt);
             self.ask_options.clearRetainingCapacity();
@@ -3217,7 +3273,10 @@ const LiveScreen = struct {
                 self.allocator.free(old);
                 self.ask_answer = null;
             }
-            if (!token.isCanceled()) self.status_transport.report(self.io, self.output, .working);
+            if (!token.isCanceled()) {
+                self.status_transport.report(self.io, self.output, .working);
+                reportWindowTitle(self.status_transport, self.io, self.output, .working, self.title_project);
+            }
             self.notifyLocked();
         }
         self.notifyLocked();
@@ -3245,14 +3304,21 @@ const LiveScreen = struct {
         defer self.mutex.unlock(self.io);
         if (self.authorization_waiting or token.isCanceled()) return .denied;
         try self.authorization_label.print(self.allocator, "{s}  {s}", .{ request.capability.name(), target });
+        self.auth_selected = 3; // Default highlight on Deny so bare Enter stays fail-closed.
         self.authorization_waiting = true;
         self.status_transport.report(self.io, self.output, .permission);
+        reportWindowTitle(self.status_transport, self.io, self.output, .permission, self.title_project);
+        self.status_transport.alert(self.io, self.output);
         defer {
             self.authorization_decision = null;
             self.authorization_waiting = false;
             self.authorization_visible = false;
+            self.auth_selected = 3;
             self.authorization_label.clearRetainingCapacity();
-            if (!token.isCanceled()) self.status_transport.report(self.io, self.output, .working);
+            if (!token.isCanceled()) {
+                self.status_transport.report(self.io, self.output, .working);
+                reportWindowTitle(self.status_transport, self.io, self.output, .working, self.title_project);
+            }
             self.notifyLocked();
         }
         self.notifyLocked();
@@ -3619,26 +3685,54 @@ const LiveScreen = struct {
 
         self.authorization_visible = false;
         if (self.authorization_waiting and self.authorization_decision == null) {
+            var auth_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer auth_arena.deinit();
+            const aa = auth_arena.allocator();
             const label = self.authorization_label.items;
             const question = "Allow once? [y/N]  ([s] session · [a] always)";
             const size = terminalSize(self.output);
-            const max_label_lines: usize = if (size.row >= 9) @min(@as(usize, 6), size.row - 6) else 0;
+            const inner_max: usize = if (max_cols > 6) max_cols - 4 else max_cols;
+            const max_label_lines: usize = if (size.row >= 11) @min(@as(usize, 6), size.row - 8) else if (size.row >= 9) @min(@as(usize, 4), size.row - 6) else 0;
             var wrapped: std.ArrayList([]const u8) = .empty;
-            defer wrapped.deinit(self.allocator);
-            try wrapped.append(self.allocator, question);
             var fits = question.len <= max_cols and max_label_lines > 0;
             if (fits) {
-                fits = try approval_util.wrapUtf8Slices(self.allocator, &wrapped, label, max_cols, max_label_lines);
+                fits = try approval_util.wrapUtf8Slices(aa, &wrapped, label, inner_max, max_label_lines);
             }
-            const lines: []const []const u8 = if (fits) wrapped.items else &.{"Resize to review, or press n to deny"};
+            if (!fits) {
+                const fallback_lines: []const []const u8 = &.{"Resize to review, or press n to deny"};
+                if (self.conversation_view) |view| {
+                    try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", fallback_lines, &.{}, &.{}, &.{}, self.th, null, null);
+                } else {
+                    try self.updateOverlayLocked(fallback_lines[0], 0, cols);
+                }
+                self.authorization_visible = false;
+                return;
+            }
+            const auth_opts = [_][]const u8{
+                "[y] Allow once",
+                "[s] Allow for this session",
+                "[a] Always allow",
+                "[n] Deny (default)",
+            };
+            const card_lines = try renderFramedPromptCardAlloc(aa, self.th, max_cols, .{
+                .title = "! Permission Request",
+                .is_permission = true,
+                .body_lines = wrapped.items,
+                .options = &auth_opts,
+                .selected = self.auth_selected,
+                .show_other = false,
+                .typing_other = false,
+                .input_text = "",
+                .input_cursor = 0,
+                .footer = "Allow once? [y/N] ([s] session · [a] always) · ↑↓ + Enter",
+            });
             if (self.conversation_view) |view| {
-                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", lines, &.{}, &.{}, &.{}, self.th, null, null);
+                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, &.{}, &.{}, self.th, null, null);
             } else {
-                const frame = try std.mem.join(self.allocator, "\r\n", lines);
-                defer self.allocator.free(frame);
-                try self.updateOverlayLocked(frame, lines.len - 1, cols);
+                const frame = try std.mem.join(aa, "\r\n", card_lines);
+                try self.updateOverlayLocked(frame, card_lines.len - 1, cols);
             }
-            self.authorization_visible = fits;
+            self.authorization_visible = true;
             return;
         }
 
@@ -3646,24 +3740,39 @@ const LiveScreen = struct {
             var ask_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer ask_arena.deinit();
             const aa = ask_arena.allocator();
-            var lines: std.ArrayList([]const u8) = .empty;
-            try lines.append(aa, try std.fmt.allocPrint(aa, "Question: {s}", .{self.ask_question.items}));
-            for (self.ask_options.items, 0..) |opt, idx| {
-                try lines.append(aa, try std.fmt.allocPrint(aa, "  {d}) {s}", .{ idx + 1, opt }));
+            const inner_max: usize = if (max_cols > 6) max_cols - 4 else max_cols;
+            var q_lines: std.ArrayList([]const u8) = .empty;
+            var raw_it = std.mem.splitScalar(u8, self.ask_question.items, '\n');
+            while (raw_it.next()) |raw_ln| {
+                const wrapped_ln = try terminal.wrapAnsiAlloc(aa, raw_ln, inner_max);
+                var w_it = std.mem.splitScalar(u8, wrapped_ln, '\n');
+                while (w_it.next()) |seg| {
+                    try q_lines.append(aa, seg);
+                }
             }
-            if (self.ask_typing_other) {
-                try lines.append(aa, try std.fmt.allocPrint(aa, "Answer> {s}", .{self.ask_input.items}));
-                try lines.append(aa, "Enter to submit · Esc to cancel");
-            } else if (self.ask_allow_other) {
-                try lines.append(aa, "  0) Other (type custom answer)  ·  Press 1-6, 0, or Esc");
-            } else {
-                try lines.append(aa, "Press 1-6 to select, or Esc to cancel");
-            }
+            const footer = if (self.ask_typing_other)
+                (if (self.ask_options.items.len > 0) "Enter submit · Esc back to options · Ctrl-U clear · Ctrl-W del word" else "Enter submit · Esc cancel · Ctrl-U clear · Ctrl-W del word")
+            else if (self.ask_allow_other)
+                "↑↓ move · Enter select · 1-9 quick pick · 0 custom · Esc cancel"
+            else
+                "↑↓ move · Enter select · 1-9 quick pick · Esc cancel";
+            const card_lines = try renderFramedPromptCardAlloc(aa, self.th, max_cols, .{
+                .title = if (self.ask_is_permission) "! External Path Access" else "? Question",
+                .is_permission = self.ask_is_permission,
+                .body_lines = q_lines.items,
+                .options = self.ask_options.items,
+                .selected = self.ask_selected,
+                .show_other = self.ask_allow_other and self.ask_options.items.len > 0,
+                .typing_other = self.ask_typing_other,
+                .input_text = self.ask_input.items,
+                .input_cursor = self.ask_cursor,
+                .footer = footer,
+            });
             if (self.conversation_view) |view| {
-                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", lines.items, &.{}, &.{}, &.{}, self.th, null, null);
+                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, &.{}, &.{}, self.th, null, null);
             } else {
-                const frame = try std.mem.join(aa, "\r\n", lines.items);
-                try self.updateOverlayLocked(frame, lines.items.len - 1, cols);
+                const frame = try std.mem.join(aa, "\r\n", card_lines);
+                try self.updateOverlayLocked(frame, card_lines.len - 1, cols);
             }
             return;
         }
@@ -4023,7 +4132,10 @@ fn runTurnWithLiveEditor(
     var cols = terminalColumns(output);
     var last_size = terminalSize(output);
     var screen = LiveScreen.init(submit.allocator, io, output, use_sgr, th, submit.conversation_view, painter, submit.status_transport);
+    screen.title_project = titleProjectName(submit.cwd);
     screen.block_filter.renderer = submit.block_renderer;
+    reportWindowTitle(submit.status_transport, io, output, .working, screen.title_project);
+    defer reportWindowTitle(submit.status_transport, io, output, .idle, screen.title_project);
     defer if (submit.conversation_view) |view| {
         view.mouse_gesture = null;
     };
@@ -4134,11 +4246,160 @@ fn runTurnWithLiveEditor(
             else => return err,
         }) orelse continue;
         if (done.isCanceled()) break;
-        const approval_pending = blk: {
+        const modal_state: enum { none, approval, ask } = blk: {
             screen.mutex.lockUncancelable(io);
             defer screen.mutex.unlock(io);
-            if (!screen.authorization_waiting) break :blk false;
-            if (screen.authorization_decision == null and !in_paste) {
+            if (screen.authorization_waiting) break :blk .approval;
+            if (screen.ask_waiting) break :blk .ask;
+            break :blk .none;
+        };
+        if (modal_state != .none) {
+            if (b == 0x03) {
+                if (submit.trigger_cancel) |trig| trig(submit.context);
+                continue;
+            }
+            if (b == 0x0c) {
+                if (painter) |p| p.invalidate();
+                dirty = true;
+                continue;
+            }
+            if (b == 0x1b) {
+                const next = try queue.readByteTimeout(input_fd, submit.cancel, 25);
+                if (next == null) {
+                    // Genuine lone Esc key.
+                    screen.mutex.lockUncancelable(io);
+                    defer screen.mutex.unlock(io);
+                    if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
+                        screen.authorization_decision = .denied;
+                        dirty = true;
+                        screen.authorization_condition.signal(io);
+                    } else if (modal_state == .ask and screen.ask_waiting and !screen.ask_done) {
+                        if (screen.ask_typing_other and screen.ask_options.items.len > 0) {
+                            screen.ask_typing_other = false;
+                            dirty = true;
+                        } else {
+                            screen.ask_answer = null;
+                            screen.ask_done = true;
+                            dirty = true;
+                            screen.ask_condition.signal(io);
+                        }
+                    }
+                    continue;
+                }
+                if (next.? == '[') {
+                    var csi_buf: [32]u8 = undefined;
+                    var csi_len: usize = 0;
+                    var final_byte: u8 = 0;
+                    while (csi_len < csi_buf.len) {
+                        const cb = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse break;
+                        if (cb >= 0x40 and cb <= 0x7e) {
+                            final_byte = cb;
+                            break;
+                        }
+                        csi_buf[csi_len] = cb;
+                        csi_len += 1;
+                    }
+                    const params = csi_buf[0..csi_len];
+                    if (final_byte == '~' and std.mem.eql(u8, params, "200")) {
+                        in_paste = true;
+                        continue;
+                    }
+                    if (final_byte == '~' and std.mem.eql(u8, params, "201")) {
+                        in_paste = false;
+                        continue;
+                    }
+                    screen.mutex.lockUncancelable(io);
+                    defer screen.mutex.unlock(io);
+                    if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
+                        if (final_byte == 'A') {
+                            screen.auth_selected = if (screen.auth_selected == 0) 3 else screen.auth_selected - 1;
+                            dirty = true;
+                        } else if (final_byte == 'B') {
+                            screen.auth_selected = (screen.auth_selected + 1) % 4;
+                            dirty = true;
+                        }
+                    } else if (modal_state == .ask and screen.ask_waiting and !screen.ask_done) {
+                        if (!screen.ask_typing_other) {
+                            const total_choices = screen.ask_options.items.len + @intFromBool(screen.ask_allow_other and screen.ask_options.items.len > 0);
+                            if (total_choices > 0) {
+                                if (final_byte == 'A') {
+                                    screen.ask_selected = if (screen.ask_selected == 0) total_choices - 1 else screen.ask_selected - 1;
+                                    dirty = true;
+                                } else if (final_byte == 'B') {
+                                    screen.ask_selected = (screen.ask_selected + 1) % total_choices;
+                                    dirty = true;
+                                }
+                            }
+                        } else {
+                            switch (final_byte) {
+                                'D' => { // Left
+                                    if (screen.ask_cursor > 0) {
+                                        var pos = screen.ask_cursor - 1;
+                                        while (pos > 0 and (screen.ask_input.items[pos] & 0xc0) == 0x80) : (pos -= 1) {}
+                                        screen.ask_cursor = pos;
+                                        dirty = true;
+                                    }
+                                },
+                                'C' => { // Right
+                                    if (screen.ask_cursor < screen.ask_input.items.len) {
+                                        var pos = screen.ask_cursor + 1;
+                                        while (pos < screen.ask_input.items.len and (screen.ask_input.items[pos] & 0xc0) == 0x80) : (pos += 1) {}
+                                        screen.ask_cursor = pos;
+                                        dirty = true;
+                                    }
+                                },
+                                'H' => {
+                                    screen.ask_cursor = 0;
+                                    dirty = true;
+                                },
+                                'F' => {
+                                    screen.ask_cursor = screen.ask_input.items.len;
+                                    dirty = true;
+                                },
+                                '~' => if (std.mem.eql(u8, params, "3") and screen.ask_cursor < screen.ask_input.items.len) {
+                                    var end_pos = screen.ask_cursor + 1;
+                                    while (end_pos < screen.ask_input.items.len and (screen.ask_input.items[end_pos] & 0xc0) == 0x80) : (end_pos += 1) {}
+                                    const rem = screen.ask_input.items.len - end_pos;
+                                    if (rem > 0) std.mem.copyForwards(u8, screen.ask_input.items[screen.ask_cursor .. screen.ask_cursor + rem], screen.ask_input.items[end_pos..]);
+                                    screen.ask_input.items.len -= (end_pos - screen.ask_cursor);
+                                    dirty = true;
+                                },
+                                else => {},
+                            }
+                        }
+                    }
+                    continue;
+                } else if (next.? == 'O') {
+                    const ss3 = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse continue;
+                    screen.mutex.lockUncancelable(io);
+                    defer screen.mutex.unlock(io);
+                    if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
+                        if (ss3 == 'A') {
+                            screen.auth_selected = if (screen.auth_selected == 0) 3 else screen.auth_selected - 1;
+                            dirty = true;
+                        } else if (ss3 == 'B') {
+                            screen.auth_selected = (screen.auth_selected + 1) % 4;
+                            dirty = true;
+                        }
+                    } else if (modal_state == .ask and screen.ask_waiting and !screen.ask_done and !screen.ask_typing_other) {
+                        const total_choices = screen.ask_options.items.len + @intFromBool(screen.ask_allow_other and screen.ask_options.items.len > 0);
+                        if (total_choices > 0) {
+                            if (ss3 == 'A') {
+                                screen.ask_selected = if (screen.ask_selected == 0) total_choices - 1 else screen.ask_selected - 1;
+                                dirty = true;
+                            } else if (ss3 == 'B') {
+                                screen.ask_selected = (screen.ask_selected + 1) % total_choices;
+                                dirty = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                continue;
+            }
+            screen.mutex.lockUncancelable(io);
+            defer screen.mutex.unlock(io);
+            if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null and !in_paste) {
                 switch (b) {
                     'y', 'Y' => if (screen.authorization_visible) {
                         screen.authorization_decision = .approved;
@@ -4149,44 +4410,72 @@ fn runTurnWithLiveEditor(
                     'a', 'A' => if (screen.authorization_visible) {
                         screen.authorization_decision = .approved_always;
                     },
-                    'n', 'N', '\r', '\n', 0x1b => screen.authorization_decision = .denied,
+                    'n', 'N' => screen.authorization_decision = .denied,
+                    'k' => {
+                        screen.auth_selected = if (screen.auth_selected == 0) 3 else screen.auth_selected - 1;
+                        dirty = true;
+                    },
+                    'j' => {
+                        screen.auth_selected = (screen.auth_selected + 1) % 4;
+                        dirty = true;
+                    },
+                    '\r', '\n' => {
+                        if (!screen.authorization_visible) {
+                            screen.authorization_decision = .denied;
+                        } else {
+                            screen.authorization_decision = switch (screen.auth_selected) {
+                                0 => .approved,
+                                1 => .approved_session,
+                                2 => .approved_always,
+                                else => .denied,
+                            };
+                        }
+                    },
                     else => {},
                 }
                 if (screen.authorization_decision != null) {
                     dirty = true;
                     screen.authorization_condition.signal(io);
                 }
+                continue;
             }
-            break :blk true;
-        };
-        // Escape sequences still go through the normal parser so bracketed paste
-        // stays tracked. Printable bytes never reach the editor during approval.
-        if (approval_pending and b != 0x1b and b != 0x03) continue;
-        const ask_pending = blk: {
-            screen.mutex.lockUncancelable(io);
-            defer screen.mutex.unlock(io);
-            if (!screen.ask_waiting) break :blk false;
-            if (!screen.ask_done and !in_paste) {
+            if (modal_state == .ask and screen.ask_waiting and !screen.ask_done) {
                 if (!screen.ask_typing_other) {
-                    if (b >= '1' and b <= '6') {
-                        const idx = b - '1';
-                        if (idx < screen.ask_options.items.len) {
-                            screen.ask_answer = screen.allocator.dupe(u8, screen.ask_options.items[idx]) catch null;
-                            screen.ask_done = true;
+                    if (!in_paste) {
+                        const total_choices = screen.ask_options.items.len + @intFromBool(screen.ask_allow_other and screen.ask_options.items.len > 0);
+                        if (b >= '1' and b <= '9') {
+                            const idx = b - '1';
+                            if (idx < screen.ask_options.items.len) {
+                                screen.ask_answer = screen.allocator.dupe(u8, screen.ask_options.items[idx]) catch null;
+                                screen.ask_done = true;
+                                dirty = true;
+                                screen.ask_condition.signal(io);
+                            }
+                        } else if ((b == '0' or b == 'o' or b == 'O') and screen.ask_allow_other) {
+                            screen.ask_typing_other = true;
+                            screen.ask_cursor = screen.ask_input.items.len;
                             dirty = true;
-                            screen.ask_condition.signal(io);
+                        } else if (b == 'k' and total_choices > 0) {
+                            screen.ask_selected = if (screen.ask_selected == 0) total_choices - 1 else screen.ask_selected - 1;
+                            dirty = true;
+                        } else if (b == 'j' and total_choices > 0) {
+                            screen.ask_selected = (screen.ask_selected + 1) % total_choices;
+                            dirty = true;
+                        } else if (b == '\r' or b == '\n') {
+                            if (screen.ask_selected < screen.ask_options.items.len) {
+                                screen.ask_answer = screen.allocator.dupe(u8, screen.ask_options.items[screen.ask_selected]) catch null;
+                                screen.ask_done = true;
+                                dirty = true;
+                                screen.ask_condition.signal(io);
+                            } else if (screen.ask_allow_other) {
+                                screen.ask_typing_other = true;
+                                screen.ask_cursor = screen.ask_input.items.len;
+                                dirty = true;
+                            }
                         }
-                    } else if ((b == '0' or b == 'o' or b == 'O') and screen.ask_allow_other) {
-                        screen.ask_typing_other = true;
-                        dirty = true;
-                    } else if (b == 0x1b) {
-                        screen.ask_answer = null;
-                        screen.ask_done = true;
-                        dirty = true;
-                        screen.ask_condition.signal(io);
                     }
                 } else {
-                    if (b == '\r' or b == '\n') {
+                    if ((b == '\r' or b == '\n') and !in_paste) {
                         const trimmed_ans = std.mem.trim(u8, screen.ask_input.items, " \t\r\n");
                         if (trimmed_ans.len > 0) {
                             screen.ask_answer = screen.allocator.dupe(u8, trimmed_ans) catch null;
@@ -4194,27 +4483,52 @@ fn runTurnWithLiveEditor(
                             dirty = true;
                             screen.ask_condition.signal(io);
                         }
-                    } else if (b == 0x1b) {
-                        screen.ask_answer = null;
-                        screen.ask_done = true;
+                    } else if ((b == '\r' or b == '\n') and in_paste) {
+                        if (screen.ask_input.items.len < 1024) {
+                            screen.ask_input.insert(screen.allocator, screen.ask_cursor, ' ') catch {};
+                            screen.ask_cursor += 1;
+                            dirty = true;
+                        }
+                    } else if ((b == 0x7f or b == 0x08) and !in_paste) {
+                        if (screen.ask_cursor > 0) {
+                            var start_pos = screen.ask_cursor - 1;
+                            while (start_pos > 0 and (screen.ask_input.items[start_pos] & 0xc0) == 0x80) : (start_pos -= 1) {}
+                            const rem = screen.ask_input.items.len - screen.ask_cursor;
+                            if (rem > 0) std.mem.copyForwards(u8, screen.ask_input.items[start_pos .. start_pos + rem], screen.ask_input.items[screen.ask_cursor..]);
+                            screen.ask_input.items.len -= (screen.ask_cursor - start_pos);
+                            screen.ask_cursor = start_pos;
+                            dirty = true;
+                        }
+                    } else if (b == 0x01 and !in_paste) { // Ctrl-A
+                        screen.ask_cursor = 0;
                         dirty = true;
-                        screen.ask_condition.signal(io);
-                    } else if (b == 0x7f or b == 0x08) {
-                        if (screen.ask_input.items.len > 0) {
-                            var new_len = screen.ask_input.items.len - 1;
-                            while (new_len > 0 and (screen.ask_input.items[new_len] & 0xc0) == 0x80) : (new_len -= 1) {}
-                            screen.ask_input.items.len = new_len;
+                    } else if (b == 0x05 and !in_paste) { // Ctrl-E
+                        screen.ask_cursor = screen.ask_input.items.len;
+                        dirty = true;
+                    } else if (b == 0x15 and !in_paste) { // Ctrl-U
+                        screen.ask_input.clearRetainingCapacity();
+                        screen.ask_cursor = 0;
+                        dirty = true;
+                    } else if (b == 0x17 and !in_paste) { // Ctrl-W delete prev word
+                        var pos = screen.ask_cursor;
+                        while (pos > 0 and screen.ask_input.items[pos - 1] == ' ') : (pos -= 1) {}
+                        while (pos > 0 and screen.ask_input.items[pos - 1] != ' ') : (pos -= 1) {}
+                        if (pos < screen.ask_cursor) {
+                            const rem = screen.ask_input.items.len - screen.ask_cursor;
+                            if (rem > 0) std.mem.copyForwards(u8, screen.ask_input.items[pos .. pos + rem], screen.ask_input.items[screen.ask_cursor..]);
+                            screen.ask_input.items.len -= (screen.ask_cursor - pos);
+                            screen.ask_cursor = pos;
                             dirty = true;
                         }
                     } else if (b >= 0x20 and screen.ask_input.items.len < 1024) {
-                        screen.ask_input.append(screen.allocator, b) catch {};
+                        screen.ask_input.insert(screen.allocator, screen.ask_cursor, b) catch {};
+                        screen.ask_cursor += 1;
                         dirty = true;
                     }
                 }
             }
-            break :blk true;
-        };
-        if (ask_pending and b != 0x03) continue;
+            continue;
+        }
         if (b != 0x1b) if (submit.conversation_view) |view| view.clearMouseGesture();
         if (submit.conversation_view) |view| view.clearCopiedNotice();
 
@@ -4321,6 +4635,10 @@ fn runTurnWithLiveEditor(
             },
             0x0e => {
                 try editor.moveDownLineOrHistory(history);
+                dirty = true;
+            },
+            0x0c => {
+                if (painter) |p| p.invalidate();
                 dirty = true;
             },
             0x0f => {
@@ -4489,7 +4807,7 @@ fn runTurnWithLiveEditor(
                         }
                         const params = seq[0..slen];
                         if (!in_paste) if (final_byte) |fin| {
-                            if (try screen.handleScrollKey(fin, params, submit, &editor, &popup, !dirty and !approval_pending)) {
+                            if (try screen.handleScrollKey(fin, params, submit, &editor, &popup, !dirty)) {
                                 dirty = true;
                                 continue;
                             }
@@ -4731,6 +5049,264 @@ test "topVisibleLineId hides pinned user prompt when transcript fits within view
     try view.appendText("line 3\nline 4\nline 5\nline 6\nline 7\n");
     const top_small = (try topVisibleLineId(a, &view, 60, 4)).?;
     try std.testing.expect(candidate.row < top_small);
+}
+
+fn titleProjectName(cwd_opt: ?[]const u8) []const u8 {
+    const cwd = cwd_opt orelse return "";
+    const trimmed = std.mem.trimEnd(u8, cwd, "/");
+    if (trimmed.len == 0) return "";
+    return std.fs.path.basename(trimmed);
+}
+
+fn reportWindowTitle(
+    transport: program_status.Transport,
+    io: std.Io,
+    output: std.Io.File,
+    state: program_status.State,
+    project: []const u8,
+) void {
+    if (transport == .disabled) return;
+    var buf: [128]u8 = undefined;
+    const prefix = switch (state) {
+        .idle => "",
+        .working => "⠋ ",
+        .permission, .question, .auth => "! ",
+        .clear => {
+            transport.setTitle(io, output, "");
+            return;
+        },
+    };
+    const title = if (project.len > 0)
+        std.fmt.bufPrint(&buf, "{s}zpi · {s}", .{ prefix, project }) catch "zpi"
+    else
+        std.fmt.bufPrint(&buf, "{s}zpi", .{prefix}) catch "zpi";
+    transport.setTitle(io, output, title);
+}
+
+const PromptCardSpec = struct {
+    title: []const u8,
+    is_permission: bool = false,
+    body_lines: []const []const u8,
+    options: []const []const u8,
+    selected: usize = 0,
+    show_other: bool = false,
+    typing_other: bool = false,
+    input_text: []const u8 = "",
+    input_cursor: usize = 0,
+    footer: []const u8 = "",
+};
+
+fn appendBoxRowAlloc(
+    a: std.mem.Allocator,
+    th: theme.Theme,
+    inner_width: usize,
+    content_ansi: []const u8,
+    content_cols: usize,
+    border_role: theme.ColorSpec,
+) ![]u8 {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(a);
+    const vbar = if (th.mode == .none) "|" else "│";
+    try th.paint(&row, a, border_role, vbar);
+    try row.append(a, ' ');
+    try row.appendSlice(a, content_ansi);
+    const pad = inner_width -| content_cols;
+    var i: usize = 0;
+    while (i < pad) : (i += 1) try row.append(a, ' ');
+    try row.append(a, ' ');
+    try th.paint(&row, a, border_role, vbar);
+    return row.toOwnedSlice(a);
+}
+
+fn renderFramedPromptCardAlloc(
+    a: std.mem.Allocator,
+    th: theme.Theme,
+    max_cols_raw: usize,
+    spec: PromptCardSpec,
+) ![][]u8 {
+    const box_cols = @max(@as(usize, 28), @min(max_cols_raw, 96));
+    const inner_width = box_cols -| 4;
+    const border_role = if (spec.is_permission) theme.Theme.warn else theme.Theme.accent;
+    const hbar = if (th.mode == .none) "-" else "─";
+    const tl = if (th.mode == .none) "+" else "╭";
+    const tr = if (th.mode == .none) "+" else "╮";
+    const bl = if (th.mode == .none) "+" else "╰";
+    const br = if (th.mode == .none) "+" else "╯";
+
+    var rows: std.ArrayList([]u8) = .empty;
+
+    // Top border with title: ╭─ ? Question ─────────╮
+    {
+        var top: std.ArrayList(u8) = .empty;
+        try th.appendOpen(&top, a, border_role);
+        try top.appendSlice(a, tl);
+        try top.appendSlice(a, hbar);
+        try th.appendClose(&top, a);
+        try top.append(a, ' ');
+        try th.paint(&top, a, border_role, spec.title);
+        try top.append(a, ' ');
+        const title_cols = terminal.visibleWidth(spec.title);
+        const used = 4 + title_cols;
+        const fill = (box_cols -| 1) -| used;
+        try th.appendOpen(&top, a, border_role);
+        var i: usize = 0;
+        while (i < fill) : (i += 1) try top.appendSlice(a, hbar);
+        try top.appendSlice(a, tr);
+        try th.appendClose(&top, a);
+        try rows.append(a, try top.toOwnedSlice(a));
+    }
+
+    // Body lines (question / target summary)
+    for (spec.body_lines) |raw_ln| {
+        const safe_ln = try terminal.safeUtf8Alloc(a, raw_ln);
+        defer a.free(safe_ln);
+        var clipped: std.ArrayList(u8) = .empty;
+        defer clipped.deinit(a);
+        const w = try terminal.appendTruncatedAnsi(&clipped, a, safe_ln, inner_width, "...");
+        try rows.append(a, try appendBoxRowAlloc(a, th, inner_width, clipped.items, w, border_role));
+    }
+
+    // Blank spacer before options/input
+    if (spec.body_lines.len > 0 and (spec.options.len > 0 or spec.typing_other)) {
+        try rows.append(a, try appendBoxRowAlloc(a, th, inner_width, "", 0, border_role));
+    }
+
+    // Options list
+    const marker_active = if (th.mode == .none) "> " else "▸ ";
+    const marker_idle = "  ";
+    for (spec.options, 0..) |opt, idx| {
+        const active = !spec.typing_other and spec.selected == idx;
+        var opt_line: std.ArrayList(u8) = .empty;
+        defer opt_line.deinit(a);
+        if (active) {
+            try th.paint(&opt_line, a, border_role, marker_active);
+        } else {
+            try opt_line.appendSlice(a, marker_idle);
+        }
+        const raw_label = if (opt.len > 0 and opt[0] == '[')
+            try a.dupe(u8, opt)
+        else
+            try std.fmt.allocPrint(a, "{d}) {s}", .{ idx + 1, opt });
+        defer a.free(raw_label);
+        const avail = inner_width -| 2;
+        var clipped_lbl: std.ArrayList(u8) = .empty;
+        defer clipped_lbl.deinit(a);
+        _ = try terminal.appendTruncatedAnsi(&clipped_lbl, a, raw_label, avail, "...");
+        if (active) {
+            try th.paint(&opt_line, a, theme.Theme.tool_header, clipped_lbl.items);
+        } else {
+            try opt_line.appendSlice(a, clipped_lbl.items);
+        }
+        try rows.append(a, try appendBoxRowAlloc(a, th, inner_width, opt_line.items, terminal.visibleWidth(opt_line.items), border_role));
+    }
+
+    // "Other (type custom answer)" option when allowed alongside preset choices
+    if (spec.show_other) {
+        const active = !spec.typing_other and spec.selected == spec.options.len;
+        var opt_line: std.ArrayList(u8) = .empty;
+        defer opt_line.deinit(a);
+        if (active) {
+            try th.paint(&opt_line, a, border_role, marker_active);
+            try th.paint(&opt_line, a, theme.Theme.tool_header, "0) Other (type custom answer)");
+        } else {
+            try opt_line.appendSlice(a, marker_idle);
+            try th.paint(&opt_line, a, theme.Theme.muted, "0) Other (type custom answer)");
+        }
+        try rows.append(a, try appendBoxRowAlloc(a, th, inner_width, opt_line.items, terminal.visibleWidth(opt_line.items), border_role));
+    }
+
+    // Custom answer input row
+    if (spec.typing_other) {
+        var inp: std.ArrayList(u8) = .empty;
+        defer inp.deinit(a);
+        try th.paint(&inp, a, border_role, "Answer> ");
+        const safe_in = try terminal.safeUtf8Alloc(a, spec.input_text);
+        defer a.free(safe_in);
+        const cur = @min(spec.input_cursor, safe_in.len);
+        const before = safe_in[0..cur];
+        const after = safe_in[cur..];
+        const max_in_cols = inner_width -| 9;
+        var displayed: std.ArrayList(u8) = .empty;
+        defer displayed.deinit(a);
+        // Keep the cursor visible when input exceeds inner width.
+        var before_slice = before;
+        while (terminal.visibleWidth(before_slice) > max_in_cols and before_slice.len > 0) {
+            const step = std.unicode.utf8ByteSequenceLength(before_slice[0]) catch 1;
+            before_slice = before_slice[@min(step, before_slice.len)..];
+        }
+        try displayed.appendSlice(a, before_slice);
+        if (th.mode != .none) {
+            if (after.len > 0) {
+                const step = std.unicode.utf8ByteSequenceLength(after[0]) catch 1;
+                const ch = after[0..@min(step, after.len)];
+                try displayed.appendSlice(a, "\x1b[7m");
+                try displayed.appendSlice(a, ch);
+                try displayed.appendSlice(a, "\x1b[0m");
+                const rem_cols = max_in_cols -| (terminal.visibleWidth(before_slice) + terminal.visibleWidth(ch));
+                _ = try terminal.appendTruncatedAnsi(&displayed, a, after[@min(step, after.len)..], rem_cols, "");
+            } else {
+                try displayed.appendSlice(a, "\x1b[7m \x1b[0m");
+            }
+        } else {
+            try displayed.append(a, '_');
+            const rem_cols = max_in_cols -| (terminal.visibleWidth(before_slice) + 1);
+            _ = try terminal.appendTruncatedAnsi(&displayed, a, after, rem_cols, "");
+        }
+        try inp.appendSlice(a, displayed.items);
+        var inp_clipped: std.ArrayList(u8) = .empty;
+        defer inp_clipped.deinit(a);
+        const iw = try terminal.appendTruncatedAnsi(&inp_clipped, a, inp.items, inner_width, "");
+        try rows.append(a, try appendBoxRowAlloc(a, th, inner_width, inp_clipped.items, iw, border_role));
+    }
+
+    // Footer hint line
+    if (spec.footer.len > 0) {
+        try rows.append(a, try appendBoxRowAlloc(a, th, inner_width, "", 0, border_role));
+        var clipped_footer: std.ArrayList(u8) = .empty;
+        defer clipped_footer.deinit(a);
+        _ = try terminal.appendTruncatedAnsi(&clipped_footer, a, spec.footer, inner_width, "...");
+        var fbuf: std.ArrayList(u8) = .empty;
+        defer fbuf.deinit(a);
+        try th.paint(&fbuf, a, theme.Theme.muted, clipped_footer.items);
+        try rows.append(a, try appendBoxRowAlloc(a, th, inner_width, fbuf.items, terminal.visibleWidth(fbuf.items), border_role));
+    }
+
+    // Bottom border
+    {
+        var bot: std.ArrayList(u8) = .empty;
+        try th.appendOpen(&bot, a, border_role);
+        try bot.appendSlice(a, bl);
+        var i: usize = 0;
+        while (i < box_cols -| 2) : (i += 1) try bot.appendSlice(a, hbar);
+        try bot.appendSlice(a, br);
+        try th.appendClose(&bot, a);
+        try rows.append(a, try bot.toOwnedSlice(a));
+    }
+
+    return rows.toOwnedSlice(a);
+}
+
+test "renderFramedPromptCardAlloc renders highlighted options and custom input cursor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts = [_][]const u8{ "Allow for session", "Allow & save to settings.json", "Deny" };
+    const body = [_][]const u8{"Tool `read` requested access to /outside/data.txt"};
+    const lines = try renderFramedPromptCardAlloc(a, theme.Theme.init(.truecolor), 80, .{
+        .title = "! External Path Access",
+        .is_permission = true,
+        .body_lines = &body,
+        .options = &opts,
+        .selected = 1,
+        .show_other = false,
+        .typing_other = false,
+        .footer = "↑↓ move · Enter select · Esc cancel",
+    });
+    try std.testing.expect(lines.len >= 7);
+    const joined = try std.mem.join(a, "\n", lines);
+    const plain = try terminal.stripAnsi(a, joined);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "╭─ ! External Path Access ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "▸ 2) Allow & save to settings.json") != null);
 }
 
 test {

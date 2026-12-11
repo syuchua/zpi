@@ -557,6 +557,7 @@ fn run(init: std.process.Init) !void {
         .sandbox_network = requested_sandbox_network,
         .sandbox_backend = options.sandbox_backend,
         .require_sandbox = require_sandbox,
+        .sandbox_extra_read_paths = settings.sandbox_extra_read_paths,
         .sandbox_extra_write_paths = settings.sandbox_extra_write_paths,
         .env_isolation = options.env_isolation,
         .env_allow = options.env_allow.items,
@@ -619,6 +620,9 @@ fn run(init: std.process.Init) !void {
                 h.approval_context = &adapter;
             }
             h.setAskUserCallback(&adapter, CliAdapter.askUserErased);
+            if (!options.unattended) {
+                h.setPathAccessCallback(&adapter, CliAdapter.requestPathAccessErased);
+            }
             const untrusted_ctx_count: usize = if (h.project_context == null and !options.no_context_files) blk: {
                 const probe_rep = context_files.probe(init.io, a, h.cwd) catch break :blk 0;
                 break :blk probe_rep.present;
@@ -655,6 +659,8 @@ fn run(init: std.process.Init) !void {
                 .rename_session = CliAdapter.renameSessionErased,
                 .plugins_info = CliAdapter.pluginsInfoErased,
                 .mcp_info = CliAdapter.mcpInfoErased,
+                .sandbox_cmd = CliAdapter.sandboxCmdErased,
+                .settings_info = CliAdapter.settingsInfoErased,
                 .goal_info = CliAdapter.goalInfoErased,
                 .rewind = CliAdapter.rewindErased,
                 .plan_cmd = CliAdapter.planErased,
@@ -759,6 +765,7 @@ const CliAdapter = struct {
     show_full_history: bool = true,
     has_live_usage: bool = false,
     status_mutex: std.Io.Mutex = .init,
+    path_prompt_mutex: std.Io.Mutex = .init,
     cached_tokens: u64 = 0,
     committed_in_tokens: u64 = 0,
     committed_out_tokens: u64 = 0,
@@ -796,6 +803,96 @@ const CliAdapter = struct {
             }, a, cancel);
         }
         return null;
+    }
+
+    fn requestPathAccessErased(
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        io: std.Io,
+        tool_name: []const u8,
+        target_path: []const u8,
+        write_access: bool,
+        cancel: ?zpi.model.Cancel,
+    ) anyerror!bool {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        if (comptime !build_options.enable_tui) return false;
+        const h = self.harness orelse return false;
+        const writer = self.live_writer orelse return false;
+        const ask = writer.ask_user orelse return false;
+        if (write_access and h.sandbox.mode == .read_only) return false;
+
+        self.path_prompt_mutex.lockUncancelable(io);
+        defer self.path_prompt_mutex.unlock(io);
+
+        // Re-check after acquiring lock in case a concurrent tool already granted this subtree.
+        if (zpi.sandbox.resolveToolPath(a, io, h.sandbox, h.cwd, target_path, write_access)) |already| {
+            a.free(already);
+            return true;
+        } else |_| {}
+
+        const canonical_dir = h.resolveGrantDirectory(a, target_path, write_access) catch return false;
+        defer a.free(canonical_dir);
+        if (std.mem.eql(u8, canonical_dir, "/")) return false;
+
+        const can_persist = zpi.sandbox.isSafeUserGrantDir(canonical_dir, h.environ.get("HOME"));
+        const access_kind = if (write_access) "write" else "read";
+        const question = try std.fmt.allocPrint(
+            a,
+            "Tool `{s}` requested {s} access outside workspace & /tmp:\n  Target: {s}\n  Directory: {s}",
+            .{ tool_name, access_kind, target_path, canonical_dir },
+        );
+        defer a.free(question);
+
+        const write_opts_persist = [_][]const u8{
+            "Allow write for this session",
+            "Allow & save to settings.json (sandboxExtraWritePaths)",
+            "Deny",
+        };
+        const write_opts_sensitive = [_][]const u8{
+            "Allow write for this session only (sensitive path, not saved)",
+            "Deny",
+        };
+        const read_opts_persist = [_][]const u8{
+            "Allow read for this session",
+            "Allow read & save to settings.json (sandboxExtraReadPaths)",
+            "Allow read + write & save to settings.json (sandboxExtraWritePaths)",
+            "Deny",
+        };
+        const read_opts_sensitive = [_][]const u8{
+            "Allow read for this session only (sensitive path, not saved)",
+            "Deny",
+        };
+        const options: []const []const u8 = if (write_access)
+            (if (can_persist) &write_opts_persist else &write_opts_sensitive)
+        else
+            (if (can_persist) &read_opts_persist else &read_opts_sensitive);
+
+        const answer_opt = try ask(writer.context, .{
+            .question = question,
+            .options = options,
+            .allow_other = false,
+            .is_permission = true,
+        }, a, cancel);
+        const answer = answer_opt orelse return false;
+        defer a.free(answer);
+        if (std.mem.eql(u8, answer, "Deny")) return false;
+
+        const grant_write = write_access or std.mem.indexOf(u8, answer, "read + write") != null;
+        const persist = can_persist and std.mem.indexOf(u8, answer, "settings.json") != null;
+        const granted = try h.grantSandboxPath(a, canonical_dir, grant_write);
+        defer a.free(granted);
+
+        if (persist) {
+            if (manage.saveSandboxExtraPath(a, io, h.host_cwd, h.environ, grant_write, granted)) |saved_path| {
+                defer a.free(saved_path);
+                if (writer.write_notice) |write_n| {
+                    const note = std.fmt.allocPrint(a, "Saved {s} to settings.json", .{granted}) catch null;
+                    defer if (note) |n| a.free(n);
+                    if (note) |n| write_n(writer.context, n) catch {};
+                }
+            } else |_| {}
+        }
+        return true;
     }
 
     fn resetCancelErased(context: *anyopaque) void {
@@ -1367,6 +1464,131 @@ const CliAdapter = struct {
         defer self.allocator.free(text);
         try self.historyText(text, false);
         if (!std.mem.endsWith(u8, text, "\n")) try self.historyText("\n", false);
+    }
+
+    fn settingsInfoErased(context: *anyopaque) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const text = try h.formatSettingsStatusAlloc(self.allocator);
+        defer self.allocator.free(text);
+        try self.historyText(text, false);
+        if (!std.mem.endsWith(u8, text, "\n")) try self.historyText("\n", false);
+    }
+
+    fn sandboxCmdErased(context: *anyopaque, raw_arg: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
+        if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "status") or std.mem.eql(u8, trimmed, "list")) {
+            const text = try h.formatSandboxStatusAlloc(self.allocator);
+            defer self.allocator.free(text);
+            try self.historyText(text, false);
+            return;
+        }
+        if (std.mem.startsWith(u8, trimmed, "allow ")) {
+            const rest = std.mem.trim(u8, trimmed["allow ".len..], " \t");
+            const sp = std.mem.indexOfAny(u8, rest, " \t") orelse {
+                try self.historyText("Usage: /sandbox allow <read|write> <path> [--save]\n", false);
+                return;
+            };
+            const mode_tok = rest[0..sp];
+            const write_access = if (std.mem.eql(u8, mode_tok, "write") or std.mem.eql(u8, mode_tok, "rw"))
+                true
+            else if (std.mem.eql(u8, mode_tok, "read") or std.mem.eql(u8, mode_tok, "ro"))
+                false
+            else {
+                try self.historyText("Usage: /sandbox allow <read|write> <path> [--save]\n", false);
+                return;
+            };
+            var path_part = std.mem.trim(u8, rest[sp + 1 ..], " \t");
+            var save = false;
+            if (std.mem.endsWith(u8, path_part, " --save")) {
+                save = true;
+                path_part = std.mem.trimEnd(u8, path_part[0 .. path_part.len - " --save".len], " \t");
+            } else if (std.mem.startsWith(u8, path_part, "--save ")) {
+                save = true;
+                path_part = std.mem.trimStart(u8, path_part["--save ".len..], " \t");
+            }
+            if (path_part.len == 0) {
+                try self.historyText("Usage: /sandbox allow <read|write> <path> [--save]\n", false);
+                return;
+            }
+            const canonical_dir = h.resolveGrantDirectory(self.allocator, path_part, write_access) catch |err| {
+                const msg = try std.fmt.allocPrint(self.allocator, "zpi: cannot resolve path `{s}`: {s}\n", .{ path_part, @errorName(err) });
+                defer self.allocator.free(msg);
+                try self.historyText(msg, false);
+                return;
+            };
+            defer self.allocator.free(canonical_dir);
+            if (std.mem.eql(u8, canonical_dir, "/")) {
+                try self.historyText("zpi: refusing to grant `/` (too broad).\n", false);
+                return;
+            }
+            if (save and !zpi.sandbox.isSafeUserGrantDir(canonical_dir, h.environ.get("HOME"))) {
+                const msg = try std.fmt.allocPrint(self.allocator, "zpi: refusing to persist sensitive or broad root `{s}` to settings.json (use without --save for session-only access).\n", .{canonical_dir});
+                defer self.allocator.free(msg);
+                try self.historyText(msg, false);
+                return;
+            }
+            const granted = try h.grantSandboxPath(self.allocator, canonical_dir, write_access);
+            defer self.allocator.free(granted);
+            if (save) {
+                const saved_path = try manage.saveSandboxExtraPath(self.allocator, self.io, h.host_cwd, h.environ, write_access, granted);
+                defer self.allocator.free(saved_path);
+                const msg = try std.fmt.allocPrint(self.allocator, "Granted {s} access to `{s}` and saved to {s}.\n", .{
+                    if (write_access) "read+write" else "read",
+                    granted,
+                    saved_path,
+                });
+                defer self.allocator.free(msg);
+                try self.historyText(msg, false);
+            } else {
+                const msg = try std.fmt.allocPrint(self.allocator, "Granted {s} access to `{s}` for this session.\n", .{
+                    if (write_access) "read+write" else "read",
+                    granted,
+                });
+                defer self.allocator.free(msg);
+                try self.historyText(msg, false);
+            }
+            return;
+        }
+        if (std.mem.startsWith(u8, trimmed, "remove ")) {
+            var path_part = std.mem.trim(u8, trimmed["remove ".len..], " \t");
+            var save = false;
+            if (std.mem.endsWith(u8, path_part, " --save")) {
+                save = true;
+                path_part = std.mem.trimEnd(u8, path_part[0 .. path_part.len - " --save".len], " \t");
+            } else if (std.mem.startsWith(u8, path_part, "--save ")) {
+                save = true;
+                path_part = std.mem.trimStart(u8, path_part["--save ".len..], " \t");
+            }
+            if (path_part.len == 0) {
+                try self.historyText("Usage: /sandbox remove <path> [--save]\n", false);
+                return;
+            }
+            const canonical_dir = h.resolveGrantDirectory(self.allocator, path_part, true) catch try self.allocator.dupe(u8, path_part);
+            defer self.allocator.free(canonical_dir);
+            const removed_live = try h.revokeSandboxPath(canonical_dir);
+            if (save) {
+                const res = try manage.removeSandboxExtraPath(self.allocator, self.io, h.host_cwd, h.environ, canonical_dir);
+                defer self.allocator.free(res.settings_path);
+                const msg = if (removed_live or res.removed)
+                    try std.fmt.allocPrint(self.allocator, "Removed `{s}` from sandbox paths (updated {s}).\n", .{ canonical_dir, res.settings_path })
+                else
+                    try std.fmt.allocPrint(self.allocator, "Path `{s}` was not in extra sandbox paths.\n", .{canonical_dir});
+                defer self.allocator.free(msg);
+                try self.historyText(msg, false);
+            } else {
+                const msg = if (removed_live)
+                    try std.fmt.allocPrint(self.allocator, "Removed `{s}` from this session's extra sandbox paths.\n", .{canonical_dir})
+                else
+                    try std.fmt.allocPrint(self.allocator, "Path `{s}` was not in this session's extra sandbox paths.\n", .{canonical_dir});
+                defer self.allocator.free(msg);
+                try self.historyText(msg, false);
+            }
+            return;
+        }
+        try self.historyText("Usage: /sandbox [status]\n       /sandbox allow <read|write> <path> [--save]\n       /sandbox remove <path> [--save]\n", false);
     }
 
     fn detachBashErased(context: *anyopaque) bool {

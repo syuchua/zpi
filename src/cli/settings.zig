@@ -50,6 +50,7 @@ pub const Settings = struct {
     sandbox_mode: ?zpi.sandbox.Mode = null,
     sandbox_network: ?zpi.sandbox.Network = null,
     sandbox_required: bool = false,
+    sandbox_extra_read_paths: []const []const u8 = &.{},
     sandbox_extra_write_paths: []const []const u8 = &.{},
     image_paste_max_bytes: usize = 2 * 1024 * 1024,
     default_thinking_level: ?zpi.model.ThinkingLevel = null,
@@ -109,6 +110,13 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, launch_cwd: []const u8, en
         const base = std.fs.path.dirname(settings_path) orelse launch_cwd;
         if (settings.audit_log) |value| settings.audit_log = try resolveSettingPath(allocator, base, env, value);
         if (settings.security_policy) |value| settings.security_policy = try resolveSettingPath(allocator, base, env, value);
+        if (settings.sandbox_extra_read_paths.len > 0) {
+            const resolved_reads = try allocator.alloc([]const u8, settings.sandbox_extra_read_paths.len);
+            for (settings.sandbox_extra_read_paths, resolved_reads) |value, *dst| {
+                dst.* = try resolveSettingPath(allocator, base, env, value);
+            }
+            settings.sandbox_extra_read_paths = resolved_reads;
+        }
         if (settings.sandbox_extra_write_paths.len > 0) {
             const resolved_paths = try allocator.alloc([]const u8, settings.sandbox_extra_write_paths.len);
             for (settings.sandbox_extra_write_paths, resolved_paths) |value, *dst| {
@@ -159,7 +167,7 @@ fn resolveSettingPath(a: std.mem.Allocator, base: []const u8, env: *const std.pr
     return std.fs.path.resolveAlloc(a, &.{ base, value });
 }
 
-fn settingsFilePath(allocator: std.mem.Allocator, launch_cwd: []const u8, env: *const std.process.Environ.Map) !?[]const u8 {
+pub fn settingsFilePath(allocator: std.mem.Allocator, launch_cwd: []const u8, env: *const std.process.Environ.Map) !?[]const u8 {
     if (env.get("PI_CODING_AGENT_DIR")) |agent_dir| {
         if (agent_dir.len > 0) {
             if (std.mem.indexOfScalar(u8, agent_dir, 0) != null or !std.unicode.utf8ValidateSlice(agent_dir)) return error.InvalidAgentDirectory;
@@ -216,6 +224,15 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
     if (obj.get("sandboxRequired")) |v| {
         if (v != .bool) return error.InvalidSettings;
         out.sandbox_required = v.bool;
+    }
+    if (obj.get("sandboxExtraReadPaths")) |v| {
+        if (v != .array or v.array.items.len > 32) return error.InvalidSettings;
+        var list = try allocator.alloc([]const u8, v.array.items.len);
+        for (v.array.items, 0..) |item, i| {
+            if (item != .string or item.string.len == 0 or std.mem.indexOfScalar(u8, item.string, 0) != null or !std.unicode.utf8ValidateSlice(item.string)) return error.InvalidSettings;
+            list[i] = item.string;
+        }
+        out.sandbox_extra_read_paths = list;
     }
     if (obj.get("sandboxExtraWritePaths")) |v| {
         if (v != .array or v.array.items.len > 32) return error.InvalidSettings;

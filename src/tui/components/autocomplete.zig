@@ -39,6 +39,8 @@ pub const builtin_commands = [_]BuiltinCommandDesc{
     .{ .name = "/logout", .description = "Remove stored OAuth login" },
     .{ .name = "/auth", .description = "Show provider auth & OAuth status" },
     .{ .name = "/security", .description = "Show active security and sandbox settings" },
+    .{ .name = "/sandbox", .description = "Inspect or allow/remove extra sandbox paths (/sandbox allow <read|write> <dir> [--save])" },
+    .{ .name = "/settings", .description = "Show active Zpi settings and config path" },
     .{ .name = "/thinking", .description = "Set thinking level" },
     .{ .name = "/theme", .description = "Switch TUI theme (/theme [amber|default|nord|catppuccin] [--save])" },
     .{ .name = "/plugins", .description = "Show loaded plugins, hooks, and commands" },

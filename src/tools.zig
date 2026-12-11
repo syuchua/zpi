@@ -9,6 +9,16 @@ const web_search = @import("web_search");
 const bg_tasks = @import("bg_tasks");
 const sandbox_mod = @import("sandbox");
 
+pub const PathAccessCallback = *const fn (
+    context: *anyopaque,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    tool_name: []const u8,
+    target_path: []const u8,
+    write_access: bool,
+    cancel: ?agent.model.Cancel,
+) anyerror!bool;
+
 pub const Options = struct {
     temp_dir: []const u8 = "/tmp",
     allow_loopback_web_fetch: bool = false,
@@ -91,6 +101,16 @@ pub const ToolSet = struct {
         alloc.destroy(self.web_fetch_store);
         self.arena.deinit();
     }
+
+    pub fn setPathAccessCallback(self: *ToolSet, ctx: ?*anyopaque, cb: ?PathAccessCallback) void {
+        self.runtime_ctx.path_access_ctx = ctx;
+        self.runtime_ctx.request_path_access = cb;
+    }
+
+    pub fn updateSandbox(self: *ToolSet, sb: sandbox_mod.Config) void {
+        self.runtime_ctx.sandbox = sb;
+        if (self.bg_manager) |mgr| mgr.sandbox = sb;
+    }
 };
 
 const RuntimeContext = struct {
@@ -99,6 +119,8 @@ const RuntimeContext = struct {
     bg_manager: ?*bg_tasks.Manager = null,
     bash_active: std.atomic.Value(bool) = .init(false),
     detach_requested: std.atomic.Value(bool) = .init(false),
+    path_access_ctx: ?*anyopaque = null,
+    request_path_access: ?PathAccessCallback = null,
 };
 
 fn sandboxFromContext(context: ?*anyopaque) sandbox_mod.Config {
@@ -152,8 +174,23 @@ fn validate(args: std.json.Value, keys: []const []const u8) !void {
         if (!allowed) return error.UnknownArgument;
     }
 }
+fn resolveForTool(context: ?*anyopaque, ctx: agent.ToolContext, tool_name: []const u8, input: []const u8, write_access: bool) ![]u8 {
+    return sandbox_mod.resolveToolPath(ctx.allocator, ctx.io, sandboxFromContext(context), ctx.cwd, input, write_access) catch |err| {
+        if (err == error.PathOutsideWorkspace) {
+            const rt: ?*RuntimeContext = if (context) |ptr| @ptrCast(@alignCast(ptr)) else null;
+            if (rt) |r| {
+                if (r.request_path_access) |cb| {
+                    if (try cb(r.path_access_ctx.?, ctx.allocator, ctx.io, tool_name, input, write_access, ctx.cancel)) {
+                        return sandbox_mod.resolveToolPath(ctx.allocator, ctx.io, r.sandbox, ctx.cwd, input, write_access);
+                    }
+                }
+            }
+        }
+        return err;
+    };
+}
 fn resolve(context: ?*anyopaque, ctx: agent.ToolContext, input: []const u8, write_access: bool) ![]u8 {
-    return sandbox_mod.resolveToolPath(ctx.allocator, ctx.io, sandboxFromContext(context), ctx.cwd, input, write_access);
+    return resolveForTool(context, ctx, if (write_access) "write" else "read", input, write_access);
 }
 fn loadRaw(ctx: agent.ToolContext, path: []const u8) ![]u8 {
     const stat = try std.Io.Dir.cwd().statFile(ctx.io, path, .{});
@@ -174,7 +211,7 @@ fn load(ctx: agent.ToolContext, path: []const u8) ![]u8 {
 fn read(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     try validate(args, &.{ "path", "offset", "limit" });
     const raw_path = try string(args, "path");
-    const path = try resolve(context, ctx, raw_path, false);
+    const path = try resolveForTool(context, ctx, "read", raw_path, false);
     defer ctx.allocator.free(path);
     const stat = try std.Io.Dir.cwd().statFile(ctx.io, path, .{});
     if (stat.kind != .file) return error.NotRegularFile;
@@ -415,7 +452,7 @@ fn save(ctx: agent.ToolContext, path: []const u8, content: []const u8) !void {
 }
 fn write(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     try validate(args, &.{ "path", "content" });
-    const path = try resolve(context, ctx, try string(args, "path"), true);
+    const path = try resolveForTool(context, ctx, "write", try string(args, "path"), true);
     defer ctx.allocator.free(path);
     const content = try string(args, "content");
     try save(ctx, path, content);
@@ -423,7 +460,7 @@ fn write(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) any
 }
 fn edit(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     try validate(args, &.{ "path", "oldText", "newText", "edits" });
-    const path = try resolve(context, ctx, try string(args, "path"), true);
+    const path = try resolveForTool(context, ctx, "edit", try string(args, "path"), true);
     defer ctx.allocator.free(path);
     const content = try load(ctx, path);
     var entries: std.ArrayList(replacements.Edit) = .empty;
@@ -501,7 +538,7 @@ fn grep(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
     try validate(args, &.{ "pattern", "path", "glob", "ignoreCase", "literal", "context", "limit" });
     const pattern = try string(args, "pattern");
     const path = if (args.object.get("path") != null) try string(args, "path") else ".";
-    const resolved = try resolve(context, ctx, path, false);
+    const resolved = try resolveForTool(context, ctx, "grep", path, false);
     defer ctx.allocator.free(resolved);
     const glob = if (args.object.get("glob") != null) try string(args, "glob") else null;
     const ignore_case = if (args.object.get("ignoreCase")) |v| switch (v) {
@@ -525,7 +562,7 @@ fn find(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
     try validate(args, &.{ "pattern", "path", "limit" });
     const pattern = try string(args, "pattern");
     const path = if (args.object.get("path") != null) try string(args, "path") else ".";
-    const resolved = try resolve(context, ctx, path, false);
+    const resolved = try resolveForTool(context, ctx, "find", path, false);
     defer ctx.allocator.free(resolved);
     const limit = @min(try positive(args, "limit", 1000), 100000);
     const result = try search.find(ctx.allocator, ctx.io, .{ .pattern = pattern, .path = resolved, .limit = limit, .sandbox = sandboxFromContext(context) });
@@ -534,7 +571,7 @@ fn find(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
 fn ls(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     try validate(args, &.{ "path", "limit" });
     const path = if (args.object.get("path") != null) try string(args, "path") else ".";
-    const resolved = try resolve(context, ctx, path, false);
+    const resolved = try resolveForTool(context, ctx, "ls", path, false);
     defer ctx.allocator.free(resolved);
     const limit = @min(try positive(args, "limit", 500), 100000);
     const result = try search.ls(ctx.allocator, ctx.io, .{ .path = resolved, .limit = limit, .sandbox = sandboxFromContext(context) });
@@ -1009,11 +1046,18 @@ fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, 
         acc.tail.deinit(ctx.allocator);
     }
 
+    const sandbox_hint = if (!waited.success() and sb.isConfined() and
+        (std.mem.indexOf(u8, text_out, "Operation not permitted") != null or
+            std.mem.indexOf(u8, text_out, "Read-only file system") != null))
+        "\n[Sandbox hint: accessing paths outside the workspace and /tmp is restricted. Call a file tool (read/ls/write/edit) on the target path to trigger an interactive access prompt, or ask the user to run `/sandbox allow <read|write> <dir> --save`.]"
+    else
+        "";
+
     return .{
         .text = if (status) |code|
-            if (code == 0) try ctx.allocator.dupe(u8, text_out) else try std.fmt.allocPrint(ctx.allocator, "{s}\n\nCommand exited with code {d}", .{ text_out, code })
+            if (code == 0) try ctx.allocator.dupe(u8, text_out) else try std.fmt.allocPrint(ctx.allocator, "{s}\n\nCommand exited with code {d}{s}", .{ text_out, code, sandbox_hint })
         else
-            try std.fmt.allocPrint(ctx.allocator, "{s}\n\nCommand terminated without an exit code", .{text_out}),
+            try std.fmt.allocPrint(ctx.allocator, "{s}\n\nCommand terminated without an exit code{s}", .{ text_out, sandbox_hint }),
         .details = details,
         .is_error = !waited.success(),
     };
