@@ -4,6 +4,9 @@ const openai = @import("openai");
 
 const Capture = struct {
     text: std.ArrayList(u8) = .empty,
+    thinking: std.ArrayList(u8) = .empty,
+    thinking_blocks: std.ArrayList(u8) = .empty,
+    thinking_block_count: usize = 0,
     calls: usize = 0,
     starts: usize = 0,
     fragments_before_start: usize = 0,
@@ -23,6 +26,11 @@ const Capture = struct {
         switch (event) {
             .start => self.starts += 1,
             .text_delta => |text| try self.text.appendSlice(std.testing.allocator, text),
+            .thinking_delta => |text| try self.thinking.appendSlice(std.testing.allocator, text),
+            .thinking_block => |block| {
+                self.thinking_block_count += 1;
+                try self.thinking_blocks.appendSlice(std.testing.allocator, block.text);
+            },
             .tool_call_end => |call| {
                 self.calls += 1;
                 self.rejected = call.call.arguments_error != null;
@@ -51,6 +59,8 @@ const Capture = struct {
     }
     fn deinit(self: *Capture) void {
         self.text.deinit(std.testing.allocator);
+        self.thinking.deinit(std.testing.allocator);
+        self.thinking_blocks.deinit(std.testing.allocator);
         self.fragments.deinit(std.testing.allocator);
     }
 };
@@ -651,4 +661,51 @@ test "OpenAI Chat Completions encodes reasoning_effort only when thinking_level 
     var max_parsed = try std.json.parseFromSlice(std.json.Value, a, max_body, .{});
     defer max_parsed.deinit();
     try std.testing.expectEqualStrings("high", max_parsed.value.object.get("reasoning_effort").?.string);
+}
+
+test "stream decoder accepts reasoning field aliases and emits one durable thinking block" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"first\"}}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" second\"}}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_text\":\" third\"}}]}");
+    // Some gateways mirror the same delta under several names; it must render once.
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" fourth\",\"reasoning\":\" fourth\"}}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}");
+    try decoder.feed("[DONE]");
+    try std.testing.expectEqualStrings("first second third fourth", capture.thinking.items);
+    try std.testing.expectEqual(@as(usize, 1), capture.thinking_block_count);
+    try std.testing.expectEqualStrings("first second third fourth", capture.thinking_blocks.items);
+    try std.testing.expectEqualStrings("answer", capture.text.items);
+    try std.testing.expectEqual(model.StopReason.stop, capture.reason.?);
+}
+
+test "stream decoder rejects non-string reasoning fields" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try std.testing.expectError(error.InvalidResponse, decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":{\"text\":\"nested\"}}}]}"));
+}
+
+test "OpenAI Chat Completions omits unsigned reasoning during replay" {
+    const a = std.testing.allocator;
+    const messages = [_]model.Message{.{ .role = .assistant, .content = &.{
+        .{ .thinking = .{ .text = "private thought" } },
+        .{ .text = "answer" },
+    } }};
+    const body = try openai.encodeRequest(a, .{
+        .endpoint = "http://127.0.0.1/v1/chat/completions",
+        .model_id = "m",
+        .api_key = "",
+    }, &messages, &.{});
+    defer a.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const message = parsed.value.object.get("messages").?.array.items[0];
+    try std.testing.expectEqualStrings("answer", message.object.get("content").?.string);
+    try std.testing.expect(message.object.get("reasoning") == null);
+    try std.testing.expect(message.object.get("reasoning_content") == null);
 }

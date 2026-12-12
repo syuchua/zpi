@@ -140,13 +140,26 @@ test "Responses request encodes a user image as input_image data URL" {
     try std.testing.expectEqualStrings("auto", content[1].object.get("detail").?.string);
 }
 
-test "responses request rejects unsupported thinking content and missing tool_call_id" {
+test "responses request omits unsigned thinking and rejects unsupported content" {
     const a = std.testing.allocator;
     try std.testing.expectError(error.InvalidImageSize, openai_responses.encodeRequest(a, .{ .endpoint = "http://127.0.0.1/", .model_id = "m", .api_key = "" }, &.{
         .{ .role = .user, .content = &.{.{ .image = .{ .bytes = "", .mime_type = "image/png" } }} },
     }, &.{}));
+    const unsigned = try openai_responses.encodeRequest(a, .{ .endpoint = "http://127.0.0.1/", .model_id = "m", .api_key = "" }, &.{
+        .{ .role = .assistant, .content = &.{
+            .{ .thinking = .{ .text = "hmm" } },
+            .{ .text = "answer" },
+        } },
+    }, &.{});
+    defer a.free(unsigned);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, unsigned, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), input.len);
+    try std.testing.expectEqualStrings("message", input[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("answer", input[0].object.get("content").?.array.items[0].object.get("text").?.string);
     try std.testing.expectError(error.UnsupportedContent, openai_responses.encodeRequest(a, .{ .endpoint = "http://127.0.0.1/", .model_id = "m", .api_key = "" }, &.{
-        .{ .role = .assistant, .content = &.{.{ .thinking = .{ .text = "hmm" } }} },
+        .{ .role = .user, .content = &.{.{ .thinking = .{ .text = "hmm" } }} },
     }, &.{}));
     try std.testing.expectError(error.MissingToolCallId, openai_responses.encodeRequest(a, .{ .endpoint = "http://127.0.0.1/", .model_id = "m", .api_key = "" }, &.{
         .{ .role = .tool_result, .content = &.{.{ .text = "x" }} },

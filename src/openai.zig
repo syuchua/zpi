@@ -221,7 +221,11 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
                 try calls.append(allocator, call);
             },
             .image => has_image = true,
-            .thinking => return error.UnsupportedContent,
+            // Chat Completions reasoning is plain text without a replay
+            // signature. Keep it in the transcript for display, but do not
+            // send it back: providers either ignore it or reject the field.
+            // Signed/encrypted blocks belong to other adapters.
+            .thinking => {},
         };
         if (has_image and message.role != .user and message.role != .tool_result) return error.InvalidImageRole;
         try json.objectField("content");
@@ -352,6 +356,7 @@ pub const Decoder = struct {
     allocator: std.mem.Allocator,
     sink: model.EventSink,
     calls: std.ArrayList(PendingCall) = .empty,
+    thinking: std.ArrayList(u8) = .empty,
     started: bool = false,
     done: bool = false,
     failed: bool = false,
@@ -365,6 +370,7 @@ pub const Decoder = struct {
     pub fn deinit(self: *Decoder) void {
         for (self.calls.items) |*call| call.deinit(self.allocator);
         self.calls.deinit(self.allocator);
+        self.thinking.deinit(self.allocator);
     }
     pub fn sseSink(self: *Decoder) sse.Sink {
         return .{ .context = self, .emit = onSse };
@@ -389,6 +395,7 @@ pub const Decoder = struct {
                 break :reason if (self.calls.items.len > 0) .tool_use else .stop;
             };
             if (!self.started) return error.EmptyResponse;
+            if (self.thinking.items.len > 0) try self.emit(.{ .thinking_block = .{ .text = self.thinking.items } });
             if (reason == .error_response) {
                 // A failed response can contain partial calls. End the stream
                 // without exposing them for dispatch.
@@ -462,7 +469,7 @@ pub const Decoder = struct {
                 if (choice.object.get("finish_reason")) |finish| {
                     if (finish != .null and (finish != .string or parseFinish(finish.string) != self.finish_reason.?)) return error.DataAfterFinish;
                 }
-                for ([_][]const u8{ "content", "reasoning_content", "tool_calls" }) |key| {
+                for ([_][]const u8{ "content", "reasoning_content", "reasoning", "reasoning_text", "tool_calls" }) |key| {
                     if (delta.object.get(key)) |v| {
                         if (v != .null) return error.DataAfterFinish;
                     }
@@ -472,8 +479,11 @@ pub const Decoder = struct {
             if (delta.object.get("content")) |content| {
                 if (content == .string) try self.emit(.{ .text_delta = content.string }) else if (content != .null) return error.InvalidResponse;
             }
-            if (delta.object.get("reasoning_content")) |thinking| {
-                if (thinking == .string) try self.emit(.{ .thinking_delta = thinking.string }) else if (thinking != .null) return error.InvalidResponse;
+            if (try reasoningDelta(delta)) |thinking| {
+                // Chat Completions has no replayable signature for plain text
+                // reasoning. Keep the full block so it survives session resume.
+                try self.thinking.appendSlice(self.allocator, thinking);
+                try self.emit(.{ .thinking_delta = thinking });
             }
             if (delta.object.get("tool_calls")) |calls| {
                 if (calls != .array) return error.InvalidResponse;
@@ -530,6 +540,20 @@ pub const Decoder = struct {
     }
 };
 
+fn reasoningDelta(delta: std.json.Value) !?[]const u8 {
+    // OpenAI-compatible servers disagree on the field name (`reasoning_content`
+    // from DeepSeek/llama.cpp, `reasoning` from OpenRouter-style gateways and
+    // some proxies, `reasoning_text` from a few others). Use the first
+    // non-empty field so a server that mirrors the same text in several fields
+    // never renders it twice.
+    for ([_][]const u8{ "reasoning_content", "reasoning", "reasoning_text" }) |key| {
+        const value = delta.object.get(key) orelse continue;
+        if (value == .null) continue;
+        if (value != .string) return error.InvalidResponse;
+        if (value.string.len > 0) return value.string;
+    }
+    return null;
+}
 fn appendBounded(allocator: std.mem.Allocator, list: *std.ArrayList(u8), value: []const u8) !void {
     if (list.items.len > 1024 * 1024 or value.len > 1024 * 1024 - list.items.len) return error.ToolCallTooLarge;
     try list.appendSlice(allocator, value);

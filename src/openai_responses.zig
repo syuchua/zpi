@@ -313,8 +313,12 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
                         try json.endObject();
                     },
                     .thinking => |thinking| {
-                        const enc = thinking.encrypted_content orelse return error.UnsupportedContent;
-                        if (enc.len == 0) return error.UnsupportedContent;
+                        // Only encrypted reasoning can be replayed against a
+                        // stateless Response. Plain text reasoning may come
+                        // from an OpenAI-compatible provider after a model
+                        // switch; keep it for display and skip it here.
+                        const enc = thinking.encrypted_content orelse continue;
+                        if (enc.len == 0) continue;
                         try json.beginObject();
                         try json.objectField("type");
                         try json.write("reasoning");
