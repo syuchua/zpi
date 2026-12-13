@@ -50,8 +50,20 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.5.1 — Multimodal Plugin Images &amp; <code>zpi-browser</code> Support</h2>
+          <h2>v0.5.2 — Floating Modals, Live <code>/sandbox</code> Toggle &amp; Image Pruning</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li><strong>Floating Modals &amp; Bottom Sheets</strong>: Replaced fullscreen dialog blanking with composited centered floating modals (<code>/help</code>, <code>/hotkeys</code> over dimmed transcript) and contextual bottom sheets (<code>ask_user</code>, permission &amp; path approvals anchored above a steady footer with full-brightness conversation above).</li>
+          <li><strong>Live <code>/sandbox</code> Toggle, One-Shot Unsandboxed <code>bash</code> &amp; TTY <code>!sudo</code></strong>: Switch confinement live with <code>/sandbox off|on|mode &lt;mode&gt; [--save]</code> (paired with a red <code>▲ sandbox:off</code> footer warning), approve single unsandboxed <code>bash</code> commands interactively, and run <code>!sudo</code> / <code>!ssh</code> / <code>!tty</code> directly on your host TTY.</li>
+          <li><strong>Multimodal Image Sliding-Window Pruning</strong>: Retains the most recent <code>3</code> images (configurable via <code>observationMasking.keepRecentImages</code>) while replacing older screenshots with compact text notes to protect context and prompt cache.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.5.1 — Multimodal Plugin Images &amp; <code>zpi-browser</code> Support</h2>
+          <span class="release-badge">2026-12-13</span>
         </div>
         <ul>
           <li><strong>Plugin Multimodal Image Return</strong>: Native &amp; Node worker plugins can now return validated base64 PNG/JPEG/WebP/GIF images directly into vision-capable model turns (with magic-byte validation and 4 MiB framing).</li>
