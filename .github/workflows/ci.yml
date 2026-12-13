@@ -88,14 +88,26 @@ jobs:
 
       - name: Provision macOS search dependencies
         if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
-          for tool in ripgrep fd; do
-            if ! brew list --versions "$tool"; then brew install --force-bottle "$tool" || brew install "$tool"; fi
-          done
+          arch="$(uname -m)"
+          if [ "$arch" = "arm64" ]; then target="aarch64-apple-darwin"; else target="x86_64-apple-darwin"; fi
+          bin_dir="$RUNNER_TEMP/search-bin"
+          mkdir -p "$bin_dir"
+          if ! command -v rg >/dev/null 2>&1; then
+            rg_tar="$RUNNER_TEMP/rg.tar.gz"
+            curl -fsSL --retry 3 --max-time 60 "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-${target}.tar.gz" -o "$rg_tar"
+            tar -xzf "$rg_tar" -C "$RUNNER_TEMP"
+            cp "$RUNNER_TEMP/ripgrep-16.0.0-${target}/rg" "$bin_dir/rg"
+            chmod +x "$bin_dir/rg"
+          fi
+          if ! command -v fd >/dev/null 2>&1; then
+            fd_tar="$RUNNER_TEMP/fd.tar.gz"
+            curl -fsSL --retry 3 --max-time 60 "https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-${target}.tar.gz" -o "$fd_tar"
+            tar -xzf "$fd_tar" -C "$RUNNER_TEMP"
+            cp "$RUNNER_TEMP/fd-v10.5.2-${target}/fd" "$bin_dir/fd"
+            chmod +x "$bin_dir/fd"
+          fi
+          printf '%s\n' "$bin_dir" >> "$GITHUB_PATH"
 
       - name: Prepare real pi SDK fixtures
         run: |
