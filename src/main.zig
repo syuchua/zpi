@@ -1056,19 +1056,40 @@ const CliAdapter = struct {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness orelse return .{};
         const status = h.statusSummary();
+        const cost_cfg = h.modelCost();
         self.status_mutex.lockUncancelable(self.io);
         const tokens = self.cached_tokens;
         const in_tok = self.committed_in_tokens +| self.req_in_tokens;
         const out_tok = self.committed_out_tokens +| self.req_out_tokens;
+        const cr_tok = self.committed_cache_read_tokens +| self.req_cache_read_tokens;
+        const cw_tok = self.committed_cache_write_tokens +| self.req_cache_write_tokens;
         const expanded = self.expanded_details;
         self.status_mutex.unlock(self.io);
+        const sub = h.subagentUsageSummary();
+        const comp = h.compactionUsageSummary();
+        const all_in = in_tok +| sub.usage.input_tokens +| comp.usage.input_tokens;
+        const all_out = out_tok +| sub.usage.output_tokens +| comp.usage.output_tokens;
+        const all_cr = cr_tok +| sub.usage.cache_read_tokens +| comp.usage.cache_read_tokens;
+        const all_cw = cw_tok +| sub.usage.cache_write_tokens +| comp.usage.cache_write_tokens;
+        const hit_pct: ?u8 = if (harness.ModelCost.cacheHitPercent(status.api, all_in, all_cr, all_cw)) |pct|
+            @intFromFloat(@min(100.0, @max(0.0, @round(pct))))
+        else
+            null;
+        const est_usd: ?f64 = if (cost_cfg) |pricing|
+            if (!pricing.isZero()) pricing.estimateUsdForApi(status.api, all_in, all_out, all_cr, all_cw) else null
+        else
+            null;
+        const cm_stats = h.contextModeStats();
         var info = tui.components.chrome.FooterInfo{
             .provider = status.provider,
             .model = status.model,
             .thinking_level = @tagName(status.thinking_level),
             .cwd = status.cwd,
-            .input_tokens = in_tok,
-            .output_tokens = out_tok,
+            .input_tokens = all_in,
+            .output_tokens = all_out,
+            .cache_hit_pct = hit_pct,
+            .estimated_cost_usd = est_usd,
+            .context_saved_tokens = cm_stats.tokens_saved_estimate,
             .context_tokens = tokens,
             .context_window = status.context_window,
             .steering_count = h.steeringCount(),
@@ -1808,13 +1829,22 @@ const CliAdapter = struct {
         const cache_r = main_cr +| sub.usage.cache_read_tokens +| comp.usage.cache_read_tokens;
         const cache_w = main_cw +| sub.usage.cache_write_tokens +| comp.usage.cache_write_tokens;
         const reqs = main_reqs +| sub.requests +| comp.requests;
-        const total_tok = in_tok +| out_tok +| cache_r +| cache_w;
+        const total_tok: u64 = switch (summary.api) {
+            .anthropic_messages => in_tok +| out_tok +| cache_r +| cache_w,
+            .openai_completions, .openai_responses, .gemini_generate_content => in_tok +| out_tok,
+        };
+        const hit_pct = harness.ModelCost.cacheHitPercent(summary.api, in_tok, cache_r, cache_w);
+        const cm_stats = h.contextModeStats();
 
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
-        try buf.print(self.allocator, "Usage & Cost\n\nModel: {s}/{s}\nRequests: {d}\nInput tokens: {d}\nOutput tokens: {d}\n", .{ summary.provider, summary.model, reqs, in_tok, out_tok });
+        try buf.print(self.allocator, "Usage, Cache & Cost\n\nModel: {s}/{s} ({s})\nRequests: {d}\nInput tokens: {d}\nOutput tokens: {d}\n", .{ summary.provider, summary.model, summary.api.label(), reqs, in_tok, out_tok });
         if (cache_r > 0 or cache_w > 0) {
-            try buf.print(self.allocator, "Cache read: {d}\nCache write: {d}\n", .{ cache_r, cache_w });
+            if (hit_pct) |pct| {
+                try buf.print(self.allocator, "Prompt cache: {d:.1}% hit rate (read {d}, write {d})\n", .{ pct, cache_r, cache_w });
+            } else {
+                try buf.print(self.allocator, "Cache read: {d}\nCache write: {d}\n", .{ cache_r, cache_w });
+            }
         }
         if (sub.requests > 0) {
             try buf.print(self.allocator, "Subagents: {d} request(s) ({d} in / {d} out tokens)\n", .{ sub.requests, sub.usage.input_tokens, sub.usage.output_tokens });
@@ -1824,10 +1854,42 @@ const CliAdapter = struct {
         }
         try buf.print(self.allocator, "Total tokens: {d}\n", .{total_tok});
         if (cost_cfg) |pricing| {
-            const usd = pricing.estimateUsd(in_tok, out_tok, cache_r, cache_w);
-            try buf.print(self.allocator, "Estimated cost: ${d:.6} (rates/1M: in=${d:.3}, out=${d:.3})\n", .{ usd, pricing.input, pricing.output });
+            const usd = pricing.estimateUsdForApi(summary.api, in_tok, out_tok, cache_r, cache_w);
+            try buf.print(self.allocator, "Estimated cost: ${d:.6} (rates/1M: in=${d:.3}, out=${d:.3}", .{ usd, pricing.input, pricing.output });
+            if (pricing.cache_read > 0) try buf.print(self.allocator, ", cache_r=${d:.3}", .{pricing.cache_read});
+            if (pricing.cache_write > 0) try buf.print(self.allocator, ", cache_w=${d:.3}", .{pricing.cache_write});
+            try buf.appendSlice(self.allocator, ")\n");
+            if (cache_r > 0) {
+                const sav = pricing.estimateCacheSavingsUsd(cache_r, cache_w);
+                if (sav.gross_usd > 0) {
+                    try buf.print(self.allocator, "Cache savings: ~${d:.6} net (gross read savings ${d:.6})\n", .{ sav.net_usd, sav.gross_usd });
+                }
+            }
         } else {
             try buf.appendSlice(self.allocator, "Estimated cost: pricing not configured in models.json\n");
+        }
+        try buf.print(
+            self.allocator,
+            "\nContext Mode ({s}, threshold {d} KiB): {d} indexed ({d} active), saved ~{d} tok ({d}B -> {d}B)",
+            .{ cm_stats.mode.name(), cm_stats.threshold_bytes / 1024, cm_stats.indexed_count, cm_stats.active_entries, cm_stats.tokens_saved_estimate, cm_stats.raw_bytes_total, cm_stats.digest_bytes_total },
+        );
+        if (cost_cfg) |pricing| {
+            const cm_usd = pricing.estimateInputSavingsUsd(cm_stats.tokens_saved_estimate);
+            if (cm_usd > 0) try buf.print(self.allocator, " (~${d:.5} input saved)", .{cm_usd});
+        }
+        if (cm_stats.search_calls > 0 or cm_stats.read_calls > 0) {
+            try buf.print(self.allocator, " · {d} searches, {d} reads", .{ cm_stats.search_calls, cm_stats.read_calls });
+        }
+        try buf.append(self.allocator, '\n');
+
+        const tool_buckets = h.toolContextBreakdownAlloc(self.allocator) catch &.{};
+        defer if (tool_buckets.len > 0) self.allocator.free(tool_buckets);
+        if (tool_buckets.len > 0) {
+            try buf.appendSlice(self.allocator, "\nTop tool outputs in active context:\n");
+            const show_n = @min(tool_buckets.len, 6);
+            for (tool_buckets[0..show_n]) |tb| {
+                try buf.print(self.allocator, "  {s}: ~{d} tok ({d} call(s))\n", .{ tb.name, tb.tokens, tb.calls });
+            }
         }
         try self.historyText(buf.items, false);
     }
@@ -1859,8 +1921,52 @@ const CliAdapter = struct {
             try self.historyText(out.items, false);
             return;
         }
+        if (std.mem.startsWith(u8, arg, "mode")) {
+            const val = std.mem.trim(u8, arg["mode".len..], " \t");
+            if (val.len == 0) {
+                const st = h.contextModeStats();
+                const msg = try std.fmt.allocPrint(self.allocator, "Context Mode: {s} (threshold {d} KiB, {d} indexed, ~{d} tok saved)\nUsage: /context mode <auto|on|off>\n", .{ st.mode.name(), st.threshold_bytes / 1024, st.indexed_count, st.tokens_saved_estimate });
+                defer self.allocator.free(msg);
+                try self.historyText(msg, false);
+                return;
+            }
+            const parsed_mode = zpi.context_store.Mode.parse(val) orelse {
+                try self.historyText("Invalid Context Mode. Use: /context mode <auto|on|off>\n", false);
+                return;
+            };
+            h.setContextMode(parsed_mode);
+            const st = h.contextModeStats();
+            const msg = try std.fmt.allocPrint(self.allocator, "[context: mode set to {s} (threshold {d} KiB)]\n", .{ st.mode.name(), st.threshold_bytes / 1024 });
+            defer self.allocator.free(msg);
+            try self.historyText(msg, false);
+            return;
+        }
+        if (std.mem.eql(u8, arg, "list")) {
+            const entries = try h.listContextEntriesAlloc(self.allocator);
+            defer harness.Harness.freeContextEntries(self.allocator, entries);
+            if (entries.len == 0) {
+                try self.historyText("Context Mode index is empty.\n", false);
+                return;
+            }
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.allocator);
+            const st = h.contextModeStats();
+            try out.print(self.allocator, "Context Mode Indexed Outputs ({d} active, ~{d} tok saved):\n", .{ entries.len, st.tokens_saved_estimate });
+            for (entries) |entry| {
+                try out.print(self.allocator, "  {s}  [{s}{s}]  {d} lines · {d}B -> {d}B", .{ entry.id, entry.tool_name, if (entry.is_error) " ERR" else "", entry.line_count, entry.raw_bytes, entry.digest_bytes });
+                if (entry.hint.len > 0) try out.print(self.allocator, " · {s}", .{entry.hint});
+                try out.append(self.allocator, '\n');
+            }
+            try self.historyText(out.items, false);
+            return;
+        }
+        if (std.mem.eql(u8, arg, "clear")) {
+            h.clearContextStore();
+            try self.historyText("[context: cleared Context Mode index]\n", false);
+            return;
+        }
         if (arg.len > 0) {
-            try self.historyText("Usage: /context | /context trust [--save]\n", false);
+            try self.historyText("Usage: /context | /context mode <auto|on|off> | /context list | /context clear | /context trust [--save]\n", false);
             return;
         }
         const ctx = try h.contextSummary();
@@ -1890,6 +1996,31 @@ const CliAdapter = struct {
             "\n  User messages:    ~{d} tok ({d})\n  Assistant msgs:   ~{d} tok ({d})\n  Tool results:     ~{d} tok ({d})\n  Tool definitions: ~{d} tok ({d} enabled)\n",
             .{ b.user_tokens, b.user_messages, b.assistant_tokens, b.assistant_messages, b.tool_result_tokens, b.tool_result_messages, b.tool_definition_tokens, b.tool_count },
         );
+        const cm_stats = h.contextModeStats();
+        const om_stats = h.observationMaskingStats();
+        try buf.print(
+            self.allocator,
+            "\n  Context Mode:     {s} (threshold {d} KiB; {d} indexed, ~{d} tok saved)\n",
+            .{ cm_stats.mode.name(), cm_stats.threshold_bytes / 1024, cm_stats.indexed_count, cm_stats.tokens_saved_estimate },
+        );
+        if (om_stats.enabled) {
+            try buf.print(
+                self.allocator,
+                "  Obs. masking:     on (last turn folded {d} result(s), {d}B saved)\n",
+                .{ om_stats.masked_count, om_stats.bytes_saved },
+            );
+        }
+        const tool_buckets = h.toolContextBreakdownAlloc(self.allocator) catch &.{};
+        defer if (tool_buckets.len > 0) self.allocator.free(tool_buckets);
+        if (tool_buckets.len > 0) {
+            try buf.appendSlice(self.allocator, "  By tool:         ");
+            const show_n = @min(tool_buckets.len, 5);
+            for (tool_buckets[0..show_n], 0..) |tb, i| {
+                if (i > 0) try buf.appendSlice(self.allocator, ", ");
+                try buf.print(self.allocator, "{s} ~{d} tok ({d})", .{ tb.name, tb.tokens, tb.calls });
+            }
+            try buf.append(self.allocator, '\n');
+        }
         if (h.project_context == null) {
             const probe_rep = context_files.probe(self.io, self.allocator, h.cwd) catch null;
             if (probe_rep) |rep| {

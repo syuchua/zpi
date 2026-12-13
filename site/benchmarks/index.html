@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Benchmarks — Zpi vs Codex, Claude Code, OpenCode &amp; pi</title>
+  <meta name="description" content="Reproducible startup latency, peak RSS memory, binary footprint, 2048-message session restore, and Context Mode token savings benchmarks for Zpi vs Codex, Claude Code, OpenCode, and pi." />
+  <link rel="canonical" href="https://zpi.yuchu.me/benchmarks/" />
+  <meta property="og:site_name" content="Zpi" />
+  <meta property="og:title" content="Zpi Benchmarks — Startup, Memory, Session Restore &amp; Context Savings" />
+  <meta property="og:description" content="Same-host Apple M4 measurements comparing Zpi (Zig 0.17.0) against Codex, Claude Code, OpenCode, and pi." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://zpi.yuchu.me/benchmarks/" />
+  <meta property="og:image" content="https://zpi.yuchu.me/og-card.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://zpi.yuchu.me/og-card.png" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <div class="ambient"></div>
+  <header>
+    <div class="container nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/favicon.svg" alt="Zpi" width="30" height="30" />
+        <span>zpi</span>
+      </a>
+      <nav class="nav-links">
+        <a href="/docs/">Docs</a>
+        <a href="/benchmarks/" style="color:var(--text);">Benchmarks</a>
+        <a href="/changelog/">Changelog</a>
+        <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="btn-primary" href="/#install">Install</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="doc-hero">
+      <div class="section-kicker">Performance Engineering</div>
+      <h1>Reproducible Native Speed Benchmarks</h1>
+      <p>Same-host measurements on Apple M4 (macOS arm64, isolated temporary <code>HOME</code>, 3 warmups + 20 samples via Python <code>wait4</code>) comparing Zpi against Codex, Claude Code, OpenCode, and pi.</p>
+    </div>
+
+    <div class="doc-article" style="padding-bottom:64px;">
+      <section>
+        <h2>Startup, Peak RSS &amp; Footprint</h2>
+        <table class="doc-table">
+          <thead>
+            <tr>
+              <th>Agent</th>
+              <th>Runtime</th>
+              <th><code>--help</code> p50</th>
+              <th><code>--version</code> p50</th>
+              <th>Peak RSS</th>
+              <th>Footprint</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>zpi</strong></td>
+              <td>Zig 0.17.0 native</td>
+              <td><strong>2.8 ms</strong></td>
+              <td><strong>2.8 ms</strong></td>
+              <td><strong>2.1 MiB</strong></td>
+              <td><strong>~4.4 MB</strong></td>
+            </tr>
+            <tr>
+              <td>codex 0.174.0</td>
+              <td>Rust native*</td>
+              <td>12.5 ms</td>
+              <td>12.7 ms</td>
+              <td>~11 MiB</td>
+              <td>~238 MB</td>
+            </tr>
+            <tr>
+              <td>opencode 2.4.5</td>
+              <td>Bun compiled JS</td>
+              <td>40.9 ms</td>
+              <td>41.2 ms</td>
+              <td>~90 MiB</td>
+              <td>~150 MB</td>
+            </tr>
+            <tr>
+              <td>claude 2.1.337</td>
+              <td>Bun compiled JS</td>
+              <td>52.7 ms</td>
+              <td>51.8 ms</td>
+              <td>~95 MiB</td>
+              <td>~350 MB</td>
+            </tr>
+            <tr>
+              <td>pi 1.7.0</td>
+              <td>Node.js 24 TS/JS</td>
+              <td>137.5 ms</td>
+              <td>135.0 ms</td>
+              <td>~78 MiB</td>
+              <td>~120 MB</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>*Codex was measured directly on its underlying Rust binary; invoking through the default npm wrapper adds ~25 ms.</p>
+      </section>
+
+      <section>
+        <h2>Long-Session Restore &amp; Smoke Gate</h2>
+        <p>Every CI build verifies startup latency and long-session JSONL restore throughput via <code>scripts/bench-smoke.py</code>:</p>
+        <ul>
+          <li><strong>2,048-message JSONL session restore (<code>--mode rpc</code>)</strong>: <strong>~5.0 ms p50</strong></li>
+          <li><strong>Fullscreen TUI 50-frame render throughput</strong>: sub-millisecond diff patching with zero flicker</li>
+          <li><strong>Context Mode BM25 index &amp; search</strong>: pure-Zig in-memory indexing cuts 40–50 KiB tool dumps down to ~2 KiB digests (~90–95% context token reduction) with sub-millisecond retrieval.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>Run Locally</h2>
+<pre><code>zig build -Doptimize=ReleaseSafe
+python3 scripts/bench-smoke.py --zpi ./zig-out/bin/zpi</code></pre>
+        <p>Full benchmark methodology and raw tables are documented in <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/performance-baseline.md" target="_blank" rel="noopener">docs/spec/performance-baseline.md</a>.</p>
+      </section>
+    </div>
+
+    <footer>
+      <div class="footer-inner">
+        <div>Zpi · Native terminal coding agent written in Zig 0.17.0</div>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/docs/">Docs</a>
+          <a href="/benchmarks/">Benchmarks</a>
+          <a href="/changelog/">Changelog</a>
+          <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub</a>
+        </div>
+      </div>
+    </footer>
+  </main>
+</body>
+</html>

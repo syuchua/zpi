@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Documentation — Zpi Native Zig Coding Agent</title>
+  <meta name="description" content="Complete guide to Zpi v0.5.0: installation, Context Mode BM25 indexing, OS-sandboxed Code Mode, prompt cache & cost analytics, settings.json, OS sandboxing, MCP, and Zig plugins." />
+  <link rel="canonical" href="https://zpi.yuchu.me/docs/" />
+  <meta property="og:site_name" content="Zpi" />
+  <meta property="og:title" content="Zpi Documentation — Context Mode, Code Mode, Sandbox & Settings" />
+  <meta property="og:description" content="Learn how to configure Zpi's Context Mode, OS-sandboxed Code Mode, prompt cache analytics, settings.json, MCP servers, and zero-Node Zig plugins." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://zpi.yuchu.me/docs/" />
+  <meta property="og:image" content="https://zpi.yuchu.me/og-card.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://zpi.yuchu.me/og-card.png" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <div class="ambient"></div>
+  <header>
+    <div class="container nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/favicon.svg" alt="Zpi" width="30" height="30" />
+        <span>zpi</span>
+      </a>
+      <nav class="nav-links">
+        <a href="/docs/" style="color:var(--text);">Docs</a>
+        <a href="/benchmarks/">Benchmarks</a>
+        <a href="/changelog/">Changelog</a>
+        <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="btn-primary" href="/#install">Install</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="doc-hero">
+      <div class="section-kicker">Zpi v0.5.0 Documentation</div>
+      <h1>Architecture, Modes &amp; Configuration</h1>
+      <p>Everything you need to run Zpi as a fast, sandboxed daily coding agent—covering Context Mode, Code Mode, prompt cache cost tracking, <code>settings.json</code>, and pure-Zig plugins.</p>
+    </div>
+
+    <div class="doc-grid">
+      <aside class="doc-toc">
+        <div class="doc-toc-title">On this page</div>
+        <a href="#install">Installation &amp; Setup</a>
+        <a href="#context-mode">Context Mode (BM25)</a>
+        <a href="#code-mode">Code Mode (code_exec)</a>
+        <a href="#analytics">Token &amp; Cache Analytics</a>
+        <a href="#sandbox">OS Sandbox &amp; Security</a>
+        <a href="#settings">settings.json Reference</a>
+        <a href="#plugins">Official Zig Plugins</a>
+      </aside>
+
+      <article class="doc-article">
+        <section id="install">
+          <h2>Installation &amp; First Run</h2>
+          <p>Zpi ships as a single SHA-256 verified native binary for macOS (arm64/x64) and Linux (x64/arm64, glibc &amp; static musl) with zero Node.js or Python runtime dependencies.</p>
+<pre><code># Shell installer (auto-detects OS/arch &amp; verifies SHA-256)
+curl -fsSL https://zpi.yuchu.me/install.sh | bash
+
+# Homebrew (macOS &amp; Linux)
+brew install syuchua/tap/zpi
+
+# Interactive setup wizard + environment diagnostics
+zpi init
+zpi doctor &amp;&amp; zpi</code></pre>
+        </section>
+
+        <section id="context-mode">
+          <h2>Context Mode (Off-Context BM25 Indexing)</h2>
+          <p>Bulky tool outputs (test suites, compiler logs, wide <code>grep</code> hits, web fetches, or MCP responses) normally flood the context window or get blindly truncated. Zpi's built-in <strong>Context Mode</strong> indexes large outputs in a pure-Zig session store with an <code>O(1)</code> line-offset index and BM25 + substring search engine.</p>
+          <ul>
+            <li><strong>Compact Signal-Preserving Digest</strong>: Replaces outputs above the threshold (<code>16 KiB</code> in <code>auto</code>, <code>4 KiB</code> in <code>on</code>) with a ~2 KiB digest containing extracted error/signal lines with exact line numbers, UTF-8-safe head/tail previews, and a <code>ctx_N</code> handle.</li>
+            <li><strong>On-Demand Retrieval</strong>: The model calls <code>context_search(query, id?)</code> for BM25/CJK/hex snippet search or <code>context_read(id?, startLine?, limit?)</code> for exact line pagination.</li>
+            <li><strong>Live TUI Controls</strong>: Run <code>/context</code>, <code>/context mode &lt;auto|on|off&gt;</code>, <code>/context list</code>, or <code>/context clear</code> anytime.</li>
+          </ul>
+        </section>
+
+        <section id="code-mode">
+          <h2>Code Mode (OS-Sandboxed <code>code_exec</code>)</h2>
+          <p><strong>Code Mode</strong> lets the agent execute Python 3, JavaScript (Node), or POSIX shell scripts directly inside Zpi's Seatbelt / Landlock / <code>bwrap</code> sandbox to batch, filter, and aggregate data in one turn—returning only the compact final summary to the LLM context.</p>
+<pre><code>import zpi
+
+# Call read-only, Context Mode, and authorized MCP tools programmatically
+hits = zpi.call("grep", pattern="TODO", path="src")
+diag = zpi.call("context_search", id="ctx_1", query="timeout")
+print(f"TODOs={len(hits.splitlines())}, diag_found={bool(diag)}")</code></pre>
+          <p>The <code>zpi</code> bridge operates over a per-run 64-bit random-nonce stdio framing protocol—requiring <strong>zero sockets or open ports</strong>—so it works seamlessly even when <code>sandboxNetwork: "off"</code>. Every bridged tool call passes through schema validation, security policy checks, shell hooks, and audit logging.</p>
+        </section>
+
+        <section id="analytics">
+          <h2>Token, Prompt Cache &amp; Cost Analytics</h2>
+          <p>Run <code>/cost</code> or <code>/stats</code> (and watch the live TUI footer) for real-time efficiency metrics:</p>
+          <ul>
+            <li><strong>Provider-Accurate Costing</strong>: Separates Anthropic's additive cache billing from OpenAI/Gemini inclusive <code>input_tokens</code> so cached reads are never double-counted.</li>
+            <li><strong>Cache Hit Rate &amp; Savings</strong>: Displays session prompt cache hit percentage alongside gross and net USD saved.</li>
+            <li><strong>Context Mode &amp; Tool Breakdown</strong>: Shows indexed outputs, estimated tokens and dollars saved by Context Mode, and the top tool consumers in active context.</li>
+          </ul>
+        </section>
+
+        <section id="sandbox">
+          <h2>OS Sandbox &amp; External Path Grants</h2>
+          <p>By default, Zpi confines shell and script execution to <code>workspace-write</code> (plus <code>/tmp</code>) using macOS Seatbelt or Linux Landlock/<code>bwrap</code>. When a file tool accesses a directory outside the workspace in interactive TUI mode, Zpi prompts with a framed approval modal offering a one-time grant or persistent save to <code>sandboxExtraReadPaths</code> / <code>sandboxExtraWritePaths</code> in <code>settings.json</code>.</p>
+          <p>Manage paths live with <code>/sandbox</code>, <code>/sandbox allow &lt;read|write&gt; &lt;path&gt; [--save]</code>, and <code>/sandbox remove &lt;path&gt; [--save]</code>. Use <code>--security secure</code> for strict read/network/env confinement with <code>[y/s/a/N]</code> approval rules.</p>
+        </section>
+
+        <section id="settings">
+          <h2><code>settings.json</code> Quick Reference</h2>
+<pre><code>{
+  "defaultProvider": "anthropic",
+  "defaultModel": "claude-sonnet-4-6",
+  "theme": "amber",
+  "contextMode": { "mode": "auto", "thresholdBytes": 16384 },
+  "compaction": { "enabled": true, "reserveTokens": 16384 },
+  "subagentIsolation": "auto",
+  "sandboxExtraReadPaths": [],
+  "sandboxExtraWritePaths": []
+}</code></pre>
+          <p>Inspect active configuration live in the TUI via <code>/settings</code>. Full schema documentation lives in <a href="https://github.com/syuchua/zpi/blob/main/docs/settings.md" target="_blank" rel="noopener">docs/settings.md</a>.</p>
+        </section>
+
+        <section id="plugins">
+          <h2>Official Pure-Zig Plugins</h2>
+          <table class="doc-table">
+            <thead>
+              <tr><th>Plugin</th><th>Install Command</th><th>Capabilities</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>zpi-lsp</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/lsp</code></td><td>Zero-Node LSP client (zls, tsserver, pyright, gopls, rust-analyzer, clangd) with live edit diagnostics</td></tr>
+              <tr><td><code>zpi-memory</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/memory</code></td><td>Dual-scope atomic 0600 JSON memory with EN+CJK BM25 recall</td></tr>
+              <tr><td><code>zpi-render</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/render</code></td><td>2D Unicode LaTeX math, Mermaid diagrams, and 30+ language code cards</td></tr>
+            </tbody>
+          </table>
+        </section>
+      </article>
+    </div>
+
+    <footer>
+      <div class="footer-inner">
+        <div>Zpi · Native terminal coding agent written in Zig 0.17.0</div>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/docs/">Docs</a>
+          <a href="/benchmarks/">Benchmarks</a>
+          <a href="/changelog/">Changelog</a>
+          <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub</a>
+        </div>
+      </div>
+    </footer>
+  </main>
+</body>
+</html>

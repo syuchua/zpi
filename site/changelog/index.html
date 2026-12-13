@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Changelog — Zpi Releases</title>
+  <meta name="description" content="Release history for Zpi, the native Zig 0.17.0 terminal coding agent — including v0.5.0 Context Mode, Code Mode, and Token/Cache analytics." />
+  <link rel="canonical" href="https://zpi.yuchu.me/changelog/" />
+  <meta property="og:site_name" content="Zpi" />
+  <meta property="og:title" content="Zpi Changelog — Release History" />
+  <meta property="og:description" content="Track new features, resilience fixes, and performance improvements across Zpi releases." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://zpi.yuchu.me/changelog/" />
+  <meta property="og:image" content="https://zpi.yuchu.me/og-card.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://zpi.yuchu.me/og-card.png" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <div class="ambient"></div>
+  <header>
+    <div class="container nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/favicon.svg" alt="Zpi" width="30" height="30" />
+        <span>zpi</span>
+      </a>
+      <nav class="nav-links">
+        <a href="/docs/">Docs</a>
+        <a href="/benchmarks/">Benchmarks</a>
+        <a href="/changelog/" style="color:var(--text);">Changelog</a>
+        <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="btn-primary" href="/#install">Install</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="doc-hero">
+      <div class="section-kicker">Release History</div>
+      <h1>Zpi Changelog</h1>
+      <p>Upgrade anytime with <code>zpi update</code> or inspect release notes inside the TUI via <code>/changelog</code>.</p>
+    </div>
+
+    <div class="doc-article" style="padding-bottom:64px;">
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.5.0 — Context Mode, Code Mode &amp; Cache Analytics</h2>
+          <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li><strong>Context Mode</strong>: Pure-Zig session-scoped BM25 off-context indexing for bulky tool outputs with compact signal-preserving digests (<code>ctx_N</code>), <code>context_search</code>, <code>context_read</code>, <code>/context mode|list|clear</code>, and <code>settings.json</code> tuning.</li>
+          <li><strong>OS-Sandboxed Code Mode (<code>code_exec</code>)</strong>: Run Python 3, JavaScript, or shell scripts inside Seatbelt / Landlock / <code>bwrap</code> with a zero-socket random-nonce stdio <code>zpi.call(...)</code> bridge to read-only, Context Mode, and authorized MCP tools.</li>
+          <li><strong>Token, Prompt Cache &amp; Cost Analytics</strong>: API-accurate cost calculation, prompt cache hit rate &amp; USD savings, Context Mode savings, per-tool context breakdown in <code>/cost</code> (<code>/stats</code>), and live TUI footer badges.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.4.4 — Interactive Modals &amp; External Path Persistence</h2>
+          <span class="release-badge">2026-12-11</span>
+        </div>
+        <ul>
+          <li>Redesigned rounded theme-aware feedback and permission modals with arrow-key navigation, CJK wrapping, and full custom-answer line editing + Bracketed Paste.</li>
+          <li>Automatic external path approval popup on <code>PathOutsideWorkspace</code> with one-time or persistent <code>sandboxExtraReadPaths</code> / <code>sandboxExtraWritePaths</code> saves to <code>settings.json</code>.</li>
+          <li>Added <code>/sandbox</code>, <code>/settings</code>, <code>Ctrl+L</code> full redraw, dynamic OSC 0 terminal title (with tmux passthrough), and BEL alerts.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.4.3 — Terminal-Bench Resilience &amp; Post-Upgrade Changelog</h2>
+          <span class="release-badge">2026-12-10</span>
+        </div>
+        <ul>
+          <li>Automatic continuation on <code>max_tokens</code> / <code>OutputLimitExceeded</code>, lossy UTF-8 sanitization preventing <code>InvalidContextUtf8</code> crashes on binary output, and expanded HTTP retry/overflow recovery with jitter.</li>
+          <li>Added post-upgrade Markdown What's New card and <code>/changelog</code> slash command.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.4.2 — Background Jobs, TUI Polish &amp; Theme Presets</h2>
+          <span class="release-badge">2026-12-09</span>
+        </div>
+        <ul>
+          <li>Status-colored tool call dots (green ok / red error), <code>/jobs</code> suite with <code>Ctrl+B</code> foreground bash detach, and <code>/theme</code>, <code>/rename</code>, <code>/plugins</code>, <code>/mcp</code>, <code>/diff</code> commands.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.4.0 – v0.4.1 — Setup Wizard, Sandbox Visibility &amp; zpi-render</h2>
+          <span class="release-badge">2026-12-07</span>
+        </div>
+        <ul>
+          <li>Added <code>zpi init</code> interactive setup wizard, <code>--require-sandbox</code>, provider-anchored context usage, compact diff-first TUI layout, and official <code>zpi-render</code> plugin support.</li>
+        </ul>
+      </div>
+    </div>
+
+    <footer>
+      <div class="footer-inner">
+        <div>Zpi · Native terminal coding agent written in Zig 0.17.0</div>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/docs/">Docs</a>
+          <a href="/benchmarks/">Benchmarks</a>
+          <a href="/changelog/">Changelog</a>
+          <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub</a>
+        </div>
+      </div>
+    </footer>
+  </main>
+</body>
+</html>

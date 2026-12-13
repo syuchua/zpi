@@ -1126,7 +1126,7 @@ pub fn run(io: std.Io, options: Submit) !void {
             }
             continue;
         }
-        if (std.mem.eql(u8, text, "/cost")) {
+        if (std.mem.eql(u8, text, "/cost") or std.mem.eql(u8, text, "/stats")) {
             if (submit.cost_info) |show| {
                 tc.invalidate();
                 try show(submit.context);

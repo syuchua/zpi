@@ -33,11 +33,53 @@ pub const ModelCost = struct {
     cache_write: f64 = 0,
 
     pub fn estimateUsd(self: ModelCost, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64) f64 {
+        return self.estimateUsdForApi(.anthropic_messages, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens);
+    }
+
+    /// API-aware cost estimation:
+    /// - Anthropic `input_tokens` excludes cached tokens (additive).
+    /// - OpenAI / Gemini `input_tokens` includes `cache_read_tokens`, so cached
+    ///   tokens are billed at `cache_read` rate rather than double-counted.
+    pub fn estimateUsdForApi(self: ModelCost, api: Api, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64) f64 {
         const m: f64 = 1_000_000.0;
-        return (@as(f64, @floatFromInt(input_tokens)) / m) * self.input +
+        const uncached_in: u64 = switch (api) {
+            .anthropic_messages => input_tokens,
+            .openai_completions, .openai_responses, .gemini_generate_content => input_tokens -| cache_read_tokens,
+        };
+        const effective_cache_read = if (self.cache_read > 0) self.cache_read else self.input;
+        const effective_cache_write = if (self.cache_write > 0) self.cache_write else self.input;
+        return (@as(f64, @floatFromInt(uncached_in)) / m) * self.input +
             (@as(f64, @floatFromInt(output_tokens)) / m) * self.output +
-            (@as(f64, @floatFromInt(cache_read_tokens)) / m) * self.cache_read +
-            (@as(f64, @floatFromInt(cache_write_tokens)) / m) * self.cache_write;
+            (@as(f64, @floatFromInt(cache_read_tokens)) / m) * effective_cache_read +
+            (@as(f64, @floatFromInt(cache_write_tokens)) / m) * effective_cache_write;
+    }
+
+    pub fn promptTotalTokens(api: Api, input_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64) u64 {
+        return switch (api) {
+            .anthropic_messages => input_tokens +| cache_read_tokens +| cache_write_tokens,
+            .openai_completions, .openai_responses, .gemini_generate_content => @max(input_tokens, cache_read_tokens),
+        };
+    }
+
+    pub fn cacheHitPercent(api: Api, input_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64) ?f64 {
+        const total = promptTotalTokens(api, input_tokens, cache_read_tokens, cache_write_tokens);
+        if (total == 0) return null;
+        const pct = (@as(f64, @floatFromInt(cache_read_tokens)) * 100.0) / @as(f64, @floatFromInt(total));
+        return @min(100.0, @max(0.0, pct));
+    }
+
+    pub fn estimateCacheSavingsUsd(self: ModelCost, cache_read_tokens: u64, cache_write_tokens: u64) struct { gross_usd: f64, net_usd: f64 } {
+        const m: f64 = 1_000_000.0;
+        const read_discount = if (self.cache_read > 0 and self.input > self.cache_read) self.input - self.cache_read else 0.0;
+        const gross = (@as(f64, @floatFromInt(cache_read_tokens)) / m) * read_discount;
+        const write_surcharge = if (self.cache_write > self.input) self.cache_write - self.input else 0.0;
+        const overhead = (@as(f64, @floatFromInt(cache_write_tokens)) / m) * write_surcharge;
+        return .{ .gross_usd = gross, .net_usd = gross - overhead };
+    }
+
+    pub fn estimateInputSavingsUsd(self: ModelCost, tokens_saved: u64) f64 {
+        if (tokens_saved == 0 or self.input <= 0) return 0.0;
+        return (@as(f64, @floatFromInt(tokens_saved)) / 1_000_000.0) * self.input;
     }
 
     pub fn isZero(self: ModelCost) bool {
@@ -1099,4 +1141,27 @@ test "sync fetches native /models then enriches from models.dev and persists cac
     try std.testing.expectEqual(@as(u32, 400_000), reloaded[idx].context_window);
     try std.testing.expectApproxEqAbs(@as(f64, 1.25), reloaded[idx].cost.?.input, 0.001);
     try std.testing.expect(reloaded[idx].reasoning);
+}
+
+test "ModelCost computes API-aware cost, prompt cache hit rate, and savings accurately" {
+    const anthropic_pricing: ModelCost = .{ .input = 3.0, .output = 15.0, .cache_read = 0.30, .cache_write = 3.75 };
+    // Anthropic: 100k uncached + 800k cache_read + 100k cache_write = 1M total prompt -> 80% cache hit
+    const ant_hit = ModelCost.cacheHitPercent(.anthropic_messages, 100_000, 800_000, 100_000).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 80.0), ant_hit, 0.001);
+    const ant_usd = anthropic_pricing.estimateUsdForApi(.anthropic_messages, 100_000, 10_000, 800_000, 100_000);
+    // 0.30 + 0.15 + 0.24 + 0.375 = 1.065
+    try std.testing.expectApproxEqAbs(@as(f64, 1.065), ant_usd, 0.0001);
+    const ant_sav = anthropic_pricing.estimateCacheSavingsUsd(800_000, 100_000);
+    // gross = 0.8 * (3.0 - 0.3) = 2.16; write_overhead = 0.1 * 0.75 = 0.075; net = 2.085
+    try std.testing.expectApproxEqAbs(@as(f64, 2.16), ant_sav.gross_usd, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.085), ant_sav.net_usd, 0.0001);
+
+    const openai_pricing: ModelCost = .{ .input = 2.0, .output = 8.0, .cache_read = 0.50 };
+    // OpenAI: input_tokens=1,000,000 includes cache_read=750,000 -> 250k uncached + 750k cached -> 75% hit
+    const oai_hit = ModelCost.cacheHitPercent(.openai_responses, 1_000_000, 750_000, 0).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 75.0), oai_hit, 0.001);
+    const oai_usd = openai_pricing.estimateUsdForApi(.openai_responses, 1_000_000, 100_000, 750_000, 0);
+    // 0.25*2 + 0.1*8 + 0.75*0.5 = 0.50 + 0.80 + 0.375 = 1.675
+    try std.testing.expectApproxEqAbs(@as(f64, 1.675), oai_usd, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.04), openai_pricing.estimateInputSavingsUsd(20_000), 0.0001);
 }

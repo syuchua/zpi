@@ -488,7 +488,7 @@ const Server = struct {
         if (std.mem.eql(u8, token, "/rewind")) {
             return try self.h.rewind(scratch, arg);
         }
-        if (std.mem.eql(u8, token, "/cost") or std.mem.eql(u8, token, "/context") or
+        if (std.mem.eql(u8, token, "/cost") or std.mem.eql(u8, token, "/stats") or std.mem.eql(u8, token, "/context") or
             std.mem.eql(u8, token, "/session") or std.mem.eql(u8, token, "/jobs") or
             std.mem.eql(u8, token, "/auth"))
         {

@@ -44,6 +44,15 @@ document.querySelectorAll("[data-copy]").forEach((btn) => {
 
 // Interactive TUI scenarios
 const terminalDemos = {
+  context: `
+<div><span class="t-amber">&gt;</span> Run the full test suite, find the failing cipher block, and verify with Python</div>
+<div class="t-box">
+  <div><span class="t-sky">bash</span> pytest -v <span class="t-dim">(48.2 KiB → indexed as <span class="t-green">ctx_1</span>, saved ~12.8k tok)</span></div>
+  <div><span class="t-sky">code_exec</span> <span class="t-dim">python · 5 lines · 2 bridged tool calls (Seatbelt network=off)</span></div>
+  <div class="t-green">↳ zpi.call("context_search", id="ctx_1", query="AES_GCM") → L57 nonce mismatch</div>
+</div>
+<div><span class="t-green">●</span> Fixed nonce reuse in <span class="t-amber">crypto.py:57</span>. Session: <span class="t-amber">88.4% cache hit</span> · <span class="t-green">ctx -12.8k tok</span> · <span class="t-dim">$0.011</span></div>`,
+
   lsp: `
 <div><span class="t-amber">&gt;</span> Fix checksum validation in src/cli/self_update.zig and verify</div>
 <div class="t-box">
@@ -88,7 +97,7 @@ const terminalDemos = {
 };
 
 const terminalOutput = document.getElementById("terminalOutput");
-terminalOutput.innerHTML = terminalDemos.lsp;
+terminalOutput.innerHTML = terminalDemos.context;
 
 document.querySelectorAll(".demo-tab").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -200,14 +209,16 @@ document.querySelectorAll(".metric-tab").forEach((btn) => {
 
 // Full EN / ZH dictionary
 const i18nZh = {
-  "nav.bench": "多维对比",
+  "nav.docs": "文档",
+  "nav.bench": "性能基准",
   "nav.feat": "核心架构",
   "nav.plugins": "官方插件",
+  "nav.changelog": "更新日志",
   "nav.quickstart": "快速上手",
   "nav.cta": "立即安装",
-  "hero.pill": "最新版本 · 纯 Zig 0.17.0 · 原生 TUI · OS 沙盒 · 零 Node.js 官方插件",
+  "hero.pill": "v0.5.0 · 纯 Zig 0.17.0 · Context Mode · Code Mode · OS 沙盒 · 零 Node.js 插件",
   "hero.title": "为原生速度而生的终端编程代理。",
-  "hero.sub": "单一独立 Zig 可执行文件（3.69 MB）。2.85 ms 启动、2.11 MiB 峰值内存、OS 级沙盒、多主题原生全屏 TUI，以及零 Node.js 依赖的官方 LSP、Memory 与 Render 插件。",
+  "hero.sub": "单一独立 Zig 可执行文件。~2.8 ms 启动、~2.1 MiB 峰值内存，内置纯 Zig Context Mode (BM25)、OS 沙盒 Code Mode、缓存与成本观测，以及零 Node.js 官方 LSP / Memory / Render 插件。",
   "kpi.1.lbl": "CLI --help 启动 (p50)",
   "kpi.1.delta": "比 Claude Code 快 18.5× · 比 pi 快 48.2×",
   "kpi.2.lbl": "峰值内存 RSS",

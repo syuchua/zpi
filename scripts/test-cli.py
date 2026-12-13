@@ -353,7 +353,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == '/settings-switch/v1/chat/completions':
                 tools = {t['function']['name'] for t in request.get('tools', [])}
-                assert tools == {'read', 'edit', 'write', 'grep', 'find', 'ls', 'web_fetch', 'get_content', 'web_search', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill', 'todo', 'ask_user', 'subagent'}, tools
+                assert tools == {'read', 'edit', 'write', 'grep', 'find', 'ls', 'web_fetch', 'get_content', 'web_search', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill', 'todo', 'ask_user', 'subagent', 'context_search', 'context_read', 'code_exec'}, tools
                 user = [m['content'] for m in request['messages'] if m['role'] == 'user'][-1]
                 if user == 'settings-check':
                     assert request.get('reasoning_effort') == 'medium', request
@@ -812,6 +812,32 @@ class Handler(BaseHTTPRequestHandler):
                         tool_out = [r['content'] for r in results if r.get('tool_call_id') == 'ext-read-1'][-1]
                         assert 'outside-secret-payload' in tool_out, repr(tool_out)
                         c = self.text('outside read ok')
+                elif user == 'v050-context-and-code':
+                    if not any(r.get('tool_call_id') == 'v050-big-bash' for r in results):
+                        cmd = "python3 -c \"for i in range(1, 320): print('error: CIPHER_BLOCK_777 nonce=0xbeef' if i == 173 else f'LOG line={i} ' + 'x'*70)\""
+                        c = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': 'v050-big-bash', 'type': 'function',
+                            'function': {'name': 'bash', 'arguments': json.dumps({'command': cmd})},
+                        }]}, 'finish_reason': 'tool_calls'}], 'usage': {'prompt_tokens': 2000, 'completion_tokens': 50, 'total_tokens': 2050, 'prompt_tokens_details': {'cached_tokens': 1600}}}
+                    elif not any(r.get('tool_call_id') == 'v050-code-1' for r in results):
+                        digest = [r['content'] for r in results if r.get('tool_call_id') == 'v050-big-bash'][-1]
+                        assert '[Context Mode: indexed bash output as ctx_1' in digest, repr(digest[:300])
+                        assert 'CIPHER_BLOCK_777' in digest, repr(digest)
+                        py_code = (
+                            "import zpi\n"
+                            "hit = zpi.call('context_search', id='ctx_1', query='CIPHER_BLOCK_777')\n"
+                            "note = zpi.call('read', path='sample.txt')\n"
+                            "print('BRIDGE_OK', '0xbeef' in hit, note.strip())\n"
+                        )
+                        c = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': 'v050-code-1', 'type': 'function',
+                            'function': {'name': 'code_exec', 'arguments': json.dumps({'language': 'python', 'code': py_code})},
+                        }]}, 'finish_reason': 'tool_calls'}], 'usage': {'prompt_tokens': 2200, 'completion_tokens': 60, 'total_tokens': 2260, 'prompt_tokens_details': {'cached_tokens': 1800}}}
+                    else:
+                        code_out = [r['content'] for r in results if r.get('tool_call_id') == 'v050-code-1'][-1]
+                        assert 'BRIDGE_OK True hello-code-mode' in code_out, repr(code_out)
+                        c = self.text('v050 pipeline verified')
+                        c['usage'] = {'prompt_tokens': 2400, 'completion_tokens': 30, 'total_tokens': 2430, 'prompt_tokens_details': {'cached_tokens': 2000}}
                 else:
                     raise AssertionError(f'Unexpected bg prompt: {user}')
                 data = ('data: ' + json.dumps(c) + '\n\ndata: [DONE]\n\n').encode()
@@ -2654,7 +2680,7 @@ def check_tui_components(root, environment, server):
         # 2e. /cost and /context inspection commands
         cost_mark = len(transcript)
         os.write(master, b'/cost\n')
-        expect(b'Usage & Cost', cost_mark)
+        expect(b'Usage, Cache & Cost', cost_mark)
         ctx_mark = len(transcript)
         os.write(master, b'/context\n')
         expect(b'Context Breakdown', ctx_mark)
@@ -3574,6 +3600,111 @@ def check_v044_modal_and_external_path(root, environment, server):
         cl = len(transcript)
         os.write(master, b'\x0c')
         expect(b'\x1b[?2026h', cl)
+
+        os.write(master, b'/exit\n')
+        while True:
+            if not select.select([master], [], [], 5)[0]:
+                break
+            try:
+                chunk = os.read(master, 16384)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            transcript.extend(chunk)
+        assert proc.wait(timeout=5) == 0, bytes(transcript)
+    finally:
+        os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def check_v050_context_code_and_stats(root, environment, server):
+    work_dir = root / 'v050-work'
+    work_dir.mkdir()
+    (work_dir / 'sample.txt').write_text('hello-code-mode\n')
+    agent_dir = root / 'v050-agent'
+    agent_dir.mkdir()
+    (agent_dir / 'models.json').write_text(json.dumps({
+        'providers': {
+            'openai': {
+                'api': 'openai-completions',
+                'baseUrl': f'http://127.0.0.1:{server.server_port}/bg-fixture',
+                'apiKey': 'test-key',
+                'models': [{
+                    'id': 'gpt-4o-mini',
+                    'contextWindow': 128000,
+                    'maxTokens': 4096,
+                    'cost': {'input': 0.15, 'output': 0.60, 'cacheRead': 0.075},
+                }],
+            },
+        },
+    }))
+    (agent_dir / 'settings.json').write_text(json.dumps({
+        'defaultProvider': 'openai',
+        'defaultModel': 'gpt-4o-mini',
+        'quietStartup': True,
+    }))
+    env = dict(environment, PI_CODING_AGENT_DIR=str(agent_dir), TERM='xterm-256color', COLORTERM='truecolor')
+    env.pop('NO_COLOR', None)
+
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 34, 110, 0, 0))
+    transcript = bytearray()
+    proc = subprocess.Popen(
+        [str(BINARY), '--no-proxy', '--no-session', '--cwd', str(work_dir), '--tui-mode', 'fullscreen'],
+        cwd=work_dir,
+        env=env,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        start_new_session=True,
+    )
+    os.close(slave)
+
+    def expect(needle, since=0, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if needle in transcript[since:]:
+                return
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master, 16384)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                transcript.extend(chunk)
+        raise AssertionError(f'Missing {needle!r} in v050 TUI transcript:\n{bytes(transcript[since:]).decode("utf-8", "replace")}')
+
+    try:
+        expect(b'\x1b[?2004h')
+        m1 = len(transcript)
+        os.write(master, b'v050-context-and-code\n')
+        expect(b'v050 pipeline verified', m1, timeout=20)
+
+        m2 = len(transcript)
+        os.write(master, b'/context list\n')
+        expect(b'ctx_1', m2)
+        expect(b'bash', m2)
+
+        m3 = len(transcript)
+        os.write(master, b'/context mode on\n')
+        expect(b'mode set to on', m3)
+
+        m4 = len(transcript)
+        os.write(master, b'/stats\n')
+        expect(b'Usage, Cache & Cost', m4)
+        expect(b'Prompt cache:', m4)
+        expect(b'hit rate', m4)
+        expect(b'Cache savings:', m4)
+        expect(b'Context Mode (on', m4)
+        expect(b'Top tool outputs in active context:', m4)
 
         os.write(master, b'/exit\n')
         while True:
@@ -5845,12 +5976,12 @@ for line in sys.stdin:
                                         input='', text=True, capture_output=True, env=environment, timeout=20)
                 assert result.returncode != 0 and expected in result.stderr, result.stderr
                 assert not rejected_path.exists()
-            builtins = {'read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'web_fetch', 'web_search', 'get_content', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill', 'todo', 'ask_user', 'subagent'}
+            builtins = {'read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'web_fetch', 'web_search', 'get_content', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill', 'todo', 'ask_user', 'subagent', 'context_search', 'context_read', 'code_exec'}
             for index, (flags, expected) in enumerate([
                 (['--tools', 'read,ls'], {'read', 'ls'}),
                 (['-t', 'r*,*sh', '-xt', '*sh'], {'read'}),
-                (['--tools=+write,-write,-bash,-grep,-find,-ls,-web_fetch,-web_search,-get_content,-bg_run,-bg_status,-bg_logs,-bg_kill,-todo,-ask_user,-subagent'], {'read', 'edit'}),
-                ([], {'read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'web_fetch', 'web_search', 'get_content', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill', 'todo', 'ask_user', 'subagent'}),
+                (['--tools=+write,-write,-bash,-grep,-find,-ls,-web_fetch,-web_search,-get_content,-bg_run,-bg_status,-bg_logs,-bg_kill,-todo,-ask_user,-subagent,-context_search,-context_read,-code_exec'], {'read', 'edit'}),
+                ([], {'read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'web_fetch', 'web_search', 'get_content', 'bg_run', 'bg_status', 'bg_logs', 'bg_kill', 'todo', 'ask_user', 'subagent', 'context_search', 'context_read', 'code_exec'}),
                 (['-nt', '-t', '+read,+ls', '--exclude-tools=ls'], {'read'}),
                 (['-nbt'], set()), (['--tools', ''], set()),
                 (['--tools', 'unknown'], set()),
@@ -6279,6 +6410,7 @@ for line in sys.stdin:
             check_v042_tui_ux(root, environment, server)
             check_v043_resilience_and_changelog(root, environment, server)
             check_v044_modal_and_external_path(root, environment, server)
+            check_v050_context_code_and_stats(root, environment, server)
             check_tui_components(root, environment, server)
             check_markdown_rendering(root, environment, server)
             check_fullscreen_viewport(root, environment, server)

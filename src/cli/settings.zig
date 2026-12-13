@@ -63,6 +63,7 @@ pub const Settings = struct {
     compaction: zpi.compaction.Settings = .{},
     compaction_overrides: []const ModelCompactionEntry = &.{},
     observation_masking: zpi.agent.observation_mask.Policy = .{},
+    context_mode: zpi.context_store.Policy = .{},
     retry: zpi.agent.RetryPolicy = .{},
     max_turns: ?usize = null,
     session_dir: ?[]const u8 = null,
@@ -311,6 +312,48 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
             const val = try parseNonNegativeInt(m);
             if (val > 4 * 1024 * 1024) return error.InvalidSettings;
             out.observation_masking.min_entry_bytes = @intCast(val);
+        }
+    }
+    if (obj.get("contextMode")) |v| {
+        switch (v) {
+            .string => |s| {
+                out.context_mode.mode = zpi.context_store.Mode.parse(s) orelse return error.InvalidSettings;
+            },
+            .bool => |b| {
+                out.context_mode.mode = if (b) .on else .off;
+            },
+            .object => |co| {
+                if (co.get("mode")) |mv| {
+                    if (mv != .string) return error.InvalidSettings;
+                    out.context_mode.mode = zpi.context_store.Mode.parse(mv.string) orelse return error.InvalidSettings;
+                }
+                if (co.get("thresholdBytes")) |tv| {
+                    const val = try parseNonNegativeInt(tv);
+                    if (val < 1024 or val > 4 * 1024 * 1024) return error.InvalidSettings;
+                    out.context_mode.threshold_bytes = @intCast(val);
+                }
+                if (co.get("onThresholdBytes")) |tv| {
+                    const val = try parseNonNegativeInt(tv);
+                    if (val < 1024 or val > 4 * 1024 * 1024) return error.InvalidSettings;
+                    out.context_mode.on_threshold_bytes = @intCast(val);
+                }
+                if (co.get("previewHeadBytes")) |pv| {
+                    const val = try parseNonNegativeInt(pv);
+                    if (val > 32 * 1024) return error.InvalidSettings;
+                    out.context_mode.preview_head_bytes = @intCast(val);
+                }
+                if (co.get("previewTailBytes")) |pv| {
+                    const val = try parseNonNegativeInt(pv);
+                    if (val > 32 * 1024) return error.InvalidSettings;
+                    out.context_mode.preview_tail_bytes = @intCast(val);
+                }
+                if (co.get("maxEntries")) |ev| {
+                    const val = try parseNonNegativeInt(ev);
+                    if (val == 0 or val > 1024) return error.InvalidSettings;
+                    out.context_mode.max_entries = @intCast(val);
+                }
+            },
+            else => return error.InvalidSettings,
         }
     }
     if (obj.get("transcriptMaxLines")) |v| {

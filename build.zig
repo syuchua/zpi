@@ -66,6 +66,18 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "security", .module = security }, .{ .name = "schema", .module = schema_mod } },
     });
+    const context_store = b.addModule("context_store", .{
+        .root_source_file = b.path("src/context_store.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "context_budget", .module = context_budget } },
+    });
+    const code_mode = b.addModule("code_mode", .{
+        .root_source_file = b.path("src/code_mode.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "sandbox", .module = sandbox } },
+    });
     const session = b.addModule("session", .{
         .root_source_file = b.path("src/session.zig"),
         .target = target,
@@ -240,6 +252,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mcp_tools", .module = mcp_tools },
             .{ .name = "skill_tools", .module = skill_tools },
             .{ .name = "context_budget", .module = context_budget },
+            .{ .name = "context_store", .module = context_store },
+            .{ .name = "code_mode", .module = code_mode },
             .{ .name = "compaction", .module = compaction },
             .{ .name = "security", .module = security },
             .{ .name = "sandbox", .module = sandbox },
@@ -464,6 +478,8 @@ pub fn build(b: *std.Build) void {
     });
     const model_tests = b.addTest(.{ .name = "model-tests", .root_module = model });
     const context_budget_tests = b.addTest(.{ .name = "context-budget-tests", .root_module = context_budget });
+    const context_store_tests = b.addTest(.{ .name = "context-store-tests", .root_module = context_store });
+    const code_mode_tests = b.addTest(.{ .name = "code-mode-tests", .root_module = code_mode });
     const compaction_tests = b.addTest(.{ .name = "compaction-tests", .root_module = compaction });
     const mcp_tests = b.addTest(.{ .name = "mcp-tests", .root_module = mcp });
     const mcp_tool_tests = b.addTest(.{ .name = "mcp-tool-tests", .root_module = mcp_tools });
@@ -712,6 +728,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(http_transport_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_tests).step);
     test_step.dependOn(&b.addRunArtifact(context_budget_tests).step);
+    test_step.dependOn(&b.addRunArtifact(context_store_tests).step);
+    test_step.dependOn(&b.addRunArtifact(code_mode_tests).step);
     test_step.dependOn(&b.addRunArtifact(compaction_tests).step);
     test_step.dependOn(&b.addRunArtifact(mcp_tests).step);
     test_step.dependOn(&b.addRunArtifact(mcp_tool_tests).step);
@@ -774,6 +792,8 @@ pub fn build(b: *std.Build) void {
     test_binaries.dependOn(&b.addInstallArtifact(http_transport_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(model_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(context_budget_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(context_store_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(code_mode_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(compaction_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(mcp_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(mcp_tool_tests, .{}).step);

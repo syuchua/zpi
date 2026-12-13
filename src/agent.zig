@@ -111,6 +111,8 @@ pub const Agent = struct {
     before_tool_gate: ?*const fn (?*anyopaque, Tool, ToolContext, std.json.Value) anyerror!?ToolResult = null,
     /// Optional post-tool hook (e.g. shell hooks). Returning non-null text appends feedback to the tool result.
     after_tool_execute: ?*const fn (?*anyopaque, Tool, ToolContext, std.json.Value, ToolResult) anyerror!?[]const u8 = null,
+    /// Optional post-tool result filter (e.g. Context Mode indexing). Returning non-null replaces the tool result text/metadata.
+    tool_result_filter: ?*const fn (?*anyopaque, Tool, ToolContext, std.json.Value, ToolResult) anyerror!?ToolResult = null,
     /// Optional turn-stop hook invoked when a prompt finishes without pending tool calls.
     on_turn_stop: ?*const fn (?*anyopaque) anyerror!void = null,
     fail_stop_on_denial: bool = false,
@@ -708,6 +710,11 @@ pub const Agent = struct {
                         else
                             try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ result.text, extra });
                     }
+                }
+            }
+            if (self.tool_result_filter) |filter_fn| {
+                if (filter_fn(self.before_tool_context, tool, context, call.arguments, result) catch null) |filtered| {
+                    result = filtered;
                 }
             }
             if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (result.is_error) .failed else .allowed);

@@ -145,6 +145,9 @@ pub const FooterInfo = struct {
     git_branch_len: usize = 0,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    cache_hit_pct: ?u8 = null,
+    estimated_cost_usd: ?f64 = null,
+    context_saved_tokens: u64 = 0,
     context_tokens: u64 = 0,
     context_window: u32 = 0,
     queued_count: usize = 0,
@@ -359,6 +362,14 @@ pub const Footer = struct {
             try th.appendClose(&right, allocator);
             has_badge = true;
         }
+        if (info.context_saved_tokens > 0) {
+            var saved_buf: [24]u8 = undefined;
+            if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
+            try th.appendOpen(&right, allocator, theme.Theme.tool_ok);
+            try right.print(allocator, "ctx -{s}", .{formatTokensBuf(&saved_buf, info.context_saved_tokens)});
+            try th.appendClose(&right, allocator);
+            has_badge = true;
+        }
         if (info.expanded) {
             if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
             try th.paint(&right, allocator, theme.Theme.muted, "expanded");
@@ -428,6 +439,20 @@ pub const Footer = struct {
                 formatTokensBuf(&in_buf, info.input_tokens),
                 formatTokensBuf(&out_buf, info.output_tokens),
             });
+            if (info.cache_hit_pct) |hit| {
+                if (hit > 0 and max_cols >= 76) {
+                    try left.print(allocator, " ({d}% cache)", .{hit});
+                }
+            }
+            if (info.estimated_cost_usd) |usd| {
+                if (usd >= 0.0001 and max_cols >= 92) {
+                    if (usd < 0.01) {
+                        try left.print(allocator, " · ${d:.4}", .{usd});
+                    } else {
+                        try left.print(allocator, " · ${d:.3}", .{usd});
+                    }
+                }
+            }
             try th.appendClose(&left, allocator);
             has_left = true;
         }

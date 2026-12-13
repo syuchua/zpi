@@ -283,6 +283,8 @@ pub const Harness = struct {
     todo_store: plan_tools.TodoStore = .{},
     todo_ctx: plan_tools.TodoToolContext = undefined,
     ask_ctx: plan_tools.AskToolContext = .{},
+    context_store: zpi.context_store.ContextStore = undefined,
+    code_bridge: zpi.code_mode.Bridge = undefined,
     /// Set when the subagent definition was registered; it can match `--tools`.
     subagent_tool: ?agent.Tool = null,
     /// Opted-in project context, framed as inert data for the system prompt.
@@ -733,11 +735,23 @@ pub const Harness = struct {
         };
         self.todo_ctx = .{ .gpa = gpa, .store = &self.todo_store };
         self.ask_ctx = .{};
-        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 3);
+        self.context_store = zpi.context_store.ContextStore.init(gpa, io, self.settings.context_mode);
+        errdefer self.context_store.deinit();
+        self.code_bridge = .{
+            .context = self,
+            .get_sandbox = codeModeGetSandboxErased,
+            .list_tools = codeModeListToolsErased,
+            .call_tool = codeModeCallToolErased,
+            .temp_dir = self.tool_set.temp_dir,
+        };
+        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 6);
         @memcpy(builtins[0..self.tool_set.tools.len], self.tool_set.tools);
         builtins[self.tool_set.tools.len] = try plan_tools.makeTodoTool(a, &self.todo_ctx);
         builtins[self.tool_set.tools.len + 1] = try plan_tools.makeAskUserTool(a, &self.ask_ctx);
         builtins[self.tool_set.tools.len + 2] = try subagent.definition(a, delegation);
+        builtins[self.tool_set.tools.len + 3] = try zpi.context_store.makeSearchTool(a, &self.context_store);
+        builtins[self.tool_set.tools.len + 4] = try zpi.context_store.makeReadTool(a, &self.context_store);
+        builtins[self.tool_set.tools.len + 5] = try zpi.code_mode.makeCodeExecTool(a, &self.code_bridge);
         self.subagent_tool = builtins[self.tool_set.tools.len + 2];
         var registered_tools: []const agent.Tool = builtins;
         self.native_modules = try a.alloc(zpi.native_runtime.Module, options.native_plugins.len);
@@ -1081,6 +1095,7 @@ pub const Harness = struct {
         self.runtime.before_tool_execute = beforeToolExecuteErased;
         self.runtime.before_tool_gate = beforeToolGateErased;
         self.runtime.after_tool_execute = afterToolExecuteErased;
+        self.runtime.tool_result_filter = filterToolResultErased;
         self.runtime.on_turn_stop = onTurnStopErased;
         errdefer self.runtime.deinit();
 
@@ -1115,6 +1130,7 @@ pub const Harness = struct {
         self.goal_record.deinit(self.gpa);
         self.checkpoints.deinit(self.gpa);
         self.todo_store.deinit(self.gpa);
+        self.context_store.deinit();
         for (self.steering_queue.items) |msg| self.gpa.free(msg);
         self.steering_queue.deinit(self.gpa);
         self.runtime.deinit();
@@ -1858,6 +1874,7 @@ pub const Harness = struct {
         staged.before_tool_execute = beforeToolExecuteErased;
         staged.before_tool_gate = beforeToolGateErased;
         staged.after_tool_execute = afterToolExecuteErased;
+        staged.tool_result_filter = filterToolResultErased;
         staged.on_turn_stop = onTurnStopErased;
         const history = try self.store.projectedActivePath(a);
         for (history) |entry| {
@@ -1873,6 +1890,7 @@ pub const Harness = struct {
         self.runtime = staged;
         self.expireSessionGrants();
         self.usage_anchor = null;
+        self.context_store.clear();
         self.steering_mutex.lockUncancelable(self.io);
         for (self.steering_queue.items) |item| self.gpa.free(item);
         self.steering_queue.clearRetainingCapacity();
@@ -1950,6 +1968,7 @@ pub const Harness = struct {
         staged.before_tool_execute = beforeToolExecuteErased;
         staged.before_tool_gate = beforeToolGateErased;
         staged.after_tool_execute = afterToolExecuteErased;
+        staged.tool_result_filter = filterToolResultErased;
         staged.on_turn_stop = onTurnStopErased;
 
         try loadStoredMessages(&staged, projected);
@@ -1972,6 +1991,7 @@ pub const Harness = struct {
         }
         self.expireSessionGrants();
         self.usage_anchor = null;
+        self.context_store.clear();
         installed = true;
         self.replacePluginScope("resume");
         try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
@@ -2865,6 +2885,179 @@ pub const Harness = struct {
         return try feedback.toOwnedSlice(tool_ctx.allocator);
     }
 
+    fn codeModeGetSandboxErased(context: *anyopaque) zpi.sandbox.Config {
+        const self: *Harness = @ptrCast(@alignCast(context));
+        self.sandbox_mutex.lockUncancelable(self.io);
+        defer self.sandbox_mutex.unlock(self.io);
+        return self.sandbox;
+    }
+
+    fn codeModeListToolsErased(context: *anyopaque, allocator: std.mem.Allocator) anyerror![]zpi.code_mode.ToolSummary {
+        const self: *Harness = @ptrCast(@alignCast(context));
+        var list: std.ArrayList(zpi.code_mode.ToolSummary) = .empty;
+        errdefer list.deinit(allocator);
+        for (self.all_enabled_tools) |tool| {
+            if (!tool.available()) continue;
+            if (!zpi.code_mode.isBridgeAllowedTool(tool)) continue;
+            try list.append(allocator, .{
+                .name = tool.definition.name,
+                .description = tool.definition.description,
+            });
+        }
+        return list.toOwnedSlice(allocator);
+    }
+
+    fn codeModeCallToolErased(
+        context: *anyopaque,
+        tool_ctx: agent.ToolContext,
+        name: []const u8,
+        arguments: std.json.Value,
+    ) anyerror!zpi.code_mode.BridgeCallResult {
+        const self: *Harness = @ptrCast(@alignCast(context));
+        for (self.all_enabled_tools) |tool| {
+            if (!std.mem.eql(u8, tool.definition.name, name)) continue;
+            if (!zpi.code_mode.isBridgeAllowedTool(tool)) {
+                return .{ .ok = false, .text = "Tool is not permitted via Code Mode bridge" };
+            }
+            if (!tool.available()) {
+                return .{ .ok = false, .text = "Tool unavailable" };
+            }
+            const validation = agent.schema.validate(tool_ctx.allocator, tool.definition.parameters, arguments) catch {
+                return .{ .ok = false, .text = "Invalid tool schema" };
+            };
+            switch (validation) {
+                .valid => {},
+                .invalid => |msg| return .{ .ok = false, .text = msg },
+            }
+            var authorization: ?zpi.security.Authorization = null;
+            const enforce_security = self.security_policy.mode != .compatibility or self.audit_sink.enabled() or self.security_policy.grants.len > 0;
+            if (enforce_security and !tool.defer_authorization) {
+                authorizeToolErased(self, tool, tool_ctx, arguments, &authorization) catch |err| {
+                    if (err == error.CapabilityDenied) {
+                        return .{ .ok = false, .text = "Capability denied by security policy" };
+                    }
+                    return err;
+                };
+            }
+            if (beforeToolGateErased(self, tool, tool_ctx, arguments) catch null) |blocked| {
+                if (enforce_security) auditToolOutcomeErased(self, tool, authorization, .failed) catch {};
+                return .{ .ok = false, .text = blocked.text };
+            }
+            const res = tool.execute(tool.context, tool_ctx, arguments) catch |err| {
+                if (enforce_security) auditToolOutcomeErased(self, tool, authorization, .failed) catch {};
+                return .{ .ok = false, .text = @errorName(err) };
+            };
+            if (enforce_security) {
+                auditToolOutcomeErased(self, tool, authorization, if (res.is_error) .failed else .allowed) catch {};
+            }
+            return .{ .ok = !res.is_error, .text = res.text };
+        }
+        return .{ .ok = false, .text = "Unknown or disabled tool" };
+    }
+
+    fn filterToolResultErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value, result: agent.ToolResult) anyerror!?agent.ToolResult {
+        const self: *Harness = @ptrCast(@alignCast(context.?));
+        // Keep image-bearing results untouched.
+        if (result.images.len > 0) return null;
+        // Only index off-context when the model actually has a retrieval tool enabled.
+        var has_retrieval_tool = false;
+        for (self.enabled_tools) |t| {
+            if (std.mem.eql(u8, t.definition.name, "context_search") or std.mem.eql(u8, t.definition.name, "context_read")) {
+                has_retrieval_tool = true;
+                break;
+            }
+        }
+        if (!has_retrieval_tool) return null;
+        var hint: []const u8 = "";
+        if (arguments == .object) {
+            inline for (.{ "command", "path", "pattern", "url", "query", "language" }) |field| {
+                if (hint.len == 0) {
+                    if (arguments.object.get(field)) |v| {
+                        if (v == .string and v.string.len > 0) hint = v.string;
+                    }
+                }
+            }
+        }
+        const digest = (try self.context_store.maybeIndexAlloc(
+            tool_ctx.allocator,
+            tool.definition.name,
+            hint,
+            result.text,
+            result.is_error,
+        )) orelse return null;
+        var updated = result;
+        updated.text = digest;
+        return updated;
+    }
+
+    pub const ToolTokenBucket = struct {
+        name: []const u8,
+        tokens: u64 = 0,
+        calls: usize = 0,
+    };
+
+    pub fn toolContextBreakdownAlloc(self: *const Harness, allocator: std.mem.Allocator) ![]ToolTokenBucket {
+        var buckets: std.ArrayList(ToolTokenBucket) = .empty;
+        errdefer buckets.deinit(allocator);
+        for (self.runtime.messages.items) |msg| {
+            if (msg.role != .tool_result) continue;
+            const name = msg.tool_name orelse "tool";
+            var tok: u64 = 0;
+            for (msg.content) |part| switch (part) {
+                .text => |t| tok +|= zpi.context_budget.estimateTextTokens(t) catch (t.len / 4),
+                .image => tok +|= 1372,
+                else => {},
+            };
+            var found = false;
+            for (buckets.items) |*b| {
+                if (std.mem.eql(u8, b.name, name)) {
+                    b.tokens +|= tok;
+                    b.calls += 1;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                try buckets.append(allocator, .{ .name = name, .tokens = tok, .calls = 1 });
+            }
+        }
+        std.mem.sort(ToolTokenBucket, buckets.items, {}, struct {
+            fn greater(_: void, lhs: ToolTokenBucket, rhs: ToolTokenBucket) bool {
+                if (lhs.tokens != rhs.tokens) return lhs.tokens > rhs.tokens;
+                return lhs.calls > rhs.calls;
+            }
+        }.greater);
+        return buckets.toOwnedSlice(allocator);
+    }
+
+    pub fn contextModeStats(self: *Harness) zpi.context_store.Stats {
+        return self.context_store.stats();
+    }
+
+    pub fn setContextMode(self: *Harness, mode: zpi.context_store.Mode) void {
+        self.context_store.setMode(mode);
+    }
+
+    pub fn clearContextStore(self: *Harness) void {
+        self.context_store.clear();
+    }
+
+    pub fn listContextEntriesAlloc(self: *Harness, allocator: std.mem.Allocator) ![]zpi.context_store.EntrySummary {
+        return self.context_store.listSummariesAlloc(allocator);
+    }
+
+    pub fn freeContextEntries(allocator: std.mem.Allocator, items: []zpi.context_store.EntrySummary) void {
+        zpi.context_store.ContextStore.freeSummaries(allocator, items);
+    }
+
+    pub fn observationMaskingStats(self: *const Harness) struct { enabled: bool, masked_count: usize, bytes_saved: usize } {
+        return .{
+            .enabled = self.runtime.observation_masking.enabled,
+            .masked_count = self.runtime.last_masked_tool_results,
+            .bytes_saved = self.runtime.last_masked_bytes_saved,
+        };
+    }
+
     fn onTurnStopErased(context: ?*anyopaque) anyerror!void {
         const self: *Harness = @ptrCast(@alignCast(context.?));
         if (self.plugin_count > 0 and self.plugin_scope.id.len > 0) {
@@ -3054,6 +3247,13 @@ pub const Harness = struct {
             if (self.settings.compaction.enabled) "on" else "off",
             self.settings.compaction.reserve_tokens,
             self.settings.compaction.keep_recent_tokens,
+        });
+        const cm_stats = self.context_store.stats();
+        try out.print(a, "  Context Mode: {s} (threshold {d} KiB, {d} indexed, ~{d} tok saved)\n", .{
+            cm_stats.mode.name(),
+            cm_stats.threshold_bytes / 1024,
+            cm_stats.indexed_count,
+            cm_stats.tokens_saved_estimate,
         });
         try out.print(a, "  Retry: {s} (max {d}, base {d}ms, cap {d}ms)\n", .{
             if (self.runtime.retry.enabled) "on" else "off",

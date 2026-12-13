@@ -36,6 +36,10 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
   ],
 
   // Context management
+  "contextMode": {
+    "mode": "auto",
+    "thresholdBytes": 16384
+  },
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,
@@ -101,6 +105,19 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 | `compaction.reserveTokens` | `integer` | `16384` | Token headroom reserved for model output and tool schemas. |
 | `compaction.keepRecentTokens` | `integer` | `20000` | Approximate recent token budget preserved verbatim when compacting. |
 | `compaction.modelOverrides` | `Record<string, { reserveTokens?, keepRecentTokens? }>` | `{}` | Per-model overrides keyed by `"<provider>/<modelId>"`. |
+
+#### `contextMode`
+
+Controls Zpi's off-context indexing for large tool outputs (see [docs/context-mode.md](context-mode.md)). Accepts a shorthand string (`"auto"`, `"on"`, `"off"`), boolean (`true` → `"on"`, `false` → `"off"`), or an object:
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `contextMode.mode` | `string` | `"auto"` | `"auto"` indexes bulky outputs above `thresholdBytes`; `"on"` indexes aggressively above `onThresholdBytes`; `"off"` disables indexing. Switch live with `/context mode <auto\|on\|off>`. |
+| `contextMode.thresholdBytes` | `integer` | `16384` | Minimum tool output size (bytes) indexed in `"auto"` mode (`1024`–`4194304`). |
+| `contextMode.onThresholdBytes` | `integer` | `4096` | Minimum tool output size (bytes) indexed in `"on"` mode (`1024`–`4194304`). |
+| `contextMode.previewHeadBytes` | `integer` | `1200` | UTF-8-safe leading bytes retained in the compact digest (`0`–`32768`). |
+| `contextMode.previewTailBytes` | `integer` | `600` | UTF-8-safe trailing bytes retained in the compact digest (`0`–`32768`). |
+| `contextMode.maxEntries` | `integer` | `128` | Maximum stored `ctx_N` entries per session before FIFO eviction (`1`–`1024`). |
 
 #### `observationMasking`
 

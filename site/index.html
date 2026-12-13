@@ -4,13 +4,38 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Zpi — Native Zig Terminal Coding Agent</title>
-  <meta name="description" content="Zpi is a standalone terminal coding agent written in Zig 0.17.0. 2.85 ms startup, 2.11 MiB RSS, OS sandboxing, native TUI, and zero-Node Zig plugins." />
+  <meta name="description" content="Zpi is a standalone terminal coding agent written in Zig 0.17.0. 2.8 ms startup, 2.1 MiB RSS, Context Mode BM25 indexing, OS-sandboxed Code Mode, prompt cache analytics, and zero-Node Zig plugins." />
+  <meta name="keywords" content="zpi, zig coding agent, terminal coding agent, ai coding cli, claude code alternative, context mode, code mode, os sandbox, mcp client, zed acp" />
+  <link rel="canonical" href="https://zpi.yuchu.me/" />
+  <meta property="og:site_name" content="Zpi" />
   <meta property="og:title" content="Zpi — Native Zig Terminal Coding Agent" />
-  <meta property="og:description" content="3.69 MB single binary · 2.85 ms startup · 2.11 MiB RSS · Pure-Zig LSP & Memory plugins." />
+  <meta property="og:description" content="Pure Zig 0.17.0 · 2.8 ms startup · 2.1 MiB RSS · Context Mode · Code Mode · OS Sandbox · Zero-Node Plugins." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://zpi.yuchu.me/" />
-  <meta property="og:image" content="https://zpi.yuchu.me/og-card.svg" />
+  <meta property="og:image" content="https://zpi.yuchu.me/og-card.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Zpi — Native Zig Terminal Coding Agent" />
   <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Zpi — Native Zig Terminal Coding Agent" />
+  <meta name="twitter:description" content="2.8 ms startup · 2.1 MiB RSS · Context Mode · Code Mode · OS Sandbox · Zero-Node Zig plugins." />
+  <meta name="twitter:image" content="https://zpi.yuchu.me/og-card.png" />
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "Zpi",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "macOS, Linux",
+      "softwareVersion": "0.5.0",
+      "url": "https://zpi.yuchu.me/",
+      "downloadUrl": "https://github.com/syuchua/zpi/releases/latest",
+      "codeRepository": "https://github.com/syuchua/zpi",
+      "license": "https://opensource.org/licenses/MIT",
+      "description": "Standalone terminal coding agent written in Zig 0.17.0 with Context Mode, OS-sandboxed Code Mode, prompt cache cost analytics, MCP/ACP, and zero-Node Zig plugins.",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+    }
+  </script>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -27,10 +52,11 @@
         <span>zpi</span>
       </a>
       <nav class="nav-links">
-        <a href="#benchmarks" data-i18n="nav.bench">Benchmarks</a>
+        <a href="/docs/" data-i18n="nav.docs">Docs</a>
+        <a href="/benchmarks/" data-i18n="nav.bench">Benchmarks</a>
         <a href="#features" data-i18n="nav.feat">Architecture</a>
         <a href="#plugins" data-i18n="nav.plugins">Plugins</a>
-        <a href="#quickstart" data-i18n="nav.quickstart">Quickstart</a>
+        <a href="/changelog/" data-i18n="nav.changelog">Changelog</a>
         <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub ↗</a>
       </nav>
       <div class="nav-actions">
@@ -45,11 +71,11 @@
     <section class="hero" id="install">
       <a class="pill" href="https://github.com/syuchua/zpi/releases/latest" target="_blank" rel="noopener">
         <span class="pill-dot"></span>
-        <span data-i18n="hero.pill">Latest Release · Pure Zig 0.17.0 · Native TUI · OS Sandbox · Zero-Node Plugins</span>
+        <span data-i18n="hero.pill">v0.5.0 · Pure Zig 0.17.0 · Context Mode · Code Mode · OS Sandbox · Zero-Node Plugins</span>
       </a>
       <h1 data-i18n="hero.title">The terminal coding agent built for native speed.</h1>
       <p class="hero-sub" data-i18n="hero.sub">
-        Single standalone Zig executable (3.69 MB). 2.85 ms startup, 2.11 MiB peak RSS, OS-level sandboxing, themed fullscreen Zig TUI, and zero-Node official LSP, Memory &amp; Render plugins.
+        Single standalone Zig executable. ~2.8 ms startup, ~2.1 MiB peak RSS, pure-Zig Context Mode BM25 indexing, OS-sandboxed Code Mode, prompt cache cost analytics, and zero-Node LSP, Memory &amp; Render plugins.
       </p>
 
       <div class="install-wrap">
@@ -109,7 +135,8 @@
             <span class="term-title">zpi — ~/workspace/zpi</span>
           </div>
           <div class="demo-tabs">
-            <button class="demo-tab active" data-demo="lsp" type="button">LSP Hook</button>
+            <button class="demo-tab active" data-demo="context" type="button">Context &amp; Code</button>
+            <button class="demo-tab" data-demo="lsp" type="button">LSP Hook</button>
             <button class="demo-tab" data-demo="memory" type="button">Native Memory</button>
             <button class="demo-tab" data-demo="subagent" type="button">Subagents</button>
             <button class="demo-tab" data-demo="sandbox" type="button">OS Sandbox</button>
@@ -419,12 +446,12 @@
       <div class="footer-inner">
         <div data-i18n="footer.copy">Zpi · Native terminal coding agent written in Zig 0.17.0</div>
         <div class="footer-links">
-          <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">zpi</a>
-          <a href="https://github.com/syuchua/zpi-plugins" target="_blank" rel="noopener">zpi-plugins</a>
+          <a href="/docs/">Docs</a>
+          <a href="/benchmarks/">Benchmarks</a>
+          <a href="/changelog/">Changelog</a>
+          <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://github.com/syuchua/zpi-plugins" target="_blank" rel="noopener">Plugins</a>
           <a href="https://github.com/syuchua/zpi/releases" target="_blank" rel="noopener">Releases</a>
-          <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/performance-baseline.md" target="_blank" rel="noopener">Benchmarks</a>
-          <a href="https://github.com/syuchua/zpi/blob/main/docs/settings.md" target="_blank" rel="noopener">Settings</a>
-          <a href="https://github.com/syuchua/zpi/blob/main/docs/security.md" target="_blank" rel="noopener">Security</a>
         </div>
       </div>
     </footer>

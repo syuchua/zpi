@@ -56,7 +56,7 @@ pub const hotkeys_lines = [_][]const u8{
     "/changelog  Show release notes for this version  ·  /help  Help",
     "/resume     Resume a previous session (/resume [path] | --list)",
     "/new        Start a fresh session without leaving Zpi",
-    "/cost       Token usage & cost  ·  /context  Context breakdown",
+    "/cost       Token, cache hit rate & cost (/stats alias)  ·  /context  Context Mode & breakdown",
     "/session    Session summary  ·  /help  Help  ·  /exit  Exit",
 };
 

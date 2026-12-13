@@ -52,6 +52,14 @@ pub fn formatToolArgSummary(buf: []u8, call: zpi.model.ToolCall) []const u8 {
             }
         }
     }
+    if (std.mem.eql(u8, call.name, "code_exec") and call.arguments == .object) {
+        const obj = call.arguments.object;
+        const lang = if (obj.get("language")) |lv| (if (lv == .string and lv.string.len > 0) lv.string else "python") else "python";
+        const lines: usize = if (obj.get("code")) |cv| (if (cv == .string) std.mem.countScalar(u8, cv.string, '\n') + 1 else 0) else 0;
+        var stream = std.Io.Writer.fixed(buf);
+        stream.print("{s} · {d} lines", .{ lang, lines }) catch return lang;
+        return stream.buffered();
+    }
     return extractToolArgSummary(call);
 }
 
