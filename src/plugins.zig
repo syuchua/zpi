@@ -6,7 +6,7 @@ const security = @import("security");
 const manifest_mod = @import("plugin_manifest");
 pub const Manifest = manifest_mod.Manifest;
 pub const cache = @import("plugin_cache.zig");
-const max_frame = 1024 * 1024;
+const max_frame = 4 * 1024 * 1024;
 const max_id = 9007199254740991;
 const capabilities = [_][]const u8{ "tools", "commands", "session_hooks", "cancel", "progress" };
 
@@ -620,7 +620,9 @@ pub const Entry = struct {
         const obj = result.object;
         const message = textField(obj, "text", 50 * 1024) catch return error.PluginInvalidResult;
         const details = obj.get("details");
-        if (obj.count() != @as(usize, if (details != null) 2 else 1)) return error.PluginInvalidResult;
+        const images_val = obj.get("images");
+        const expected_fields: usize = @as(usize, 1) + @intFromBool(details != null) + @intFromBool(images_val != null);
+        if (obj.count() != expected_fields) return error.PluginInvalidResult;
         if (details) |value| {
             var details_bounds: Bounds = .{};
             details_bounds.check(value, 0) catch return error.PluginInvalidResult;
@@ -630,9 +632,51 @@ pub const Entry = struct {
             defer self.worker.a.free(serialized);
             if (serialized.len > 16 * 1024) return error.PluginInvalidResult;
         }
-        return .{ .text = try ctx.allocator.dupe(u8, message), .details = if (details) |value| try agent.cloneValue(ctx.allocator, value, 0) else null };
+        const images = if (images_val) |iv| try decodePluginImages(ctx.allocator, iv) else &[_]agent.model.Image{};
+        return .{
+            .text = try ctx.allocator.dupe(u8, message),
+            .details = if (details) |value| try agent.cloneValue(ctx.allocator, value, 0) else null,
+            .images = images,
+        };
     }
 };
+
+fn decodePluginImages(allocator: std.mem.Allocator, value: std.json.Value) ![]agent.model.Image {
+    if (value != .array) return error.PluginInvalidResult;
+    const items = value.array.items;
+    if (items.len == 0) return &.{};
+    if (items.len > 4) return error.PluginInvalidResult;
+    var out = try allocator.alloc(agent.model.Image, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |img| {
+            allocator.free(img.bytes);
+            allocator.free(img.mime_type);
+        }
+        allocator.free(out);
+    }
+    var total_bytes: usize = 0;
+    for (items, 0..) |item, i| {
+        if (item != .object or item.object.count() != 2) return error.PluginInvalidResult;
+        const mime = textField(item.object, "mimeType", 64) catch return error.PluginInvalidResult;
+        const data_v = item.object.get("data") orelse return error.PluginInvalidResult;
+        if (data_v != .string or data_v.string.len == 0 or data_v.string.len > 3 * 1024 * 1024) return error.PluginInvalidResult;
+        const dec_size = std.base64.standard.Decoder.calcSizeForSlice(data_v.string) catch return error.PluginInvalidResult;
+        if (dec_size == 0 or dec_size > agent.model.Image.max_message_bytes) return error.PluginInvalidResult;
+        total_bytes += dec_size;
+        if (total_bytes > agent.model.Image.max_message_bytes) return error.PluginInvalidResult;
+        const bytes = try allocator.alloc(u8, dec_size);
+        errdefer allocator.free(bytes);
+        std.base64.standard.Decoder.decode(bytes, data_v.string) catch return error.PluginInvalidResult;
+        const owned_mime = try allocator.dupe(u8, mime);
+        errdefer allocator.free(owned_mime);
+        const img: agent.model.Image = .{ .bytes = bytes, .mime_type = owned_mime };
+        img.validate() catch return error.PluginInvalidResult;
+        out[i] = img;
+        filled += 1;
+    }
+    return out;
+}
 
 /// Catalog construction uses the harness arena. No tool is published until the
 /// caller has staged all workers and merged all catalogs successfully.
@@ -724,9 +768,9 @@ const Bounds = struct {
     nodes: usize = 0,
     bytes: usize = 0,
     fn str(self: *Bounds, s: []const u8) !void {
-        if (s.len > 256 * 1024 or !std.unicode.utf8ValidateSlice(s)) return error.PluginProtocolFault;
+        if (s.len > 3 * 1024 * 1024 or !std.unicode.utf8ValidateSlice(s)) return error.PluginProtocolFault;
         self.bytes += s.len;
-        if (self.bytes > 512 * 1024) return error.PluginProtocolFault;
+        if (self.bytes > max_frame) return error.PluginProtocolFault;
     }
     fn number(n: f64) !void {
         if (!std.math.isFinite(n) or (@trunc(n) == n and @abs(n) > max_id)) return error.PluginProtocolFault;
@@ -879,6 +923,32 @@ test "lazy worker ensureStarted transfers handshake buffer without leaking" {
 fn expectWorkerError(expected: anyerror, outcome: anyerror!Reply) !void {
     if (outcome) |reply| reply.deinit() else |err| return std.testing.expectEqual(expected, err);
     return error.TestExpectedError;
+}
+
+test "decodePluginImages validates base64 and magic bytes" {
+    const a = std.testing.allocator;
+    // Valid 1x1 PNG header bytes (sufficient for Image.detectMime + validate).
+    const png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const valid_json = "[{\"mimeType\":\"image/png\",\"data\":\"" ++ png_b64 ++ "\"}]";
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, valid_json, .{});
+    defer parsed.deinit();
+    const imgs = try decodePluginImages(a, parsed.value);
+    defer {
+        for (imgs) |img| {
+            a.free(img.bytes);
+            a.free(img.mime_type);
+        }
+        a.free(imgs);
+    }
+    try std.testing.expectEqual(@as(usize, 1), imgs.len);
+    try std.testing.expectEqualStrings("image/png", imgs[0].mime_type);
+    try std.testing.expect(std.mem.startsWith(u8, imgs[0].bytes, "\x89PNG\r\n\x1a\n"));
+
+    // Mismatched mimeType fails closed.
+    const bad_json = "[{\"mimeType\":\"image/jpeg\",\"data\":\"" ++ png_b64 ++ "\"}]";
+    const bad_parsed = try std.json.parseFromSlice(std.json.Value, a, bad_json, .{});
+    defer bad_parsed.deinit();
+    try std.testing.expectError(error.PluginInvalidResult, decodePluginImages(a, bad_parsed.value));
 }
 
 test {

@@ -145,6 +145,7 @@ Official prebuilt pure-Zig plugins live in **[`syuchua/zpi-plugins`](https://git
 | **`zpi-lsp`** | 459–572 KB | Single-threaded `poll()` JSON-RPC 2.0 LSP bridge (`zls`, `tsserver`, `pyright`, `ruff`, `gopls`, `rust-analyzer`, `clangd`); 5 tools + automatic post-edit diagnostics | `zpi plugin install syuchua/zpi-plugins/plugins/lsp` |
 | **`zpi-memory`** | 475–601 KB | Dual-scope (`project` + `global`) atomic `0600` store with bilingual EN + CJK BM25 recall and silent session context injection | `zpi plugin install syuchua/zpi-plugins/plugins/memory` |
 | **`zpi-render`** | 457–567 KB | Lazy-loaded `render_block` renderer for 2D Unicode LaTeX math (`$$...$$`, ```` ```latex ````), Mermaid diagrams (`flowchart`, `sequenceDiagram`, `stateDiagram`, `pie`), and 30+ language syntax cards | `zpi plugin install syuchua/zpi-plugins/plugins/render` |
+| **`zpi-browser`** | 475–595 KB | Pure-Zig Chrome DevTools Protocol (CDP) worker (`open`, `snapshot` with `[eN]` refs, `act`, multimodal `screenshot`, `logs`, `eval`) — zero Node.js/Playwright | `zpi plugin install syuchua/zpi-plugins/plugins/browser` |
 
 Scaffold your own native Zig worker plugin in one command:
 

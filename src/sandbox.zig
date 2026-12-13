@@ -444,6 +444,16 @@ pub fn buildSeatbeltProfile(
         \\
     );
     if (!config.restrict_reads) {
+        // Default compatibility sandbox: permit Mach port rendezvous & POSIX shm
+        // needed by headless Chromium / Electron / native macOS workers while
+        // preserving full filesystem write confinement.
+        try buf.appendSlice(a,
+            \\(allow mach-register)
+            \\(allow ipc-posix-shm*)
+            \\
+        );
+    }
+    if (!config.restrict_reads) {
         // Compatibility workspace-write mode: allow reading host toolchains and
         // libraries while denying credential directories below and confining
         // all writes strictly to the workspace.

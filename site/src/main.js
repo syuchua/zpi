@@ -259,6 +259,7 @@ const i18nZh = {
   "p1.desc": "单线程 poll() JSON-RPC 2.0 客户端，开箱支持 zls、typescript-language-server、pyright、ruff、gopls、rust-analyzer 与 clangd，每次 edit/write 后自动附加编译诊断。",
   "p2.desc": "支持 project + global 双作用域与原子 0600 JSON 存储，内置中英双语（英文分词 + CJK unigram/bigram）BM25 召回，在会话开启时静默注入高相关记忆。",
   "p3.desc": "基于 render_block 按需懒加载的终端渲染引擎：2D Unicode LaTeX 公式（分式/根号/求和/矩阵）、Mermaid 流程图/时序图/状态图/饼图，以及 30+ 语言多主题代码卡片。",
+  "p4.desc": "纯 Zig Chrome DevTools Protocol (CDP) 浏览器自动化 Worker，零 Node.js / Playwright 依赖：紧凑 [eN] DOM 快照、点击/表单交互、多模态截图直传模型、JS 执行与实时 console/network 报错捕获。",
   "sdk.title": "用 Zig 开发你自己的原生插件",
   "sdk.desc": "一条命令脚手架即可生成可编译的 Zig 0.17.0 Worker 项目与 zpi-plugin.json 清单。",
   "qs.kicker": "5 分钟快速上手",

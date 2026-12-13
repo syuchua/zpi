@@ -50,8 +50,19 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.5.0 — Context Mode, Code Mode &amp; Cache Analytics</h2>
+          <h2>v0.5.1 — Multimodal Plugin Images &amp; <code>zpi-browser</code> Support</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li><strong>Plugin Multimodal Image Return</strong>: Native &amp; Node worker plugins can now return validated base64 PNG/JPEG/WebP/GIF images directly into vision-capable model turns (with magic-byte validation and 4 MiB framing).</li>
+          <li><strong>Official <code>zpi-browser</code> Plugin (<code>syuchua/zpi-plugins v0.3.0</code>)</strong>: Pure-Zig CDP worker (~475 KB) with <code>[eN]</code> DOM snapshots, page interaction, multimodal screenshots, JS eval, and console/network error capture, plus default macOS Seatbelt Mach rendezvous compatibility for headless Chromium.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.5.0 — Context Mode, Code Mode &amp; Cache Analytics</h2>
+          <span class="release-badge">2026-12-13</span>
         </div>
         <ul>
           <li><strong>Context Mode</strong>: Pure-Zig session-scoped BM25 off-context indexing for bulky tool outputs with compact signal-preserving digests (<code>ctx_N</code>), <code>context_search</code>, <code>context_read</code>, <code>/context mode|list|clear</code>, and <code>settings.json</code> tuning.</li>
