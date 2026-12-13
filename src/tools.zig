@@ -19,6 +19,14 @@ pub const PathAccessCallback = *const fn (
     cancel: ?agent.model.Cancel,
 ) anyerror!bool;
 
+pub const UnsandboxedBashCallback = *const fn (
+    context: *anyopaque,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    command: []const u8,
+    cancel: ?agent.model.Cancel,
+) anyerror!bool;
+
 pub const Options = struct {
     temp_dir: []const u8 = "/tmp",
     allow_loopback_web_fetch: bool = false,
@@ -79,7 +87,7 @@ pub const ToolSet = struct {
         definitions[1] = try definition(a, "write", "Create or overwrite a text file, creating parent directories.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}", runtime_ctx, write);
         definitions[2] = try definition(a, "edit", "Make precise unique exact replacements. All edits match the original file; overlapping edits, duplicates and no-ops are rejected.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"oldText\",\"newText\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1024}},\"required\":[\"path\"],\"additionalProperties\":false}", runtime_ctx, edit);
         definitions[2].format_error = editFormatError;
-        definitions[3] = try definition(a, "bash", "Execute a shell command in the project directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optional timeout in seconds (default 60, maximum 3600).", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}},\"required\":[\"command\"],\"additionalProperties\":false}", runtime_ctx, bash);
+        definitions[3] = try definition(a, "bash", "Execute a shell command in the project directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optional timeout in seconds (default 60, maximum 3600). Set unsandboxed=true only when a command genuinely cannot run inside the OS sandbox (triggers an interactive one-shot user confirmation).", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600},\"unsandboxed\":{\"type\":\"boolean\",\"description\":\"Request one-shot execution outside the OS sandbox (requires interactive user confirmation)\"}},\"required\":[\"command\"],\"additionalProperties\":false}", runtime_ctx, bash);
         definitions[4] = try definition(a, "grep", "Search with installed ripgrep, respecting gitignore. Returns paths and line numbers; bounded to 50 KiB and an optional match limit.", "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"ignoreCase\":{\"type\":\"boolean\"},\"literal\":{\"type\":\"boolean\"},\"context\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100000}},\"required\":[\"pattern\"],\"additionalProperties\":false}", runtime_ctx, grep);
         definitions[5] = try definition(a, "find", "Find paths with installed fd/fdfind using glob patterns and gitignore rules. Results are relative to the search directory.", "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100000}},\"required\":[\"pattern\"],\"additionalProperties\":false}", runtime_ctx, find);
         definitions[6] = try definition(a, "ls", "List directory entries including dotfiles, sorted by ASCII case-insensitive name; directory names end with a slash.", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100000}},\"additionalProperties\":false}", runtime_ctx, ls);
@@ -107,6 +115,11 @@ pub const ToolSet = struct {
         self.runtime_ctx.request_path_access = cb;
     }
 
+    pub fn setUnsandboxedBashCallback(self: *ToolSet, ctx: ?*anyopaque, cb: ?UnsandboxedBashCallback) void {
+        self.runtime_ctx.unsandboxed_bash_ctx = ctx;
+        self.runtime_ctx.request_unsandboxed_bash = cb;
+    }
+
     pub fn updateSandbox(self: *ToolSet, sb: sandbox_mod.Config) void {
         self.runtime_ctx.sandbox = sb;
         if (self.bg_manager) |mgr| mgr.sandbox = sb;
@@ -121,6 +134,8 @@ const RuntimeContext = struct {
     detach_requested: std.atomic.Value(bool) = .init(false),
     path_access_ctx: ?*anyopaque = null,
     request_path_access: ?PathAccessCallback = null,
+    unsandboxed_bash_ctx: ?*anyopaque = null,
+    request_unsandboxed_bash: ?UnsandboxedBashCallback = null,
 };
 
 fn sandboxFromContext(context: ?*anyopaque) sandbox_mod.Config {
@@ -577,18 +592,42 @@ fn ls(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerr
     const result = try search.ls(ctx.allocator, ctx.io, .{ .path = resolved, .limit = limit, .sandbox = sandboxFromContext(context) });
     return .{ .text = if (agent.model.isCleanUtf8(result.text)) result.text else try agent.model.sanitizeUtf8Lossy(ctx.allocator, result.text) };
 }
+fn optionalBool(args: std.json.Value, key: []const u8, default: bool) !bool {
+    const val = args.object.get(key) orelse return default;
+    if (val != .bool) return error.InvalidArguments;
+    return val.bool;
+}
+
 fn bash(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     const rt: ?*RuntimeContext = if (context) |ptr| @ptrCast(@alignCast(ptr)) else null;
     const temp_dir = if (rt) |r| r.temp_dir else "/tmp";
-    const sb = if (rt) |r| r.sandbox else sandbox_mod.Config{};
-    try validate(args, &.{ "command", "timeout" });
+    var sb = if (rt) |r| r.sandbox else sandbox_mod.Config{};
+    try validate(args, &.{ "command", "timeout", "unsandboxed" });
     const command = try string(args, "command");
     const seconds = try positive(args, "timeout", 60);
+    const want_unsandboxed = try optionalBool(args, "unsandboxed", false);
     if (seconds > 3600) return error.InvalidTimeout;
     // No command interpolation into a wrapper: use a fixed shell source and
     // pass the command as $1. Redirection combines stderr before output capture.
     if (std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidCommand;
     if (ctx.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
+    if (want_unsandboxed and sb.isConfined()) {
+        const cb = if (rt) |r| r.request_unsandboxed_bash else null;
+        if (cb == null) {
+            return .{
+                .text = try ctx.allocator.dupe(u8, "Unsandboxed execution is unavailable in non-interactive or strict sandbox mode. Ask the user to run `!<command>` directly or toggle `/sandbox off`."),
+                .is_error = true,
+            };
+        }
+        const approved = try cb.?(rt.?.unsandboxed_bash_ctx.?, ctx.allocator, ctx.io, command, ctx.cancel);
+        if (!approved) {
+            return .{
+                .text = try ctx.allocator.dupe(u8, "User denied one-shot unsandboxed execution."),
+                .is_error = true,
+            };
+        }
+        sb.mode = .off;
+    }
     const Completion = union(enum) { process: anyerror!agent.ToolResult, timer: std.Io.Cancelable!void, cancel: std.Io.Cancelable!void };
     var storage: [3]Completion = undefined;
     var select = std.Io.Select(Completion).init(ctx.io, &storage);
@@ -1048,8 +1087,11 @@ fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, 
 
     const sandbox_hint = if (!waited.success() and sb.isConfined() and
         (std.mem.indexOf(u8, text_out, "Operation not permitted") != null or
-            std.mem.indexOf(u8, text_out, "Read-only file system") != null))
-        "\n[Sandbox hint: accessing paths outside the workspace and /tmp is restricted. Call a file tool (read/ls/write/edit) on the target path to trigger an interactive access prompt, or ask the user to run `/sandbox allow <read|write> <dir> --save`.]"
+            std.mem.indexOf(u8, text_out, "Read-only file system") != null or
+            std.mem.indexOf(u8, text_out, "effective uid is not 0") != null or
+            std.mem.indexOf(u8, text_out, "no new privileges") != null or
+            std.mem.indexOf(u8, text_out, "sudo:") != null))
+        "\n[Sandbox hint: this command appears blocked by the OS sandbox. For extra directories, call a file tool on the target path or ask the user to run `/sandbox allow <read|write> <dir> --save`. If the command genuinely requires running outside the sandbox, retry `bash` with `unsandboxed: true` (triggers one-shot user confirmation), or ask the user to run `!<command>` (e.g. `!sudo ...`) directly in their terminal.]"
     else
         "";
 

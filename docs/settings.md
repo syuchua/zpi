@@ -47,7 +47,8 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
   },
   "observationMasking": {
     "enabled": true,
-    "keepRecentToolResults": 6
+    "keepRecentToolResults": 6,
+    "keepRecentImages": 3
   },
 
   // Terminal UI
@@ -85,7 +86,7 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 | `securityMode` | `string` | `"compatibility"` | Policy mode: `"compatibility"` or `"secure"`. Overridden by `--security`. |
 | `securityPolicy` | `string` | `null` | Path to persistent capability policy JSON used in `secure` mode (`~/` or relative to `settings.json`). Ignored by `--unattended`, which requires explicit `--security-policy`. |
 | `auditLog` | `string` | `null` | Path to redacted JSONL audit log (`~/` or relative to `settings.json`). Required in `secure` mode. Overridden by `--audit-log`. |
-| `sandboxMode` | `string` | `null` (implicit `workspace-write`) | OS confinement mode: `"off"`, `"read-only"`, or `"workspace-write"`. When omitted in `compatibility` mode, Zpi enables `workspace-write` + `/tmp` writes whenever Seatbelt/Landlock/`bwrap` is available and falls back gracefully if unavailable. Setting an explicit value fails closed if no backend is available. Overridden by `--sandbox`. |
+| `sandboxMode` | `string` | `null` (implicit `workspace-write`) | OS confinement mode: `"off"`, `"read-only"`, or `"workspace-write"`. When omitted in `compatibility` mode, Zpi enables `workspace-write` + `/tmp` writes whenever Seatbelt/Landlock/`bwrap` is available and falls back gracefully if unavailable. Setting an explicit value fails closed if no backend is available. Switch live in the TUI with `/sandbox off\|on\|mode <mode> [--save]`, or override with `--sandbox`. |
 | `sandboxNetwork` | `string` | `null` | Child process network policy under sandbox: `"on"` or `"off"`. Defaults to `"on"` in implicit `compatibility` mode and `"off"` in `secure` mode or when `sandboxMode` / `--sandbox` is set explicitly. Overridden by `--sandbox-network`. |
 | `sandboxRequired` | `boolean` | `false` | When `true`, fail closed (`SandboxUnavailable` / `SandboxRequired`) if no OS sandbox backend is available or if `--sandbox off` is passed, while keeping `compatibility` ergonomics (reads, `/tmp`, network, inherited env). Overridden by `--require-sandbox`. |
 | `sandboxExtraReadPaths` | `string[]` | `[]` | Up to 32 additional readable directories under confinement (`~/` and paths relative to `settings.json` are supported). Can also be granted interactively on demand or via `/sandbox allow read <path> --save`. |
@@ -123,8 +124,9 @@ Controls Zpi's off-context indexing for large tool outputs (see [docs/context-mo
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `observationMasking.enabled` | `boolean` | `true` | Fold bulky older `tool_result` outputs in outbound provider requests while keeping persisted transcripts intact. |
+| `observationMasking.enabled` | `boolean` | `true` | Fold bulky older `tool_result` outputs and prune older multimodal images in outbound provider requests while keeping persisted transcripts intact. |
 | `observationMasking.keepRecentToolResults` | `integer` | `6` | Number of most recent tool results kept unmasked (`0`–`256`). |
+| `observationMasking.keepRecentImages` | `integer` | `3` | Number of most recent multimodal image attachments kept intact across `user` and `tool_result` messages (`0`–`64`); older images are replaced with compact text placeholders to protect context and prompt cache. |
 | `observationMasking.minTotalToolBytes` | `integer` | `24576` | Minimum total tool result bytes before masking activates (`0`–`67108864`). |
 | `observationMasking.minEntryBytes` | `integer` | `1536` | Minimum individual tool result size eligible for masking (`0`–`4194304`). |
 

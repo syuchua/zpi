@@ -303,6 +303,11 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
             if (val > 256) return error.InvalidSettings;
             out.observation_masking.keep_recent_tool_results = @intCast(val);
         }
+        if (v.object.get("keepRecentImages")) |k| {
+            const val = try parseNonNegativeInt(k);
+            if (val > 64) return error.InvalidSettings;
+            out.observation_masking.keep_recent_images = @intCast(val);
+        }
         if (v.object.get("minTotalToolBytes")) |m| {
             const val = try parseNonNegativeInt(m);
             if (val > 64 * 1024 * 1024) return error.InvalidSettings;
@@ -630,4 +635,32 @@ test "settings parses shell hooks and transcriptMaxLines without exposing them t
     try std.testing.expectEqual(@as(usize, 1), s.hooks.post_tool_use.len);
     try std.testing.expectEqual(@as(usize, 1), s.hooks.stop.len);
     try std.testing.expectEqualStrings("*", s.hooks.stop[0].matcher);
+}
+
+test "load parses observationMasking.keepRecentImages" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "settings.json",
+        .data =
+        \\{
+        \\  "observationMasking": {
+        \\    "enabled": true,
+        \\    "keepRecentToolResults": 4,
+        \\    "keepRecentImages": 2
+        \\  }
+        \\}
+        ,
+    });
+    const dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(dir);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", dir);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try load(arena.allocator(), std.testing.io, ".", &env);
+    try std.testing.expect(s.observation_masking.enabled);
+    try std.testing.expectEqual(@as(usize, 4), s.observation_masking.keep_recent_tool_results);
+    try std.testing.expectEqual(@as(usize, 2), s.observation_masking.keep_recent_images);
 }

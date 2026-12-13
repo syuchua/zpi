@@ -98,6 +98,7 @@ pub const Agent = struct {
     retry: RetryPolicy = .{},
     observation_masking: observation_mask.Policy = .{},
     last_masked_tool_results: usize = 0,
+    last_masked_images: usize = 0,
     last_masked_bytes_saved: usize = 0,
     compaction_hook: ?CompactionHook = null,
     steering_hook: ?SteeringHook = null,
@@ -423,6 +424,7 @@ pub const Agent = struct {
             const provider_started = model.Timing.start(self.timing, self.io);
             const masked = try observation_mask.apply(turn_alloc, self.messages.items, self.observation_masking);
             self.last_masked_tool_results = masked.masked_count;
+            self.last_masked_images = masked.images_pruned;
             self.last_masked_bytes_saved = masked.bytes_saved;
             self.provider.run(self.allocator, masked.messages, definitions, .{ .context = collected, .emit = Collector.emit }) catch |err| {
                 model.Timing.finish(self.timing, self.io, provider_started, "provider_call_including_decode_and_delivery");

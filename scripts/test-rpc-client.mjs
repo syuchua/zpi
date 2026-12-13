@@ -130,7 +130,11 @@ try {
     '--tools', 'write',
     '--security=secure', '--audit-log', audit,
     '--allow-capability=rpc.control',
-  ], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+  ], {
+    cwd: root,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, HOME: root, PI_CODING_AGENT_DIR: join(root, '.zpi', 'agent') },
+  });
 
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += d.toString(); });

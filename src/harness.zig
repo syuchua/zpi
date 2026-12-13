@@ -304,6 +304,7 @@ pub const Harness = struct {
     sandbox: zpi.sandbox.Config = .{},
     sandbox_summary: []const u8 = "",
     sandbox_degraded: bool = false,
+    require_sandbox: bool = false,
     subagent_isolation: SubagentIsolation = .auto,
     unattended: bool = false,
     /// Overrides `agent.Agent.max_turns` on every (re)staged runtime; null keeps the default.
@@ -665,6 +666,7 @@ pub const Harness = struct {
             .parent_environ = environ,
         };
         self.sandbox_degraded = sandbox_degraded;
+        self.require_sandbox = options.require_sandbox;
         self.sandbox_summary = if (sandbox_degraded)
             "unavailable (unconfined fallback)"
         else if (effective_sandbox_mode == .off)
@@ -3050,10 +3052,11 @@ pub const Harness = struct {
         zpi.context_store.ContextStore.freeSummaries(allocator, items);
     }
 
-    pub fn observationMaskingStats(self: *const Harness) struct { enabled: bool, masked_count: usize, bytes_saved: usize } {
+    pub fn observationMaskingStats(self: *const Harness) struct { enabled: bool, masked_count: usize, images_pruned: usize, bytes_saved: usize } {
         return .{
             .enabled = self.runtime.observation_masking.enabled,
             .masked_count = self.runtime.last_masked_tool_results,
+            .images_pruned = self.runtime.last_masked_images,
             .bytes_saved = self.runtime.last_masked_bytes_saved,
         };
     }
@@ -3101,6 +3104,37 @@ pub const Harness = struct {
 
     pub fn setPathAccessCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.PathAccessCallback) void {
         self.tool_set.setPathAccessCallback(ctx, cb);
+    }
+
+    pub fn setUnsandboxedBashCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.UnsandboxedBashCallback) void {
+        self.tool_set.setUnsandboxedBashCallback(ctx, cb);
+    }
+
+    /// Toggle or switch the live sandbox mode (`off`, `workspace-write`, `read-only`).
+    /// Refuses disabling confinement when `--security secure`, `--require-sandbox`, or
+    /// `--unattended` is active.
+    pub fn setSandboxMode(self: *Harness, mode: zpi.sandbox.Mode) !void {
+        self.sandbox_mutex.lockUncancelable(self.io);
+        defer self.sandbox_mutex.unlock(self.io);
+        if (mode == .off) {
+            if (self.security_policy.mode == .secure or self.require_sandbox or self.unattended) {
+                return error.SandboxRequired;
+            }
+            self.sandbox.mode = .off;
+            self.sandbox_degraded = false;
+            self.sandbox_summary = "off (disabled in session)";
+            self.tool_set.updateSandbox(self.sandbox);
+            return;
+        }
+        const backend = try zpi.sandbox.detectBackend(self.io, self.sandbox.backend);
+        self.sandbox.mode = mode;
+        self.sandbox_degraded = false;
+        const a = self.arena.allocator();
+        self.sandbox_summary = if (!self.sandbox.restrict_reads and mode == .workspace_write)
+            try std.fmt.allocPrint(a, "workspace-write + /tmp ({s})", .{@tagName(backend)})
+        else
+            try std.fmt.allocPrint(a, "{s} ({s})", .{ mode.name(), @tagName(backend) });
+        self.tool_set.updateSandbox(self.sandbox);
     }
 
     /// Resolve a user-supplied or tool-supplied path into the canonical directory
@@ -3213,7 +3247,7 @@ pub const Harness = struct {
         } else {
             for (self.sandbox.extra_write_paths) |p| try out.print(a, "    - {s}\n", .{p});
         }
-        try out.appendSlice(a, "\nUsage: /sandbox allow <read|write> <path> [--save]\n       /sandbox remove <path> [--save]\n");
+        try out.appendSlice(a, "\nUsage: /sandbox [status|off|on|mode <off|workspace-write|read-only>] [--save]\n       /sandbox allow <read|write> <path> [--save]\n       /sandbox remove <path> [--save]\n");
         return out.toOwnedSlice(a);
     }
 

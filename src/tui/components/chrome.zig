@@ -157,6 +157,7 @@ pub const FooterInfo = struct {
     secure_mode: bool = false,
     sandbox_active: bool = false,
     sandbox_degraded: bool = false,
+    sandbox_off: bool = false,
     plan_mode: bool = false,
     expanded: bool = false,
     todo_buf: [96]u8 = undefined,
@@ -353,6 +354,10 @@ pub const Footer = struct {
         } else if (info.sandbox_active) {
             if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
             try th.paint(&right, allocator, theme.Theme.tool_ok, if (th.mode == .none) "sandbox" else "● sandbox");
+            has_badge = true;
+        } else if (info.sandbox_off) {
+            if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
+            try th.paint(&right, allocator, theme.Theme.tool_err, if (th.mode == .none) "! sandbox:off" else "▲ sandbox:off");
             has_badge = true;
         }
         if (info.mcp_count > 0) {

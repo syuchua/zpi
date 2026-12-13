@@ -489,6 +489,28 @@ pub fn removeSandboxExtraPath(
     return .{ .settings_path = path, .removed = removed };
 }
 
+/// Atomically persist `sandboxMode` (`off`, `workspace-write`, or `read-only`)
+/// to `<agent-dir>/settings.json`.
+pub fn saveSandboxMode(
+    a: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    mode: sandbox.Mode,
+) ![]u8 {
+    const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
+    errdefer a.free(path);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var root = try readJsonObjectOrEmpty(sa, io, path);
+    try root.put(sa, "sandboxMode", .{ .string = mode.name() });
+    try mcp_config.writeJsonPrivateAtomic(sa, io, path, .{ .object = root });
+    return path;
+}
+
 pub fn runMcp(
     io: std.Io,
     a: std.mem.Allocator,

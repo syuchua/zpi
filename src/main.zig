@@ -622,6 +622,7 @@ fn run(init: std.process.Init) !void {
             h.setAskUserCallback(&adapter, CliAdapter.askUserErased);
             if (!options.unattended) {
                 h.setPathAccessCallback(&adapter, CliAdapter.requestPathAccessErased);
+                h.setUnsandboxedBashCallback(&adapter, CliAdapter.requestUnsandboxedBashErased);
             }
             const untrusted_ctx_count: usize = if (h.project_context == null and !options.no_context_files) blk: {
                 const probe_rep = context_files.probe(init.io, a, h.cwd) catch break :blk 0;
@@ -803,6 +804,50 @@ const CliAdapter = struct {
             }, a, cancel);
         }
         return null;
+    }
+
+    fn requestUnsandboxedBashErased(
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        io: std.Io,
+        command: []const u8,
+        cancel: ?zpi.model.Cancel,
+    ) anyerror!bool {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        if (comptime !build_options.enable_tui) return false;
+        const h = self.harness orelse return false;
+        const writer = self.live_writer orelse return false;
+        const ask = writer.ask_user orelse return false;
+        if (h.security_policy.mode == .secure or h.require_sandbox or h.unattended) return false;
+        if (!h.sandbox.isConfined()) return true;
+
+        self.path_prompt_mutex.lockUncancelable(io);
+        defer self.path_prompt_mutex.unlock(io);
+
+        const preview_max: usize = 360;
+        const cmd_preview = if (command.len > preview_max) command[0..preview_max] else command;
+        const suffix = if (command.len > preview_max) "..." else "";
+        const question = try std.fmt.allocPrint(
+            a,
+            "Tool `bash` requested ONE-SHOT execution outside the OS sandbox:\n  Command: {s}{s}\n  Scope: single command only (sandbox remains active afterwards)",
+            .{ cmd_preview, suffix },
+        );
+        defer a.free(question);
+
+        const options = [_][]const u8{
+            "Allow ONCE outside sandbox",
+            "Deny (default)",
+        };
+        const answer_opt = try ask(writer.context, .{
+            .title = "! Unsandboxed Command",
+            .question = question,
+            .options = &options,
+            .allow_other = false,
+            .is_permission = true,
+        }, a, cancel);
+        const answer = answer_opt orelse return false;
+        defer a.free(answer);
+        return std.mem.eql(u8, answer, options[0]);
     }
 
     fn requestPathAccessErased(
@@ -1098,6 +1143,7 @@ const CliAdapter = struct {
             .secure_mode = h.security_policy.mode == .secure,
             .sandbox_active = h.sandbox.isConfined(),
             .sandbox_degraded = h.sandbox_degraded,
+            .sandbox_off = !h.sandbox.isConfined() and !h.sandbox_degraded,
             .plan_mode = h.plan_mode,
             .expanded = expanded,
         };
@@ -1609,7 +1655,77 @@ const CliAdapter = struct {
             }
             return;
         }
-        try self.historyText("Usage: /sandbox [status]\n       /sandbox allow <read|write> <path> [--save]\n       /sandbox remove <path> [--save]\n", false);
+        if (std.mem.eql(u8, trimmed, "off") or std.mem.startsWith(u8, trimmed, "off ") or
+            std.mem.eql(u8, trimmed, "on") or std.mem.startsWith(u8, trimmed, "on ") or
+            std.mem.startsWith(u8, trimmed, "mode "))
+        {
+            var save = false;
+            var mode_str: []const u8 = "";
+            if (std.mem.eql(u8, trimmed, "off") or std.mem.startsWith(u8, trimmed, "off ")) {
+                mode_str = "off";
+                const rest = std.mem.trim(u8, trimmed["off".len..], " \t");
+                if (std.mem.eql(u8, rest, "--save")) {
+                    save = true;
+                } else if (rest.len > 0) {
+                    try self.historyText("Usage: /sandbox off [--save]\n", false);
+                    return;
+                }
+            } else if (std.mem.eql(u8, trimmed, "on") or std.mem.startsWith(u8, trimmed, "on ")) {
+                mode_str = "workspace-write";
+                const rest = std.mem.trim(u8, trimmed["on".len..], " \t");
+                if (std.mem.eql(u8, rest, "--save")) {
+                    save = true;
+                } else if (rest.len > 0) {
+                    try self.historyText("Usage: /sandbox on [--save]\n", false);
+                    return;
+                }
+            } else {
+                var rest = std.mem.trim(u8, trimmed["mode ".len..], " \t");
+                if (std.mem.endsWith(u8, rest, " --save")) {
+                    save = true;
+                    rest = std.mem.trimEnd(u8, rest[0 .. rest.len - " --save".len], " \t");
+                } else if (std.mem.startsWith(u8, rest, "--save ")) {
+                    save = true;
+                    rest = std.mem.trimStart(u8, rest["--save ".len..], " \t");
+                }
+                mode_str = rest;
+            }
+            const target_mode = zpi.sandbox.Mode.parse(mode_str) orelse {
+                try self.historyText("Usage: /sandbox mode <off|workspace-write|read-only> [--save]\n", false);
+                return;
+            };
+            h.setSandboxMode(target_mode) catch |err| switch (err) {
+                error.SandboxRequired => {
+                    try self.historyText("zpi: cannot disable sandbox while --require-sandbox, --security secure, or --unattended is active.\n", false);
+                    return;
+                },
+                error.SandboxUnavailable => {
+                    try self.historyText("zpi: no OS sandbox backend (Seatbelt/Landlock/bwrap) is available on this host.\n", false);
+                    return;
+                },
+                else => return err,
+            };
+            if (save) {
+                const saved_path = try manage.saveSandboxMode(self.allocator, self.io, h.host_cwd, h.environ, target_mode);
+                defer self.allocator.free(saved_path);
+                const msg = try std.fmt.allocPrint(self.allocator, "Sandbox mode set to `{s}` ({s}) and saved to {s}.\n", .{
+                    target_mode.name(),
+                    h.sandbox_summary,
+                    saved_path,
+                });
+                defer self.allocator.free(msg);
+                try self.historyText(msg, false);
+            } else {
+                const msg = try std.fmt.allocPrint(self.allocator, "Sandbox mode set to `{s}` ({s}) for this session.\n", .{
+                    target_mode.name(),
+                    h.sandbox_summary,
+                });
+                defer self.allocator.free(msg);
+                try self.historyText(msg, false);
+            }
+            return;
+        }
+        try self.historyText("Usage: /sandbox [status|off|on|mode <off|workspace-write|read-only>] [--save]\n       /sandbox allow <read|write> <path> [--save]\n       /sandbox remove <path> [--save]\n", false);
     }
 
     fn detachBashErased(context: *anyopaque) bool {
@@ -2004,11 +2120,19 @@ const CliAdapter = struct {
             .{ cm_stats.mode.name(), cm_stats.threshold_bytes / 1024, cm_stats.indexed_count, cm_stats.tokens_saved_estimate },
         );
         if (om_stats.enabled) {
-            try buf.print(
-                self.allocator,
-                "  Obs. masking:     on (last turn folded {d} result(s), {d}B saved)\n",
-                .{ om_stats.masked_count, om_stats.bytes_saved },
-            );
+            if (om_stats.images_pruned > 0) {
+                try buf.print(
+                    self.allocator,
+                    "  Obs. masking:     on (last turn folded {d} result(s), {d} image(s), {d}B saved)\n",
+                    .{ om_stats.masked_count, om_stats.images_pruned, om_stats.bytes_saved },
+                );
+            } else {
+                try buf.print(
+                    self.allocator,
+                    "  Obs. masking:     on (last turn folded {d} result(s), {d}B saved)\n",
+                    .{ om_stats.masked_count, om_stats.bytes_saved },
+                );
+            }
         }
         const tool_buckets = h.toolContextBreakdownAlloc(self.allocator) catch &.{};
         defer if (tool_buckets.len > 0) self.allocator.free(tool_buckets);

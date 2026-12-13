@@ -357,3 +357,48 @@ test "read tool returns multimodal Image payload for PNG files while still rejec
     try std.testing.expect(std.mem.indexOf(u8, bin_res.text, "end") != null);
     try std.testing.expect(std.mem.indexOf(u8, bin_res.text, "\xef\xbf\xbd") != null);
 }
+
+test "bash unsandboxed parameter enforces interactive approval callback under confinement" {
+    const a = std.testing.allocator;
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    var set = try tools_mod.ToolSet.initWithOptions(a, .{
+        .cwd = fixture.path,
+        .sandbox = .{
+            .mode = .workspace_write,
+            .workspace = fixture.path,
+        },
+    });
+    defer set.deinit();
+
+    // 1. Without a callback (non-interactive / strict), unsandboxed=true is refused.
+    const no_cb = try Fixture.run(set.tools[3], fixture.context(), "{\"command\":\"echo hi\",\"unsandboxed\":true}");
+    try std.testing.expect(no_cb.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, no_cb.text, "Unsandboxed execution is unavailable") != null);
+
+    // 2. Callback returning false denies execution.
+    const Hooks = struct {
+        fn deny(_: *anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8, _: ?agent.model.Cancel) anyerror!bool {
+            return false;
+        }
+        fn allow(ctx_ptr: *anyopaque, _: std.mem.Allocator, _: std.Io, cmd: []const u8, _: ?agent.model.Cancel) anyerror!bool {
+            const seen: *bool = @ptrCast(@alignCast(ctx_ptr));
+            seen.* = std.mem.eql(u8, cmd, "echo one-shot-ok");
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    set.setUnsandboxedBashCallback(&dummy, Hooks.deny);
+    const denied = try Fixture.run(set.tools[3], fixture.context(), "{\"command\":\"echo hi\",\"unsandboxed\":true}");
+    try std.testing.expect(denied.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, denied.text, "User denied") != null);
+
+    // 3. Callback returning true executes the command outside sandbox once.
+    var saw_expected_cmd = false;
+    set.setUnsandboxedBashCallback(&saw_expected_cmd, Hooks.allow);
+    const allowed = try Fixture.run(set.tools[3], fixture.context(), "{\"command\":\"echo one-shot-ok\",\"unsandboxed\":true}");
+    try std.testing.expect(!allowed.is_error);
+    try std.testing.expect(saw_expected_cmd);
+    try std.testing.expect(std.mem.indexOf(u8, allowed.text, "one-shot-ok") != null);
+}

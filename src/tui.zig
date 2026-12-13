@@ -226,7 +226,40 @@ fn isBangMode(text: []const u8) bool {
     return std.mem.startsWith(u8, text, "!");
 }
 
+pub const InteractiveShellCheck = struct {
+    interactive: bool,
+    exec_cmd: []const u8,
+};
+
+/// Detects commands that require direct access to the user's controlling TTY
+/// (such as `sudo` password/Touch ID prompts, `ssh`, editors, or explicit `!tty <cmd>`).
+pub fn detectInteractiveTtyShell(command: []const u8) InteractiveShellCheck {
+    const trimmed = std.mem.trim(u8, command, " \t");
+    if (std.mem.startsWith(u8, trimmed, "tty ")) {
+        const rest = std.mem.trim(u8, trimmed["tty ".len..], " \t");
+        if (rest.len > 0) return .{ .interactive = true, .exec_cmd = rest };
+    }
+    var it = std.mem.tokenizeAny(u8, trimmed, " \t");
+    var first_cmd: []const u8 = "";
+    while (it.next()) |tok| {
+        // Skip leading POSIX env assignments like `FOO=bar sudo ...`.
+        if (std.mem.indexOfScalar(u8, tok, '=')) |eq| {
+            if (eq > 0 and !std.mem.startsWith(u8, tok, "-")) continue;
+        }
+        first_cmd = tok;
+        break;
+    }
+    if (first_cmd.len == 0) return .{ .interactive = false, .exec_cmd = trimmed };
+    const base = std.fs.path.basename(first_cmd);
+    const tty_cmds = [_][]const u8{ "sudo", "doas", "su", "ssh", "vim", "nvim", "vi", "nano", "less", "man", "top", "htop", "btop", "lazygit" };
+    for (tty_cmds) |name| {
+        if (std.mem.eql(u8, base, name)) return .{ .interactive = true, .exec_cmd = trimmed };
+    }
+    return .{ .interactive = false, .exec_cmd = trimmed };
+}
+
 pub const AskPrompt = struct {
+    title: ?[]const u8 = null,
     question: []const u8,
     options: []const []const u8 = &.{},
     allow_other: bool = true,
@@ -931,7 +964,96 @@ pub fn run(io: std.Io, options: Submit) !void {
             const prefix_len: usize = if (excluded) 2 else 1;
             const command = std.mem.trim(u8, text[prefix_len..], " \t");
             if (command.len == 0) {
-                try tc.write("Usage: !<command> runs with context; !!<command> runs without context.\n");
+                try tc.write("Usage: !<command> runs with context; !!<command> runs without context (!sudo / !tty runs on host TTY).\n");
+                continue;
+            }
+            const tty_check = detectInteractiveTtyShell(command);
+            const is_secure = if (submit.status_info) |gi| gi(submit.context).secure_mode else false;
+            if (tty_check.interactive and !is_secure) {
+                var shell_prompt: std.ArrayList(u8) = .empty;
+                defer shell_prompt.deinit(submit.allocator);
+                try shell_prompt.appendSlice(submit.allocator, if (excluded) "!! " else "! ");
+                try shell_prompt.appendSlice(submit.allocator, command);
+                const panel = try components.message.formatUserEchoAlloc(submit.allocator, th, shell_prompt.items, terminalColumns(tc.file));
+                defer submit.allocator.free(panel);
+                const view = submit.conversation_view;
+                if (view) |conversation| {
+                    try conversation.appendUserMessage(shell_prompt.items, panel, if (th.mode == .none or terminalColumns(tc.file) < 5) 0 else 1);
+                } else try writeConversationText(tc.io, tc.file, view, panel);
+                try writeConversationText(tc.io, tc.file, view, "\n");
+
+                if (alternate_screen) {
+                    try output.writeStreamingAll(io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
+                    painter.invalidate();
+                }
+                const header = try std.fmt.allocPrint(submit.allocator, "\r\n[zpi interactive shell] $ {s}\r\n", .{tty_check.exec_cmd});
+                defer submit.allocator.free(header);
+                try output.writeStreamingAll(io, header);
+
+                var exit_code: ?u32 = null;
+                var spawn_failed = false;
+                if (std.process.spawn(io, .{
+                    .argv = &.{ "/bin/sh", "-c", tty_check.exec_cmd },
+                    .cwd = if (submit.cwd) |c| .{ .path = c } else .inherit,
+                    .stdin = .inherit,
+                    .stdout = .inherit,
+                    .stderr = .inherit,
+                })) |child_val| {
+                    var child = child_val;
+                    const term = child.wait(io) catch |err| blk: {
+                        var err_buf: [128]u8 = undefined;
+                        const emsg = std.fmt.bufPrint(&err_buf, "\r\n[zpi] wait failed: {s}\r\n", .{@errorName(err)}) catch "\r\n[zpi] wait failed\r\n";
+                        output.writeStreamingAll(io, emsg) catch {};
+                        spawn_failed = true;
+                        break :blk std.process.Child.Term{ .unknown = 1 };
+                    };
+                    if (!spawn_failed) {
+                        exit_code = switch (term) {
+                            .exited => |code| code,
+                            .signal => |sig| 128 + @as(u32, @intCast(@backingInt(sig))),
+                            .stopped, .unknown => null,
+                        };
+                    }
+                } else |err| {
+                    spawn_failed = true;
+                    var err_buf: [128]u8 = undefined;
+                    const emsg = std.fmt.bufPrint(&err_buf, "\r\n[zpi] failed to launch shell: {s}\r\n", .{@errorName(err)}) catch "\r\n[zpi] failed to launch shell\r\n";
+                    output.writeStreamingAll(io, emsg) catch {};
+                }
+
+                if (alternate_screen) {
+                    var pause_buf: [128]u8 = undefined;
+                    const pause_msg = if (exit_code) |code|
+                        std.fmt.bufPrint(&pause_buf, "\r\n[zpi] Exited with code {d}. Press Enter to return to Zpi...", .{code}) catch "\r\n[zpi] Press Enter to return to Zpi..."
+                    else
+                        "\r\n[zpi] Press Enter to return to Zpi...";
+                    output.writeStreamingAll(io, pause_msg) catch {};
+                    var line_byte: [1]u8 = undefined;
+                    while (true) {
+                        const n = std.posix.read(input.handle, &line_byte) catch break;
+                        if (n == 0 or line_byte[0] == '\n' or line_byte[0] == '\r') break;
+                    }
+                    try output.writeStreamingAll(io, "\x1b[?1049h");
+                    painter.invalidate();
+                }
+
+                var summary_buf: [160]u8 = undefined;
+                const summary = if (exit_code) |code|
+                    std.fmt.bufPrint(&summary_buf, "[interactive shell exited with code {d}]\n", .{code}) catch "[interactive shell finished]\n"
+                else
+                    "[interactive shell finished]\n";
+                try writeConversationText(tc.io, tc.file, view, summary);
+                if (!excluded) {
+                    const context_text = if (exit_code) |code|
+                        try submit.allocator.print("User ran interactive host shell command: {s}\nExit code: {d} (interactive TTY output was shown directly to the user).", .{ tty_check.exec_cmd, code })
+                    else
+                        try submit.allocator.print("User ran interactive host shell command: {s}\n(completed on host TTY).", .{tty_check.exec_cmd});
+                    defer submit.allocator.free(context_text);
+                    if (submit.record_user_shell) |record| try record(submit.context, context_text);
+                    try writeConversationText(tc.io, tc.file, view, "[command summary added to conversation context]\n");
+                } else {
+                    try writeConversationText(tc.io, tc.file, view, "[command excluded from agent context]\n");
+                }
                 continue;
             }
             var shell_prompt: std.ArrayList(u8) = .empty;
@@ -2538,7 +2660,7 @@ fn readPromptLine(
             if (submit.fullscreen and submit.conversation_view != null) {
                 const search_line: ?[]u8 = if (search_active) try components.search.promptLineAlloc(allocator, th, &search, cols) else null;
                 defer if (search_line) |line| allocator.free(line);
-                try renderFullscreenConversation(allocator, io, output, painter.?, submit.conversation_view.?, &editor, "", dialog_slices, popup_slices, footer_slices, &.{}, th, search_line, if (search_active and search.query.items.len > 0) search.query.items else null);
+                try renderFullscreenConversation(allocator, io, output, painter.?, submit.conversation_view.?, &editor, "", dialog_slices, popup_slices, footer_slices, &.{}, th, search_line, if (search_active and search.query.items.len > 0) search.query.items else null, .centered);
             } else {
                 try editor.renderWithOverlay(io, output, cols, use_sgr, th, dialog_slices, popup_slices, footer_slices, th.mode != .none, isBangMode(editor.buf.items));
             }
@@ -3139,6 +3261,7 @@ const LiveScreen = struct {
     ask_condition: std.Io.Condition = .init,
     ask_waiting: bool = false,
     ask_done: bool = false,
+    ask_title: []const u8 = "",
     ask_is_permission: bool = false,
     ask_typing_other: bool = false,
     ask_allow_other: bool = true,
@@ -3244,6 +3367,7 @@ const LiveScreen = struct {
             const safe_opt = try terminal.safeUtf8Alloc(self.allocator, opt);
             try self.ask_options.append(self.allocator, safe_opt);
         }
+        self.ask_title = prompt.title orelse "";
         self.ask_is_permission = prompt.is_permission;
         self.ask_allow_other = prompt.allow_other or self.ask_options.items.len == 0;
         self.ask_typing_other = self.ask_options.items.len == 0;
@@ -3261,6 +3385,7 @@ const LiveScreen = struct {
         defer {
             self.ask_waiting = false;
             self.ask_done = false;
+            self.ask_title = "";
             self.ask_is_permission = false;
             self.ask_typing_other = false;
             self.ask_selected = 0;
@@ -3683,6 +3808,19 @@ const LiveScreen = struct {
         const loader_line = if (self.notice_len > 0) try std.fmt.allocPrint(self.allocator, "{s}  {s}", .{ base_loader_line, self.notice[0..self.notice_len] }) else base_loader_line;
         defer if (self.notice_len > 0) self.allocator.free(loader_line);
 
+        var footer_lines: ?[4][]u8 = null;
+        defer if (footer_lines) |lines| {
+            for (lines) |line| self.allocator.free(line);
+        };
+        if (self.conversation_view != null or self.th.mode != .none) {
+            if (submit.status_info) |get_info| {
+                var info = get_info(submit.context);
+                info.queued_count = followups.len;
+                footer_lines = try components.chrome.Footer.renderFramedLinesAlloc(self.allocator, self.th, info, max_cols, activity);
+            }
+        }
+        const active_footer: []const []const u8 = if (footer_lines) |*lines| lines else &.{};
+
         self.authorization_visible = false;
         if (self.authorization_waiting and self.authorization_decision == null) {
             var auth_arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -3691,7 +3829,8 @@ const LiveScreen = struct {
             const label = self.authorization_label.items;
             const question = "Allow once? [y/N]  ([s] session · [a] always)";
             const size = terminalSize(self.output);
-            const inner_max: usize = if (max_cols > 6) max_cols - 4 else max_cols;
+            const card_cols = @max(@as(usize, 28), @min(max_cols, 76));
+            const inner_max: usize = if (card_cols > 6) card_cols - 4 else max_cols;
             const max_label_lines: usize = if (size.row >= 11) @min(@as(usize, 6), size.row - 8) else if (size.row >= 9) @min(@as(usize, 4), size.row - 6) else 0;
             var wrapped: std.ArrayList([]const u8) = .empty;
             var fits = question.len <= max_cols and max_label_lines > 0;
@@ -3701,7 +3840,7 @@ const LiveScreen = struct {
             if (!fits) {
                 const fallback_lines: []const []const u8 = &.{"Resize to review, or press n to deny"};
                 if (self.conversation_view) |view| {
-                    try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", fallback_lines, &.{}, &.{}, &.{}, self.th, null, null);
+                    try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", fallback_lines, &.{}, active_footer, &.{}, self.th, null, null, .bottom_sheet);
                 } else {
                     try self.updateOverlayLocked(fallback_lines[0], 0, cols);
                 }
@@ -3727,7 +3866,7 @@ const LiveScreen = struct {
                 .footer = "Allow once? [y/N] ([s] session · [a] always) · ↑↓ + Enter",
             });
             if (self.conversation_view) |view| {
-                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, &.{}, &.{}, self.th, null, null);
+                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, active_footer, &.{}, self.th, null, null, .bottom_sheet);
             } else {
                 const frame = try std.mem.join(aa, "\r\n", card_lines);
                 try self.updateOverlayLocked(frame, card_lines.len - 1, cols);
@@ -3740,7 +3879,8 @@ const LiveScreen = struct {
             var ask_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer ask_arena.deinit();
             const aa = ask_arena.allocator();
-            const inner_max: usize = if (max_cols > 6) max_cols - 4 else max_cols;
+            const card_cols = @max(@as(usize, 28), @min(max_cols, 76));
+            const inner_max: usize = if (card_cols > 6) card_cols - 4 else max_cols;
             var q_lines: std.ArrayList([]const u8) = .empty;
             var raw_it = std.mem.splitScalar(u8, self.ask_question.items, '\n');
             while (raw_it.next()) |raw_ln| {
@@ -3757,7 +3897,7 @@ const LiveScreen = struct {
             else
                 "↑↓ move · Enter select · 1-9 quick pick · Esc cancel";
             const card_lines = try renderFramedPromptCardAlloc(aa, self.th, max_cols, .{
-                .title = if (self.ask_is_permission) "! External Path Access" else "? Question",
+                .title = if (self.ask_title.len > 0) self.ask_title else if (self.ask_is_permission) "! External Path Access" else "? Question",
                 .is_permission = self.ask_is_permission,
                 .body_lines = q_lines.items,
                 .options = self.ask_options.items,
@@ -3769,7 +3909,7 @@ const LiveScreen = struct {
                 .footer = footer,
             });
             if (self.conversation_view) |view| {
-                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, &.{}, &.{}, self.th, null, null);
+                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, active_footer, &.{}, self.th, null, null, .bottom_sheet);
             } else {
                 const frame = try std.mem.join(aa, "\r\n", card_lines);
                 try self.updateOverlayLocked(frame, card_lines.len - 1, cols);
@@ -3780,19 +3920,8 @@ const LiveScreen = struct {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         const popup_lines = if (popup.isOpen()) try popup.renderLinesAlloc(scratch.allocator(), self.th, cols) else &.{};
-        var footer_lines: ?[4][]u8 = null;
-        defer if (footer_lines) |lines| {
-            for (lines) |line| self.allocator.free(line);
-        };
-        if (self.conversation_view != null or self.th.mode != .none) {
-            if (submit.status_info) |get_info| {
-                var info = get_info(submit.context);
-                info.queued_count = followups.len;
-                footer_lines = try components.chrome.Footer.renderFramedLinesAlloc(self.allocator, self.th, info, max_cols, activity);
-            }
-        }
         if (self.conversation_view) |view| {
-            try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, loader_line, &.{}, popup_lines, if (footer_lines) |*lines| lines else &.{}, followups, self.th, null, null);
+            try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, loader_line, &.{}, popup_lines, active_footer, followups, self.th, null, null, .centered);
             return;
         }
         const rendered = try renderLiveOverlayFrameWithChrome(
@@ -5124,7 +5253,7 @@ fn renderFramedPromptCardAlloc(
     max_cols_raw: usize,
     spec: PromptCardSpec,
 ) ![][]u8 {
-    const box_cols = @max(@as(usize, 28), @min(max_cols_raw, 96));
+    const box_cols = @max(@as(usize, 28), @min(max_cols_raw, 76));
     const inner_width = box_cols -| 4;
     const border_role = if (spec.is_permission) theme.Theme.warn else theme.Theme.accent;
     const hbar = if (th.mode == .none) "-" else "─";
@@ -5284,6 +5413,23 @@ fn renderFramedPromptCardAlloc(
     }
 
     return rows.toOwnedSlice(a);
+}
+
+test "detectInteractiveTtyShell identifies sudo, editors, and explicit tty prefix" {
+    const s1 = detectInteractiveTtyShell("sudo apt update");
+    try std.testing.expect(s1.interactive);
+    try std.testing.expectEqualStrings("sudo apt update", s1.exec_cmd);
+
+    const s2 = detectInteractiveTtyShell("LANG=C sudo -v");
+    try std.testing.expect(s2.interactive);
+
+    const s3 = detectInteractiveTtyShell("tty bash");
+    try std.testing.expect(s3.interactive);
+    try std.testing.expectEqualStrings("bash", s3.exec_cmd);
+
+    const s4 = detectInteractiveTtyShell("git status");
+    try std.testing.expect(!s4.interactive);
+    try std.testing.expectEqualStrings("git status", s4.exec_cmd);
 }
 
 test "renderFramedPromptCardAlloc renders highlighted options and custom input cursor" {

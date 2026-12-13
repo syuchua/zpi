@@ -51,7 +51,8 @@ pub const hotkeys_lines = [_][]const u8{
     "/theme      Switch TUI palette (/theme [amber|default|nord|catppuccin] [--save])",
     "/rename     Name current session for /resume (/rename <title>)",
     "/plugins    Show loaded plugins & hooks  ·  /mcp  MCP status (/mcp ping)",
-    "/sandbox    Manage extra sandbox paths (/sandbox allow <read|write> <dir> [--save])",
+    "/sandbox    Toggle or manage sandbox (/sandbox [off|on|mode|allow|remove] [--save])",
+    "!cmd / !!   Run shell command (! adds output to context; !sudo runs interactively)",
     "/settings   Show active settings.json configuration",
     "/changelog  Show release notes for this version  ·  /help  Help",
     "/resume     Resume a previous session (/resume [path] | --list)",
@@ -75,7 +76,7 @@ pub fn renderLinesAlloc(
     for (spec.lines) |line| {
         content_w = @max(content_w, terminal.visibleWidth(line));
     }
-    const inner_w = @min(content_w, max_cols -| 4);
+    const inner_w = @min(content_w, @min(max_cols -| 4, 72));
     const box_w = inner_w + 4;
 
     var out: std.ArrayList([]u8) = .empty;
