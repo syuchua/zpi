@@ -113,6 +113,21 @@ fn mouseMatchesFrame(view: *const ConversationView, current: std.posix.winsize, 
         event.row <= current.row and event.col <= current.col;
 }
 
+fn placePromptCursor(editor: *EditorState, view: *ConversationView, size: std.posix.winsize, event: mouse.Event) !bool {
+    if (event.kind != .left or !mouseMatchesFrame(view, size, event)) return false;
+    const row = view.prompt_frame.rowAt(event.row) orelse return false;
+    const width = @as(usize, size.col) -| 1;
+    const display = try editor.displayText(width);
+    defer display.deinit(editor.allocator);
+    if (!std.mem.eql(u8, display.text, view.prompt_frame.text.items)) return false;
+    const offset = row.offsetAt(display.text, width, event.col -| 1);
+    editor.cursor = display.sourceOffset(offset);
+    editor.resetCompletionTrack();
+    view.clearMouseGesture();
+    view.clearCopiedNotice();
+    return true;
+}
+
 const TranscriptMouse = union(enum) { other, handled, copy: []u8 };
 
 /// Handle selection against the last painted frame. Return owned bytes so the
@@ -1699,9 +1714,47 @@ const selectModel = pickers.selectModel;
 const selectSession = pickers.selectSession;
 const summary_confirmation = pickers.summary_confirmation;
 
+const PasteFold = struct {
+    start: usize,
+    end: usize,
+    lines: usize,
+
+    fn label(self: PasteFold, buffer: *[64]u8, width: usize) []const u8 {
+        const summary = std.fmt.bufPrint(buffer, "[pasted {d} lines]", .{self.lines}) catch unreachable;
+        return summary[0..@min(summary.len, width -| 2)];
+    }
+};
+
+const PromptDisplay = struct {
+    text: []const u8,
+    cursor: usize,
+    folds: []const PasteFold = &.{},
+    width: usize = 0,
+
+    pub fn deinit(self: PromptDisplay, allocator: std.mem.Allocator) void {
+        if (self.folds.len != 0) allocator.free(self.text);
+    }
+
+    fn sourceOffset(self: PromptDisplay, offset: usize) usize {
+        var source_end: usize = 0;
+        var display_end: usize = 0;
+        for (self.folds) |fold| {
+            const start = display_end + fold.start - source_end;
+            if (offset <= start) return source_end + offset - display_end;
+            var buffer: [64]u8 = undefined;
+            const len = fold.label(&buffer, self.width).len;
+            display_end = start + len;
+            if (offset < display_end) return if (offset - start < len / 2) fold.start else fold.end;
+            source_end = fold.end;
+        }
+        return source_end + @min(offset, self.text.len) - display_end;
+    }
+};
+
 const EditorState = struct {
     allocator: std.mem.Allocator,
-    collapsed_paste: bool = false,
+    paste_folds: std.ArrayList(PasteFold) = .empty,
+    paste_start: ?usize = null,
     buf: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     history_idx: ?usize = null,
@@ -1712,25 +1765,71 @@ const EditorState = struct {
 
     fn deinit(self: *EditorState) void {
         self.buf.deinit(self.allocator);
+        self.paste_folds.deinit(self.allocator);
         if (self.draft) |d| self.allocator.free(d);
         if (self.last_tab_prefix) |p| self.allocator.free(p);
         if (self.completion_hint) |h| self.allocator.free(h);
     }
 
-    pub fn displayText(self: *const EditorState, label: *[64]u8, width: usize) []const u8 {
-        if (!self.collapsed_paste) return self.buf.items;
-        const breaks = std.mem.countScalar(u8, self.buf.items, '\n');
-        const lines = breaks + @intFromBool(self.buf.items[self.buf.items.len - 1] != '\n');
-        const summary = std.fmt.bufPrint(label, "[pasted {d} lines]", .{lines}) catch unreachable;
-        return summary[0..@min(summary.len, width -| 2)];
+    pub fn displayText(self: *const EditorState, width: usize) !PromptDisplay {
+        const folds = self.paste_folds.items;
+        if (folds.len == 0) return .{ .text = self.buf.items, .cursor = self.cursor };
+
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(self.allocator);
+        var cursor: ?usize = null;
+        var source_end: usize = 0;
+        for (folds) |fold| {
+            if (cursor == null and self.cursor <= fold.start) cursor = text.items.len + self.cursor - source_end;
+            try text.appendSlice(self.allocator, self.buf.items[source_end..fold.start]);
+            var buffer: [64]u8 = undefined;
+            try text.appendSlice(self.allocator, fold.label(&buffer, width));
+            if (cursor == null and self.cursor <= fold.end) cursor = text.items.len;
+            source_end = fold.end;
+        }
+        const display_cursor = cursor orelse text.items.len + self.cursor - source_end;
+        try text.appendSlice(self.allocator, self.buf.items[source_end..]);
+        return .{ .text = try text.toOwnedSlice(self.allocator), .cursor = display_cursor, .folds = folds, .width = width };
     }
 
-    fn finishPaste(self: *EditorState) void {
-        self.collapsed_paste = std.mem.indexOfScalar(u8, self.buf.items, '\n') != null;
+    fn finishPaste(self: *EditorState) !void {
+        const start = self.paste_start orelse return;
+        self.paste_start = null;
+        if (start >= self.cursor) return;
+        const pasted = self.buf.items[start..self.cursor];
+        const breaks = std.mem.countScalar(u8, pasted, '\n');
+        if (breaks == 0) return;
+        const lines = breaks + @intFromBool(pasted[pasted.len - 1] != '\n');
+        var index: usize = 0;
+        while (index < self.paste_folds.items.len and self.paste_folds.items[index].end <= start) : (index += 1) {}
+        try self.paste_folds.insert(self.allocator, index, .{ .start = start, .end = self.cursor, .lines = lines });
     }
 
     fn revealPasteOnEdit(self: *EditorState) void {
-        self.collapsed_paste = false;
+        self.paste_folds.clearRetainingCapacity();
+    }
+
+    fn refreshAutocomplete(self: *const EditorState, popup: *components.autocomplete.Popup, io: std.Io, submit: Submit) !void {
+        // A recalled /command is still a history entry. Keep Up/Down available
+        // for history until the draft is edited or completion is invoked.
+        if (self.paste_folds.items.len != 0 or self.history_idx != null) {
+            popup.clear();
+        } else {
+            try popup.refresh(io, self.buf.items, self.cursor, submit.commands, submit.cwd);
+        }
+    }
+
+    fn hasTrailingContinuation(self: *const EditorState) bool {
+        const end = self.buf.items.len;
+        if (self.cursor != end or end == 0 or self.buf.items[end - 1] != '\\') return false;
+        const folds = self.paste_folds.items;
+        return folds.len == 0 or folds[folds.len - 1].end != end;
+    }
+
+    fn detachHistory(self: *EditorState) void {
+        self.history_idx = null;
+        if (self.draft) |draft| self.allocator.free(draft);
+        self.draft = null;
     }
 
     fn resetCompletionTrack(self: *EditorState) void {
@@ -1747,9 +1846,22 @@ const EditorState = struct {
     fn insertSlice(self: *EditorState, bytes: []const u8) !void {
         if (bytes.len == 0) return;
         if (self.buf.items.len + bytes.len > max_prompt_bytes) return error.StreamTooLong;
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
         try self.buf.insertSlice(self.allocator, self.cursor, bytes);
+        var index: usize = 0;
+        while (index < self.paste_folds.items.len) {
+            const fold = &self.paste_folds.items[index];
+            if (self.cursor > fold.start and self.cursor < fold.end) {
+                _ = self.paste_folds.orderedRemove(index);
+                continue;
+            }
+            if (self.cursor <= fold.start) {
+                fold.start += bytes.len;
+                fold.end += bytes.len;
+            }
+            index += 1;
+        }
+        self.detachHistory();
+        self.resetCompletionTrack();
         self.cursor += bytes.len;
     }
 
@@ -1806,6 +1918,7 @@ const EditorState = struct {
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (self.cursor == 0) return;
+        self.detachHistory();
         const prev = self.cursor;
         self.moveLeft();
         const count = prev - self.cursor;
@@ -1816,6 +1929,7 @@ const EditorState = struct {
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (self.cursor >= self.buf.items.len) return;
+        self.detachHistory();
         const seq_len = @min(self.buf.items.len - self.cursor, std.unicode.utf8ByteSequenceLength(self.buf.items[self.cursor]) catch 1);
         self.buf.replaceRange(self.allocator, self.cursor, seq_len, &.{}) catch unreachable;
     }
@@ -1825,6 +1939,7 @@ const EditorState = struct {
         self.resetCompletionTrack();
         const line_start = if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |nl| nl + 1 else 0;
         if (self.cursor > line_start) {
+            self.detachHistory();
             self.buf.replaceRange(self.allocator, line_start, self.cursor - line_start, &.{}) catch unreachable;
             self.cursor = line_start;
         }
@@ -1835,6 +1950,7 @@ const EditorState = struct {
         self.resetCompletionTrack();
         const line_end = if (std.mem.indexOfScalarPos(u8, self.buf.items, self.cursor, '\n')) |nl| nl else self.buf.items.len;
         if (line_end > self.cursor) {
+            self.detachHistory();
             self.buf.replaceRange(self.allocator, self.cursor, line_end - self.cursor, &.{}) catch unreachable;
         }
     }
@@ -1847,6 +1963,7 @@ const EditorState = struct {
         while (self.cursor > 0 and !std.ascii.isWhitespace(self.buf.items[self.cursor - 1])) : (self.cursor -= 1) {}
         while (self.cursor > 0 and (self.buf.items[self.cursor] & 0xc0) == 0x80) : (self.cursor -= 1) {}
         if (orig > self.cursor) {
+            self.detachHistory();
             self.buf.replaceRange(self.allocator, self.cursor, orig - self.cursor, &.{}) catch unreachable;
         }
     }
@@ -1896,7 +2013,8 @@ const EditorState = struct {
     }
 
     fn replaceBuffer(self: *EditorState, text: []const u8) !void {
-        self.collapsed_paste = false;
+        self.revealPasteOnEdit();
+        self.paste_start = null;
         self.buf.clearRetainingCapacity();
         try self.buf.appendSlice(self.allocator, text);
         self.cursor = self.buf.items.len;
@@ -1973,11 +2091,10 @@ const EditorState = struct {
         }
 
         // Compute visual coordinates (prompt width = 2 on line 0) across newlines and soft wraps.
-        var paste_label: [64]u8 = undefined;
-        const editor_text = self.displayText(&paste_label, cols -| 1);
-        const display_cursor = if (self.collapsed_paste) editor_text.len else self.cursor;
-        const layout = computeLayout(editor_text, display_cursor, cols, 2);
-        try appendSafeTerminalBytes(&out, self.allocator, editor_text);
+        const display = try self.displayText(cols -| 1);
+        defer display.deinit(self.allocator);
+        const layout = computeLayout(display.text, display.cursor, cols, 2);
+        try appendSafeTerminalBytes(&out, self.allocator, display.text);
 
         var total_end_row = layout.end_row;
         var total_end_col = layout.end_col;
@@ -2031,6 +2148,7 @@ const EditorState = struct {
 };
 
 fn handleTab(editor: *EditorState, io: std.Io, submit: Submit, cols: usize, color: bool, allow_list: bool) !bool {
+    if (editor.paste_folds.items.len != 0) return false;
     // Identify token immediately before cursor (bounded by whitespace).
     var token_start = editor.cursor;
     while (token_start > 0 and !std.ascii.isWhitespace(editor.buf.items[token_start - 1])) : (token_start -= 1) {}
@@ -2159,6 +2277,8 @@ fn applyAutocomplete(
     const is_dir = cand.is_dir;
 
     try editor.buf.replaceRange(editor.allocator, start, end - start, label);
+    editor.revealPasteOnEdit();
+    editor.detachHistory();
     editor.cursor = start + label.len;
     if (is_cmd and editor.cursor == editor.buf.items.len) {
         try editor.insertSlice(" ");
@@ -2171,6 +2291,7 @@ fn applyAutocomplete(
 }
 
 fn completeWithTab(editor: *EditorState, popup: *components.autocomplete.Popup, io: std.Io, submit: Submit) !bool {
+    if (editor.paste_folds.items.len != 0) return false;
     try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
     if (popup.items.items.len == 0) return false;
     popup.dismissed = false;
@@ -2182,6 +2303,7 @@ fn completeWithTab(editor: *EditorState, popup: *components.autocomplete.Popup, 
         if (prefix_len > token_len) {
             const start = popup.token_start;
             try editor.buf.replaceRange(editor.allocator, start, token_len, popup.items.items[0].label[0..prefix_len]);
+            editor.detachHistory();
             editor.cursor = start + prefix_len;
             try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
         } else {
@@ -2207,7 +2329,7 @@ fn completeWithEnter(editor: *EditorState, popup: *components.autocomplete.Popup
 }
 
 fn moveCompletionOrHistory(editor: *EditorState, popup: *components.autocomplete.Popup, io: std.Io, submit: Submit, history: *const History, direction: enum { up, down }) !void {
-    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+    try editor.refreshAutocomplete(popup, io, submit);
     switch (direction) {
         .up => if (popup.isOpen()) popup.moveUp() else try editor.moveUpLineOrHistory(history),
         .down => if (popup.isOpen()) popup.moveDown() else try editor.moveDownLineOrHistory(history),
@@ -2613,7 +2735,7 @@ fn readPromptLine(
         if (!in_paste and ((dirty and !queue.hasBuffered()) or (dialog != null and !dialog_on_screen))) {
             cols = terminalColumns(output);
             if (th.mode != .none and !in_paste) {
-                if (editor.collapsed_paste) popup.clear() else if (!skip_popup_refresh) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                if (!skip_popup_refresh) try editor.refreshAutocomplete(&popup, io, submit);
             } else {
                 popup.clear();
             }
@@ -2787,8 +2909,8 @@ fn readPromptLine(
                     dirty = true;
                     continue;
                 }
-                if (th.mode != .none and dirty and !editor.collapsed_paste) {
-                    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                if (th.mode != .none and dirty) {
+                    try editor.refreshAutocomplete(&popup, io, submit);
                 }
                 const had_popup = popup.isOpen();
                 if (try completeWithEnter(&editor, &popup, io, submit)) {
@@ -2796,7 +2918,7 @@ fn readPromptLine(
                     continue;
                 }
                 if (had_popup) dirty = true;
-                if (!editor.collapsed_paste and editor.cursor == editor.buf.items.len and editor.buf.items.len > 0 and editor.buf.items[editor.buf.items.len - 1] == '\\') {
+                if (editor.hasTrailingContinuation()) {
                     editor.buf.items.len -= 1;
                     editor.cursor -= 1;
                     try editor.insertSlice("\n");
@@ -2866,7 +2988,7 @@ fn readPromptLine(
             },
             0x10 => {
                 if (th.mode != .none and !in_paste and dirty) {
-                    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                    try editor.refreshAutocomplete(&popup, io, submit);
                 }
                 if (popup.isOpen()) {
                     popup.moveUp();
@@ -2879,7 +3001,7 @@ fn readPromptLine(
             },
             0x0e => {
                 if (th.mode != .none and !in_paste and dirty) {
-                    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                    try editor.refreshAutocomplete(&popup, io, submit);
                 }
                 if (popup.isOpen()) {
                     popup.moveDown();
@@ -2948,7 +3070,7 @@ fn readPromptLine(
                         continue;
                     }
                     if (th.mode != .none and !in_paste and dirty) {
-                        try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                        try editor.refreshAutocomplete(&popup, io, submit);
                     }
                     if (popup.isOpen()) {
                         popup.dismiss();
@@ -2986,7 +3108,7 @@ fn readPromptLine(
                             },
                             'A' => {
                                 if (th.mode != .none and !in_paste and dirty) {
-                                    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                                    try editor.refreshAutocomplete(&popup, io, submit);
                                 }
                                 if (popup.isOpen()) {
                                     popup.moveUp();
@@ -2997,7 +3119,7 @@ fn readPromptLine(
                             },
                             'B' => {
                                 if (th.mode != .none and !in_paste and dirty) {
-                                    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                                    try editor.refreshAutocomplete(&popup, io, submit);
                                 }
                                 if (popup.isOpen()) {
                                     popup.moveDown();
@@ -3033,7 +3155,12 @@ fn readPromptLine(
                         const params = seq[0..slen];
                         if (!in_paste) if (submit.conversation_view) |view| if (final_byte) |fin| {
                             if (mouse.Event.parse(fin, params)) |event| {
-                                switch (try handleTranscriptMouse(view, painter.?, terminalSize(output), event, submit.allocator)) {
+                                const size = terminalSize(output);
+                                if (dialog == null and !search_active and try placePromptCursor(&editor, view, size, event)) {
+                                    dirty = true;
+                                    continue;
+                                }
+                                switch (try handleTranscriptMouse(view, painter.?, size, event, submit.allocator)) {
                                     .handled => {},
                                     .copy => |text| if (try copyTextSelection(submit, .{ .io = io, .file = output, .painter = painter }, text)) view.showCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds()),
                                     .other => if (!navigateWithMouse(view, event) and event.kind == .left and !dirty) {
@@ -3068,7 +3195,7 @@ fn readPromptLine(
                                     continue;
                                 }
                                 if (th.mode != .none and !in_paste and dirty) {
-                                    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                                    try editor.refreshAutocomplete(&popup, io, submit);
                                 }
                                 if (popup.isOpen()) {
                                     popup.moveUp();
@@ -3087,7 +3214,7 @@ fn readPromptLine(
                                     continue;
                                 }
                                 if (th.mode != .none and !in_paste and dirty) {
-                                    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                                    try editor.refreshAutocomplete(&popup, io, submit);
                                 }
                                 if (popup.isOpen()) {
                                     popup.moveDown();
@@ -3119,8 +3246,8 @@ fn readPromptLine(
                                 }
                             },
                             'u' => {
-                                // Kitty CSI-u Shift+Enter -> insert newline; Shift+Tab -> cycle thinking.
-                                if (std.mem.eql(u8, params, "13;2")) {
+                                // Kitty CSI-u encodes Shift+Enter and Alt+Enter separately.
+                                if (std.mem.eql(u8, params, "13;2") or std.mem.eql(u8, params, "13;3")) {
                                     try editor.insertSlice("\n");
                                     dirty = true;
                                 } else if (std.mem.eql(u8, params, "9;2")) {
@@ -3133,9 +3260,10 @@ fn readPromptLine(
                             '~' => {
                                 if (std.mem.eql(u8, params, "200")) {
                                     in_paste = true;
+                                    editor.paste_start = editor.cursor;
                                 } else if (std.mem.eql(u8, params, "201")) {
                                     in_paste = false;
-                                    editor.finishPaste();
+                                    try editor.finishPaste();
                                     popup.clear();
                                     dirty = true;
                                 } else if (std.mem.eql(u8, params, "3")) {
@@ -3228,6 +3356,86 @@ test "editor UTF-8 insertion cursor movement deletion and history navigation" {
     try std.testing.expectEqualStrings("second", editor.buf.items);
     try editor.moveDownLineOrHistory(&history);
     try std.testing.expectEqualStrings("!", editor.buf.items);
+}
+
+test "multiline paste stays folded when adding a newline and more text" {
+    const a = std.testing.allocator;
+    var editor = EditorState{ .allocator = a };
+    defer editor.deinit();
+    try editor.insertSlice("prefix ");
+    editor.paste_start = editor.cursor;
+    try editor.insertSlice("line one\nline two\nline three");
+    try editor.finishPaste();
+    const pasted_end = editor.cursor;
+    try editor.insertSlice("\n");
+    try editor.insertSlice("界");
+    editor.paste_start = editor.cursor;
+    try editor.insertSlice("one\ntwo");
+    try editor.finishPaste();
+
+    const display = try editor.displayText(80);
+    defer display.deinit(a);
+    try std.testing.expectEqualStrings("prefix [pasted 3 lines]\n界[pasted 2 lines]", display.text);
+    try std.testing.expectEqualStrings("prefix line one\nline two\nline three\n界one\ntwo", editor.buf.items);
+    try std.testing.expectEqual(display.text.len, display.cursor);
+    try std.testing.expectEqual(pasted_end + "\n界".len, display.sourceOffset("prefix [pasted 3 lines]\n界".len));
+    try std.testing.expectEqual(editor.buf.items.len, display.sourceOffset(display.text.len));
+}
+
+test "recalled slash commands leave arrow keys available for history" {
+    const a = std.testing.allocator;
+    const submit: Submit = .{
+        .context = undefined,
+        .run = struct {
+            fn run(_: *anyopaque, _: []const u8) !void {}
+        }.run,
+        .commands = &.{ "/help", "/history" },
+    };
+    var history = History{ .allocator = a };
+    defer history.deinit();
+    try history.push("earlier prompt");
+    try history.push("/help");
+    var editor = EditorState{ .allocator = a };
+    defer editor.deinit();
+    var popup = components.autocomplete.Popup.init(a);
+    defer popup.deinit();
+    for ([_][]const u8{ "/help", "earlier prompt" }) |expected| {
+        try moveCompletionOrHistory(&editor, &popup, std.testing.io, submit, &history, .up);
+        try std.testing.expectEqualStrings(expected, editor.buf.items);
+        try editor.refreshAutocomplete(&popup, std.testing.io, submit);
+        try std.testing.expect(!popup.isOpen());
+    }
+    for ([_][]const u8{ "/help", "" }) |expected| {
+        try moveCompletionOrHistory(&editor, &popup, std.testing.io, submit, &history, .down);
+        try std.testing.expectEqualStrings(expected, editor.buf.items);
+        try editor.refreshAutocomplete(&popup, std.testing.io, submit);
+        try std.testing.expect(!popup.isOpen());
+    }
+    try editor.insertSlice("/h");
+    try editor.refreshAutocomplete(&popup, std.testing.io, submit);
+    try std.testing.expect(popup.isOpen());
+}
+
+test "clicking a fullscreen prompt positions the caret in the painted row" {
+    const a = std.testing.allocator;
+    var editor = EditorState{ .allocator = a };
+    defer editor.deinit();
+    try editor.insertSlice("abc界\nnext");
+    const size: std.posix.winsize = .{ .row = 24, .col = 7, .xpixel = 0, .ypixel = 0 };
+    const prompt_layout = @import("tui/prompt_layout.zig");
+    var layout = try prompt_layout.build(a, editor.buf.items, editor.cursor, size.col - 1);
+    defer layout.deinit(a);
+    var view = ConversationView.init(a);
+    defer view.deinit();
+    view.frame_size = size;
+    view.prompt_frame.screen_row = 18;
+    try view.prompt_frame.rows.appendSlice(a, layout.rows.items);
+    try view.prompt_frame.text.appendSlice(a, editor.buf.items);
+
+    try std.testing.expect(try placePromptCursor(&editor, &view, size, .{ .kind = .left, .row = 19, .col = 4 }));
+    try editor.insertSlice("!");
+    try std.testing.expectEqualStrings("abc!界\nnext", editor.buf.items);
+    try std.testing.expect(!try placePromptCursor(&editor, &view, size, .{ .kind = .left, .row = 19, .col = 4 }));
 }
 
 const LiveScreen = struct {
@@ -3542,7 +3750,9 @@ const LiveScreen = struct {
                 view.clearMouseGesture();
                 return view.handleScrollKey(final, params);
             };
-            switch (try handleTranscriptMouse(view, self.painter.?, terminalSize(self.output), event, submit.allocator)) {
+            const size = terminalSize(self.output);
+            if (try placePromptCursor(editor, view, size, event)) return true;
+            switch (try handleTranscriptMouse(view, self.painter.?, size, event, submit.allocator)) {
                 .other => {
                     if (!navigateWithMouse(view, event) and popup_current and event.kind == .left and popup.isOpen() and popup.kind == .command) {
                         const index = event.row -| view.popup_row;
@@ -4112,9 +4322,8 @@ fn renderLiveOverlayFrameWithChrome(
 
     if (show_editor) {
         const shell_mode = isBangMode(editor.buf.items);
-        var paste_label: [64]u8 = undefined;
-        const editor_text = editor.displayText(&paste_label, cols -| 1);
-        const display_cursor = if (editor.collapsed_paste) editor_text.len else editor.cursor;
+        const display = try editor.displayText(cols -| 1);
+        defer display.deinit(editor.allocator);
         if (th.mode != .none) {
             _ = try EditorState.appendRuleLine(&out, allocator, th, cols, shell_mode);
             try out.appendSlice(allocator, "\r\n");
@@ -4125,8 +4334,8 @@ fn renderLiveOverlayFrameWithChrome(
         } else {
             try out.appendSlice(allocator, if (color) "\x1b[36m>\x1b[0m " else "> ");
         }
-        const layout = computeLayout(editor_text, display_cursor, cols, 2);
-        try appendSafeTerminalBytes(&out, allocator, editor_text);
+        const layout = computeLayout(display.text, display.cursor, cols, 2);
+        try appendSafeTerminalBytes(&out, allocator, display.text);
         var bottom_row = layout.end_row;
         var bottom_col = layout.end_col;
         if (th.mode != .none and footer_lines.len != 4) {
@@ -4304,7 +4513,7 @@ fn runTurnWithLiveEditor(
         }
     };
     errdefer screen.clearOverlay() catch {};
-    if (th.mode != .none) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+    if (th.mode != .none) try editor.refreshAutocomplete(&popup, io, submit);
     try screen.renderLive(&editor, followups.items(.text), submit, cols, &popup);
     submit.status_transport.report(io, output, .working);
     if (initial_phase != .tool) if (submit.set_turn_active) |set_active| set_active(submit.context, true);
@@ -4354,7 +4563,7 @@ fn runTurnWithLiveEditor(
             if (dirty or resized or animate or notice_expired or transient_notice_expired or (update_pending and now >= update_deadline)) {
                 cols = current_size.col;
                 last_size = current_size;
-                if (editor.collapsed_paste) popup.clear() else if (th.mode != .none and !in_paste and dirty) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                if (th.mode != .none and !in_paste and dirty) try editor.refreshAutocomplete(&popup, io, submit);
                 try screen.renderLive(&editor, followups.items(.text), submit, cols, &popup);
                 last_paint_ms = now;
                 dirty = false;
@@ -4689,15 +4898,15 @@ fn runTurnWithLiveEditor(
                     dirty = true;
                     continue;
                 }
-                if (!editor.collapsed_paste and editor.cursor == editor.buf.items.len and editor.buf.items.len > 0 and editor.buf.items[editor.buf.items.len - 1] == '\\') {
+                if (editor.hasTrailingContinuation()) {
                     editor.buf.items.len -= 1;
                     editor.cursor -= 1;
                     try editor.insertSlice("\n");
                     dirty = true;
                     continue;
                 }
-                if (th.mode != .none and !editor.collapsed_paste) {
-                    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                if (th.mode != .none) {
+                    try editor.refreshAutocomplete(&popup, io, submit);
                     if (popup.isOpen()) dirty = true;
                     if (try completeWithEnter(&editor, &popup, io, submit)) continue;
                 }
@@ -4844,7 +5053,7 @@ fn runTurnWithLiveEditor(
                 const next = try queue.readByteWithWake(input_fd, wake, 25) orelse {
                     if (submit.conversation_view) |view| view.clearMouseGesture();
                     if (done.isCanceled()) break;
-                    if (th.mode != .none and dirty and !in_paste) try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
+                    if (th.mode != .none and dirty and !in_paste) try editor.refreshAutocomplete(&popup, io, submit);
                     if (popup.isOpen()) {
                         popup.dismiss();
                         dirty = true;
@@ -4980,7 +5189,7 @@ fn runTurnWithLiveEditor(
                                 dirty = true;
                             },
                             'u' => {
-                                if (std.mem.eql(u8, params, "13;2")) {
+                                if (std.mem.eql(u8, params, "13;2") or std.mem.eql(u8, params, "13;3")) {
                                     try editor.insertSlice("\n");
                                     dirty = true;
                                 }
@@ -4988,11 +5197,12 @@ fn runTurnWithLiveEditor(
                             '~' => {
                                 if (std.mem.eql(u8, params, "200")) {
                                     in_paste = true;
+                                    editor.paste_start = editor.cursor;
                                     popup.clear();
                                     dirty = true;
                                 } else if (std.mem.eql(u8, params, "201")) {
                                     in_paste = false;
-                                    editor.finishPaste();
+                                    try editor.finishPaste();
                                     popup.clear();
                                     dirty = true;
                                 } else if (std.mem.eql(u8, params, "3")) {

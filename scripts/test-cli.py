@@ -2617,6 +2617,18 @@ def check_tui_components(root, environment, server):
         os.write(master, b'q')
         expect(b'\x1b[36m>\x1b[0m ', dialog_close)
 
+        # Wait for each repaint so slash completion cannot take over navigation.
+        for key, entry in [(b'A', b'/hotkeys'), (b'A', b'verify shell context'), (b'B', b'/hotkeys')]:
+            history_mark = len(transcript)
+            os.write(master, b'\x1b[' + key)
+            expect(b'\x1b[36m>\x1b[0m ' + entry, history_mark)
+            expect(b'comp-fixture/comp-model (medium)', history_mark)
+        history_mark = len(transcript)
+        os.write(master, b'\x1b[B')
+        empty_prompt = expect(b'\x1b[36m>\x1b[0m \r', history_mark)
+        assert b'\n' in transcript[empty_prompt:expect(b'comp-fixture/comp-model (medium)', empty_prompt)]
+        expect(b'comp-fixture/comp-model (medium)', history_mark)
+
         # 2c. Shift+Tab cycles thinking_level (medium -> high), Markdown wraps at 80 cols, and live usage updates Footer warning color.
         shift_mark = len(transcript)
         os.write(master, b'\x1b[Z')
@@ -2653,6 +2665,11 @@ def check_tui_components(root, environment, server):
         os.write(master, b'\x1b[200~' + paste_text + b'\x1b[201~')
         paste_frame = expect(b'pasted 3 lines', paste_start)
         assert all(line not in transcript[paste_start:paste_frame] for line in paste_text.splitlines())
+        newline_mark = len(transcript)
+        os.write(master, b'\x1b\rtext after paste')
+        after_paste = expect(b'text after paste', newline_mark)
+        assert b'pasted 3 lines' in transcript[newline_mark:after_paste]
+        assert not any(line in transcript[newline_mark:after_paste] for line in paste_text.splitlines())
         reveal_start = len(transcript)
         os.write(master, b'\x1b[D')
         expect(b'line two', reveal_start)
@@ -4648,6 +4665,14 @@ def check_fullscreen_viewport(root, environment, server):
         assert b'48;2;24;25;30' in frame, frame
         assert b'initial user' in frame, frame
         assert b'initial user' not in rows[1], frame
+
+        os.write(master, 'ab界cd'.encode())
+        frame, pos = frame_with('ab界cd'.encode(), pos, editor_row=36)
+        os.write(master, mouse_report(0, 6, 36) + mouse_report(0, 6, 36, 'm') + b'!')
+        frame, pos = frame_with('ab!界cd'.encode(), pos, editor_row=36)
+        os.write(master, b'\x05\x15')  # End and Ctrl-U clear the full line.
+        _, pos = frames_between(pos, 1)
+
         os.write(master, b'\x0f')
         frame, pos = frame_with(b'(click to collapse)', pos)
         assert b'(click to collapse)' in frame, frame

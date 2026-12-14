@@ -5,6 +5,7 @@ const message = @import("message.zig");
 const theme = @import("../theme.zig");
 const search = @import("search.zig");
 const text_selection = @import("../text_selection.zig");
+const prompt_layout = @import("../prompt_layout.zig");
 
 const diff_view = @import("diff_view.zig");
 
@@ -12,6 +13,7 @@ pub const ConversationView = struct {
     allocator: std.mem.Allocator,
     lines: std.ArrayList(Line) = .empty,
     hit_rows: std.ArrayList(?text_selection.Row) = .empty,
+    prompt_frame: prompt_layout.Frame = .{},
     mouse_gesture: ?text_selection.Gesture = null,
     copy_notice_until_ms: ?i64 = null,
     popup_row: usize = 0,
@@ -95,6 +97,7 @@ pub const ConversationView = struct {
         self.lines.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.hit_rows.deinit(self.allocator);
+        self.prompt_frame.deinit(self.allocator);
         self.expanded_tools.deinit(self.allocator);
         self.pinned_users.deinit(self.allocator);
         self.user_rows.deinit(self.allocator);
@@ -122,6 +125,7 @@ pub const ConversationView = struct {
     pub fn clear(self: *ConversationView) void {
         for (self.lines.items) |line| line.deinit(self.allocator);
         self.hit_rows.clearRetainingCapacity();
+        self.prompt_frame.clear();
         self.mouse_gesture = null;
         self.copy_notice_until_ms = null;
         self.frame_size = std.mem.zeroes(std.posix.winsize);

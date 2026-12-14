@@ -1,6 +1,7 @@
 //! Fullscreen conversation layout, row painting, and pinned-header rendering.
 const std = @import("std");
 const terminal = @import("terminal.zig");
+const prompt_layout = @import("prompt_layout.zig");
 const theme = @import("theme.zig");
 const renderer = @import("renderer.zig");
 const text_selection = @import("text_selection.zig");
@@ -156,10 +157,12 @@ pub fn renderFullscreenConversation(
     if (size.row != view.frame_size.row or size.col != view.frame_size.col) view.clearCopiedNotice();
     if (view.copy_notice_until_ms != null) _ = view.expireCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds());
     try view.layoutTools(width);
-    var paste_label: [64]u8 = undefined;
-    const editor_text = editor.displayText(&paste_label, width);
-    const display_cursor = if (editor.collapsed_paste) editor_text.len else editor.cursor;
-    const prompt_rows = if (editor.collapsed_paste) 1 else terminal.computeLayout(editor_text, display_cursor, width, 2).end_row + 1;
+    const display = try editor.displayText(width);
+    defer display.deinit(allocator);
+    const editor_text = display.text;
+    const display_cursor = display.cursor;
+    const prompt = try prompt_layout.build(a, editor_text, display_cursor, width);
+    const prompt_rows = prompt.rows.items.len;
 
     const base_header_rows: usize = @intFromBool(rows >= 3);
     const base_layout = fullscreenChromeLayout(rows, width, base_header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing(), prompt_rows);
@@ -184,7 +187,7 @@ pub fn renderFullscreenConversation(
     const body_rows = layout.body_rows;
     const input_rows = layout.input_rows;
     const notice_label = "Copied";
-    const prefix_width: usize = if (width >= 3) 2 else 0;
+    const prefix_width = prompt_layout.prefixWidth(width);
     const show_notice = view.copy_notice_until_ms != null and width >= notice_label.len and dialog.len == 0;
     const notice_on_footer = show_notice and chrome_rows >= 3;
     const notice_on_rule = show_notice and !notice_on_footer and rule_rows > 0;
@@ -379,60 +382,25 @@ pub fn renderFullscreenConversation(
     }
     const editor_row = rows_out.items.len;
 
-    const editor_content_width = @max(1, width -| prefix_width);
-    var cursor_row: usize = 0;
-    var cursor_col: usize = prefix_width;
-    var row_offset: usize = 0;
-    var line_start: usize = 0;
-    while (line_start <= editor_text.len) {
-        const line_end = std.mem.indexOfScalarPos(u8, editor_text, line_start, '\n') orelse editor_text.len;
-        const line = editor_text[line_start..line_end];
-        const is_first = line_start == 0;
-        const is_cursor_line = display_cursor >= line_start and display_cursor <= line_end;
-        const logical_cursor = if (is_cursor_line) display_cursor - line_start else 0;
-        const line_cursor = terminal.computeLayout(line, logical_cursor, width, if (is_first) prefix_width else 2);
-        if (is_cursor_line) {
-            cursor_row = row_offset + line_cursor.cursor_row;
-            cursor_col = line_cursor.cursor_col;
-        }
-
-        var current_row: std.ArrayList(u8) = .empty;
-        defer current_row.deinit(a);
-        if (is_first and prefix_width > 0) {
-            if (isBangMode(editor.buf.items)) {
-                try th.paint(&current_row, a, theme.Theme.tool_ok, "! ");
-            } else try th.paint(&current_row, a, theme.Theme.accent, "> ");
-        } else if (!is_first) {
-            try current_row.appendSlice(a, "  ");
-        }
-        const active_prompt_width = if (is_first) prefix_width else 2;
-        var segment_start = line_start;
-        while (segment_start < line_end or (segment_start == line_end and line_start == editor_text.len)) {
-            const available_width = @max(1, editor_content_width);
-            const remaining = editor_text[segment_start..line_end];
-            const take = terminal.advanceByColumns(remaining, available_width);
-            const segment_end = if (take == 0 and remaining.len > 0) segment_start + (std.unicode.utf8ByteSequenceLength(editor_text[segment_start]) catch 1) else segment_start + take;
-            _ = try terminal.appendClippedText(&current_row, a, editor_text[segment_start..@min(segment_end, line_end)], available_width);
-            if (display_cursor >= segment_start and display_cursor <= segment_end and is_cursor_line) {
-                cursor_row = row_offset;
-                cursor_col = active_prompt_width + terminal.visibleWidth(editor_text[segment_start..display_cursor]);
+    const first_visible = prompt.firstVisible(view.prompt_frame.first_visible, input_rows);
+    const visible_prompt = prompt.rows.items[first_visible .. first_visible + input_rows];
+    for (visible_prompt, first_visible..) |row, index| {
+        var line: std.ArrayList(u8) = .empty;
+        if (prefix_width > 0) {
+            if (index != 0) {
+                try line.appendSlice(a, "  ");
+            } else if (isBangMode(editor.buf.items)) {
+                try th.paint(&line, a, theme.Theme.tool_ok, "! ");
+            } else {
+                try th.paint(&line, a, theme.Theme.accent, "> ");
             }
-            const row = if (is_first and row_offset == 0 and notice_on_editor)
-                try copiedNoticeRow(a, th, current_row.items, width, notice_label)
-            else
-                current_row.items;
-            try appendFullscreenRow(&rows_out, a, row, width);
-            current_row.clearRetainingCapacity();
-            row_offset += 1;
-            if (segment_end >= line_end) break;
-            segment_start = segment_end;
-            try current_row.appendSlice(a, "  ");
         }
-        if (row_offset >= input_rows or line_end == editor_text.len) break;
-        line_start = line_end + 1;
+        try row.appendText(&line, a, editor_text, width);
+        try appendFullscreenRow(&rows_out, a, if (index == 0 and notice_on_editor)
+            try copiedNoticeRow(a, th, line.items, width, notice_label)
+        else
+            line.items, width);
     }
-    while (row_offset < input_rows) : (row_offset += 1) try rows_out.append(a, "");
-    cursor_row = @min(cursor_row, input_rows -| 1);
     if (footer.len > 0) {
         const indices: []const usize = switch (chrome_rows) {
             4 => &.{ 0, 1, 2, 3 },
@@ -448,10 +416,22 @@ pub fn renderFullscreenConversation(
         }
     }
     try view.hit_rows.ensureTotalCapacity(view.allocator, hit_rows.len);
-    try painter.render(io, output, rows_out.items, .{ .row = editor_row + cursor_row, .col = cursor_col }, size.col);
+    const clickable_prompt = dialog.len == 0 and search_line == null;
+    if (clickable_prompt) {
+        try view.prompt_frame.rows.ensureTotalCapacity(view.allocator, visible_prompt.len);
+        try view.prompt_frame.text.ensureTotalCapacity(view.allocator, editor_text.len);
+    }
+    try painter.render(io, output, rows_out.items, .{ .row = editor_row + prompt.cursor_row - first_visible, .col = prompt.cursor_col }, size.col);
     view.hit_rows.clearRetainingCapacity();
     view.hit_rows.appendSliceAssumeCapacity(hit_rows);
     view.frame_size = size;
+    view.prompt_frame.clear();
+    view.prompt_frame.first_visible = first_visible;
+    if (clickable_prompt) {
+        view.prompt_frame.screen_row = editor_row + 1;
+        view.prompt_frame.rows.appendSliceAssumeCapacity(visible_prompt);
+        view.prompt_frame.text.appendSliceAssumeCapacity(editor_text);
+    }
 }
 
 pub fn copiedNoticeRow(a: std.mem.Allocator, th: theme.Theme, base: []const u8, width: usize, label: []const u8) ![]const u8 {

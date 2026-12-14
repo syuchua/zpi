@@ -141,8 +141,12 @@ pub fn retryHint(err: anyerror, status: ?std.http.Status, retry_after_ms: ?u64) 
 pub fn retryHintWithFlags(err: anyerror, status: ?std.http.Status, retry_after_ms: ?u64, flags: ErrorBodyFlags) model.RetryHint {
     return switch (err) {
         error.HttpRequestFailed => if (status) |code| blk: {
-            const is_auth_or_missing = code == .unauthorized or code == .not_found or code == .method_not_allowed;
-            const retryable = http_headers.isRetryableHttpStatus(code) or (!is_auth_or_missing and flags.transient);
+            const is_auth_or_missing = switch (code) {
+                .unauthorized, .forbidden, .proxy_auth_required, .not_found, .method_not_allowed => true,
+                else => false,
+            };
+            // A misdirected request can be retried over a different connection.
+            const retryable = code == .misdirected_request or http_headers.isRetryableHttpStatus(code) or (!is_auth_or_missing and flags.transient);
             const overflow = code == .payload_too_large or
                 ((code == .bad_request or code == .unprocessable_entity) and flags.context_overflow);
             break :blk .{
@@ -151,6 +155,10 @@ pub fn retryHintWithFlags(err: anyerror, status: ?std.http.Status, retry_after_m
                 .context_overflow = overflow,
             };
         } else .{ .retryable = flags.transient },
+        error.ProxyConnectFailed => if (status != null and http_headers.isRetryableHttpStatus(status.?))
+            .{ .retryable = true, .retry_after_ms = retry_after_ms }
+        else
+            .{ .retryable = false },
         error.RequestTimeout,
         error.TruncatedStream,
         error.IncompleteStream,
@@ -344,6 +352,9 @@ pub fn postSseWithFlags(
         model.Timing.finish(req_opts.timing, io, response_started, "http_wait_for_response_headers");
         out_status.* = response.head.status;
         if (response.head.status != .ok) {
+            if (response.head.status == .misdirected_request) {
+                if (req.connection) |conn| conn.closing = true;
+            }
             out_retry_after_ms.* = http_headers.parseRetryAfterMs(response.head);
             if (out_error_flags) |flags| {
                 var err_buf: [4096]u8 = undefined;
@@ -369,6 +380,7 @@ pub fn postSseWithFlags(
 fn isStalePoolError(err: anyerror) bool {
     return switch (err) {
         error.HttpConnectionClosing,
+        error.HttpRequestTruncated,
         error.ConnectionResetByPeer,
         error.BrokenPipe,
         error.WriteFailed,
@@ -509,7 +521,11 @@ fn runTunneledPost(
         else => return error.ProxyConnectFailed,
     };
     const connect_head = std.http.Client.Response.Head.parse(connect_head_bytes) catch return error.ProxyConnectFailed;
-    if (connect_head.status.class() != .success) return error.ProxyConnectFailed;
+    if (connect_head.status.class() != .success) {
+        out_status.* = connect_head.status;
+        out_retry_after_ms.* = http_headers.parseRetryAfterMs(connect_head);
+        return error.ProxyConnectFailed;
+    }
 
     // 2. Negotiate origin TLS inside the established tunnel.
     const tls_read_buf = try allocator.alloc(u8, tls_buf_len + max_head_len);

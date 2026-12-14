@@ -3144,7 +3144,7 @@ const CliAdapter = struct {
                         if (comptime build_options.enable_tui) {
                             if (self.live_writer) |writer| {
                                 if (writer.set_phase) |set_phase| {
-                                    const detail = std.fmt.bufPrint(&msg, "{d}/{d}", .{ r.attempt, r.max_attempts }) catch "";
+                                    const detail = std.fmt.bufPrint(&msg, "{d}/{d} in {d}ms", .{ r.attempt, r.max_attempts, r.delay_ms }) catch "";
                                     set_phase(writer.context, .retrying, detail);
                                 }
                             }
