@@ -103,6 +103,7 @@ const help =
     \\  --sandbox MODE             OS confinement: off, read-only, or workspace-write
     \\                             (default: workspace-write + /tmp when supported; fails closed in secure)
     \\  --require-sandbox          Fail closed if no OS sandbox backend is available (even in compatibility mode)
+    \\  --full-access              Use compatibility security, sandbox off, and inherited child environment
     \\  --sandbox-network MODE     Child network under sandbox: on (default in compatibility) or off (default in secure/explicit --sandbox)
     \\  --sandbox-backend NAME     Backend: auto (default), seatbelt, landlock, or bwrap
     \\  --env-isolation MODE       Child env: inherit (default in compatibility) or strict (default in secure/explicit --sandbox)
@@ -577,6 +578,10 @@ fn run(init: std.process.Init) !void {
             std.Io.File.stderr().writeStreamingAll(init.io, "zpi: native plugin retained with undrained work\n") catch {};
         }
     }
+    h.full_access = options.full_access;
+    if (options.full_access and options.mode != .interactive) {
+        try std.Io.File.stderr().writeStreamingAll(init.io, "zpi: FULL ACCESS (sandbox off, child environment inherited)\n");
+    }
     try loadProjectContext(init, a, h, options);
     if (options.mode != .rpc and options.mode != .acp) try warnUnmatchedTools(init.io, a, h, options.tools);
     if (h.sandbox_degraded and options.mode != .interactive and options.mode != .rpc and options.mode != .acp) {
@@ -588,6 +593,8 @@ fn run(init: std.process.Init) !void {
     }
     if (options.mode == .acp) return acp.run(h, &interrupt.?);
     adapter.harness = h;
+    h.before_request = CliAdapter.applyPendingModelErased;
+    defer if (adapter.pending_model) |model| adapter.allocator.free(model);
     if (comptime build_options.enable_tui) {
         const out_color = std.Io.File.stdout().supportsAnsiEscapeCodes(init.io) catch false;
         const theme_preset = tui.theme.Preset.parse(h.settings.theme) orelse .amber;
@@ -661,6 +668,7 @@ fn run(init: std.process.Init) !void {
                 .plugins_info = CliAdapter.pluginsInfoErased,
                 .mcp_info = CliAdapter.mcpInfoErased,
                 .sandbox_cmd = CliAdapter.sandboxCmdErased,
+                .full_access_cmd = CliAdapter.fullAccessErased,
                 .settings_info = CliAdapter.settingsInfoErased,
                 .goal_info = CliAdapter.goalInfoErased,
                 .rewind = CliAdapter.rewindErased,
@@ -684,6 +692,7 @@ fn run(init: std.process.Init) !void {
                 .tree = CliAdapter.treeErased,
                 .tree_source = if (std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb")) null else CliAdapter.treeSourceErased,
                 .switch_model = CliAdapter.switchModelErased,
+                .apply_pending_model = CliAdapter.applyPendingModelErased,
                 .model_source = if (std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb")) null else CliAdapter.modelSourceErased,
                 .set_thinking = CliAdapter.setThinkingErased,
                 .cycle_thinking = CliAdapter.cycleThinkingErased,
@@ -704,6 +713,8 @@ fn run(init: std.process.Init) !void {
                 .turn_active = CliAdapter.turnActiveErased,
                 .set_turn_active = CliAdapter.setTurnActiveErased,
                 .drain_steering = CliAdapter.drainSteeringErased,
+                .steering_previews = CliAdapter.steeringPreviewsErased,
+                .take_steering = CliAdapter.takeSteeringErased,
                 .bg_wake = h.bgWakeCancel(),
                 .reset_bg_wake = CliAdapter.resetBgWakeErased,
                 .pop_bg_notifications = CliAdapter.popBgNotificationsErased,
@@ -763,6 +774,7 @@ const CliAdapter = struct {
     expanded_details: bool = false,
     thinking_expanded: ?bool = null,
     active_turn: bool = false,
+    pending_model: ?[]u8 = null,
     in_goal: bool = false,
     show_full_history: bool = true,
     status_mutex: std.Io.Mutex = .init,
@@ -1116,6 +1128,23 @@ const CliAdapter = struct {
         self.status_mutex.unlock(self.io);
     }
 
+    fn steeringPreviewsErased(context: *anyopaque, arena: std.mem.Allocator) anyerror![]const tui.PendingPreview {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return &.{};
+        const snapshots = try h.steeringPreviews(arena);
+        const previews = try arena.alloc(tui.PendingPreview, snapshots.len);
+        for (snapshots, previews) |snapshot, *preview| {
+            preview.* = .{ .key = .{ .kind = .steer, .id = snapshot.id }, .text = snapshot.text };
+        }
+        return previews;
+    }
+
+    fn takeSteeringErased(context: *anyopaque, id: u64, max_bytes: usize, allocator: std.mem.Allocator) anyerror!?[]u8 {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return null;
+        return h.takeSteering(id, max_bytes, allocator);
+    }
+
     fn drainSteeringErased(context: *anyopaque, allocator: std.mem.Allocator) anyerror![][]u8 {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (self.harness) |h| return try h.drainSteering(allocator);
@@ -1145,7 +1174,7 @@ const CliAdapter = struct {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness orelse return .{};
         const status = h.statusSummary();
-        const cost_cfg = h.modelCost();
+        const cost_cfg = status.cost;
         self.status_mutex.lockUncancelable(self.io);
         const tokens = self.cached_tokens;
         const in_tok = self.committed_in_tokens +| self.req_in_tokens;
@@ -1185,6 +1214,7 @@ const CliAdapter = struct {
             .bg_running_count = h.bgRunningCount(),
             .mcp_count = h.mcp_server_names.len,
             .secure_mode = h.security_policy.mode == .secure,
+            .full_access = h.full_access,
             .sandbox_active = h.sandbox.isConfined(),
             .sandbox_degraded = h.sandbox_degraded,
             .sandbox_off = !h.sandbox.isConfined() and !h.sandbox_degraded,
@@ -1425,6 +1455,34 @@ const CliAdapter = struct {
 
     fn switchModelErased(context: *anyopaque, arg: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
+        if (arg.len > 0 and turnActiveErased(context)) {
+            const pending = try self.allocator.dupe(u8, arg);
+            self.status_mutex.lockUncancelable(self.io);
+            const previous = self.pending_model;
+            self.pending_model = pending;
+            self.status_mutex.unlock(self.io);
+            if (previous) |model| self.allocator.free(model);
+            try writeNoticeErased(context, "Model switch scheduled for the next request");
+            return;
+        }
+        try self.switchModelNow(arg);
+    }
+
+    fn applyPendingModelErased(context: *anyopaque) void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        self.status_mutex.lockUncancelable(self.io);
+        const pending = self.pending_model;
+        self.pending_model = null;
+        self.status_mutex.unlock(self.io);
+        if (pending) |model| {
+            defer self.allocator.free(model);
+            self.switchModelNow(model) catch |err| {
+                self.outSegment("zpi: model switch failed: ", @errorName(err), "\n") catch {};
+            };
+        }
+    }
+
+    fn switchModelNow(self: *CliAdapter, arg: []const u8) !void {
         var outcome = try self.harness.?.switchModel(arg);
         switch (outcome) {
             .listed => |*listed| {
@@ -1441,7 +1499,7 @@ const CliAdapter = struct {
                     const active = std.mem.eql(u8, choice.provider, listed.active_provider) and std.mem.eql(u8, choice.id, listed.active_model);
                     try out.print(self.allocator, "{s} {s}/{s} ({s})\n", .{ if (active) "*" else " ", choice.provider, choice.id, @tagName(choice.api) });
                 }
-                try self.historyText(out.items, false);
+                try self.historyTextOrLive(out.items);
             },
             .switched => |status| {
                 self.refreshCachedStats();
@@ -1452,7 +1510,7 @@ const CliAdapter = struct {
                     @tagName(status.thinking_level),
                 });
                 defer self.allocator.free(notice);
-                try self.historyText(notice, false);
+                try self.historyTextOrLive(notice);
             },
         }
     }
@@ -1848,8 +1906,8 @@ const CliAdapter = struct {
         const h = self.harness orelse return;
         const list = try h.formatTodoList(self.allocator);
         defer self.allocator.free(list);
-        try self.historyText(list, false);
-        if (!std.mem.endsWith(u8, list, "\n")) try self.historyText("\n", false);
+        try self.historyTextOrLive(list);
+        if (!std.mem.endsWith(u8, list, "\n")) try self.historyTextOrLive("\n");
     }
 
     fn diffErased(context: *anyopaque, arg: []const u8) anyerror!void {
@@ -2211,6 +2269,12 @@ const CliAdapter = struct {
         try self.historyText(buf.items, false);
     }
 
+    fn fullAccessErased(context: *anyopaque) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        try self.harness.?.enableFullAccess();
+        try self.historyText("FULL ACCESS enabled for this process. Sandbox off. Child environment inherited.\n", false);
+    }
+
     fn securityInfoErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness.?;
@@ -2369,6 +2433,13 @@ const CliAdapter = struct {
         try std.Io.File.stdout().writeStreamingAll(self.io, "Saved session: ");
         try writeSafe(self.io, .stdout(), std.fs.path.basename(session_path));
         try std.Io.File.stdout().writeStreamingAll(self.io, "\n");
+    }
+
+    fn historyTextOrLive(self: *CliAdapter, text: []const u8) !void {
+        if (comptime build_options.enable_tui) if (self.live_writer) |writer| {
+            return writer.write_segment(writer.context, "", text, "");
+        };
+        return self.historyText(text, false);
     }
 
     fn historyText(self: *CliAdapter, text: []const u8, styled: bool) !void {

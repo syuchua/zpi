@@ -70,6 +70,7 @@ pub const Options = struct {
     env_allow: std.ArrayList([]const u8) = .empty,
     subagent_isolation: ?SubagentIsolation = null,
     unattended: bool = false,
+    full_access: bool = false,
     max_turns: ?usize = null,
     output_schema: ?[]const u8 = null,
     context_files: bool = false,
@@ -307,6 +308,10 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
             result.sandbox_mode = zpi.sandbox.Mode.parse(value) orelse return error.InvalidSandboxMode;
             continue;
         }
+        if (!positional_only and std.mem.eql(u8, arg, "--full-access")) {
+            result.full_access = true;
+            continue;
+        }
         if (!positional_only and std.mem.eql(u8, arg, "--require-sandbox")) {
             result.require_sandbox = true;
             continue;
@@ -535,6 +540,16 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         try result.prompt.append(allocator, arg);
     }
     if (result.print_help or result.print_version) return result;
+    if (result.full_access) {
+        if (result.unattended) return error.UnattendedRequiresSecureMode;
+        if (result.require_sandbox) return error.SandboxRequired;
+        if ((result.security_mode orelse .compatibility) != .compatibility or
+            (result.sandbox_mode orelse .off) != .off or
+            (result.env_isolation orelse .inherit) != .inherit) return error.ConflictingFullAccessOptions;
+        result.security_mode = .compatibility;
+        result.sandbox_mode = .off;
+        result.env_isolation = .inherit;
+    }
     result.mode = selected_mode orelse .auto;
     if (result.mode == .auto) result.mode = if (stdin_is_tty and stdout_is_tty) .interactive else .print;
     if (result.no_session and result.session != null) return error.ConflictingSessionOptions;

@@ -189,6 +189,7 @@ pub const StatusSummary = struct {
     thinking_level: zpi.model.ThinkingLevel,
     cwd: []const u8,
     context_window: u32,
+    cost: ?ModelCost = null,
     hide_thinking_block: bool,
     quiet_startup: bool,
 };
@@ -291,11 +292,15 @@ pub const Harness = struct {
     project_context: ?[]const u8 = null,
     runtime: agent.Agent,
     sink: ?Sink = null,
+    before_request: ?*const fn (*anyopaque) void = null,
+    model_mutex: std.Io.Mutex = .init,
     retained_native_warning: bool = false,
     steering_mutex: std.Io.Mutex = .init,
-    steering_queue: std.ArrayList([]u8) = .empty,
+    steering_queue: std.ArrayList(SteeringEntry) = .empty,
+    next_steering_id: u64 = 0,
     bg_wake_interrupt: zpi.model.Interrupt,
     security_policy: zpi.security.Policy,
+    full_access: bool = false,
     grants: []zpi.security.Grant,
     request_grants: []bool,
     authorization_mutex: std.Io.Mutex = .init,
@@ -1133,7 +1138,7 @@ pub const Harness = struct {
         self.checkpoints.deinit(self.gpa);
         self.todo_store.deinit(self.gpa);
         self.context_store.deinit();
-        for (self.steering_queue.items) |msg| self.gpa.free(msg);
+        for (self.steering_queue.items) |msg| self.gpa.free(msg.text);
         self.steering_queue.deinit(self.gpa);
         self.runtime.deinit();
         if (self.extension_host) |*host| {
@@ -1694,7 +1699,13 @@ pub const Harness = struct {
         self.emitEvent(.{ .performance = .{ .phase = phase, .elapsed_ns = elapsed_ns } }) catch {};
     }
 
-    pub fn statusSummary(self: *const Harness) StatusSummary {
+    pub fn statusSummary(self: *Harness) StatusSummary {
+        self.model_mutex.lockUncancelable(self.io);
+        defer self.model_mutex.unlock(self.io);
+        return self.statusSummaryLocked();
+    }
+
+    fn statusSummaryLocked(self: *const Harness) StatusSummary {
         return .{
             .provider = self.selection.provider,
             .model = self.selection.model,
@@ -1702,6 +1713,7 @@ pub const Harness = struct {
             .thinking_level = self.thinking_level,
             .cwd = self.cwd,
             .context_window = self.selection.context_window,
+            .cost = self.selection.cost,
             .hide_thinking_block = self.settings.hide_thinking_block,
             .quiet_startup = self.settings.quiet_startup,
         };
@@ -1780,6 +1792,8 @@ pub const Harness = struct {
     }
 
     pub fn switchModel(self: *Harness, arg: []const u8) !SwitchModelResult {
+        self.model_mutex.lockUncancelable(self.io);
+        defer self.model_mutex.unlock(self.io);
         if (arg.len == 0) {
             var list_arena = std.heap.ArenaAllocator.init(self.gpa);
             errdefer list_arena.deinit();
@@ -1809,8 +1823,9 @@ pub const Harness = struct {
         self.selection = next_selection;
         self.thinking_level = next_thinking;
         self.compaction_settings = next_compaction;
+        self.usage_anchor = null;
         self.syncClients();
-        return .{ .switched = self.statusSummary() };
+        return .{ .switched = self.statusSummaryLocked() };
     }
 
     pub fn setThinking(self: *Harness, arg: []const u8) !zpi.model.ThinkingLevel {
@@ -1894,7 +1909,7 @@ pub const Harness = struct {
         self.usage_anchor = null;
         self.context_store.clear();
         self.steering_mutex.lockUncancelable(self.io);
-        for (self.steering_queue.items) |item| self.gpa.free(item);
+        for (self.steering_queue.items) |item| self.gpa.free(item.text);
         self.steering_queue.clearRetainingCapacity();
         self.steering_mutex.unlock(self.io);
         self.replacePluginScope("new");
@@ -3110,6 +3125,25 @@ pub const Harness = struct {
         self.tool_set.setUnsandboxedBashCallback(ctx, cb);
     }
 
+    /// Activate the full-access preset for this process. Existing explicit deny rules still apply.
+    pub fn enableFullAccess(self: *Harness) !void {
+        if (self.unattended) return error.UnattendedRequiresSecureMode;
+        if (self.require_sandbox) return error.SandboxRequired;
+        if (self.runtime.running or self.bgRunningCount() > 0) return error.AgentBusy;
+        self.authorization_mutex.lockUncancelable(self.io);
+        defer self.authorization_mutex.unlock(self.io);
+        self.sandbox_mutex.lockUncancelable(self.io);
+        defer self.sandbox_mutex.unlock(self.io);
+        self.security_policy.mode = .compatibility;
+        self.sandbox.mode = .off;
+        self.sandbox.env_isolation = .inherit;
+        self.sandbox.restrict_reads = false;
+        self.sandbox_degraded = false;
+        self.sandbox_summary = "off (full access)";
+        self.tool_set.updateSandbox(self.sandbox);
+        self.full_access = true;
+    }
+
     /// Toggle or switch the live sandbox mode (`off`, `workspace-write`, `read-only`).
     /// Refuses disabling confinement when `--security secure`, `--require-sandbox`, or
     /// `--unattended` is active.
@@ -3128,6 +3162,7 @@ pub const Harness = struct {
         }
         const backend = try zpi.sandbox.detectBackend(self.io, self.sandbox.backend);
         self.sandbox.mode = mode;
+        self.full_access = false;
         self.sandbox_degraded = false;
         const a = self.arena.allocator();
         self.sandbox_summary = if (!self.sandbox.restrict_reads and mode == .workspace_write)
@@ -3603,19 +3638,56 @@ pub const Harness = struct {
         self.runtime.provider = next_provider;
     }
 
+    const SteeringEntry = struct { id: u64, text: []u8 };
+    pub const SteeringPreview = struct { id: u64, text: []const u8 };
+
     pub fn pushSteering(self: *Harness, text: []const u8) !void {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         if (trimmed.len == 0) return;
         self.steering_mutex.lockUncancelable(self.io);
         defer self.steering_mutex.unlock(self.io);
         if (self.steering_queue.items.len >= 32) return error.SteeringQueueFull;
-        try self.steering_queue.append(self.gpa, try self.gpa.dupe(u8, trimmed));
+        try self.steering_queue.ensureUnusedCapacity(self.gpa, 1);
+        const owned = try self.gpa.dupe(u8, trimmed);
+        self.steering_queue.appendAssumeCapacity(.{ .id = self.next_steering_id, .text = owned });
+        self.next_steering_id += 1;
     }
 
     pub fn steeringCount(self: *Harness) usize {
         self.steering_mutex.lockUncancelable(self.io);
         defer self.steering_mutex.unlock(self.io);
         return self.steering_queue.items.len;
+    }
+
+    pub fn steeringPreviews(self: *Harness, allocator: std.mem.Allocator) ![]SteeringPreview {
+        self.steering_mutex.lockUncancelable(self.io);
+        defer self.steering_mutex.unlock(self.io);
+        const out = try allocator.alloc(SteeringPreview, self.steering_queue.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |item| allocator.free(item.text);
+            allocator.free(out);
+        }
+        for (self.steering_queue.items, out) |item, *preview| {
+            preview.* = .{ .id = item.id, .text = try allocator.dupe(u8, item.text) };
+            built += 1;
+        }
+        return out;
+    }
+
+    /// Atomically remove the still-pending message with this ID. Dispatch uses the same lock.
+    pub fn takeSteering(self: *Harness, id: u64, max_bytes: usize, allocator: std.mem.Allocator) !?[]u8 {
+        self.steering_mutex.lockUncancelable(self.io);
+        defer self.steering_mutex.unlock(self.io);
+        for (self.steering_queue.items, 0..) |item, i| {
+            if (item.id != id) continue;
+            if (item.text.len > max_bytes) return error.StreamTooLong;
+            const text = try allocator.dupe(u8, item.text);
+            _ = self.steering_queue.orderedRemove(i);
+            self.gpa.free(item.text);
+            return text;
+        }
+        return null;
     }
 
     pub fn drainSteering(self: *Harness, allocator: std.mem.Allocator) ![][]u8 {
@@ -3628,10 +3700,10 @@ pub const Harness = struct {
             allocator.free(out);
         }
         for (self.steering_queue.items) |item| {
-            out[built] = try allocator.dupe(u8, item);
+            out[built] = try allocator.dupe(u8, item.text);
             built += 1;
         }
-        for (self.steering_queue.items) |item| self.gpa.free(item);
+        for (self.steering_queue.items) |item| self.gpa.free(item.text);
         self.steering_queue.clearRetainingCapacity();
         return out;
     }
@@ -3642,7 +3714,7 @@ pub const Harness = struct {
             self.steering_mutex.lockUncancelable(self.io);
             defer self.steering_mutex.unlock(self.io);
             if (self.steering_queue.items.len == 0) return null;
-            break :blk self.steering_queue.orderedRemove(0);
+            break :blk self.steering_queue.orderedRemove(0).text;
         };
         defer self.gpa.free(raw);
 
@@ -3707,6 +3779,7 @@ pub const Harness = struct {
 
     fn beforeTurnCompactErased(context: *anyopaque) anyerror!void {
         const self: *Harness = @ptrCast(@alignCast(context));
+        if (self.before_request) |prepare| if (self.sink) |sink| prepare(sink.context);
         _ = try self.runCompaction(null, true, false);
     }
 

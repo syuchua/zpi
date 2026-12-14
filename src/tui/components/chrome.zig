@@ -158,6 +158,7 @@ pub const FooterInfo = struct {
     sandbox_active: bool = false,
     sandbox_degraded: bool = false,
     sandbox_off: bool = false,
+    full_access: bool = false,
     plan_mode: bool = false,
     expanded: bool = false,
     todo_buf: [96]u8 = undefined,
@@ -309,8 +310,10 @@ pub const Footer = struct {
 
         var right: std.ArrayList(u8) = .empty;
         defer right.deinit(allocator);
-        var has_badge = false;
+        var has_badge = info.full_access;
+        if (info.full_access) try th.paint(&right, allocator, theme.Theme.tool_err, "Full access");
         if (info.plan_mode) {
+            if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
             try th.paint(&right, allocator, theme.Theme.warn, "PLAN");
             has_badge = true;
         }
@@ -355,7 +358,7 @@ pub const Footer = struct {
             if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
             try th.paint(&right, allocator, theme.Theme.tool_ok, if (th.mode == .none) "sandbox" else "● sandbox");
             has_badge = true;
-        } else if (info.sandbox_off) {
+        } else if (info.sandbox_off and !info.full_access) {
             if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
             try th.paint(&right, allocator, theme.Theme.tool_err, if (th.mode == .none) "! sandbox:off" else "▲ sandbox:off");
             has_badge = true;
@@ -378,6 +381,7 @@ pub const Footer = struct {
     fn renderNarrowModelLineAlloc(allocator: std.mem.Allocator, th: theme.Theme, info: FooterInfo, max_cols: usize) ![]u8 {
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(allocator);
+        if (info.full_access) try th.paint(&line, allocator, theme.Theme.tool_err, "Full access");
         if (info.provider.len > 0 or info.model.len > 0) {
             const owned_label = if (info.provider.len > 0 and info.model.len > 0)
                 try allocator.print("{s}/{s}", .{ info.provider, info.model })
@@ -385,8 +389,9 @@ pub const Footer = struct {
                 null;
             defer if (owned_label) |label| allocator.free(label);
             const label = owned_label orelse if (info.model.len > 0) info.model else info.provider;
+            if (info.full_access and max_cols > "Full access".len + 3) try th.paint(&line, allocator, theme.Theme.muted, " · ");
             try th.appendOpen(&line, allocator, theme.Theme.muted);
-            _ = try terminal.appendClippedText(&line, allocator, label, max_cols);
+            _ = try terminal.appendClippedText(&line, allocator, label, max_cols -| terminal.visibleWidth(line.items));
             try th.appendClose(&line, allocator);
         }
         return try clippedOwned(allocator, line.items, max_cols);

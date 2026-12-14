@@ -6,6 +6,7 @@ const theme = @import("../theme.zig");
 const search = @import("search.zig");
 const text_selection = @import("../text_selection.zig");
 const prompt_layout = @import("../prompt_layout.zig");
+const pending_message = @import("../pending_message.zig");
 const task_drawer = @import("../task_drawer.zig");
 
 const diff_view = @import("diff_view.zig");
@@ -15,6 +16,7 @@ pub const ConversationView = struct {
     lines: std.ArrayList(Line) = .empty,
     hit_rows: std.ArrayList(?text_selection.Row) = .empty,
     prompt_frame: prompt_layout.Frame = .{},
+    pending_frame: pending_message.Frame = .{},
     tasks: task_drawer.Drawer = .{},
     dialog_frame: ?DialogFrame = null,
     mouse_gesture: ?text_selection.Gesture = null,

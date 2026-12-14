@@ -863,6 +863,26 @@ class Handler(BaseHTTPRequestHandler):
                 messages = request['messages']
                 user = [m['content'] for m in messages if m['role'] == 'user'][-1]
                 self.server.queue_requests.append(user)
+                if user == 'queue-model-switch':
+                    first = messages[-1]['role'] == 'user'
+                    assert request['model'] == ('queue-model' if first else 'queue-next'), request['model']
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.end_headers()
+                    if first:
+                        waiting = {'choices': [{'index': 0, 'delta': {'content': 'waiting for switch'}}]}
+                        self.wfile.write(('data: ' + json.dumps(waiting) + '\n\n').encode())
+                        self.wfile.flush()
+                        assert self.server.queue_stream_release.wait(timeout=10)
+                        response = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': 'model-switch-task', 'type': 'function',
+                            'function': {'name': 'todo', 'arguments': '{"todos":[]}'},
+                        }]}, 'finish_reason': 'tool_calls'}]}
+                    else:
+                        response = self.text('new model completed')
+                    self.wfile.write(('data: ' + json.dumps(response) + '\n\ndata: [DONE]\n\n').encode())
+                    self.wfile.flush()
+                    return
                 if user in ('fullscreen-reasoning', 'fullscreen-single-reasoning'):
                     if user == 'fullscreen-reasoning':
                         parts = ['Reasoning body marker\n' + 'Checking the input. ' * 15]
@@ -2338,7 +2358,7 @@ def check_queued_followup_editing(root, environment, server):
         'api': 'openai-completions',
         'baseUrl': f'http://127.0.0.1:{server.server_port}/queue-fixture',
         'apiKey': 'queue-key',
-        'models': [{'id': 'queue-model'}],
+        'models': [{'id': 'queue-model'}, {'id': 'queue-next'}],
     }}}))
     session = root / 'queue-session.jsonl'
     env = dict(environment, PI_CODING_AGENT_DIR=str(agent_dir), TERM='xterm')
@@ -2482,6 +2502,29 @@ def check_queued_followup_editing(root, environment, server):
         expect(b'steered ok', start)
         expect(prompt_ready, start)
         assert not (root / 'steer-skipped.txt').exists(), 'Ctrl+S steering did not skip remaining tool calls'
+
+        server.queue_stream_release.clear()
+        start = len(transcript)
+        os.write(master, b'queue-model-switch\n')
+        expect(b'waiting for switch', start)
+        os.write(master, b'/hotkeys\r')
+        expect(b'Alt+Enter', start)
+        os.write(master, b'withdraw me\x13')
+        expect(b'[steer 1] withdraw me', start)
+        recalled = len(transcript)
+        os.write(master, b'\x1b[1;3B')
+        expect(prompt_marker + b'withdraw me', recalled)
+        os.write(master, b'\x15/model queue-fixture/queue-next\r')
+        expect(b'Model switch scheduled', start)
+        server.queue_stream_release.set()
+        completed = expect(b'new model completed', start)
+        expect(prompt_ready, completed)
+        assert 'withdraw me' not in server.queue_requests, server.queue_requests
+
+        start = len(transcript)
+        os.write(master, b'/full-access\n')
+        expect(b'FULL ACCESS enabled', start)
+        expect(b'Full access', start)
 
         os.write(master, b'/exit\n')
         while True:
@@ -5349,6 +5392,11 @@ def main():
                 check_program_status(common[:-2], root, environment)
                 assert not server.failures, server.failures
                 print('OSC 7501 program status integration passed')
+                return
+            if sys.argv[1:] == ['--queue-only']:
+                check_queued_followup_editing(root, environment, server)
+                assert not server.failures, server.failures
+                print('Queued follow-up and live command integration passed')
                 return
             if sys.argv[1:] == ['--fullscreen-only']:
                 check_fullscreen_viewport(root, environment, server)

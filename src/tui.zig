@@ -58,6 +58,8 @@ const ScreenIo = struct {
 
 const InputQueue = terminal.InputQueue;
 const mouse = @import("tui/mouse.zig");
+const pending_message = @import("tui/pending_message.zig");
+pub const PendingPreview = pending_message.Preview;
 pub const TaskItem = @import("tui/task_drawer.zig").Item;
 
 fn writeTuiError(io: std.Io, text: []const u8, colored: bool) !void {
@@ -416,6 +418,7 @@ pub const Submit = struct {
     plugins_info: ?*const fn (*anyopaque) anyerror!void = null,
     mcp_info: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     sandbox_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    full_access_cmd: ?*const fn (*anyopaque) anyerror!void = null,
     settings_info: ?*const fn (*anyopaque) anyerror!void = null,
     goal_info: ?*const fn (*anyopaque) anyerror!void = null,
     rewind: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
@@ -441,6 +444,7 @@ pub const Submit = struct {
     tree: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     tree_source: ?*const fn (*anyopaque) TreeSource = null,
     switch_model: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    apply_pending_model: ?*const fn (*anyopaque) void = null,
     model_source: ?*const fn (*anyopaque) anyerror!?ModelSource = null,
     set_thinking: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     cycle_thinking: ?*const fn (*anyopaque) anyerror!void = null,
@@ -461,6 +465,8 @@ pub const Submit = struct {
     turn_active: ?*const fn (*anyopaque) bool = null,
     set_turn_active: ?*const fn (*anyopaque, bool) void = null,
     drain_steering: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![][]u8 = null,
+    steering_previews: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![]const PendingPreview = null,
+    take_steering: ?*const fn (*anyopaque, u64, usize, std.mem.Allocator) anyerror!?[]u8 = null,
     bg_wake: ?agent.model.Cancel = null,
     reset_bg_wake: ?*const fn (*anyopaque) void = null,
     pop_bg_notifications: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![]BgNotification = null,
@@ -1592,6 +1598,19 @@ pub fn run(io: std.Io, options: Submit) !void {
             } else {
                 tc.invalidate();
                 _ = try renderChangelogBlock(io, output, submit.allocator, th, submit.conversation_view, null, md_notes);
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/full-access") or std.mem.startsWith(u8, text, "/full-access ")) {
+            if (!std.mem.eql(u8, text, "/full-access")) {
+                try writeConversationText(io, output, submit.conversation_view, "Usage: /full-access\n");
+            } else if (submit.full_access_cmd) |enable| {
+                tc.invalidate();
+                enable(submit.context) catch |err| {
+                    const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
+                    defer submit.allocator.free(message);
+                    try writeConversationText(io, output, submit.conversation_view, message);
+                };
             }
             continue;
         }
@@ -3859,7 +3878,25 @@ const LiveScreen = struct {
         if (self.loader.setProgress(pct, message)) self.notifyLocked();
     }
 
-    fn handleScrollKey(self: *LiveScreen, final: u8, params: []const u8, submit: Submit, editor: *EditorState, popup: *components.autocomplete.Popup, popup_current: bool) !bool {
+    fn setRecallNotice(self: *LiveScreen, err: anyerror) void {
+        const text = switch (err) {
+            error.StreamTooLong => "Pending message does not fit in the draft",
+            error.StalePluginCommand => "Queued plugin command belongs to an earlier session",
+            error.RecallPluginWithDraft => "Clear or queue the draft before recalling a plugin command",
+            else => "Could not recall pending message",
+        };
+        @memcpy(self.notice[0..text.len], text);
+        self.notice_len = text.len;
+        self.notice_until_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds() + 2500;
+    }
+
+    fn reportRecallError(self: *LiveScreen, err: anyerror) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.setRecallNotice(err);
+    }
+
+    fn handleScrollKey(self: *LiveScreen, final: u8, params: []const u8, submit: Submit, editor: *EditorState, popup: *components.autocomplete.Popup, popup_current: bool, followups: *Followups) !bool {
         const view = self.conversation_view orelse return false;
         const selected_text: ?[]u8 = blk: {
             self.mutex.lockUncancelable(self.io);
@@ -3871,6 +3908,15 @@ const LiveScreen = struct {
             const size = terminalSize(self.output);
             if (try placePromptCursor(editor, view, size, event)) return true;
             if (handleDrawerMouse(view, self.painter.?, size, event)) return true;
+            if (event.kind == .left and !self.painter.?.needsFullPaint() and mouseMatchesFrame(view, size, event)) {
+                if (view.pending_frame.keyAt(event.row)) |key| {
+                    view.clearMouseGesture();
+                    if (recallPending(editor, followups, submit, key)) |recalled| {
+                        if (recalled) popup.clear();
+                    } else |err| self.setRecallNotice(err);
+                    return true;
+                }
+            }
             switch (try handleTranscriptMouse(view, self.painter.?, size, event, submit.allocator)) {
                 .other => {
                     if (!navigateWithMouse(view, event) and popup_current and event.kind == .left and popup.isOpen() and popup.kind == .command) {
@@ -4121,7 +4167,7 @@ const LiveScreen = struct {
     fn renderLive(
         self: *LiveScreen,
         editor: *const EditorState,
-        followups: []const []const u8,
+        followups: Followups,
         submit: Submit,
         cols: usize,
         popup: *const components.autocomplete.Popup,
@@ -4252,15 +4298,16 @@ const LiveScreen = struct {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         const popup_lines = if (popup.isOpen()) try popup.renderLinesAlloc(scratch.allocator(), self.th, cols) else &.{};
+        const previews = try pendingPreviews(scratch.allocator(), submit, followups);
         if (self.conversation_view) |view| {
             const tasks = if (submit.task_items) |items| try items(submit.context, scratch.allocator()) else &.{};
-            try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, loader_line, &.{}, popup_lines, active_footer, followups, self.th, null, null, .centered, tasks);
+            try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, loader_line, &.{}, popup_lines, active_footer, previews, self.th, null, null, .centered, tasks);
             return;
         }
         const rendered = try renderLiveOverlayFrameWithChrome(
             self.allocator,
             editor,
-            followups,
+            previews,
             cols,
             self.color,
             self.th,
@@ -4383,13 +4430,18 @@ fn renderLiveOverlayFrame(
     cols_raw: usize,
     color: bool,
 ) !LiveOverlayFrame {
-    return renderLiveOverlayFrameWithChrome(allocator, editor, followups, cols_raw, color, theme.Theme.init(if (color) .ansi16 else .none), null, &.{}, &.{});
+    const previews = try allocator.alloc(PendingPreview, followups.len);
+    defer allocator.free(previews);
+    for (followups, previews, 0..) |text, *preview, i| {
+        preview.* = .{ .key = .{ .kind = .queued, .id = i }, .text = text, .number = i + 1 };
+    }
+    return renderLiveOverlayFrameWithChrome(allocator, editor, previews, cols_raw, color, theme.Theme.init(if (color) .ansi16 else .none), null, &.{}, &.{});
 }
 
 fn renderLiveOverlayFrameWithChrome(
     allocator: std.mem.Allocator,
     editor: *const EditorState,
-    followups: []const []const u8,
+    followups: []const PendingPreview,
     cols_raw: usize,
     color: bool,
     th: theme.Theme,
@@ -4413,20 +4465,20 @@ fn renderLiveOverlayFrameWithChrome(
         rows_above += 1;
     }
     if (followups.len > 0) {
-        const shown = @min(followups.len, 4);
-        for (followups[0..shown], 1..) |item, idx| {
-            var label_buf: [32]u8 = undefined;
-            const label = try std.fmt.bufPrint(&label_buf, "[queued {d}] ", .{idx});
+        const shown = @min(followups.len, pending_message.max_visible);
+        for (followups[0..shown]) |item| {
             if (color) try out.appendSlice(allocator, "\x1b[2m");
-            const used = try appendTreeText(&out, allocator, label, max_preview_cols);
-            _ = try appendTreeText(&out, allocator, item, max_preview_cols -| used);
+            try pending_message.appendPreview(&out, allocator, item, max_preview_cols);
             if (color) try out.appendSlice(allocator, "\x1b[0m");
             try out.appendSlice(allocator, "\r\n");
             rows_above += 1;
         }
         if (followups.len > shown) {
             var more_buf: [48]u8 = undefined;
-            const more = try std.fmt.bufPrint(&more_buf, "  (+{d} more queued)", .{followups.len - shown});
+            const has_steering = for (followups) |item| {
+                if (item.key.kind == .steer) break true;
+            } else false;
+            const more = try std.fmt.bufPrint(&more_buf, "  (+{d} more {s})", .{ followups.len - shown, if (has_steering) "pending" else "queued" });
             if (color) try out.appendSlice(allocator, "\x1b[2m");
             _ = try appendTreeText(&out, allocator, more, max_preview_cols);
             if (color) try out.appendSlice(allocator, "\x1b[0m");
@@ -4435,7 +4487,14 @@ fn renderLiveOverlayFrameWithChrome(
         }
         if (editor.buf.items.len == 0) {
             if (color) try out.appendSlice(allocator, "\x1b[2m");
-            _ = try appendTreeText(&out, allocator, "  Alt+Up edit queued", max_preview_cols);
+            var has_steer = false;
+            var has_queued = false;
+            for (followups) |item| switch (item.key.kind) {
+                .steer => has_steer = true,
+                .queued => has_queued = true,
+            };
+            const hint = if (has_steer and has_queued) "  Alt+Up edit queued · Alt+Down edit steer" else if (has_steer) "  Alt+Down edit steer" else "  Alt+Up edit queued";
+            _ = try appendTreeText(&out, allocator, hint, max_preview_cols);
             if (color) try out.appendSlice(allocator, "\x1b[0m");
             if (!show_editor) return .{ .bytes = try out.toOwnedSlice(allocator), .cursor_row = rows_above };
             try out.appendSlice(allocator, "\r\n");
@@ -4492,7 +4551,80 @@ fn renderLiveOverlayFrameWithChrome(
     return .{ .bytes = try out.toOwnedSlice(allocator), .cursor_row = 0 };
 }
 
-const Followups = std.MultiArrayList(struct { text: []u8, plugin_epoch: ?u64 = null });
+const Followups = std.MultiArrayList(struct { id: u64 = 0, text: []u8, plugin_epoch: ?u64 = null });
+
+fn nextFollowupId(followups: Followups) u64 {
+    var next: u64 = 0;
+    for (followups.items(.id)) |id| next = @max(next, id + 1);
+    return next;
+}
+
+fn pendingPreviews(a: std.mem.Allocator, submit: Submit, followups: Followups) ![]const PendingPreview {
+    const steering = if (submit.steering_previews) |get| try get(submit.context, a) else &.{};
+    const previews = try a.alloc(PendingPreview, steering.len + followups.len);
+    // Show the oldest of both kinds when both are pending, even on a short screen.
+    var count: usize = 0;
+    for (0..@max(steering.len, followups.len)) |i| {
+        if (i < steering.len) {
+            previews[count] = steering[i];
+            previews[count].number = i + 1;
+            count += 1;
+        }
+        if (i < followups.len) {
+            const item = followups.get(i);
+            previews[count] = .{ .key = .{ .kind = .queued, .id = item.id }, .text = item.text, .number = i + 1 };
+            count += 1;
+        }
+    }
+    return previews;
+}
+
+fn recallPrepend(editor: *EditorState, text: []const u8) !void {
+    if (text.len == 0) return;
+    const separator: []const u8 = if (editor.buf.items.len > 0) "\n\n" else "";
+    if (text.len + separator.len > max_prompt_bytes -| editor.buf.items.len) return error.StreamTooLong;
+    try editor.buf.ensureUnusedCapacity(editor.allocator, text.len + separator.len);
+    editor.cursor = 0;
+    // Inserting at the front keeps existing paste folds and image markers intact.
+    try editor.insertSlice(text);
+    if (separator.len > 0) try editor.insertSlice(separator);
+    editor.cursor = text.len;
+}
+
+fn recallPending(editor: *EditorState, followups: *Followups, submit: Submit, key: pending_message.Key) !bool {
+    switch (key.kind) {
+        .steer => {
+            const take = submit.take_steering orelse return false;
+            const separator: usize = if (editor.buf.items.len > 0) 2 else 0;
+            const available = max_prompt_bytes -| editor.buf.items.len -| separator;
+            // Reserve space before claiming a message from the worker's queue.
+            try editor.buf.ensureTotalCapacity(editor.allocator, max_prompt_bytes);
+            const text = (try take(submit.context, key.id, available, editor.allocator)) orelse return false;
+            defer editor.allocator.free(text);
+            try recallPrepend(editor, text);
+        },
+        .queued => {
+            const index = std.mem.indexOfScalar(u64, followups.items(.id), key.id) orelse return false;
+            const item = followups.get(index);
+            if (item.plugin_epoch) |epoch| {
+                if (epoch != currentPluginEpoch(submit)) return error.StalePluginCommand;
+                if (editor.buf.items.len != 0) return error.RecallPluginWithDraft;
+            }
+            try recallPrepend(editor, item.text);
+            followups.orderedRemove(index);
+            submit.allocator.free(item.text);
+        },
+    }
+    return true;
+}
+
+fn recallOldestSteering(editor: *EditorState, followups: *Followups, submit: Submit) !void {
+    const get = submit.steering_previews orelse return;
+    var scratch = std.heap.ArenaAllocator.init(editor.allocator);
+    defer scratch.deinit();
+    const steering = try get(submit.context, scratch.allocator());
+    if (steering.len > 0) _ = try recallPending(editor, followups, submit, steering[0].key);
+}
 
 fn isPluginCommand(text: []const u8) bool {
     return std.mem.startsWith(u8, text, "/plugin:");
@@ -4544,13 +4676,17 @@ fn clearPromptFollowups(allocator: std.mem.Allocator, followups: *Followups) voi
     followups.len = keep;
 }
 
-fn restoreFollowupsToEditor(editor: *EditorState, followups: *Followups, allocator: std.mem.Allocator) !void {
+fn restoreFollowupsToEditor(editor: *EditorState, followups: *Followups, submit: Submit) !void {
     if (followups.len == 0) return;
-    var combined = try collectFollowupDraft(allocator, followups.*, editor.buf.items);
-    defer combined.deinit(allocator);
-    if (combined.items.len > max_prompt_bytes) return error.StreamTooLong;
-    try editor.replaceBuffer(combined.items);
-    clearPromptFollowups(allocator, followups);
+    var combined = try collectFollowupDraft(submit.allocator, followups.*, "");
+    defer combined.deinit(submit.allocator);
+    if (combined.items.len == 0) {
+        _ = try recallPending(editor, followups, submit, .{ .kind = .queued, .id = followups.items(.id)[0] });
+        return;
+    }
+    try recallPrepend(editor, combined.items);
+    editor.cursor = editor.buf.items.len;
+    clearPromptFollowups(submit.allocator, followups);
 }
 
 fn buildCarriedDraft(allocator: std.mem.Allocator, followups: *Followups, draft: []const u8) !?[]u8 {
@@ -4560,6 +4696,28 @@ fn buildCarriedDraft(allocator: std.mem.Allocator, followups: *Followups, draft:
     if (combined.items.len == 0) return null;
     if (combined.items.len > max_prompt_bytes) combined.items.len = max_prompt_bytes;
     return try combined.toOwnedSlice(allocator);
+}
+
+fn runBusyCommand(submit: Submit, screen: *LiveScreen, text: []const u8) !bool {
+    if (std.mem.eql(u8, text, "/help") or std.mem.eql(u8, text, "/hotkeys")) {
+        const lines: []const []const u8 = if (std.mem.eql(u8, text, "/help")) &components.dialog.help_lines else &components.dialog.hotkeys_lines;
+        var block: std.ArrayList(u8) = .empty;
+        defer block.deinit(submit.allocator);
+        for (lines) |line| try block.print(submit.allocator, "{s}\n", .{line});
+        try screen.writeSegment("", block.items, "");
+        return true;
+    }
+    if (std.mem.eql(u8, text, "/todo")) {
+        const show = submit.todo_cmd orelse return false;
+        try show(submit.context);
+        return true;
+    }
+    if (std.mem.eql(u8, text, "/model") or std.mem.startsWith(u8, text, "/model ")) {
+        const switch_model = submit.switch_model orelse return false;
+        try switch_model(submit.context, std.mem.trim(u8, text["/model".len..], " \t"));
+        return true;
+    }
+    return false;
 }
 
 fn runTurnWithLiveEditor(
@@ -4637,7 +4795,7 @@ fn runTurnWithLiveEditor(
     };
     errdefer screen.clearOverlay() catch {};
     if (th.mode != .none) try editor.refreshAutocomplete(&popup, io, submit);
-    try screen.renderLive(&editor, followups.items(.text), submit, cols, &popup);
+    try screen.renderLive(&editor, followups.*, submit, cols, &popup);
     submit.status_transport.report(io, output, .working);
     if (initial_phase != .tool) if (submit.set_turn_active) |set_active| set_active(submit.context, true);
     defer {
@@ -4654,6 +4812,7 @@ fn runTurnWithLiveEditor(
 
     var in_paste = false;
     var dirty = false;
+    var next_followup_id = nextFollowupId(followups.*);
     const wake = done.cancel();
     const update_interval_ms = 16;
     const animation_interval_ms = components.chrome.Loader.frame_ms;
@@ -4687,7 +4846,7 @@ fn runTurnWithLiveEditor(
                 cols = current_size.col;
                 last_size = current_size;
                 if (th.mode != .none and !in_paste and dirty) try editor.refreshAutocomplete(&popup, io, submit);
-                try screen.renderLive(&editor, followups.items(.text), submit, cols, &popup);
+                try screen.renderLive(&editor, followups.*, submit, cols, &popup);
                 last_paint_ms = now;
                 dirty = false;
                 continue;
@@ -5033,6 +5192,17 @@ fn runTurnWithLiveEditor(
                     if (try completeWithEnter(&editor, &popup, io, submit)) continue;
                 }
                 const trimmed = std.mem.trim(u8, editor.buf.items, " \t\r\n");
+                if (runBusyCommand(submit, &screen, trimmed) catch |err| blk: {
+                    screen.reportRecallError(err);
+                    break :blk true;
+                }) {
+                    try history.push(trimmed);
+                    try editor.replaceBuffer("");
+                    editor.history_idx = null;
+                    popup.clear();
+                    dirty = true;
+                    continue;
+                }
                 if (trimmed.len > 0 and followups.len < max_queued_followups) {
                     const plugin = isPluginCommand(trimmed);
                     if (plugin and pasted_images.containsAttachment(trimmed)) {
@@ -5043,9 +5213,11 @@ fn runTurnWithLiveEditor(
                     if (!plugin and !pasted_images.containsAttachment(trimmed)) try history.push(trimmed);
                     try followups.ensureUnusedCapacity(submit.allocator, 1);
                     followups.appendAssumeCapacity(.{
+                        .id = next_followup_id,
                         .text = try submit.allocator.dupe(u8, if (plugin) editor.buf.items else trimmed),
                         .plugin_epoch = if (plugin) currentPluginEpoch(submit) else null,
                     });
+                    next_followup_id += 1;
                     try editor.replaceBuffer("");
                     editor.history_idx = null;
                     if (editor.draft) |d| {
@@ -5208,7 +5380,7 @@ fn runTurnWithLiveEditor(
                         if (third == '[' or third == 'O') {
                             const fourth = try queue.readByteWithWake(input_fd, wake, 25) orelse continue;
                             if (fourth == 'A') {
-                                restoreFollowupsToEditor(&editor, followups, submit.allocator) catch {};
+                                restoreFollowupsToEditor(&editor, followups, submit) catch |err| screen.reportRecallError(err);
                                 dirty = true;
                             }
                         }
@@ -5267,7 +5439,7 @@ fn runTurnWithLiveEditor(
                         }
                         const params = seq[0..slen];
                         if (!in_paste) if (final_byte) |fin| {
-                            if (try screen.handleScrollKey(fin, params, submit, &editor, &popup, !dirty)) {
+                            if (try screen.handleScrollKey(fin, params, submit, &editor, &popup, !dirty, followups)) {
                                 dirty = true;
                                 continue;
                             }
@@ -5276,7 +5448,7 @@ fn runTurnWithLiveEditor(
                         if (final_byte) |fin| switch (fin) {
                             'A' => {
                                 if (std.mem.eql(u8, params, "1;3")) {
-                                    restoreFollowupsToEditor(&editor, followups, submit.allocator) catch {};
+                                    restoreFollowupsToEditor(&editor, followups, submit) catch |err| screen.reportRecallError(err);
                                 } else {
                                     if (th.mode != .none and !in_paste) {
                                         try moveCompletionOrHistory(&editor, &popup, io, submit, history, .up);
@@ -5287,7 +5459,9 @@ fn runTurnWithLiveEditor(
                                 dirty = true;
                             },
                             'B' => {
-                                if (th.mode != .none and !in_paste) {
+                                if (std.mem.eql(u8, params, "1;3")) {
+                                    recallOldestSteering(&editor, followups, submit) catch |err| screen.reportRecallError(err);
+                                } else if (th.mode != .none and !in_paste) {
                                     try moveCompletionOrHistory(&editor, &popup, io, submit, history, .down);
                                 } else {
                                     try editor.moveDownLineOrHistory(history);
@@ -5378,6 +5552,7 @@ fn runTurnWithLiveEditor(
     submit.status_transport.report(io, output, .idle);
     try screen.clearOverlay();
     if (submit.cancel) |token| if (token.isShutdown()) return;
+    if (submit.apply_pending_model) |apply| apply(submit.context);
 
     if (submit.drain_steering) |drain| {
         const leftover = drain(submit.context, submit.allocator) catch &.{};
@@ -5387,7 +5562,10 @@ fn runTurnWithLiveEditor(
                 submit.allocator.free(leftover);
             }
             try followups.ensureUnusedCapacity(submit.allocator, leftover.len);
-            for (leftover, 0..) |item, i| followups.insertAssumeCapacity(i, .{ .text = item });
+            for (leftover, 0..) |item, i| {
+                followups.insertAssumeCapacity(i, .{ .id = next_followup_id, .text = item });
+                next_followup_id += 1;
+            }
             submit.allocator.free(leftover);
         }
     }
@@ -5427,7 +5605,7 @@ test "restoreFollowupsToEditor and buildCarriedDraft preserve queued items and d
     defer editor.deinit();
     try editor.insertSlice("draft");
 
-    try restoreFollowupsToEditor(&editor, &followups, a);
+    try restoreFollowupsToEditor(&editor, &followups, .{ .allocator = a, .context = undefined, .run = undefined });
     try std.testing.expectEqual(@as(usize, 0), followups.len);
     try std.testing.expectEqualStrings("first\n\nsecond\n\ndraft", editor.buf.items);
 

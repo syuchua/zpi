@@ -3,6 +3,7 @@ const std = @import("std");
 const terminal = @import("terminal.zig");
 const prompt_layout = @import("prompt_layout.zig");
 const task_drawer = @import("task_drawer.zig");
+const pending_message = @import("pending_message.zig");
 const theme = @import("theme.zig");
 const renderer = @import("renderer.zig");
 const text_selection = @import("text_selection.zig");
@@ -70,7 +71,7 @@ pub fn fullscreenChromeLayout(
     const rule_rows: usize = @intFromBool(rows >= 12 and width >= 4 and extra_rows > 0);
     const popup_budget = extra_rows - rule_rows;
     const popup_rows = @min(popup_len, popup_budget / 2);
-    const queued_rows = @min(@min(queued_len, 4), popup_budget - popup_rows);
+    const queued_rows = @min(@min(queued_len, pending_message.max_visible), popup_budget - popup_rows);
     const available_body_rows = rows -| (header_rows + input_rows + chrome_rows + loader_rows + popup_rows + queued_rows + rule_rows + reserved_below_body);
     const max_task_rows = available_body_rows -| 1;
     const task_rows = @min(requested_task_rows, max_task_rows);
@@ -194,7 +195,7 @@ pub fn renderFullscreenConversation(
     dialog: []const []const u8,
     popup: []const []const u8,
     footer: []const []const u8,
-    queued: []const []const u8,
+    queued: []const pending_message.Preview,
     th: theme.Theme,
     search_line: ?[]const u8,
     search_query: ?[]const u8,
@@ -427,11 +428,12 @@ pub fn renderFullscreenConversation(
         try appendFullscreenRow(&rows_out, a, button.items, width);
     }
     if (loader_rows > 0) try appendFullscreenRow(&rows_out, a, loader, width);
-    for (queued[0..queued_rows], 1..) |text, index| {
+    var pending_frame: pending_message.Frame = .{ .top = rows_out.items.len + 1, .len = queued_rows };
+    for (queued[0..queued_rows], 0..) |item, index| {
         var preview: std.ArrayList(u8) = .empty;
-        try preview.print(a, "[queued {d}] ", .{index});
-        _ = try terminal.appendClippedText(&preview, a, text, width -| preview.items.len);
-        try appendFullscreenRow(&rows_out, a, preview.items, width);
+        try pending_message.appendPreview(&preview, a, item, width);
+        try rows_out.append(a, preview.items);
+        pending_frame.keys[index] = item.key;
     }
     view.popup_row = rows_out.items.len + 1;
     view.popup_rows = popup_rows;
@@ -492,6 +494,7 @@ pub fn renderFullscreenConversation(
     try painter.render(io, output, rows_out.items, .{ .row = editor_row + prompt.cursor_row - first_visible, .col = prompt.cursor_col }, size.col);
     view.hit_rows.clearRetainingCapacity();
     view.hit_rows.appendSliceAssumeCapacity(hit_rows);
+    view.pending_frame = pending_frame;
     view.frame_size = size;
     view.scrollbar = scrollbar;
     view.dialog_frame = dialog_frame;
