@@ -88,8 +88,8 @@ fn appendPanelPadding(out: *std.ArrayList(u8), allocator: std.mem.Allocator, th:
 pub const thinking_preview_bytes = 16 * 1024;
 pub const folded_thinking_hint = "· reasoning folded (Ctrl+O to expand)";
 
-pub fn isThinkingSummary(text: []const u8) bool {
-    return text.len <= 240 and std.mem.indexOfScalar(u8, text, '\n') == null;
+pub fn isSingleLineThinking(text: []const u8) bool {
+    return std.mem.indexOfAny(u8, text, "\r\n") == null;
 }
 
 pub fn thinkingPrefix(text: []const u8, limit: usize) usize {
@@ -98,10 +98,11 @@ pub fn thinkingPrefix(text: []const u8, limit: usize) usize {
     return end;
 }
 
-pub fn formatThinkingBlockAlloc(allocator: std.mem.Allocator, th: theme.Theme, text: []const u8, truncated: bool, expanded: bool) ![]u8 {
+pub fn formatThinkingBlockAlloc(allocator: std.mem.Allocator, th: theme.Theme, raw_text: []const u8, truncated: bool, expanded: bool) ![]u8 {
+    const text = std.mem.trim(u8, raw_text, " \t\r\n");
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    if (!expanded and (truncated or !isThinkingSummary(text))) {
+    if (!expanded and (truncated or !isSingleLineThinking(text))) {
         var hint_buf: [96]u8 = undefined;
         const est_tok = @max(@as(usize, 1), text.len / 4);
         const hint = std.fmt.bufPrint(&hint_buf, "▸ Thought (~{d} tok · Ctrl+O for future replies)", .{est_tok}) catch "· reasoning folded (Ctrl+O for future replies)";
@@ -121,11 +122,13 @@ pub fn formatThinkingBlockAlloc(allocator: std.mem.Allocator, th: theme.Theme, t
 pub fn formatThinkingDeltaAlloc(allocator: std.mem.Allocator, th: theme.Theme, delta: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try th.appendOpen(&out, allocator, theme.Theme.thinking);
     const safe = try terminal.safeUtf8Alloc(allocator, delta);
     defer allocator.free(safe);
-    try out.appendSlice(allocator, safe);
-    try th.appendClose(&out, allocator);
+    var lines = std.mem.splitScalar(u8, safe, '\n');
+    while (lines.next()) |line| {
+        try markdown.appendInlineWithBase(&out, allocator, th, line, theme.Theme.thinking);
+        if (lines.index != null) try out.append(allocator, '\n');
+    }
     return try out.toOwnedSlice(allocator);
 }
 
@@ -159,4 +162,25 @@ test "UserMessage and ThinkingBlock honor NO_COLOR and sanitize control chars" {
     const plain = try formatThinkingDeltaAlloc(allocator, theme.Theme.init(.none), "step\x08");
     defer allocator.free(plain);
     try std.testing.expectEqualStrings("step?", plain);
+}
+
+test "a long single reasoning line renders its inline Markdown without folding" {
+    const allocator = std.testing.allocator;
+    const repeated: [280]u8 = @splat('x');
+    const text = "**确认输入** " ++ repeated ++ "\n";
+    const plain = try formatThinkingBlockAlloc(allocator, theme.Theme.init(.none), text, false, false);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.startsWith(u8, plain, "· reasoning\n确认输入 "));
+    try std.testing.expect(std.mem.indexOf(u8, plain, "**") == null);
+
+    const styled = try formatThinkingDeltaAlloc(allocator, theme.Theme.init(.ansi16), "start **确认输入** end");
+    defer allocator.free(styled);
+    var bold = theme.Theme.thinking;
+    bold.bold = true;
+    bold.dim = false;
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(allocator);
+    try theme.Theme.init(.ansi16).paint(&expected, allocator, bold, "确认输入");
+    try std.testing.expect(std.mem.indexOf(u8, styled, expected.items) != null);
+    try std.testing.expect(std.mem.indexOf(u8, styled, "**") == null);
 }

@@ -863,10 +863,16 @@ class Handler(BaseHTTPRequestHandler):
                 messages = request['messages']
                 user = [m['content'] for m in messages if m['role'] == 'user'][-1]
                 self.server.queue_requests.append(user)
-                if user == 'fullscreen-reasoning':
-                    c_reason = {'choices': [{'index': 0, 'delta': {'reasoning_content': 'Reasoning body marker\n' + 'Checking the input. ' * 15}}]}
-                    c_final = self.text('## Reasoning fixture complete')
-                    data = ('data: ' + json.dumps(c_reason) + '\n\ndata: ' + json.dumps(c_final) + '\n\ndata: [DONE]\n\n').encode()
+                if user in ('fullscreen-reasoning', 'fullscreen-single-reasoning'):
+                    if user == 'fullscreen-reasoning':
+                        parts = ['Reasoning body marker\n' + 'Checking the input. ' * 15]
+                        reply = '## Reasoning fixture complete'
+                    else:
+                        parts = ['**Single ', 'reasoning marker** ' + 'Checking the input. ' * 15 + '\n']
+                        reply = '## Single-line fixture complete'
+                    chunks = [{'choices': [{'index': 0, 'delta': {'reasoning_content': part}}]} for part in parts]
+                    chunks.append(self.text(reply))
+                    data = (''.join('data: ' + json.dumps(chunk) + '\n\n' for chunk in chunks) + 'data: [DONE]\n\n').encode()
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/event-stream')
                     self.send_header('Content-Length', str(len(data)))
@@ -4254,7 +4260,7 @@ def check_markdown_rendering(root, environment, server):
 
 
 def check_fullscreen_reasoning(root, environment, server):
-    """A fresh session proves long streamed reasoning is folded and toggleable."""
+    """Single-line reasoning shows Markdown, and multiline reasoning can be folded."""
     agent_dir = root / 'reasoning-agent'
     agent_dir.mkdir()
     (agent_dir / 'models.json').write_text(json.dumps({'providers': {'queue-fixture': {
@@ -4292,6 +4298,13 @@ def check_fullscreen_reasoning(root, environment, server):
 
     try:
         expect(b'queue-fixture/queue-model')
+        single_mark = len(transcript)
+        os.write(master, b'fullscreen-single-reasoning\n')
+        single_reply = expect(b'Single-line fixture complete', single_mark)
+        single_frame = transcript[single_mark:single_reply]
+        assert re.search(rb'\x1b\[1;[^m]*mSingle reasoning marker\x1b\[0m', single_frame), single_frame
+        assert b'**Single' not in single_frame and b'Ctrl+O to expand)' not in single_frame, single_frame
+
         os.write(master, b'fullscreen-reasoning\n')
         mark = len(transcript)
         expect(b'Reasoning fixture complete', mark)

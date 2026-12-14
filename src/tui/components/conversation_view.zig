@@ -242,10 +242,11 @@ pub const ConversationView = struct {
         try self.appendLine("", id, .hint);
     }
 
-    /// Short summaries remain visible in both expansion states.
-    pub fn appendThinking(self: *ConversationView, th: theme.Theme, text: []const u8, truncated: bool) !void {
+    /// A single line remains visible in both expansion states.
+    pub fn appendThinking(self: *ConversationView, th: theme.Theme, raw_text: []const u8, truncated: bool) !void {
         if (self.pending.items.len > 0) try self.flush();
-        const compact = !truncated and message.isThinkingSummary(text);
+        const text = std.mem.trim(u8, raw_text, " \t\r\n");
+        const compact = !truncated and message.isSingleLineThinking(text);
         const fold: FoldRow = if (compact) .always else .thinking_body;
         if (compact) {
             const label = try message.formatThinkingDeltaAlloc(self.allocator, th, "· reasoning");
@@ -745,13 +746,15 @@ fn utf8Prefix(text: []const u8, limit: usize) usize {
     return end;
 }
 
-test "short reasoning summaries stay visible while long reasoning follows Ctrl+O folding" {
+test "single-line reasoning stays visible while multiline reasoning follows Ctrl+O folding" {
     var view = ConversationView.init(std.testing.allocator);
     defer view.deinit();
     const th = theme.Theme.init(.none);
-    try view.appendThinking(th, "Need inspect the request.", false);
+    const repeated: [280]u8 = @splat('x');
+    const long_line = repeated ++ " end";
+    try view.appendThinking(th, "**确认输入** " ++ long_line ++ "\n", false);
     try std.testing.expectEqualStrings("· reasoning", view.lineAt(view.first_id).?);
-    try std.testing.expectEqualStrings("Need inspect the request.", view.lineAt(view.first_id + 1).?);
+    try std.testing.expectEqualStrings("确认输入 " ++ long_line, view.lineAt(view.first_id + 1).?);
 
     const start = view.end();
     const long_reasoning = "First step.\nSecond step.";

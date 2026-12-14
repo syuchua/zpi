@@ -2667,10 +2667,10 @@ const PastedImages = struct {
         if (image_bytes + image.bytes.len > Image.max_message_bytes or self.bytes + image.bytes.len > Image.max_request_bytes) return error.ImageAttachmentsTooLarge;
         if (self.entries.items.len >= max_queued_followups * Image.max_message_images) return error.TooManyImages;
         try self.entries.ensureUnusedCapacity(submit.allocator, 1);
-        // Avoid turning previously typed text into an attachment when a new
-        // image is pasted into a different draft.
+        // Attachment IDs are local to this editor. The process RNG still
+        // provides them on hosts without a fresh system entropy source.
         var entry = Entry{ .id = undefined, .image = image };
-        try io.randomSecure(&entry.id);
+        io.random(&entry.id);
         var buffer: [32]u8 = undefined;
         try editor.insertSlice(entry.marker(&buffer));
         self.entries.appendAssumeCapacity(entry);

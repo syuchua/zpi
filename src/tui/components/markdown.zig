@@ -1093,12 +1093,18 @@ fn isHorizontalRule(trimmed: []const u8) bool {
 }
 
 fn appendInlineStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, text: []const u8) !void {
+    try appendInlineWithBase(out, a, th, text, null);
+}
+
+/// Render sanitized inline text and restore the surrounding style after each span.
+pub fn appendInlineWithBase(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, text: []const u8, base: ?theme.ColorSpec) !void {
+    if (base) |style| try th.appendOpen(out, a, style);
     var i: usize = 0;
     while (i < text.len) {
         if (text[i] == '`') {
             if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |end| {
                 if (end > i + 1) {
-                    try th.paint(out, a, theme.Theme.md_code, text[i + 1 .. end]);
+                    try paintInline(out, a, th, theme.Theme.md_code, text[i + 1 .. end], base);
                     i = end + 1;
                     continue;
                 }
@@ -1107,7 +1113,7 @@ fn appendInlineStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.T
         if (i + 1 < text.len and text[i] == '~' and text[i + 1] == '~') {
             if (std.mem.indexOfPos(u8, text, i + 2, "~~")) |end| {
                 if (end > i + 2) {
-                    try th.paint(out, a, theme.Theme.md_strike, text[i + 2 .. end]);
+                    try paintInline(out, a, th, theme.Theme.md_strike, text[i + 2 .. end], base);
                     i = end + 2;
                     continue;
                 }
@@ -1116,7 +1122,7 @@ fn appendInlineStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.T
         if (i + 1 < text.len and text[i] == '*' and text[i + 1] == '*') {
             if (std.mem.indexOfPos(u8, text, i + 2, "**")) |end| {
                 if (end > i + 2) {
-                    try th.paint(out, a, theme.Theme.bold_only, text[i + 2 .. end]);
+                    try paintInline(out, a, th, theme.Theme.bold_only, text[i + 2 .. end], base);
                     i = end + 2;
                     continue;
                 }
@@ -1125,7 +1131,7 @@ fn appendInlineStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.T
         if (text[i] == '*' and i + 1 < text.len and text[i + 1] != ' ' and text[i + 1] != '*') {
             if (std.mem.indexOfScalarPos(u8, text, i + 1, '*')) |end| {
                 if (end > i + 1 and text[end - 1] != ' ') {
-                    try th.paint(out, a, theme.Theme.md_italic, text[i + 1 .. end]);
+                    try paintInline(out, a, th, theme.Theme.md_italic, text[i + 1 .. end], base);
                     i = end + 1;
                     continue;
                 }
@@ -1136,9 +1142,9 @@ fn appendInlineStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.T
                 if (mid > i + 1) {
                     if (std.mem.indexOfScalarPos(u8, text, mid + 2, ')')) |close| {
                         if (close > mid + 2) {
-                            try th.paint(out, a, theme.Theme.md_link, text[i + 1 .. mid]);
+                            try paintInline(out, a, th, theme.Theme.md_link, text[i + 1 .. mid], base);
                             try out.append(a, ' ');
-                            try th.paint(out, a, theme.Theme.muted, text[mid + 1 .. close + 1]);
+                            try paintInline(out, a, th, theme.Theme.muted, text[mid + 1 .. close + 1], base);
                             i = close + 1;
                             continue;
                         }
@@ -1149,6 +1155,21 @@ fn appendInlineStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.T
         try out.append(a, text[i]);
         i += 1;
     }
+    if (base != null) try th.appendClose(out, a);
+}
+
+fn paintInline(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, spec: theme.ColorSpec, text: []const u8, base: ?theme.ColorSpec) !void {
+    var style = spec;
+    if (base) |surrounding| {
+        try th.appendClose(out, a);
+        if (spec.bold and spec.ansi16_fg == 39) {
+            style = surrounding;
+            style.bold = true;
+            style.dim = false;
+        }
+    }
+    try th.paint(out, a, style, text);
+    if (base) |surrounding| try th.appendOpen(out, a, surrounding);
 }
 
 test "MarkdownStyler styles headings, framed syntax-highlighted code, diffs, links and lists" {
