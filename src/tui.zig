@@ -865,7 +865,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                     try tc.write(safe);
                     try tc.write("\n");
                 }
-            } else {
+            } else if (!pasted_images.containsAttachment(next)) {
                 const echo = try components.message.formatUserEchoAlloc(submit.allocator, th, next, terminalColumns(tc.file));
                 defer submit.allocator.free(echo);
                 if (submit.conversation_view) |view| {
@@ -928,6 +928,18 @@ pub fn run(io: std.Io, options: Submit) !void {
                 },
                 else => return err,
             };
+            const display = try image_prompt.displayAlloc(submit.allocator);
+            defer submit.allocator.free(display);
+            const cols = terminalColumns(tc.file);
+            const echo = try components.message.formatUserEchoAlloc(submit.allocator, th, display, cols);
+            defer submit.allocator.free(echo);
+            if (submit.conversation_view) |view| {
+                try view.appendUserMessage(display, echo, if (th.mode == .none or cols < 5) 0 else 1);
+                try view.appendText("\n");
+            } else {
+                try tc.write(echo);
+                try tc.write("\n");
+            }
         }
         // Bare `!` enters a visibly distinct shell-editing state; execution is
         // only triggered after the user enters a non-empty command.
@@ -2519,13 +2531,45 @@ const ImagePrompt = struct {
         return self.attachments[0..self.count];
     }
 
+    fn displayAlloc(self: *const ImagePrompt, allocator: std.mem.Allocator) ![]u8 {
+        var display: std.ArrayList(u8) = .empty;
+        defer display.deinit(allocator);
+        try display.appendSlice(allocator, self.text);
+        for (self.images()) |image| {
+            if (display.items.len != 0) try display.append(allocator, '\n');
+            try display.print(allocator, "[image {s}, {d} bytes]", .{ image.mime_type, image.bytes.len });
+        }
+        return display.toOwnedSlice(allocator);
+    }
+
     fn deinit(self: ImagePrompt, allocator: std.mem.Allocator) void {
         if (self.owned_text) |text| allocator.free(text);
     }
 };
 
-// The editor and its queue already carry text across turns and history edits.
-// Keep each attachment tied to its own marker, and release unreferenced bytes.
+test "image-only and text-and-image prompts have a visible transcript label" {
+    const a = std.testing.allocator;
+    var attachments = PastedImages{};
+    defer attachments.deinit(a);
+    try attachments.entries.append(a, .{
+        .id = .{ 0, 0, 0, 0, 0, 0, 0, 1 },
+        .image = .{ .mime_type = "image/png", .bytes = try a.dupe(u8, "data") },
+    });
+    for ([_][2][]const u8{
+        .{ "[Image 0000000000000001]", "[image image/png, 4 bytes]" },
+        .{ "Describe it [Image 0000000000000001]", "Describe it\n[image image/png, 4 bytes]" },
+    }) |fixture| {
+        var prompt = try attachments.extract(a, fixture[0]);
+        defer prompt.deinit(a);
+        const display = try prompt.displayAlloc(a);
+        defer a.free(display);
+        try std.testing.expectEqualStrings(fixture[1], display);
+        try std.testing.expectEqualStrings("data", prompt.images()[0].bytes);
+    }
+}
+
+// The editor and its queue carry attachment markers across turns and edits.
+// Release the image bytes when the marker is no longer referenced.
 const PastedImages = struct {
     const Image = agent.model.Image;
     const Entry = struct {
@@ -2926,6 +2970,10 @@ fn readPromptLine(
                     continue;
                 }
                 const submitted = std.mem.trim(u8, editor.buf.items, " \t\r\n");
+                if (pasted_images.containsAttachment(submitted)) {
+                    if (!submit.fullscreen) try editor.clearAll(io, output, th);
+                    return .{ .text = try editor.buf.toOwnedSlice(allocator) };
+                }
                 if ((use_sgr or submit.fullscreen) and submitted.len > 0 and submitted[0] != '/' and !isBangMode(submitted)) {
                     if (!submit.fullscreen) try editor.clearAll(io, output, th);
                     const echo = try components.message.formatUserEchoAlloc(allocator, th, submitted, terminalColumns(output));
@@ -3465,6 +3513,8 @@ const LiveScreen = struct {
     authorization_visible: bool = false,
     authorization_decision: ?agent.security.ApprovalOutcome = null,
     auth_selected: usize = 3,
+    modal_option_start: ?usize = null,
+    modal_mouse_down: ?usize = null,
     authorization_label: std.ArrayList(u8) = .empty,
     ask_condition: std.Io.Condition = .init,
     ask_waiting: bool = false,
@@ -3554,6 +3604,41 @@ const LiveScreen = struct {
         };
     }
 
+    fn handleModalMouse(self: *LiveScreen, event: mouse.Event) bool {
+        const pressed = self.modal_mouse_down;
+        self.modal_mouse_down = null;
+        const view = self.conversation_view orelse return false;
+        const frame = view.dialog_frame orelse return false;
+        const start = self.modal_option_start orelse return false;
+        const approval = self.authorization_waiting and self.authorization_decision == null and self.authorization_visible;
+        const question = self.ask_waiting and !self.ask_done and !self.ask_typing_other;
+        const count: usize = if (approval) 4 else if (question) self.ask_options.items.len + @intFromBool(self.ask_allow_other and self.ask_options.items.len > 0) else 0;
+        if (!mouseMatchesFrame(view, terminalSize(self.output), event)) return false;
+        if (event.col <= frame.col or event.col >= frame.col + frame.width -| 1) return false;
+        const first = frame.row + start;
+        if (event.row < first or event.row - first >= count) return false;
+        const index = event.row - first;
+        if (event.kind == .left) {
+            self.modal_mouse_down = index;
+            return false;
+        }
+        if (event.kind != .left_release or pressed != index) return false;
+        if (approval) {
+            self.auth_selected = index;
+            self.authorization_decision = approvalOption(index);
+            self.authorization_condition.signal(self.io);
+        } else if (index < self.ask_options.items.len) {
+            self.ask_answer = self.allocator.dupe(u8, self.ask_options.items[index]) catch null;
+            self.ask_done = true;
+            self.ask_condition.signal(self.io);
+        } else {
+            self.ask_selected = index;
+            self.ask_typing_other = true;
+            self.ask_cursor = self.ask_input.items.len;
+        }
+        return true;
+    }
+
     fn askUserErased(context: *anyopaque, prompt: AskPrompt, a: std.mem.Allocator, cancel: ?agent.model.Cancel) anyerror!?[]u8 {
         const self: *LiveScreen = @ptrCast(@alignCast(context));
         return self.askUser(prompt, a, cancel);
@@ -3585,6 +3670,8 @@ const LiveScreen = struct {
         if (self.ask_answer) |old| self.allocator.free(old);
         self.ask_answer = null;
         self.ask_done = false;
+        self.modal_option_start = null;
+        self.modal_mouse_down = null;
         self.ask_waiting = true;
         const blocked_state: program_status.State = if (prompt.is_permission) .permission else .question;
         self.status_transport.report(self.io, self.output, blocked_state);
@@ -3638,6 +3725,8 @@ const LiveScreen = struct {
         if (self.authorization_waiting or token.isCanceled()) return .denied;
         try self.authorization_label.print(self.allocator, "{s}  {s}", .{ request.capability.name(), target });
         self.auth_selected = 3; // Default highlight on Deny so bare Enter stays fail-closed.
+        self.modal_option_start = null;
+        self.modal_mouse_down = null;
         self.authorization_waiting = true;
         self.status_transport.report(self.io, self.output, .permission);
         reportWindowTitle(self.status_transport, self.io, self.output, .permission, self.title_project);
@@ -4032,6 +4121,7 @@ const LiveScreen = struct {
         const active_footer: []const []const u8 = if (footer_lines) |*lines| lines else &.{};
 
         self.authorization_visible = false;
+        self.modal_option_start = null;
         if (self.authorization_waiting and self.authorization_decision == null) {
             var auth_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer auth_arena.deinit();
@@ -4082,6 +4172,7 @@ const LiveScreen = struct {
                 try self.updateOverlayLocked(frame, card_lines.len - 1, cols);
             }
             self.authorization_visible = true;
+            self.modal_option_start = firstCardOptionRow(wrapped.items.len);
             return;
         }
 
@@ -4118,6 +4209,7 @@ const LiveScreen = struct {
                 .input_cursor = self.ask_cursor,
                 .footer = footer,
             });
+            if (!self.ask_typing_other) self.modal_option_start = firstCardOptionRow(q_lines.items.len);
             if (self.conversation_view) |view| {
                 try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, active_footer, &.{}, self.th, null, null, .bottom_sheet);
             } else {
@@ -4648,6 +4740,10 @@ fn runTurnWithLiveEditor(
                     }
                     screen.mutex.lockUncancelable(io);
                     defer screen.mutex.unlock(io);
+                    if (mouse.Event.parse(final_byte, params)) |event| {
+                        if (!in_paste) dirty = screen.handleModalMouse(event) or dirty;
+                        continue;
+                    }
                     if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
                         if (final_byte == 'A') {
                             screen.auth_selected = if (screen.auth_selected == 0) 3 else screen.auth_selected - 1;
@@ -4761,12 +4857,7 @@ fn runTurnWithLiveEditor(
                         if (!screen.authorization_visible) {
                             screen.authorization_decision = .denied;
                         } else {
-                            screen.authorization_decision = switch (screen.auth_selected) {
-                                0 => .approved,
-                                1 => .approved_session,
-                                2 => .approved_always,
-                                else => .denied,
-                            };
+                            screen.authorization_decision = approvalOption(screen.auth_selected);
                         }
                     },
                     else => {},
@@ -5434,6 +5525,19 @@ const PromptCardSpec = struct {
     input_cursor: usize = 0,
     footer: []const u8 = "",
 };
+
+fn firstCardOptionRow(body_len: usize) usize {
+    return 1 + body_len + @intFromBool(body_len > 0);
+}
+
+fn approvalOption(index: usize) agent.security.ApprovalOutcome {
+    return switch (index) {
+        0 => .approved,
+        1 => .approved_session,
+        2 => .approved_always,
+        else => .denied,
+    };
+}
 
 fn appendBoxRowAlloc(
     a: std.mem.Allocator,

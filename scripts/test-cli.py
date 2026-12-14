@@ -605,6 +605,18 @@ class Handler(BaseHTTPRequestHandler):
                 messages = request['messages']
                 user_msg = [m['content'] for m in messages if m['role'] == 'user'][-1]
                 results = [m for m in messages if m['role'] == 'tool']
+                if isinstance(user_msg, list):
+                    images = [part['image_url']['url'] for part in user_msg if part['type'] == 'image_url']
+                    assert images == ['data:image/png;base64,iVBORw0KGgpmaXh0dXJl'], user_msg
+                    text = ''.join(part['text'] for part in user_msg if part['type'] == 'text')
+                    assert text in ('', 'describe fixture'), user_msg
+                    body = ('data: ' + json.dumps(self.text('clipboard image received')) + '\n\ndata: [DONE]\n\n').encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if user_msg == 'plain-busy':
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/event-stream')
@@ -2477,6 +2489,8 @@ def check_tui_components(root, environment, server):
     (comp_dir / '.git').mkdir()
     (comp_dir / '.git' / 'HEAD').write_text('ref: refs/heads/feat/tui-test\n')
     (comp_dir / 'comp.txt').write_text('line1\nold\nline3\n')
+    (comp_dir / 'nested').mkdir()
+    (comp_dir / 'nested' / 'query-helper.zig').write_text('')
     agent_dir = root / 'comp-agent'
     agent_dir.mkdir()
     (agent_dir / 'models.json').write_text(json.dumps({'providers': {'comp-fixture': {
@@ -2494,6 +2508,14 @@ def check_tui_components(root, environment, server):
     env = dict(environment, PI_CODING_AGENT_DIR=str(agent_dir), TERM='xterm-256color', COLORTERM='truecolor')
     env.pop('NO_COLOR', None)
     server.shell_context_requests = []
+    if sys.platform.startswith('linux'):
+        clipboard_bin = comp_dir / 'clipboard-bin'
+        clipboard_bin.mkdir()
+        clipboard = clipboard_bin / 'wl-paste'
+        clipboard.write_text('#!/bin/sh\nif [ "$1" = --list-types ]; then\n  printf "image/png\\n"\nelse\n  printf "\\211PNG\\r\\n\\032\\nfixture"\nfi\n')
+        clipboard.chmod(0o755)
+        env['PATH'] = str(clipboard_bin) + os.pathsep + env.get('PATH', os.defpath)
+        env['WAYLAND_DISPLAY'] = 'zpi-fixture'
     args = [str(BINARY), '--no-proxy', '--no-session', '--cwd', str(comp_dir), '--tui-mode', 'regular']
 
     master, slave = pty.openpty()
@@ -2640,12 +2662,11 @@ def check_tui_components(root, environment, server):
         expect(b'\xe2\x86\x917.5k \xe2\x86\x93500', wrap_mark)
         expect(b'\x1b[38;2;229;192;123m\xe2\x96\x93\xe2\x96\x93\xe2\x96\x93\xe2\x96\x93\xe2\x96\x91 8k/10k (80%)\x1b[0m', wrap_mark)
 
-        # Resize PTY to 60 cols and type a key to verify clean rule/footer adaptation.
+        # Match an entire rule. Pending output at the old width can still arrive after resize.
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 60, 0, 0))
         resize_mark = len(transcript)
         os.write(master, b'x\x7f')
-        expect('─'.encode('utf-8') * 59, resize_mark)
-        assert ('─'.encode('utf-8') * 60) not in transcript[resize_mark:], transcript[resize_mark:]
+        expect(b'\x1b[2;38;2;76;80;92m' + '─'.encode() * 59 + b'\x1b[0m', resize_mark)
 
         # Phone-width footer prioritizes provider/model and context occupancy.
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 40, 0, 0))
@@ -2693,6 +2714,11 @@ def check_tui_components(root, environment, server):
         os.write(master, b'@c')
         expect(b'@comp.txt', at_mark)
         os.write(master, b'\t\x15')  # Tab accepts @comp.txt, Ctrl-U clears line
+        if shutil.which('fd') or shutil.which('fdfind'):
+            fuzzy_mark = len(transcript)
+            os.write(master, b'@qhlz')
+            expect(b'@nested/query-helper.zig', fuzzy_mark)
+            os.write(master, b'\t\x15')
 
         # 2e. /cost and /context inspection commands
         cost_mark = len(transcript)
@@ -2701,6 +2727,14 @@ def check_tui_components(root, environment, server):
         ctx_mark = len(transcript)
         os.write(master, b'/context\n')
         expect(b'Context Breakdown', ctx_mark)
+
+        if sys.platform.startswith('linux'):
+            for prefix in (b'', b'describe fixture '):
+                image_mark = len(transcript)
+                os.write(master, prefix + b'\x16\r')
+                label = expect(b'[image image/png, 15 bytes]', image_mark)
+                reply = expect(b'clipboard image received', label)
+                expect(b'\x1b[?2004h', reply)
 
         os.write(master, b'/exit\n')
         while True:
@@ -3590,8 +3624,12 @@ def check_v044_modal_and_external_path(root, environment, server):
             expect(b'sandboxExtraReadPaths', m2)
             assert b'\x07' in transcript[m2:], ('missing BEL alert on permission prompt', bytes(transcript[m2:]))
             time.sleep(0.05)
-            # Arrow Down moves to option 2 ("Allow read & save to settings.json"), Enter confirms.
-            os.write(master, b'\x1b[B\r')
+            # Click option 2 to allow the read and persist the directory grant.
+            choice = expect(b'Allow read & save to settings.json', m2)
+            cells = list(re.finditer(rb'\x1b\[(\d+);1H', transcript[m2:choice]))
+            assert cells, bytes(transcript[m2:choice])
+            row = int(cells[-1][1])
+            os.write(master, f'\x1b[<0;50;{row}M\x1b[<0;50;{row}m'.encode())
             expect(b'outside read ok', m2)
 
             saved = json.loads((agent_dir / 'settings.json').read_text())

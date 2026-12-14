@@ -372,21 +372,32 @@ pub const Popup = struct {
     }
 
     fn appendFdMatches(self: *Popup, io: std.Io, base_dir: []const u8, query: []const u8) !void {
-        const res = std.process.run(self.allocator, io, .{
-            .argv = &.{ "fd", "--type", "f", "--max-results", "400", "--max-depth", "6", "--color", "never", "--exclude", ".git", "--exclude", ".zig-cache", "--exclude", "node_modules" },
+        const pattern = try fdSubsequencePattern(self.allocator, query);
+        defer self.allocator.free(pattern);
+        var options: std.process.RunOptions = .{
+            .argv = undefined,
             .cwd = .{ .path = base_dir },
             .stdout_limit = .limited(64 * 1024),
             .stderr_limit = .limited(4096),
             .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(250), .clock = .awake }) },
-        }) catch return;
+        };
+        var argv = [_][]const u8{ "fd", "--type", "f", "--max-results", "400", "--max-depth", "6", "--color", "never", "--exclude", ".git", "--exclude", ".zig-cache", "--exclude", "node_modules", "--full-path", "--ignore-case", "--print0", "--", pattern };
+        options.argv = &argv;
+        const res = std.process.run(self.allocator, io, options) catch |err| blk: {
+            if (err != error.FileNotFound) return err;
+            // Debian and Ubuntu package the executable as fdfind.
+            argv[0] = "fdfind";
+            break :blk try std.process.run(self.allocator, io, options);
+        };
         defer {
             self.allocator.free(res.stdout);
             self.allocator.free(res.stderr);
         }
         if (res.term != .exited or res.term.exited != 0) return;
-        var lines = std.mem.splitScalar(u8, res.stdout, '\n');
-        while (lines.next()) |raw_line| {
-            const line = std.mem.trim(u8, raw_line, " \t\r");
+        var lines = std.mem.splitScalar(u8, res.stdout, 0);
+        while (lines.next()) |line| {
+            // Newlines cannot be represented as part of an inline reference.
+            if (std.mem.indexOfAny(u8, line, "\r\n") != null) continue;
             if (line.len == 0) continue;
             const rel = if (std.mem.startsWith(u8, line, "./")) line[2..] else line;
             if (rel.len == 0) continue;
@@ -472,6 +483,25 @@ pub const Popup = struct {
         return out;
     }
 };
+
+fn fdSubsequencePattern(a: std.mem.Allocator, query: []const u8) ![]const u8 {
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(a);
+    // Apply the subsequence before fd's result cap, then rank relative paths here.
+    for (query, 0..) |byte, i| {
+        if (i != 0 and byte & 0xc0 != 0x80) try pattern.appendSlice(a, ".*");
+        if (std.mem.indexOfScalar(u8, "\\.^$|?*+()[]{}", byte) != null) try pattern.append(a, '\\');
+        try pattern.append(a, byte);
+    }
+    return pattern.toOwnedSlice(a);
+}
+
+test "fd path query is a literal subsequence with intact UTF-8" {
+    const a = std.testing.allocator;
+    const pattern = try fdSubsequencePattern(a, "a.界[");
+    defer a.free(pattern);
+    try std.testing.expectEqualStrings("a.*\\..*界.*\\[", pattern);
+}
 
 test "AutocompletePopup filters /commands and @paths with fuzzy match and Up/Down/dismiss" {
     const a = std.testing.allocator;

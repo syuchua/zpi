@@ -14,6 +14,7 @@ pub const ConversationView = struct {
     lines: std.ArrayList(Line) = .empty,
     hit_rows: std.ArrayList(?text_selection.Row) = .empty,
     prompt_frame: prompt_layout.Frame = .{},
+    dialog_frame: ?DialogFrame = null,
     mouse_gesture: ?text_selection.Gesture = null,
     copy_notice_until_ms: ?i64 = null,
     popup_row: usize = 0,
@@ -122,10 +123,18 @@ pub const ConversationView = struct {
         return true;
     }
 
+    pub const DialogFrame = struct {
+        // One-based terminal coordinates of the fully visible card.
+        row: usize,
+        col: usize,
+        width: usize,
+    };
+
     pub fn clear(self: *ConversationView) void {
         for (self.lines.items) |line| line.deinit(self.allocator);
         self.hit_rows.clearRetainingCapacity();
         self.prompt_frame.clear();
+        self.dialog_frame = null;
         self.mouse_gesture = null;
         self.copy_notice_until_ms = null;
         self.frame_size = std.mem.zeroes(std.posix.winsize);

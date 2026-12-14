@@ -316,6 +316,7 @@ pub fn renderFullscreenConversation(
         }
         for (body.items.len..body_rows) |_| try rows_out.append(a, "");
     }
+    var dialog_frame: ?ConversationView.DialogFrame = null;
     if (dialog.len > 0 and body_rows > 0) {
         const shown_dialog_rows = @min(dialog.len, body_rows);
         var modal_w: usize = 0;
@@ -328,6 +329,9 @@ pub fn renderFullscreenConversation(
             .bottom_sheet => body_rows -| shown_dialog_rows,
         };
         const left_col: usize = (width -| modal_w) / 2;
+        if (shown_dialog_rows == dialog.len) {
+            dialog_frame = .{ .row = body_start_row + top_offset + 1, .col = left_col + 1, .width = modal_w };
+        }
         for (0..body_rows) |r| {
             const row_idx = body_start_row + r;
             if (r >= top_offset and r < top_offset + shown_dialog_rows) {
@@ -425,6 +429,7 @@ pub fn renderFullscreenConversation(
     view.hit_rows.clearRetainingCapacity();
     view.hit_rows.appendSliceAssumeCapacity(hit_rows);
     view.frame_size = size;
+    view.dialog_frame = dialog_frame;
     view.prompt_frame.clear();
     view.prompt_frame.first_visible = first_visible;
     if (clickable_prompt) {
