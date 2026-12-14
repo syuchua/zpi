@@ -666,6 +666,7 @@ fn run(init: std.process.Init) !void {
                 .rewind = CliAdapter.rewindErased,
                 .plan_cmd = CliAdapter.planErased,
                 .todo_cmd = CliAdapter.todoErased,
+                .task_items = CliAdapter.taskItemsErased,
                 .diff_cmd = CliAdapter.diffErased,
                 .export_cmd = CliAdapter.exportErased,
                 .history_cmd = CliAdapter.historyErased,
@@ -764,10 +765,10 @@ const CliAdapter = struct {
     active_turn: bool = false,
     in_goal: bool = false,
     show_full_history: bool = true,
-    has_live_usage: bool = false,
     status_mutex: std.Io.Mutex = .init,
     path_prompt_mutex: std.Io.Mutex = .init,
     cached_tokens: u64 = 0,
+    stream_rate: StreamRate = .{},
     committed_in_tokens: u64 = 0,
     committed_out_tokens: u64 = 0,
     committed_cache_read_tokens: u64 = 0,
@@ -1005,12 +1006,54 @@ const CliAdapter = struct {
         const stats = h.sessionStats() catch return;
         self.status_mutex.lockUncancelable(self.io);
         defer self.status_mutex.unlock(self.io);
-        if (!self.has_live_usage) self.cached_tokens = stats.context_tokens_estimate;
+        self.cached_tokens = stats.context_tokens_estimate;
+    }
+
+    const StreamRate = struct {
+        started_ms: ?i64 = null,
+        bytes: u64 = 0,
+
+        fn add(self: *StreamRate, now: i64, text: []const u8) void {
+            if (text.len == 0) return;
+            if (self.started_ms == null) self.started_ms = now;
+            self.bytes +|= text.len;
+        }
+
+        fn tokensPerSecond(self: StreamRate, now: i64) ?u64 {
+            const elapsed = now -| (self.started_ms orelse return null);
+            if (elapsed < 250) return null;
+            // Live sampling has no provider tokenizer. Estimate one token per four bytes.
+            return (self.bytes *| 250) / @as(u64, @intCast(elapsed));
+        }
+    };
+
+    fn recordStreamDelta(self: *CliAdapter, text: []const u8) void {
+        const now = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        self.status_mutex.lockUncancelable(self.io);
+        defer self.status_mutex.unlock(self.io);
+        self.stream_rate.add(now, text);
+    }
+
+    fn clearStreamRate(self: *CliAdapter) void {
+        self.status_mutex.lockUncancelable(self.io);
+        defer self.status_mutex.unlock(self.io);
+        self.stream_rate = .{};
+    }
+
+    fn updateRequestUsage(self: *CliAdapter, usage: zpi.model.Usage) void {
+        self.status_mutex.lockUncancelable(self.io);
+        self.req_in_tokens = usage.input_tokens;
+        self.req_out_tokens = usage.output_tokens;
+        self.req_cache_read_tokens = usage.cache_read_tokens;
+        self.req_cache_write_tokens = usage.cache_write_tokens;
+        self.status_mutex.unlock(self.io);
+
+        // total_tokens is per-request input + output, not session context occupancy.
+        self.refreshCachedStats();
     }
 
     fn resetLiveUsageAndRefresh(self: *CliAdapter) void {
         self.status_mutex.lockUncancelable(self.io);
-        self.has_live_usage = false;
         self.committed_in_tokens = 0;
         self.committed_out_tokens = 0;
         self.committed_cache_read_tokens = 0;
@@ -1069,6 +1112,7 @@ const CliAdapter = struct {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         self.status_mutex.lockUncancelable(self.io);
         self.active_turn = active;
+        if (!active) self.stream_rate = .{};
         self.status_mutex.unlock(self.io);
     }
 
@@ -1109,6 +1153,7 @@ const CliAdapter = struct {
         const cr_tok = self.committed_cache_read_tokens +| self.req_cache_read_tokens;
         const cw_tok = self.committed_cache_write_tokens +| self.req_cache_write_tokens;
         const expanded = self.expanded_details;
+        const rate = self.stream_rate;
         self.status_mutex.unlock(self.io);
         const sub = h.subagentUsageSummary();
         const comp = h.compactionUsageSummary();
@@ -1124,7 +1169,6 @@ const CliAdapter = struct {
             if (!pricing.isZero()) pricing.estimateUsdForApi(status.api, all_in, all_out, all_cr, all_cw) else null
         else
             null;
-        const cm_stats = h.contextModeStats();
         var info = tui.components.chrome.FooterInfo{
             .provider = status.provider,
             .model = status.model,
@@ -1134,7 +1178,7 @@ const CliAdapter = struct {
             .output_tokens = all_out,
             .cache_hit_pct = hit_pct,
             .estimated_cost_usd = est_usd,
-            .context_saved_tokens = cm_stats.tokens_saved_estimate,
+            .stream_tokens_per_second = rate.tokensPerSecond(std.Io.Timestamp.now(self.io, .awake).toMilliseconds()),
             .context_tokens = tokens,
             .context_window = status.context_window,
             .steering_count = h.steeringCount(),
@@ -1233,9 +1277,6 @@ const CliAdapter = struct {
         self.turn_user_committed = false;
         self.in_goal = false;
         defer self.in_goal = false;
-        self.status_mutex.lockUncancelable(self.io);
-        self.has_live_usage = false;
-        self.status_mutex.unlock(self.io);
         const result = try self.harness.?.submitWithImages(prompt, images);
         if (result.handled) return;
         try self.finishThinking();
@@ -1786,6 +1827,20 @@ const CliAdapter = struct {
             "[plan: enabled (read-only tools only: read/grep/find/ls/web/todo/ask_user). Run `/plan off` when ready to execute.]\n"
         else
             "[plan: disabled — full tool set restored.]\n", false);
+    }
+
+    fn taskItemsErased(context: *anyopaque, a: std.mem.Allocator) anyerror![]const tui.TaskItem {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return &.{};
+        const snapshots = try h.todoSnapshots(a);
+        const items = try a.alloc(tui.TaskItem, snapshots.len);
+        for (snapshots, items) |snapshot, *item| {
+            item.* = .{
+                .text = snapshot.content,
+                .status = std.meta.stringToEnum(@FieldType(tui.TaskItem, "status"), snapshot.status) orelse .pending,
+            };
+        }
+        return items;
     }
 
     fn todoErased(context: *anyopaque) anyerror!void {
@@ -2856,6 +2911,7 @@ const CliAdapter = struct {
                         else => {},
                     } else if (self.mode == .interactive) switch (provider_event) {
                         .text_delta => |text| {
+                            self.recordStreamDelta(text);
                             try self.finishThinking();
                             if (comptime build_options.enable_tui) {
                                 if (self.live_writer) |writer| {
@@ -2869,6 +2925,7 @@ const CliAdapter = struct {
                             try self.outSegment("", text, "");
                         },
                         .thinking_delta => |text| {
+                            self.recordStreamDelta(text);
                             if (comptime build_options.enable_tui) {
                                 if (text.len == 0) return;
                                 if (self.live_writer) |writer| {
@@ -2883,11 +2940,13 @@ const CliAdapter = struct {
                             }
                         },
                         .done => {
+                            self.clearStreamRate();
                             try self.finishThinking();
                             try self.finishMarkdown();
                         },
                         .start => {
                             self.status_mutex.lockUncancelable(self.io);
+                            self.stream_rate = .{};
                             self.committed_in_tokens +|= self.req_in_tokens;
                             self.committed_out_tokens +|= self.req_out_tokens;
                             self.committed_cache_read_tokens +|= self.req_cache_read_tokens;
@@ -2899,19 +2958,7 @@ const CliAdapter = struct {
                             self.usage_requests += 1;
                             self.status_mutex.unlock(self.io);
                         },
-                        .usage => |u| {
-                            const live_tokens = if (u.total_tokens > 0) u.total_tokens else (u.input_tokens +| u.output_tokens);
-                            self.status_mutex.lockUncancelable(self.io);
-                            if (live_tokens > 0) {
-                                self.cached_tokens = live_tokens;
-                                self.has_live_usage = true;
-                            }
-                            self.req_in_tokens = u.input_tokens;
-                            self.req_out_tokens = u.output_tokens;
-                            self.req_cache_read_tokens = u.cache_read_tokens;
-                            self.req_cache_write_tokens = u.cache_write_tokens;
-                            self.status_mutex.unlock(self.io);
-                        },
+                        .usage => |u| self.updateRequestUsage(u),
                         else => {},
                     };
                 },
@@ -3359,6 +3406,27 @@ test "clipboard request grant allows one copy and redacts audit records" {
     try std.testing.expectEqualStrings("authorization", second_process_authorization.value.object.get("event").?.string);
     try std.testing.expectEqualStrings("session", second_process_authorization.value.object.get("policySource").?.string);
     try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
+}
+
+test "request usage does not replace footer context occupancy with per-request totals" {
+    const allocator = std.testing.allocator;
+    var adapter: CliAdapter = .{
+        .allocator = allocator,
+        .arena = allocator,
+        .io = std.testing.io,
+        .mode = .interactive,
+        .cached_tokens = 12_345,
+    };
+
+    adapter.updateRequestUsage(.{
+        .input_tokens = 300,
+        .output_tokens = 200,
+        .total_tokens = 500,
+    });
+
+    try std.testing.expectEqual(@as(u64, 12_345), adapter.cached_tokens);
+    try std.testing.expectEqual(@as(u64, 300), adapter.req_in_tokens);
+    try std.testing.expectEqual(@as(u64, 200), adapter.req_out_tokens);
 }
 
 test "copy text follows the active branch and preserves raw Markdown" {

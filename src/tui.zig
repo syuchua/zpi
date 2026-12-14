@@ -58,6 +58,7 @@ const ScreenIo = struct {
 
 const InputQueue = terminal.InputQueue;
 const mouse = @import("tui/mouse.zig");
+pub const TaskItem = @import("tui/task_drawer.zig").Item;
 
 fn writeTuiError(io: std.Io, text: []const u8, colored: bool) !void {
     const stderr = std.Io.File.stderr();
@@ -128,14 +129,34 @@ fn placePromptCursor(editor: *EditorState, view: *ConversationView, size: std.po
     return true;
 }
 
+fn handleDrawerMouse(view: *ConversationView, painter: *const renderer.FullscreenRenderer, size: std.posix.winsize, event: mouse.Event) bool {
+    if (painter.needsFullPaint() or !mouseMatchesFrame(view, size, event)) {
+        view.tasks.drag_bottom = null;
+        return false;
+    }
+    if (!view.tasks.handleMouse(event)) return false;
+    view.clearMouseGesture();
+    return true;
+}
+
 const TranscriptMouse = union(enum) { other, handled, copy: []u8 };
 
-/// Handle selection against the last painted frame. Return owned bytes so the
-/// caller can invoke the clipboard helper outside the live screen mutex.
+/// Handle scrollbar and selection gestures against the last painted frame.
+/// Return owned bytes so the caller can copy outside the live screen mutex.
 fn handleTranscriptMouse(view: *ConversationView, painter: *renderer.FullscreenRenderer, size: std.posix.winsize, event: mouse.Event, allocator: std.mem.Allocator) !TranscriptMouse {
     if (painter.paintedRows() != view.hit_rows.items.len or painter.needsFullPaint() or !mouseMatchesFrame(view, size, event)) {
-        view.mouse_gesture = null;
+        view.clearMouseGesture();
         return .handled;
+    }
+    switch (event.kind) {
+        .left => if (view.pressScrollbar(event.row, event.col)) return .handled,
+        .left_motion, .left_release => if (view.scrollbar_grab != null) {
+            _ = view.dragScrollbar(event.row);
+            if (event.kind == .left_release) view.scrollbar_grab = null;
+            return .handled;
+        },
+        .wheel_up, .wheel_down => view.clearMouseGesture(),
+        .ignored => {},
     }
     const point: components.text_selection.Point = .{ .row = event.row, .col = event.col };
     switch (event.kind) {
@@ -163,10 +184,7 @@ fn handleTranscriptMouse(view: *ConversationView, painter: *renderer.FullscreenR
                 if (try selection.copyAlloc(allocator, view.hit_rows.items, painter.rows.items)) |text| return .{ .copy = text };
             }
         },
-        .wheel_up, .wheel_down => {
-            view.mouse_gesture = null;
-            return .other;
-        },
+        .wheel_up, .wheel_down => return .other,
         .ignored => {},
     }
     return .handled;
@@ -403,6 +421,8 @@ pub const Submit = struct {
     rewind: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     plan_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     todo_cmd: ?*const fn (*anyopaque) anyerror!void = null,
+    /// Returns a snapshot owned by the supplied frame arena.
+    task_items: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![]const TaskItem = null,
     diff_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     export_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     history_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
@@ -2479,7 +2499,9 @@ fn handleSearchKey(
                 }
                 if (final_byte) |fin| {
                     if (mouse.Event.parse(fin, seq[0..slen])) |event| {
-                        switch (try handleTranscriptMouse(view, painter, terminalSize(output), event, submit.allocator)) {
+                        const size = terminalSize(output);
+                        if (handleDrawerMouse(view, painter, size, event)) return .refresh;
+                        switch (try handleTranscriptMouse(view, painter, size, event, submit.allocator)) {
                             .other => _ = navigateWithMouse(view, event),
                             .handled => {},
                             .copy => |text| if (try copyTextSelection(submit, .{ .io = io, .file = output, .painter = painter }, text)) view.showCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds()),
@@ -2826,7 +2848,10 @@ fn readPromptLine(
             if (submit.fullscreen and submit.conversation_view != null) {
                 const search_line: ?[]u8 = if (search_active) try components.search.promptLineAlloc(allocator, th, &search, cols) else null;
                 defer if (search_line) |line| allocator.free(line);
-                try renderFullscreenConversation(allocator, io, output, painter.?, submit.conversation_view.?, &editor, "", dialog_slices, popup_slices, footer_slices, &.{}, th, search_line, if (search_active and search.query.items.len > 0) search.query.items else null, .centered);
+                var task_arena = std.heap.ArenaAllocator.init(allocator);
+                defer task_arena.deinit();
+                const tasks = if (submit.task_items) |items| try items(submit.context, task_arena.allocator()) else &.{};
+                try renderFullscreenConversation(allocator, io, output, painter.?, submit.conversation_view.?, &editor, "", dialog_slices, popup_slices, footer_slices, &.{}, th, search_line, if (search_active and search.query.items.len > 0) search.query.items else null, .centered, tasks);
             } else {
                 try editor.renderWithOverlay(io, output, cols, use_sgr, th, dialog_slices, popup_slices, footer_slices, th.mode != .none, isBangMode(editor.buf.items));
             }
@@ -3205,6 +3230,10 @@ fn readPromptLine(
                             if (mouse.Event.parse(fin, params)) |event| {
                                 const size = terminalSize(output);
                                 if (dialog == null and !search_active and try placePromptCursor(&editor, view, size, event)) {
+                                    dirty = true;
+                                    continue;
+                                }
+                                if (handleDrawerMouse(view, painter.?, size, event)) {
                                     dirty = true;
                                     continue;
                                 }
@@ -3841,6 +3870,7 @@ const LiveScreen = struct {
             };
             const size = terminalSize(self.output);
             if (try placePromptCursor(editor, view, size, event)) return true;
+            if (handleDrawerMouse(view, self.painter.?, size, event)) return true;
             switch (try handleTranscriptMouse(view, self.painter.?, size, event, submit.allocator)) {
                 .other => {
                     if (!navigateWithMouse(view, event) and popup_current and event.kind == .left and popup.isOpen() and popup.kind == .command) {
@@ -4140,7 +4170,7 @@ const LiveScreen = struct {
             if (!fits) {
                 const fallback_lines: []const []const u8 = &.{"Resize to review, or press n to deny"};
                 if (self.conversation_view) |view| {
-                    try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", fallback_lines, &.{}, active_footer, &.{}, self.th, null, null, .bottom_sheet);
+                    try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", fallback_lines, &.{}, active_footer, &.{}, self.th, null, null, .bottom_sheet, &.{});
                 } else {
                     try self.updateOverlayLocked(fallback_lines[0], 0, cols);
                 }
@@ -4166,7 +4196,7 @@ const LiveScreen = struct {
                 .footer = "Allow once? [y/N] ([s] session · [a] always) · ↑↓ + Enter",
             });
             if (self.conversation_view) |view| {
-                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, active_footer, &.{}, self.th, null, null, .bottom_sheet);
+                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, active_footer, &.{}, self.th, null, null, .bottom_sheet, &.{});
             } else {
                 const frame = try std.mem.join(aa, "\r\n", card_lines);
                 try self.updateOverlayLocked(frame, card_lines.len - 1, cols);
@@ -4211,7 +4241,7 @@ const LiveScreen = struct {
             });
             if (!self.ask_typing_other) self.modal_option_start = firstCardOptionRow(q_lines.items.len);
             if (self.conversation_view) |view| {
-                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, active_footer, &.{}, self.th, null, null, .bottom_sheet);
+                try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, "", card_lines, &.{}, active_footer, &.{}, self.th, null, null, .bottom_sheet, &.{});
             } else {
                 const frame = try std.mem.join(aa, "\r\n", card_lines);
                 try self.updateOverlayLocked(frame, card_lines.len - 1, cols);
@@ -4223,7 +4253,8 @@ const LiveScreen = struct {
         defer scratch.deinit();
         const popup_lines = if (popup.isOpen()) try popup.renderLinesAlloc(scratch.allocator(), self.th, cols) else &.{};
         if (self.conversation_view) |view| {
-            try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, loader_line, &.{}, popup_lines, active_footer, followups, self.th, null, null, .centered);
+            const tasks = if (submit.task_items) |items| try items(submit.context, scratch.allocator()) else &.{};
+            try renderFullscreenConversation(self.allocator, self.io, self.output, self.painter.?, view, editor, loader_line, &.{}, popup_lines, active_footer, followups, self.th, null, null, .centered, tasks);
             return;
         }
         const rendered = try renderLiveOverlayFrameWithChrome(

@@ -205,7 +205,7 @@ pub fn makeTodoTool(a: std.mem.Allocator, ctx: *TodoToolContext) !agent.Tool {
     return .{
         .definition = .{
             .name = "todo",
-            .description = "Track multi-step tasks for the current session. Pass `todos` to replace the current checklist, or `{}` to read it.",
+            .description = "Track multi-step tasks for the current session. Pass the full `todos` array to create or update the checklist and show the fullscreen Tasks drawer. Pass an empty `todos` array to clear it and close the drawer. Call with `{}` to read the current checklist.",
             .parameters = parsed,
         },
         .capability = .filesystem_read,
@@ -294,4 +294,10 @@ test "TodoStore updates, formats list and footer summary cleanly" {
     try std.testing.expect(std.mem.indexOf(u8, list, "[~] 2: Wire footer") != null);
     var buf: [96]u8 = undefined;
     try std.testing.expectEqualStrings("tasks 1/3: Wire footer", store.formatFooterSummary(std.testing.io, &buf));
+
+    var cleared = try std.json.parseFromSlice(std.json.Value, a, "[]", .{});
+    defer cleared.deinit();
+    try store.replaceFromValue(std.testing.io, a, cleared.value);
+    try std.testing.expectEqual(@as(usize, 0), store.count(std.testing.io));
+    try std.testing.expectEqualStrings("", store.formatFooterSummary(std.testing.io, &buf));
 }

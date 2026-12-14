@@ -147,7 +147,7 @@ pub const FooterInfo = struct {
     output_tokens: u64 = 0,
     cache_hit_pct: ?u8 = null,
     estimated_cost_usd: ?f64 = null,
-    context_saved_tokens: u64 = 0,
+    stream_tokens_per_second: ?u64 = null,
     context_tokens: u64 = 0,
     context_window: u32 = 0,
     queued_count: usize = 0,
@@ -367,14 +367,6 @@ pub const Footer = struct {
             try th.appendClose(&right, allocator);
             has_badge = true;
         }
-        if (info.context_saved_tokens > 0) {
-            var saved_buf: [24]u8 = undefined;
-            if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
-            try th.appendOpen(&right, allocator, theme.Theme.tool_ok);
-            try right.print(allocator, "ctx -{s}", .{formatTokensBuf(&saved_buf, info.context_saved_tokens)});
-            try th.appendClose(&right, allocator);
-            has_badge = true;
-        }
         if (info.expanded) {
             if (has_badge) try th.paint(&right, allocator, theme.Theme.muted, " · ");
             try th.paint(&right, allocator, theme.Theme.muted, "expanded");
@@ -403,25 +395,36 @@ pub const Footer = struct {
     fn renderNarrowContextLineAlloc(allocator: std.mem.Allocator, th: theme.Theme, info: FooterInfo, max_cols: usize) ![]u8 {
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(allocator);
-        if (info.context_window > 0) {
-            var used_buf: [24]u8 = undefined;
-            var win_buf: [24]u8 = undefined;
-            const pct = @min(@as(u64, 100), (info.context_tokens *| 100) / info.context_window);
-            const role = if (pct >= 90) theme.Theme.tool_err else if (pct >= 70) theme.Theme.warn else theme.Theme.muted;
-            try th.appendOpen(&line, allocator, role);
-            try line.print(allocator, "{s}/{s} ({d}%)", .{
-                formatTokensBuf(&used_buf, info.context_tokens),
-                formatTokensBuf(&win_buf, info.context_window),
-                pct,
-            });
-            try th.appendClose(&line, allocator);
-        } else if (info.context_tokens > 0) {
-            var used_buf: [24]u8 = undefined;
-            try th.appendOpen(&line, allocator, theme.Theme.muted);
-            try line.print(allocator, "~{s} tok", .{formatTokensBuf(&used_buf, info.context_tokens)});
-            try th.appendClose(&line, allocator);
-        }
+        try appendContextUsage(&line, allocator, th, info);
+        try appendStreamRate(&line, allocator, th, info.stream_tokens_per_second);
         return try clippedOwned(allocator, line.items, max_cols);
+    }
+
+    fn appendContextUsage(line: *std.ArrayList(u8), allocator: std.mem.Allocator, th: theme.Theme, info: FooterInfo) !void {
+        var used_buf: [24]u8 = undefined;
+        const used = formatTokensBuf(&used_buf, info.context_tokens);
+        if (info.context_window == 0) {
+            if (info.context_tokens == 0) return;
+            try th.appendOpen(line, allocator, theme.Theme.accent);
+            try line.print(allocator, "~{s} tok", .{used});
+        } else {
+            const pct = @min(@as(u64, 100), (info.context_tokens *| 100) / info.context_window);
+            const gauge = [_][]const u8{ "○", "◔", "◑", "◕", "●" };
+            const filled = if (pct == 0) 0 else (pct + 24) / 25;
+            const role = if (pct >= 90) theme.Theme.tool_err else if (pct >= 70) theme.Theme.warn else theme.Theme.accent;
+            var win_buf: [24]u8 = undefined;
+            try th.appendOpen(line, allocator, role);
+            try line.print(allocator, "{s} {s}/{s} ({d}%)", .{ gauge[filled], used, formatTokensBuf(&win_buf, info.context_window), pct });
+        }
+        try th.appendClose(line, allocator);
+    }
+
+    fn appendStreamRate(line: *std.ArrayList(u8), allocator: std.mem.Allocator, th: theme.Theme, rate: ?u64) !void {
+        const speed = rate orelse return;
+        if (line.items.len > 0) try th.paint(line, allocator, theme.Theme.muted, " · ");
+        try th.appendOpen(line, allocator, theme.Theme.tool_ok);
+        try line.print(allocator, "~{d} tok/s", .{speed});
+        try th.appendClose(line, allocator);
     }
 
     fn clippedOwned(allocator: std.mem.Allocator, text: []const u8, max_cols: usize) ![]u8 {
@@ -435,59 +438,37 @@ pub const Footer = struct {
         if (max_cols < info.responsive_min_cols) return try renderNarrowContextLineAlloc(allocator, th, info, max_cols);
         var left: std.ArrayList(u8) = .empty;
         defer left.deinit(allocator);
-        var has_left = false;
+        try appendContextUsage(&left, allocator, th, info);
+        try appendStreamRate(&left, allocator, th, info.stream_tokens_per_second);
         if (info.input_tokens > 0 or info.output_tokens > 0) {
+            if (left.items.len > 0) try th.paint(&left, allocator, theme.Theme.muted, " · ");
             var in_buf: [24]u8 = undefined;
             var out_buf: [24]u8 = undefined;
-            try th.appendOpen(&left, allocator, theme.Theme.muted);
+            try th.appendOpen(&left, allocator, theme.Theme.accent);
             try left.print(allocator, "↑{s} ↓{s}", .{
                 formatTokensBuf(&in_buf, info.input_tokens),
                 formatTokensBuf(&out_buf, info.output_tokens),
             });
+            try th.appendClose(&left, allocator);
             if (info.cache_hit_pct) |hit| {
                 if (hit > 0 and max_cols >= 76) {
+                    try th.appendOpen(&left, allocator, theme.Theme.tool_ok);
                     try left.print(allocator, " ({d}% cache)", .{hit});
+                    try th.appendClose(&left, allocator);
                 }
             }
             if (info.estimated_cost_usd) |usd| {
                 if (usd >= 0.0001 and max_cols >= 92) {
+                    try th.paint(&left, allocator, theme.Theme.muted, " · ");
+                    try th.appendOpen(&left, allocator, theme.Theme.tool_header);
                     if (usd < 0.01) {
-                        try left.print(allocator, " · ${d:.4}", .{usd});
+                        try left.print(allocator, "${d:.4}", .{usd});
                     } else {
-                        try left.print(allocator, " · ${d:.3}", .{usd});
+                        try left.print(allocator, "${d:.3}", .{usd});
                     }
+                    try th.appendClose(&left, allocator);
                 }
             }
-            try th.appendClose(&left, allocator);
-            has_left = true;
-        }
-        if (info.context_window > 0) {
-            var used_buf: [24]u8 = undefined;
-            var win_buf: [24]u8 = undefined;
-            const pct = @min(@as(u64, 100), (info.context_tokens *| 100) / info.context_window);
-            if (has_left) try th.paint(&left, allocator, theme.Theme.muted, " · ");
-            const role = if (pct >= 90) theme.Theme.tool_err else if (pct >= 70) theme.Theme.warn else theme.Theme.muted;
-            try th.appendOpen(&left, allocator, role);
-            if (th.mode != .none and max_cols >= 68) {
-                const filled: usize = @intCast(@min(@as(u64, 5), (pct + 10) / 20));
-                for (0..filled) |_| try left.appendSlice(allocator, "▓");
-                for (filled..5) |_| try left.appendSlice(allocator, "░");
-                try left.append(allocator, ' ');
-            }
-            try left.print(allocator, "{s}/{s} ({d}%)", .{
-                formatTokensBuf(&used_buf, info.context_tokens),
-                formatTokensBuf(&win_buf, info.context_window),
-                pct,
-            });
-            try th.appendClose(&left, allocator);
-            has_left = true;
-        } else if (info.context_tokens > 0) {
-            var used_buf: [24]u8 = undefined;
-            if (has_left) try th.paint(&left, allocator, theme.Theme.muted, " · ");
-            try th.appendOpen(&left, allocator, theme.Theme.muted);
-            try left.print(allocator, "~{s} tok", .{formatTokensBuf(&used_buf, info.context_tokens)});
-            try th.appendClose(&left, allocator);
-            has_left = true;
         }
 
         var right: std.ArrayList(u8) = .empty;
@@ -584,6 +565,7 @@ test "Loader and Footer clip to width and format model, thinking, git branch, us
         .input_tokens = 1500,
         .output_tokens = 420,
         .context_tokens = 25000,
+        .stream_tokens_per_second = 42,
         .context_window = 100000,
         .queued_count = 2,
         .steering_count = 1,
@@ -598,8 +580,9 @@ test "Loader and Footer clip to width and format model, thinking, git branch, us
     try std.testing.expect(std.mem.indexOf(u8, lines[0], "expanded") != null);
     try std.testing.expect(terminal.visibleWidth(lines[0]) <= 80);
     try std.testing.expect(std.mem.indexOf(u8, lines[1], "↑1.5k ↓420") != null);
-    try std.testing.expect(std.mem.indexOf(u8, lines[1], "25k/100k (25%)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[1], "◔ 25k/100k (25%)") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines[1], "openai/gpt-5 (high)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[1], "~42 tok/s") != null);
     try std.testing.expect(terminal.visibleWidth(lines[1]) <= 80);
 
     const f_narrow = try Footer.renderLinesAlloc(a, th, .{
@@ -639,7 +622,7 @@ test "Loader and Footer clip to width and format model, thinking, git branch, us
         .context_window = 100000,
     }, 80);
     defer for (f_warn) |line| a.free(line);
-    try std.testing.expect(std.mem.indexOf(u8, f_warn[1], "\x1b[38;2;229;192;123m▓▓▓▓░ 75k/100k (75%)\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f_warn[1], "\x1b[38;2;229;192;123m◕ 75k/100k (75%)\x1b[0m") != null);
 
     const f_crit = try Footer.renderLinesAlloc(a, theme.Theme.init(.truecolor), .{
         .provider = "openai",
@@ -648,7 +631,7 @@ test "Loader and Footer clip to width and format model, thinking, git branch, us
         .context_window = 100000,
     }, 80);
     defer for (f_crit) |line| a.free(line);
-    try std.testing.expect(std.mem.indexOf(u8, f_crit[1], "\x1b[38;2;224;108;117m▓▓▓▓▓ 95k/100k (95%)\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f_crit[1], "\x1b[38;2;224;108;117m● 95k/100k (95%)\x1b[0m") != null);
 
     // Hermetic Git branch detection works inside parent directories without depending on repo .git.
     var tmp = std.testing.tmpDir(.{});

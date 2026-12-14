@@ -907,6 +907,28 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(data)
                     return
+                if user in ('fullscreen-tasks-create', 'fullscreen-tasks-update', 'fullscreen-tasks-close'):
+                    action = user.rsplit('-', 1)[1]
+                    if messages[-1]['role'] == 'tool':
+                        response = self.text(f'Drawer {action} complete')
+                    else:
+                        items = [{'id': str(i), 'content': f'Checklist item {i}', 'status': 'pending'}
+                                 for i in range(1, 7)]
+                        if action == 'update':
+                            items[0].update(content='Checklist item updated', status='completed')
+                        elif action == 'close':
+                            items.clear()
+                        response = {'choices': [{'index': 0, 'delta': {'tool_calls': [{
+                            'index': 0, 'id': f'drawer-{action}', 'type': 'function',
+                            'function': {'name': 'todo', 'arguments': json.dumps({'todos': items})},
+                        }]}, 'finish_reason': 'tool_calls'}]}
+                    data = ('data: ' + json.dumps(response) + '\n\ndata: [DONE]\n\n').encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if user == 'fullscreen-failure':
                     if messages[-1]['role'] == 'tool':
                         assert messages[-1]['content'].endswith('\n\nCommand exited with code 1'), messages[-1]
@@ -2666,7 +2688,9 @@ def check_tui_components(root, environment, server):
         wrap_end = expect(b'wrapend', wrap_mark)
         assert b'\nword' in transcript[wrap_mark:wrap_end + 16] or b'\r\nword' in transcript[wrap_mark:wrap_end + 16], transcript[wrap_mark:wrap_end + 16]
         expect(b'\xe2\x86\x917.5k \xe2\x86\x93500', wrap_mark)
-        expect(b'\x1b[38;2;229;192;123m\xe2\x96\x93\xe2\x96\x93\xe2\x96\x93\xe2\x96\x93\xe2\x96\x91 8k/10k (80%)\x1b[0m', wrap_mark)
+        context_gauge = '◕ 7.5k/10k (75%)'.encode()
+        expect(b'\x1b[38;2;229;192;123m' + context_gauge + b'\x1b[0m', wrap_mark)
+        assert b'ctx -' not in transcript[wrap_mark:]
 
         # Match an entire rule. Pending output at the old width can still arrive after resize.
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 60, 0, 0))
@@ -2680,8 +2704,8 @@ def check_tui_components(root, environment, server):
         os.write(master, b'x\x7f')
         expect('─'.encode('utf-8') * 39, phone_mark)
         expect(b'comp-fixture/comp-model', phone_mark)
-        expect(b'8k/10k (80%)', phone_mark)
-        assert b'7.5k' not in transcript[phone_mark:], transcript[phone_mark:]
+        expect(context_gauge, phone_mark)
+        assert '↑'.encode() not in transcript[phone_mark:], transcript[phone_mark:]
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 60, 0, 0))
         restored_width = len(transcript)
         os.write(master, b'x\x7f')
@@ -4451,12 +4475,12 @@ def check_fullscreen_viewport(root, environment, server):
         os.write(diff_master, b'\x0f')
         expanded_at = len(diff_transcript)
         diff_deadline = time.monotonic() + 5
-        while b'38;2;238;135;143;48;2;48;22;28m-9 ' not in diff_transcript[expanded_at:]:
+        while b'38;2;166;218;149;48;2;20;40;29m+9 ' not in diff_transcript[expanded_at:]:
             remaining = diff_deadline - time.monotonic()
             assert remaining > 0, bytes(diff_transcript[-2000:])
             if select.select([diff_master], [], [], remaining)[0]:
                 diff_transcript.extend(os.read(diff_master, 16384))
-        assert b'38;2;166;218;149;48;2;20;40;29m+9 ' in diff_transcript[expanded_at:], diff_transcript[expanded_at:]
+        assert b'38;2;238;135;143;48;2;48;22;28m-9 ' in diff_transcript[expanded_at:], diff_transcript[expanded_at:]
         os.write(diff_master, b'/exit\r')
         assert wait_for_pty_exit(diff_process, diff_master, diff_transcript) == 0, diff_transcript
         diff_after = termios.tcgetattr(diff_master)
@@ -4862,7 +4886,7 @@ def check_fullscreen_viewport(root, environment, server):
         os.write(master, b'\n')
         # Three streamed chunks arrive ~150 ms apart; wait for each so several
         # incremental repaints are captured before the turn settles.
-        for marker in (b'fully', b'split', b'fully split streamed'):
+        for marker in (b'fully', b'split', b'fully split streamed', b'tok/s'):
             _, pos = frame_with(marker, pos)
         final_paint_start = pos
         frame, pos = frame_with(b'fullscreen read complete', pos)
@@ -4946,6 +4970,17 @@ def check_fullscreen_viewport(root, environment, server):
         button_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'Jump to latest' in line)
         os.write(master, f'\x1b[<0;5;{button_row}M'.encode())
         frame, pos = frame_with(b'older-23', pos)
+        # Drag the right-edge thumb up, then click the bottom of the track to resume.
+        track = [row for row, line in enumerate(frame.split(b'\n'), 1)
+                 if re.search(rb'(?:' + '│'.encode() + b'|' + '┃'.encode() + rb')(?:\x1b\[0m)*$', line)]
+        assert len(track) >= 2, frame
+        top, bottom = track[0], track[-1]
+        os.write(master, mouse_report(0, 54, bottom) + mouse_report(32, 54, top)
+                 + mouse_report(0, 54, top, 'm'))
+        _, pos = frame_with(b'Jump to latest', pos)
+        os.write(master, mouse_report(0, 54, bottom) + mouse_report(0, 54, bottom, 'm'))
+        frame, pos = frame_with(b'older-23', pos)
+        assert b'Jump to latest' not in frame, frame
         os.write(master, b'\x1b[<64;10;4M')
         frame, pos = frame_with(b'Jump to latest', pos)
         # The padded header remains fixed while the body scrolls underneath.
@@ -5015,7 +5050,8 @@ def check_fullscreen_viewport(root, environment, server):
         if sys.platform in ('darwin', 'linux'):
             # The search bar takes one transcript row at this height. Select
             # the final line, which stays visible at the live tail.
-            selected_row = next(row for row, line in enumerate(search_text(frame).split(b'\n'), 1) if line == b'done')
+            selected_row = next(row for row, line in enumerate(search_text(frame).split(b'\n'), 1)
+                                if line.split()[:1] == [b'done'])
             frame, pos = drag(pos, (1, selected_row), (4, selected_row), b'done', b'done', b'done')
             assert b'/ search transcript' in search_text(frame), frame
         os.write(master, b'\x1b')
@@ -5115,6 +5151,23 @@ def check_fullscreen_viewport(root, environment, server):
         os.write(master, mouse_report(0, 5, hint_row) + mouse_report(0, 5, hint_row, final='m'))
         frame, pos = frame_with(b'failure output 12', pos)
         assert frame.count(b'Command exited with code 1') == 1, frame
+
+        os.write(master, b'fullscreen-tasks-create\n')
+        frame, pos = frame_with(b'Drawer create complete', pos)
+        assert b'Tasks (0/6)' in frame and b'1\xe2\x80\x933 of 6' in frame, frame
+        drawer_top = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'Tasks (0/6)' in line)
+        expanded_top = drawer_top - 3
+        os.write(master, mouse_report(0, 20, drawer_top) + mouse_report(32, 20, expanded_top)
+                 + mouse_report(0, 20, expanded_top, 'm'))
+        frame, pos = frame_with(b'Checklist item 6', pos)
+        assert b'Tasks (0/6)' in frame, frame
+
+        os.write(master, b'fullscreen-tasks-update\n')
+        frame, pos = frame_with(b'Drawer update complete', pos)
+        assert b'Tasks (1/6)' in frame and b'Checklist item updated' in frame, frame
+        os.write(master, b'fullscreen-tasks-close\n')
+        frame, pos = frame_with(b'Drawer close complete', pos)
+        assert b'Tasks (1/6)' not in frame and b'Checklist item updated' not in frame, frame
 
         os.write(master, b'/quit\n')
         leave = expect(b'\x1b[?1049l', pos)
@@ -5610,7 +5663,8 @@ for line in sys.stdin:
                 children = mcp_child('demo')
                 if prompt == 'mcp-multiple':
                     children += mcp_child('other')
-                result = run_repo_cli(args + flags + ['-p', prompt] + children, input='', cwd=root,
+                # Exercise the protocol with the host Python and its runtime paths.
+                result = run_repo_cli(args + flags + ['--sandbox', 'off', '-p', prompt] + children, input='', cwd=root,
                                         text=True, capture_output=True, env=environment, timeout=20)
                 assert result.returncode == 0 and result.stdout == 'mcp complete\n', (result.stderr, server.failures)
                 expected_new_call = prompt in ('mcp-workflow', 'mcp-multiple', 'mcp-server-error', 'mcp-response-limit-accepted', 'mcp-response-limit-rejected')
@@ -5634,7 +5688,7 @@ for line in sys.stdin:
             assert len(mcp_results) == 1 and mcp_results[0]['tool_call_id'] == 'mcp-call', mcp_results
             assert 'demo says: hello MCP' in json.dumps(mcp_results[0]), mcp_results
             failed_session = root / 'mcp-failure.jsonl'
-            result = run_repo_cli(common[:-1] + [str(failed_session), '--tools', 'mcp__demo__*',
+            result = run_repo_cli(common[:-1] + [str(failed_session), '--sandbox', 'off', '--tools', 'mcp__demo__*',
                                     '--mode=json', 'mcp-rpc-error'] + mcp_child('demo'), input='', cwd=root,
                                     text=True, capture_output=True, env=environment, timeout=20)
             assert result.returncode != 0 and 'Canceled' in result.stderr, (result.stderr, server.failures)

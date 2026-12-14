@@ -6,6 +6,7 @@ const theme = @import("../theme.zig");
 const search = @import("search.zig");
 const text_selection = @import("../text_selection.zig");
 const prompt_layout = @import("../prompt_layout.zig");
+const task_drawer = @import("../task_drawer.zig");
 
 const diff_view = @import("diff_view.zig");
 
@@ -14,8 +15,12 @@ pub const ConversationView = struct {
     lines: std.ArrayList(Line) = .empty,
     hit_rows: std.ArrayList(?text_selection.Row) = .empty,
     prompt_frame: prompt_layout.Frame = .{},
+    tasks: task_drawer.Drawer = .{},
     dialog_frame: ?DialogFrame = null,
     mouse_gesture: ?text_selection.Gesture = null,
+    scrollbar: ?Scrollbar = null,
+    scrollbar_grab: ?usize = null,
+    scroll_rows: std.ArrayList(ScrollRow) = .empty,
     copy_notice_until_ms: ?i64 = null,
     popup_row: usize = 0,
     popup_rows: usize = 0,
@@ -39,6 +44,8 @@ pub const ConversationView = struct {
     thinking_expanded: ?bool = null,
     // Absolute exclusive end of the page being read. Null follows the live tail.
     anchor: ?usize = null,
+    // Wrapped rows to omit from the newer edge of the anchored line.
+    anchor_skip: usize = 0,
     first_id: usize = 0,
     body_height: usize = 1,
     tool_layout_width: usize = 0,
@@ -55,6 +62,47 @@ pub const ConversationView = struct {
         row: usize,
     };
 
+    pub const ScrollRow = struct {
+        id: usize,
+        end: usize, // Exclusive visual row offset in the retained transcript.
+    };
+
+    pub const Scrollbar = struct {
+        row: usize, // First terminal row of the track, one-based.
+        col: usize,
+        height: usize,
+        thumb: usize, // Zero-based offset into the track.
+        thumb_height: usize,
+        total: usize,
+
+        pub fn init(row: usize, col: usize, height: usize, total: usize, page_end: usize) ?Scrollbar {
+            if (height < 2 or total <= height) return null;
+            const thumb_height = @min(height - 1, @max(1, height * height / total));
+            return .{
+                .row = row,
+                .col = col,
+                .height = height,
+                .thumb = scale(@min(page_end -| height, total - height), total - height, height - thumb_height),
+                .thumb_height = thumb_height,
+                .total = total,
+            };
+        }
+
+        fn scale(value: usize, from: usize, to: usize) usize {
+            return @intCast((@as(u64, value) * to + from / 2) / from);
+        }
+
+        pub fn contains(self: Scrollbar, row: usize, col: usize) bool {
+            return col == self.col and row >= self.row and row - self.row < self.height;
+        }
+    };
+
+    const RowMeasure = struct {
+        width: usize,
+        limit: ?usize,
+        height: usize,
+    };
+
     const Line = struct {
         text: []u8,
         tool_id: ?[]u8 = null,
@@ -66,6 +114,7 @@ pub const ConversationView = struct {
         diff_kind: diff_view.Kind = .text,
         diff_emphasize: bool = false,
         table_source: ?[]u8 = null,
+        row_measure: ?RowMeasure = null,
 
         fn diffRow(self: Line) diff_view.Row {
             return .{ .left = self.text, .right = self.diff_right, .kind = self.diff_kind, .emphasize = self.diff_emphasize };
@@ -98,6 +147,7 @@ pub const ConversationView = struct {
         self.lines.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.hit_rows.deinit(self.allocator);
+        self.scroll_rows.deinit(self.allocator);
         self.prompt_frame.deinit(self.allocator);
         self.expanded_tools.deinit(self.allocator);
         self.pinned_users.deinit(self.allocator);
@@ -106,6 +156,60 @@ pub const ConversationView = struct {
 
     pub fn clearMouseGesture(self: *ConversationView) void {
         self.mouse_gesture = null;
+        self.scrollbar_grab = null;
+    }
+
+    pub fn pressScrollbar(self: *ConversationView, row: usize, col: usize) bool {
+        self.scrollbar_grab = null;
+        const bar = self.scrollbar orelse return false;
+        if (!bar.contains(row, col)) return false;
+        self.mouse_gesture = null;
+        self.clearCopiedNotice();
+        const offset = row - bar.row;
+        if (offset >= bar.thumb and offset < bar.thumb + bar.thumb_height) {
+            self.scrollbar_grab = offset - bar.thumb;
+        } else {
+            self.scrollbar_grab = bar.thumb_height / 2;
+            _ = self.dragScrollbar(row);
+        }
+        return true;
+    }
+
+    pub fn dragScrollbar(self: *ConversationView, row: usize) bool {
+        const grab = self.scrollbar_grab orelse return false;
+        const bar = self.scrollbar orelse return false;
+        const travel = bar.height - bar.thumb_height;
+        const offset = row -| bar.row;
+        const thumb = if (offset >= bar.height - 1) travel else @min(travel, offset -| @min(grab, bar.thumb_height - 1));
+        if (thumb == bar.thumb and (thumb != travel or self.isFollowing())) return true;
+        if (thumb == travel) {
+            self.followLatest();
+            self.scrollbar_grab = grab;
+            return true;
+        }
+        const target_end = bar.height + Scrollbar.scale(thumb, travel, bar.total - bar.height);
+        var low: usize = 0;
+        var high = self.scroll_rows.items.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (self.scroll_rows.items[mid].end < target_end) low = mid + 1 else high = mid;
+        }
+        if (low < self.scroll_rows.items.len) {
+            const target = self.scroll_rows.items[low];
+            self.anchor = target.id + 1;
+            self.anchor_skip = target.end - target_end;
+            self.user_nav_row = null;
+        }
+        return true;
+    }
+
+    pub fn cachedRowHeight(self: *const ConversationView, id: usize, width: usize, limit: ?usize) ?usize {
+        const measure = self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap].row_measure orelse return null;
+        return if (measure.width == width and measure.limit == limit) measure.height else null;
+    }
+
+    pub fn cacheRowHeight(self: *ConversationView, id: usize, width: usize, limit: ?usize, height: usize) void {
+        self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap].row_measure = .{ .width = width, .limit = limit, .height = height };
     }
 
     pub fn showCopiedNotice(self: *ConversationView, now_ms: i64) void {
@@ -147,6 +251,10 @@ pub const ConversationView = struct {
         self.first_id = 0;
         self.tool_layout_end = 0;
         self.anchor = null;
+        self.anchor_skip = 0;
+        self.scrollbar = null;
+        self.scrollbar_grab = null;
+        self.scroll_rows.clearRetainingCapacity();
         self.search_hit_row = null;
         self.user_nav_row = null;
         self.pending.clearRetainingCapacity();
@@ -208,6 +316,7 @@ pub const ConversationView = struct {
         const owned = try self.allocator.dupe(u8, clean);
         self.allocator.free(self.lines.items[slot].text);
         self.lines.items[slot].text = owned;
+        self.lines.items[slot].row_measure = null;
         return true;
     }
 
@@ -469,8 +578,9 @@ pub const ConversationView = struct {
     }
 
     pub fn followLatest(self: *ConversationView) void {
-        self.mouse_gesture = null;
+        self.clearMouseGesture();
         self.anchor = null;
+        self.anchor_skip = 0;
         self.user_nav_row = null;
     }
 
@@ -497,6 +607,7 @@ pub const ConversationView = struct {
         // When the target already ends the page, step one row further back so
         // repeated jumps to the same message still move the viewport.
         self.anchor = if (row + 1 == self.pageEnd() and row > self.first_id) row else row + 1;
+        self.anchor_skip = 0;
     }
 
     /// Absolute row of the newest user message strictly older than `before`.
@@ -620,6 +731,7 @@ pub const ConversationView = struct {
         self.search_hit_row = row;
         // Exclusive end is row + 1, so the matched row is the last page row.
         self.anchor = @min(row + 1, self.end());
+        self.anchor_skip = 0;
         // Measure the tail viewport from the live end, not from the new anchor,
         // and keep following when the match is already visible there.
         var visible: usize = 0;
@@ -700,7 +812,7 @@ pub const ConversationView = struct {
     }
 
     pub fn scrollUp(self: *ConversationView, amount: usize) void {
-        self.mouse_gesture = null;
+        self.clearMouseGesture();
         var oldest = self.first_id;
         var visible: usize = 0;
         while (oldest < self.end() and visible < self.body_height) : (oldest += 1) {
@@ -712,11 +824,14 @@ pub const ConversationView = struct {
             next -= 1;
             if (self.lineAt(next) != null) remaining -= 1;
         }
-        if (next < self.pageEnd()) self.anchor = next;
+        if (next < self.pageEnd()) {
+            self.anchor = next;
+            self.anchor_skip = 0;
+        }
     }
 
     pub fn scrollDown(self: *ConversationView, amount: usize) void {
-        self.mouse_gesture = null;
+        self.clearMouseGesture();
         if (self.anchor == null) return;
         var next = self.pageEnd();
         var remaining = amount;
@@ -724,6 +839,7 @@ pub const ConversationView = struct {
             if (self.lineAt(next) != null) remaining -= 1;
         }
         self.anchor = if (next >= self.end()) null else next;
+        self.anchor_skip = 0;
     }
 
     pub fn handleScrollKey(self: *ConversationView, final: u8, params: []const u8) bool {

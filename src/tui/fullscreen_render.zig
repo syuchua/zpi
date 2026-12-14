@@ -2,6 +2,7 @@
 const std = @import("std");
 const terminal = @import("terminal.zig");
 const prompt_layout = @import("prompt_layout.zig");
+const task_drawer = @import("task_drawer.zig");
 const theme = @import("theme.zig");
 const renderer = @import("renderer.zig");
 const text_selection = @import("text_selection.zig");
@@ -41,10 +42,13 @@ pub fn fullscreenChromeLayout(
     has_search: bool,
     show_jump_latest: bool,
     prompt_rows: usize,
+    requested_task_rows: usize,
 ) struct {
     search_rows: usize,
     jump_latest_rows: usize,
     chrome_rows: usize,
+    task_rows: usize,
+    max_task_rows: usize,
     loader_rows: usize,
     rule_rows: usize,
     popup_rows: usize,
@@ -67,11 +71,16 @@ pub fn fullscreenChromeLayout(
     const popup_budget = extra_rows - rule_rows;
     const popup_rows = @min(popup_len, popup_budget / 2);
     const queued_rows = @min(@min(queued_len, 4), popup_budget - popup_rows);
-    const body_rows = rows -| (header_rows + input_rows + chrome_rows + loader_rows + popup_rows + queued_rows + rule_rows + reserved_below_body);
+    const available_body_rows = rows -| (header_rows + input_rows + chrome_rows + loader_rows + popup_rows + queued_rows + rule_rows + reserved_below_body);
+    const max_task_rows = available_body_rows -| 1;
+    const task_rows = @min(requested_task_rows, max_task_rows);
+    const body_rows = available_body_rows - task_rows;
     return .{
         .search_rows = search_rows,
         .jump_latest_rows = jump_latest_rows,
         .chrome_rows = chrome_rows,
+        .task_rows = task_rows,
+        .max_task_rows = max_task_rows,
         .loader_rows = loader_rows,
         .rule_rows = rule_rows,
         .popup_rows = popup_rows,
@@ -79,6 +88,75 @@ pub fn fullscreenChromeLayout(
         .input_rows = input_rows,
         .body_rows = body_rows,
     };
+}
+
+fn wrapTranscriptLine(a: std.mem.Allocator, text: []const u8, width: usize, row_limit: ?usize) ![]u8 {
+    const wrap_width = if (row_limit != null) ConversationView.toolBodyWidth(width) else @max(1, width);
+    return terminal.wrapAnsiAlloc(a, text, wrap_width);
+}
+
+fn skipWrappedRows(parts: *std.mem.SplitBackwardsIterator(u8, .scalar), wrapped: []const u8, skip: usize) usize {
+    if (skip == 0) return 0;
+    const count = @min(skip, std.mem.countScalar(u8, wrapped, '\n'));
+    for (0..count) |_| _ = parts.next();
+    return count;
+}
+
+fn limitWrappedRows(wrapped: []const u8, row_limit: ?usize) []const u8 {
+    if (row_limit) |limit| {
+        if (limit != std.math.maxInt(usize)) {
+            var prefix = std.mem.splitScalar(u8, wrapped, '\n');
+            for (0..limit) |_| _ = prefix.next();
+            if (prefix.index) |next| return wrapped[0 .. next - 1];
+        }
+    }
+    return wrapped;
+}
+
+fn transcriptLineHeight(a: std.mem.Allocator, view: *const ConversationView, id: ?usize, text: []const u8, width: usize, limit: ?usize) !usize {
+    if (id) |line| {
+        if (view.diffAt(line)) |diff| return diff.height(width);
+        if (view.tableSourceAt(line)) |source| {
+            const rendered = try markdown.MarkdownStyler.renderTableAlloc(a, theme.Theme.init(.none), source, width);
+            defer a.free(rendered);
+            return 1 + std.mem.countScalar(u8, rendered, '\n');
+        }
+    }
+    const wrapped = try wrapTranscriptLine(a, text, width, limit);
+    defer a.free(wrapped);
+    return 1 + std.mem.countScalar(u8, limitWrappedRows(wrapped, limit), '\n');
+}
+
+fn layoutScrollbar(view: *ConversationView, width: usize, body_start: usize, body_rows: usize) !?ConversationView.Scrollbar {
+    view.scroll_rows.clearRetainingCapacity();
+    if (width == 0 or body_rows < 2) return null;
+    var total: usize = 0;
+    var visible_end: usize = 0;
+    const page_end = view.pageEnd();
+    for (view.first_id..view.end()) |id| {
+        const text = view.lineAt(id) orelse continue;
+        const limit = view.toolBodyRowLimit(id);
+        const height = view.cachedRowHeight(id, width, limit) orelse blk: {
+            const measured = try transcriptLineHeight(view.allocator, view, id, text, width, limit);
+            view.cacheRowHeight(id, width, limit, measured);
+            break :blk measured;
+        };
+        total += height;
+        try view.scroll_rows.append(view.allocator, .{ .id = id, .end = total });
+        if (id < page_end) visible_end = total - if (id + 1 == page_end) @min(view.anchor_skip, height - 1) else 0;
+    }
+    if (view.pending.items.len > 0) total += try transcriptLineHeight(view.allocator, view, null, view.pending.items, width, null);
+    return ConversationView.Scrollbar.init(body_start + 1, width + 1, body_rows, total, if (view.isFollowing()) total else visible_end);
+}
+
+fn paintScrollbarRow(a: std.mem.Allocator, th: theme.Theme, text: []const u8, bar: ConversationView.Scrollbar, offset: usize) ![]const u8 {
+    const on_thumb = offset >= bar.thumb and offset < bar.thumb + bar.thumb_height;
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(a);
+    try row.appendSlice(a, text);
+    try row.appendNTimes(a, ' ', (bar.col - 1) -| terminal.visibleWidth(text));
+    try th.paint(&row, a, if (on_thumb) theme.Theme.accent else theme.Theme.border, if (on_thumb) "┃" else "│");
+    return row.toOwnedSlice(a);
 }
 
 /// Returns the oldest absolute line ID whose complete wrapped text fits within
@@ -95,37 +173,11 @@ pub fn topVisibleLineId(a: std.mem.Allocator, view: *const ConversationView, wid
         };
         pending = false;
         const text = if (line_id) |line| view.lineAt(line) orelse continue else view.pending.items;
-        if (line_id) |line| if (view.diffAt(line)) |diff| {
-            const height = diff.height(width);
-            if (used_rows + height > body_rows) break;
-            used_rows += height;
-            top_id = line;
-            continue;
-        };
-        if (line_id) |line| if (view.tableSourceAt(line)) |table_src| {
-            const rendered = try markdown.MarkdownStyler.renderTableAlloc(a, theme.Theme.init(.none), table_src, width);
-            defer a.free(rendered);
-            const height = 1 + std.mem.countScalar(u8, rendered, '\n');
-            if (used_rows + height > body_rows) break;
-            used_rows += height;
-            top_id = line;
-            continue;
-        };
-        const row_limit = if (line_id) |line| view.toolBodyRowLimit(line) else null;
-        const wrap_width = if (row_limit != null) ConversationView.toolBodyWidth(width) else @max(1, width);
-        const wrapped_full = try terminal.wrapAnsiAlloc(a, text, wrap_width);
-        defer a.free(wrapped_full);
-        var wrapped: []const u8 = wrapped_full;
-        if (row_limit) |limit| {
-            if (limit != std.math.maxInt(usize)) {
-                var prefix = std.mem.splitScalar(u8, wrapped, '\n');
-                for (0..limit) |_| _ = prefix.next();
-                if (prefix.index) |next| wrapped = wrapped[0 .. next - 1];
-            }
-        }
-        const wrapped_rows = 1 + std.mem.count(u8, wrapped, "\n");
-        if (used_rows + wrapped_rows > body_rows) break;
-        used_rows += wrapped_rows;
+        const limit = if (line_id) |line| view.toolBodyRowLimit(line) else null;
+        const height = try transcriptLineHeight(a, view, line_id, text, width, limit);
+        const skip = if (line_id != null and line_id.? + 1 == view.pageEnd()) @min(view.anchor_skip, height - 1) else 0;
+        if (used_rows + height - skip > body_rows) break;
+        used_rows += height - skip;
         if (line_id) |lid| top_id = lid;
     }
     return top_id;
@@ -147,6 +199,7 @@ pub fn renderFullscreenConversation(
     search_line: ?[]const u8,
     search_query: ?[]const u8,
     dialog_placement: DialogPlacement,
+    tasks: []const task_drawer.Item,
 ) !void {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
@@ -154,7 +207,10 @@ pub fn renderFullscreenConversation(
     const size = terminal.terminalSize(output);
     const rows = @max(1, @as(usize, size.row));
     const width = @as(usize, size.col) -| 1;
-    if (size.row != view.frame_size.row or size.col != view.frame_size.col) view.clearCopiedNotice();
+    if (size.row != view.frame_size.row or size.col != view.frame_size.col) {
+        view.clearCopiedNotice();
+        view.clearMouseGesture();
+    }
     if (view.copy_notice_until_ms != null) _ = view.expireCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds());
     try view.layoutTools(width);
     const display = try editor.displayText(width);
@@ -164,8 +220,9 @@ pub fn renderFullscreenConversation(
     const prompt = try prompt_layout.build(a, editor_text, display_cursor, width);
     const prompt_rows = prompt.rows.items.len;
 
+    const requested_task_rows = if (tasks.len > 0 and width > 0 and dialog.len == 0) view.tasks.preferred_rows else 0;
     const base_header_rows: usize = @intFromBool(rows >= 3);
-    const base_layout = fullscreenChromeLayout(rows, width, base_header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing(), prompt_rows);
+    const base_layout = fullscreenChromeLayout(rows, width, base_header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing(), prompt_rows, requested_task_rows);
     const pinned_user: ?ConversationView.PinnedUser = if (dialog.len == 0) blk: {
         const candidate = view.pinnedUserForPage() orelse break :blk null;
         const top_id = (try topVisibleLineId(a, view, width, base_layout.body_rows)) orelse break :blk null;
@@ -175,7 +232,7 @@ pub fn renderFullscreenConversation(
     const layout = if (header_rows == base_header_rows)
         base_layout
     else
-        fullscreenChromeLayout(rows, width, header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing(), prompt_rows);
+        fullscreenChromeLayout(rows, width, header_rows, dialog.len, footer.len, popup.len, queued.len, search_line != null, !view.isFollowing(), prompt_rows, requested_task_rows);
 
     const search_rows = layout.search_rows;
     const jump_latest_rows = layout.jump_latest_rows;
@@ -219,6 +276,8 @@ pub fn renderFullscreenConversation(
         kind: ?ConversationView.ToolRowKind,
     }) = .empty;
     const body_start_row = rows_out.items.len;
+    const scrollbar = if (dialog.len == 0) try layoutScrollbar(view, width, body_start_row, body_rows) else null;
+    if (scrollbar == null) view.scrollbar_grab = null;
     {
         var id = view.pageEnd();
         var pending = view.isFollowing() and view.pending.items.len > 0;
@@ -230,10 +289,11 @@ pub fn renderFullscreenConversation(
             pending = false;
             const text = if (line_id) |line| view.lineAt(line) orelse continue else view.pending.items;
             const tool_kind = if (line_id) |line| view.toolRowKind(line) else null;
+            const skip = if (line_id != null and line_id.? + 1 == view.pageEnd()) view.anchor_skip else 0;
             if (line_id) |line| if (view.diffAt(line)) |diff| {
                 const formatted = try diff_view.formatRow(a, th, diff, width);
                 var parts = std.mem.splitBackwardsScalar(u8, formatted, '\n');
-                var wrap_from_end: usize = 0;
+                var wrap_from_end = skipWrappedRows(&parts, formatted, skip);
                 while (body.items.len < body_rows) : (wrap_from_end += 1) {
                     var part = parts.next() orelse break;
                     if (search_query) |query| if (view.search_hit_row == line) {
@@ -250,7 +310,7 @@ pub fn renderFullscreenConversation(
             if (line_id) |line| if (view.tableSourceAt(line)) |table_src| {
                 const formatted = try markdown.MarkdownStyler.renderTableAlloc(a, th, table_src, width);
                 var parts = std.mem.splitBackwardsScalar(u8, formatted, '\n');
-                var wrap_from_end: usize = 0;
+                var wrap_from_end = skipWrappedRows(&parts, formatted, skip);
                 while (body.items.len < body_rows) : (wrap_from_end += 1) {
                     var part = parts.next() orelse break;
                     if (search_query) |query| if (view.search_hit_row == line) {
@@ -265,18 +325,10 @@ pub fn renderFullscreenConversation(
                 continue;
             };
             const row_limit = if (line_id) |line| view.toolBodyRowLimit(line) else null;
-            const wrap_width = if (row_limit != null) ConversationView.toolBodyWidth(width) else @max(1, width);
-            var wrapped = try terminal.wrapAnsiAlloc(a, text, wrap_width);
-            if (row_limit) |limit| {
-                if (limit != std.math.maxInt(usize)) {
-                    var prefix = std.mem.splitScalar(u8, wrapped, '\n');
-                    for (0..limit) |_| _ = prefix.next();
-                    if (prefix.index) |next| wrapped = wrapped[0 .. next - 1];
-                }
-            }
+            const wrapped = limitWrappedRows(try wrapTranscriptLine(a, text, width, row_limit), row_limit);
             var lines = std.mem.splitBackwardsScalar(u8, wrapped, '\n');
             const tool_gutter = row_limit != null and width >= 3;
-            var wrap_from_end: usize = 0;
+            var wrap_from_end = skipWrappedRows(&lines, wrapped, skip);
             while (body.items.len < body_rows) : (wrap_from_end += 1) {
                 const wrapped_line = lines.next() orelse break;
                 var rendered = if (tool_gutter) blk: {
@@ -363,6 +415,11 @@ pub fn renderFullscreenConversation(
             }
         }
     }
+    if (scrollbar) |bar| {
+        for (rows_out.items[body_start_row..][0..body_rows], 0..) |*row, offset| {
+            row.* = try paintScrollbarRow(a, th, row.*, bar, offset);
+        }
+    }
     if (search_rows > 0) try appendFullscreenRow(&rows_out, a, search_line.?, width);
     if (search_rows == 0 and jump_latest_rows > 0 and width > 0) {
         var button: std.ArrayList(u8) = .empty;
@@ -405,6 +462,13 @@ pub fn renderFullscreenConversation(
         else
             line.items, width);
     }
+    const tasks_frame: ?task_drawer.Drawer.Frame = if (layout.task_rows > 0) .{
+        .top = rows_out.items.len + 1,
+        .rows = layout.task_rows,
+        .max_rows = layout.max_task_rows,
+        .item_count = tasks.len,
+    } else null;
+    try task_drawer.appendRows(&rows_out, a, th, tasks, layout.task_rows, view.tasks.scroll, width);
     if (footer.len > 0) {
         const indices: []const usize = switch (chrome_rows) {
             4 => &.{ 0, 1, 2, 3 },
@@ -429,7 +493,9 @@ pub fn renderFullscreenConversation(
     view.hit_rows.clearRetainingCapacity();
     view.hit_rows.appendSliceAssumeCapacity(hit_rows);
     view.frame_size = size;
+    view.scrollbar = scrollbar;
     view.dialog_frame = dialog_frame;
+    view.tasks.paintFrame(tasks_frame, tasks.len);
     view.prompt_frame.clear();
     view.prompt_frame.first_visible = first_visible;
     if (clickable_prompt) {
