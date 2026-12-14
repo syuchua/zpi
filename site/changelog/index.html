@@ -50,8 +50,20 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.5.3 — Provider Retries &amp; Prompt Editing</h2>
+          <h2>v0.5.4 — Live TUI Controls &amp; Context Usage</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li>Drag and reorder tasks in the fullscreen task drawer, and scroll through conversation history with the scrollbar or mouse wheel.</li>
+          <li>Queue follow-up messages while a response is streaming, inspect pending items, and recall them to edit.</li>
+          <li>Toggle full-access mode from the TUI with <code>/full-access</code>, with the active state visible in the interface.</li>
+          <li>Refresh footer context usage from session statistics rather than per-request token totals.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.5.3 — Provider Retries &amp; Prompt Editing</h2>
         </div>
         <ul>
           <li>Provider requests retry more transient failures, and the interactive status shows the retry count and delay.</li>
