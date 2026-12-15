@@ -2765,27 +2765,7 @@ fn readPromptLine(
                                 dirty = true;
                                 continue;
                             }
-                            const previous_page_end = view.pageEnd();
-                            if (view.handleScrollKey(fin, params)) {
-                                if (shouldLoadOlderHistory(fin, params, previous_page_end, view.pageEnd(), view.first_id, view.body_height)) {
-                                    if (submit.load_older_history) |load| {
-                                        _ = load(submit.context, view) catch {
-                                            view.showNotice("Could not load older history", std.Io.Timestamp.now(io, .awake).toMilliseconds());
-                                        };
-                                    }
-                                } else if (shouldLoadNewerHistory(fin, params, view.isFollowing())) {
-                                    if (submit.load_newer_history) |load| {
-                                        _ = load(submit.context, view) catch {
-                                            view.showNotice("Could not load newer history", std.Io.Timestamp.now(io, .awake).toMilliseconds());
-                                        };
-                                    }
-                                } else if (isLatestHistoryKey(fin, params)) {
-                                    if (submit.render_latest_history) |render_latest| {
-                                        _ = render_latest(submit.context, view) catch {
-                                            view.showNotice("Could not render latest history", std.Io.Timestamp.now(io, .awake).toMilliseconds());
-                                        };
-                                    }
-                                }
+                            if (handleIdleScrollKey(view, fin, params, submit, io)) {
                                 dirty = true;
                                 continue;
                             }
@@ -3416,31 +3396,9 @@ const LiveScreen = struct {
             defer self.mutex.unlock(self.io);
             const event = mouse.Event.parse(final, params) orelse {
                 view.clearMouseGesture();
-                const previous_page_end = view.pageEnd();
-                const handled = view.handleScrollKey(final, params);
-                if (handled and shouldLoadOlderHistory(final, params, previous_page_end, view.pageEnd(), view.first_id, view.body_height)) {
-                    if (submit.load_older_history) |load| {
-                        _ = load(submit.context, view) catch {
-                            view.showNotice("Could not load older history", std.Io.Timestamp.now(self.io, .awake).toMilliseconds());
-                            return true;
-                        };
-                    }
-                } else if (handled and shouldLoadNewerHistory(final, params, view.isFollowing())) {
-                    if (submit.load_newer_history) |load| {
-                        _ = load(submit.context, view) catch {
-                            view.showNotice("Could not load newer history", std.Io.Timestamp.now(self.io, .awake).toMilliseconds());
-                            return true;
-                        };
-                    }
-                } else if (handled and isLatestHistoryKey(final, params)) {
-                    if (submit.render_latest_history) |render_latest| {
-                        _ = render_latest(submit.context, view) catch {
-                            view.showNotice("Could not render latest history", std.Io.Timestamp.now(self.io, .awake).toMilliseconds());
-                            return true;
-                        };
-                    }
-                }
-                return handled;
+                // The worker owns the store while streaming. Replaying it here
+                // would discard output that has not been persisted yet.
+                return view.handleScrollKey(final, params);
             };
             const size = terminalSize(self.output);
             if (try placePromptCursor(editor, view, size, event)) return true;
@@ -3958,6 +3916,26 @@ fn updatePendingLine(pending: *std.ArrayList(u8), a: std.mem.Allocator, chunk: [
     try pending.appendSlice(a, chunk);
 }
 
+fn handleIdleScrollKey(view: *ConversationView, final: u8, params: []const u8, submit: Submit, io: std.Io) bool {
+    const previous_page_end = view.pageEnd();
+    if (!view.handleScrollKey(final, params)) return false;
+    const load = if (shouldLoadOlderHistory(final, params, previous_page_end, view.pageEnd(), view.first_id, view.body_height))
+        submit.load_older_history
+    else if (shouldLoadNewerHistory(final, params, view.isFollowing()))
+        submit.load_newer_history
+    else if (isLatestHistoryKey(final, params))
+        submit.render_latest_history
+    else
+        null;
+    if (load) |callback| {
+        _ = callback(submit.context, view) catch {
+            view.showNotice("Could not load conversation history", std.Io.Timestamp.now(io, .awake).toMilliseconds());
+            return true;
+        };
+    }
+    return true;
+}
+
 fn shouldLoadOlderHistory(
     final: u8,
     params: []const u8,
@@ -4025,6 +4003,7 @@ test "page-up invokes older history loader after reaching the loaded head" {
         .context = &callback,
         .run = noop,
         .load_older_history = CallbackState.run,
+        .render_latest_history = CallbackState.run,
     };
     var editor: EditorState = .{ .allocator = a };
     defer editor.deinit();
@@ -4033,8 +4012,13 @@ test "page-up invokes older history loader after reaching the loaded head" {
     var followups: Followups = .{};
     defer followups.deinit(a);
 
-    while (callback.calls == 0) {
-        _ = try screen.handleScrollKey('~', "5", submit, &editor, &popup, false, &followups);
+    try std.testing.expect(try screen.handleScrollKey('~', "5", submit, &editor, &popup, false, &followups));
+    try std.testing.expect(try screen.handleScrollKey('F', "", submit, &editor, &popup, false, &followups));
+    try std.testing.expect(view.isFollowing());
+    try std.testing.expectEqual(@as(usize, 0), callback.calls);
+    for (0..5) |_| {
+        try std.testing.expect(handleIdleScrollKey(&view, '~', "5", submit, std.testing.io));
+        if (callback.calls != 0) break;
     }
     try std.testing.expectEqual(@as(usize, 1), callback.calls);
 }

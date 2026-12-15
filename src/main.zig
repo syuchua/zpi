@@ -2475,10 +2475,9 @@ const CliAdapter = struct {
 
     fn renderLatestHistoryErased(context: *anyopaque, view: *tui.ConversationView) anyerror!bool {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
+        // Live turns append to the visible tail after the last history render.
+        if (self.history_render_end >= self.history_total_count) return false;
         const total = try self.currentHistoryCount();
-        const already_latest = self.history_pagination_initialized and
-            self.history_render_end >= total and self.history_render_start >= total -| self.history_page_size;
-        if (already_latest) return false;
         self.history_total_count = total;
         self.history_render_end = self.history_total_count;
         self.history_render_start = self.history_render_end -| self.history_page_size;
@@ -2491,6 +2490,7 @@ const CliAdapter = struct {
 
     fn renderAllHistoryErased(context: *anyopaque, view: *tui.ConversationView) anyerror!bool {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
+        if (self.history_render_start == 0 and self.history_render_end >= self.history_total_count) return false;
         self.history_total_count = try self.currentHistoryCount();
         self.history_render_start = 0;
         self.history_render_end = self.history_total_count;
