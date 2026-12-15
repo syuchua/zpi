@@ -85,7 +85,8 @@ test "stream decoder assembles tool arguments and preserves terminal ordering" {
     try std.testing.expectEqual(@as(usize, 1), capture.finishes);
     try std.testing.expectEqualStrings("{\"n\":7}", capture.fragments.items);
     try std.testing.expectEqual(@as(usize, 0), capture.fragments_before_start);
-    try std.testing.expectError(error.StreamAlreadyDone, decoder.feed("[DONE]"));
+    // Trailing framing after the terminal event is ignored, never an error.
+    try decoder.feed("[DONE]");
 }
 
 test "malformed tool-call arguments are marked for rejection, never decoded as empty objects" {

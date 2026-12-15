@@ -384,7 +384,9 @@ pub const Decoder = struct {
     }
     pub fn feed(self: *Decoder, data: []const u8) !void {
         if (self.failed) return error.DecoderFailed;
-        if (self.done) return error.StreamAlreadyDone;
+        // A finished stream is terminal. Ignore trailing events that proxies or
+        // gateways emit after the terminal event.
+        if (self.done) return;
         errdefer self.failed = true;
         if (self.total_bytes > 16 * 1024 * 1024 or data.len > 16 * 1024 * 1024 - self.total_bytes) return error.ResponseTooLarge;
         self.total_bytes += data.len;

@@ -205,6 +205,18 @@ test "responses decoder streams thinking, text, function_call deltas, usage, and
     try std.testing.expectEqual(@as(usize, 1), capture.finishes);
 }
 
+test "responses decoder ignores trailing events after a terminal completion" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai_responses.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try decoder.feed("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}");
+    // Gateways may flush trailing metadata after response.completed.
+    try decoder.feed("{\"type\":\"response.metadata\",\"extra_fields\":{}}");
+    try std.testing.expectEqual(@as(usize, 1), capture.finishes);
+    try std.testing.expectEqual(model.StopReason.stop, capture.reason.?);
+}
+
 test "responses decoder rejects unfinished or malformed tool calls and maps incomplete max_output_tokens" {
     {
         var capture: Capture = .{};

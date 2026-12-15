@@ -494,7 +494,10 @@ pub const Decoder = struct {
             self.failed = true;
             return error.TruncatedStream;
         }
-        if (self.done) return error.StreamAlreadyDone;
+        // A completed response is terminal. Proxies and gateways may still emit
+        // trailing events after `response.completed`; ignore them instead of
+        // poisoning the turn with StreamAlreadyDone.
+        if (self.done) return;
         errdefer self.failed = true;
         if (self.total_bytes > 16 * 1024 * 1024 or data.len > 16 * 1024 * 1024 - self.total_bytes) return error.ResponseTooLarge;
         self.total_bytes += data.len;

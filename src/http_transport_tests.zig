@@ -52,6 +52,8 @@ test "shared retry hints cover transport failures and transient HTTP statuses" {
     try std.testing.expect(!http_transport.retryHint(error.HttpRequestFailed, .not_implemented, null).retryable);
     try std.testing.expect(http_transport.retryHint(error.HttpChunkInvalid, null, null).retryable);
     try std.testing.expect(http_transport.retryHint(error.ReadFailed, null, null).retryable);
+    // A malformed/incomplete provider SSE event is transient and retryable.
+    try std.testing.expect(http_transport.retryHint(error.InvalidResponse, null, null).retryable);
 
     // HTTP 400 body classification detects context overflow and transient overload without retaining body.
     const ctx_flags = http_transport.classifyErrorBody("{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"This model's maximum context length is 128000 tokens\"}}");

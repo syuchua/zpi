@@ -164,6 +164,10 @@ pub fn retryHintWithFlags(err: anyerror, status: ?std.http.Status, retry_after_m
         error.IncompleteStream,
         error.IncompleteToolCall,
         error.StreamTruncated,
+        // A malformed/incomplete provider SSE event is treated as transient:
+        // gateways occasionally truncate a chunk or emit a partial item, and a
+        // fresh request usually succeeds.
+        error.InvalidResponse,
         error.EndOfStream,
         error.UnexpectedEndOfStream,
         error.ResponseReadFailed,
