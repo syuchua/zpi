@@ -931,6 +931,11 @@ def main() -> None:
                 pos = read_until(b"\x1b[36m>\x1b[0m ")
                 pos = read_until(b"\x1b[?2026l", pos)
                 os.write(master, b"/auth\n")
+                # /auth now opens the provider-authentication drawer. Select
+                # its first item to inspect configured providers.
+                pos = read_until(b"Provider authentication", pos)
+                pos = read_until(b"\x1b[?2026l", pos)
+                os.write(master, b"\r")
                 pos = read_until(b"Providers (presence only", pos)
                 pos = read_until(b"\x1b[?2026l", pos)
                 os.write(master, b"/logout openrouter\n")

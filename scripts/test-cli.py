@@ -1821,7 +1821,7 @@ def terminal_editor_check(common, environment, root):
         hint_end = read_until(b'/hotkeys', p)
         assert b'/help' in transcript[p:hint_end + 32], bytes(transcript[p:])
         os.write(master, b'e\t\n')
-        p = read_prompt(read_until(b'Tab completes /commands and @paths', p))
+        p = read_prompt(read_until(b'Type / to browse commands', p))
 
         # 2. Left-arrow cursor editing
         os.write(master, b'hello world\x1b[D\x1b[D\x1b[D\x1b[D\x1b[Dzig \n')
@@ -2449,7 +2449,7 @@ def check_queued_followup_editing(root, environment, server):
         expect(b'[queued 2] queued-beta', start)
         start = len(transcript)
         os.write(master, b'/thi')
-        expect(b'Set thinking level', start)
+        expect(b'Choose a thinking level', start)
         os.write(master, b'\tlow\r')
         expect(b'[queued 3] /thinking low', start)
         assert server.queue_requests == ['queue-slow'], server.queue_requests
@@ -2523,6 +2523,9 @@ def check_queued_followup_editing(root, environment, server):
 
         start = len(transcript)
         os.write(master, b'/full-access\n')
+        expect(b'Confirm Full Access', start)
+        expect(b'Enable Full Access', start)
+        os.write(master, b'\x1b[B\r')
         expect(b'FULL ACCESS enabled', start)
         expect(b'Full access', start)
 
@@ -2702,10 +2705,12 @@ def check_tui_components(root, environment, server):
         expect(b'\x1b[?2004h', verified)
         assert len(server.shell_context_requests) == 1, server.failures
 
-        # A partial slash query has a selected match; Enter dispatches it.
+        # Enter completes a partial command. A second Enter runs it.
         command_mark = len(transcript)
         os.write(master, b'/ho\n')
-        expect(b'Keyboard shortcuts', command_mark)
+        completed = expect(b'\x1b[36m>\x1b[0m /hotkeys ', command_mark)
+        os.write(master, b'\r')
+        expect(b'Keyboard shortcuts', completed)
         dialog_close = len(transcript)
         os.write(master, b'q')
         expect(b'\x1b[36m>\x1b[0m ', dialog_close)
@@ -2799,6 +2804,8 @@ def check_tui_components(root, environment, server):
         expect(b'Usage, Cache & Cost', cost_mark)
         ctx_mark = len(transcript)
         os.write(master, b'/context\n')
+        expect(b'Context overview', ctx_mark)
+        os.write(master, b'overview\r')
         expect(b'Context Breakdown', ctx_mark)
 
         if sys.platform.startswith('linux'):
@@ -3455,15 +3462,18 @@ def check_v042_tui_ux(root, environment, server):
         m = len(transcript)
         os.write(master, b'tool-dots\n')
         expect(b'tool dots complete', m)
+        expect(b'\x1b]7501;state=idle:app=zpi\x1b\\', m)
         assert ok_dot in transcript[m:], ('missing green ok dot', bytes(transcript[m:]))
         assert err_dot in transcript[m:], ('missing red err dot', bytes(transcript[m:]))
 
         # 2. /theme list & /theme nord --save
         t = len(transcript)
         os.write(master, b'/theme\n')
-        expect(b'amber', t)
-        expect(b'catppuccin', t)
+        expect(b'Amber', t)
+        expect(b'Catppuccin', t)
         ts = len(transcript)
+        os.write(master, b'\x1b')
+        expect(b'\x1b[?2004l', ts)
         os.write(master, b'/theme nord --save\n')
         expect(b'nord', ts)
 
@@ -3711,6 +3721,8 @@ def check_v044_modal_and_external_path(root, environment, server):
             # /sandbox lists the granted directory; /sandbox remove --save removes it.
             s1 = len(transcript)
             os.write(master, b'/sandbox\n')
+            expect(b'Show sandbox status', s1)
+            os.write(master, b'status\r')
             expect(outside_canon.encode(), s1)
 
             s2 = len(transcript)
@@ -3722,6 +3734,8 @@ def check_v044_modal_and_external_path(root, environment, server):
         # 3. /settings prints active resolved settings & Ctrl-L triggers full redraw cleanly.
         st = len(transcript)
         os.write(master, b'/settings\n')
+        expect(b'General settings', st)
+        os.write(master, b'\r')
         expect(b'Settings', st)
         expect(b'Subagent isolation:', st)
 
@@ -5374,6 +5388,9 @@ def main():
                            if k not in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_MODEL', 'ZPI_MODELS_FILE',
                                         'PI_CODING_AGENT_SESSION_DIR', 'PI_CODING_AGENT_DIR', 'TMUX', 'ZPI_PROGRAM_STATUS')
                            and not k.startswith('HERDR_')}
+            # PTY fixtures check styled prompts. Plain mode has its own NO_COLOR test.
+            environment.pop('NO_COLOR', None)
+            environment['TERM'] = 'xterm-256color'
             environment['HOME'] = str(root)
             environment['ZPI_TEST_HEADER_TOKEN'] = 'header-secret'
             environment['ZPI_TEST_KEY_PART'] = 'key'
