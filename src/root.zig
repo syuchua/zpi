@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const perf_trace = @import("perf_trace.zig");
 pub const VERSION = @import("version").VERSION;
 pub const RELEASE_NOTES = @embedFile("release_notes");
 pub const sse = @import("sse");

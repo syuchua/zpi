@@ -1,6 +1,18 @@
 //! Slash-command parsing helpers and plain-text help catalog extracted from `tui.zig`.
 const std = @import("std");
 
+pub fn clearsLocalCommandOutput(text: []const u8) bool {
+    if (text.len == 0 or text[0] != '/') return false;
+    const command = text[0 .. std.mem.indexOfAny(u8, text, " \t\r\n") orelse text.len];
+    inline for (.{
+        "/auth",    "/security", "/full-access", "/sandbox", "/settings", "/plugins", "/mcp", "/jobs", "/session", "/cost", "/stats",
+        "/context", "/todo",     "/plan",
+    }) |transient| {
+        if (std.mem.eql(u8, command, transient)) return true;
+    }
+    return false;
+}
+
 pub const plain_hotkeys_text =
     "Keyboard shortcuts\n" ++
     "Enter     Submit prompt (or queue follow-up while busy)\n" ++
@@ -10,7 +22,8 @@ pub const plain_hotkeys_text =
     "Up/Down   Navigate history or lines\n" ++
     "Left/Right Move cursor (Ctrl-A/E home/end)\n" ++
     "Ctrl-W/U/K Delete word / to start / to end\n" ++
-    "Tab       Complete /command or @path (@git:diff, @git:staged)\n" ++
+    "Type /    Browse slash commands; Enter accepts suggestion, then runs it\n" ++
+    "Tab       Complete command or @path (@git:diff, @git:staged)\n" ++
     "Alt+Enter Insert newline (or trailing \\)\n" ++
     "Alt+Up    Edit queued follow-up messages\n" ++
     "Ctrl-F    Search transcript (/search, or Esc on an empty prompt)\n" ++
@@ -19,14 +32,19 @@ pub const plain_hotkeys_text =
     "/model    Fuzzy model picker (or /model [provider/id] | --list)\n" ++
     "/login    Interactive OAuth/provider login (/login [provider])\n" ++
     "/logout   Remove stored OAuth login (/logout [provider])\n" ++
-    "/auth     Show provider credential & OAuth status\n" ++
-    "/thinking Show or set thinking level (/thinking [off|minimal|low|medium|high|xhigh|max])\n" ++
+    "/auth     Provider status, login, and logout actions\n" ++
+    "/security Security policy, sandbox options, and confirmed Full Access\n" ++
+    "/full-access Enable unrestricted access after confirmation\n" ++
+    "/thinking Choose a level or set /thinking [off|minimal|low|medium|high|xhigh|max]\n" ++
+    "/theme    Choose a palette or use /theme <name> [--save]\n" ++
     "/tree     Branch picker (/ filter, p prefill user msg, s summarize, Enter switch)\n" ++
     "/new      Start a fresh session\n" ++
     "/compact  Summarize older context (/compact [focus])\n" ++
     "/goal     Autonomous goal loop (/goal [--max-iterations N] [--verify CMD] <objective> | status)\n" ++
-    "/plan     Toggle read-only Plan Mode (/plan [on|off|toggle|status])\n" ++
+    "/plan     Open Plan Mode actions or use /plan [on|off|toggle|status]\n" ++
     "/todo     Show current session task list\n" ++
+    "/context  Context overview and mode menu (/context mode <auto|on|off>)\n" ++
+    "/settings Open a drawer for general, authentication, plugin, and security status\n" ++
     "/diff     Show workspace git diff (/diff [--staged|--stat])\n" ++
     "/export   Export full uncompacted session to Markdown (/export [path.md])\n" ++
     "/history  Show full uncompacted session history (/history [N|full|compact])\n" ++
@@ -50,4 +68,15 @@ test "matchSlashCommand parses bare commands and arguments without prefix collis
     try std.testing.expectEqualStrings("", matchSlashCommand("/plan", "/plan").?);
     try std.testing.expectEqualStrings("on", matchSlashCommand("/plan  on ", "/plan").?);
     try std.testing.expect(matchSlashCommand("/planner", "/plan") == null);
+}
+
+test "short local status commands clear their transcript output while durable commands remain" {
+    try std.testing.expect(clearsLocalCommandOutput("/plugins"));
+    try std.testing.expect(clearsLocalCommandOutput("/sandbox status"));
+    try std.testing.expect(clearsLocalCommandOutput("/full-access"));
+    try std.testing.expect(!clearsLocalCommandOutput("/my-plugin-command"));
+    try std.testing.expect(!clearsLocalCommandOutput("/model"));
+    try std.testing.expect(!clearsLocalCommandOutput("/theme nord"));
+    try std.testing.expect(!clearsLocalCommandOutput("/history full"));
+    try std.testing.expect(!clearsLocalCommandOutput("Explain this code"));
 }

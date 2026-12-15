@@ -9,6 +9,8 @@ pub const approval_util = @import("tui/approval.zig");
 pub const commands_util = @import("tui/commands.zig");
 const fullscreen_render = @import("tui/fullscreen_render.zig");
 const pickers = @import("tui/pickers.zig");
+const command_palette = @import("tui/command_palette.zig");
+const prompt_overlay = @import("tui/components/prompt_overlay.zig");
 pub const terminal = @import("tui/terminal.zig");
 pub const theme = @import("tui/theme.zig");
 pub const renderer = @import("tui/renderer.zig");
@@ -100,6 +102,7 @@ fn reportTurnError(io: std.Io, view: ?*ConversationView, colored: bool, err: any
 
 test {
     _ = mouse;
+    _ = mouse_interaction;
     _ = components.text_selection;
 }
 
@@ -111,86 +114,14 @@ const appendPinnedUserRow = fullscreen_render.appendPinnedUserRow;
 const appendFullscreenRow = fullscreen_render.appendFullscreenRow;
 const appendToolPanelRow = fullscreen_render.appendToolPanelRow;
 
-fn mouseMatchesFrame(view: *const ConversationView, current: std.posix.winsize, event: mouse.Event) bool {
-    return current.row == view.frame_size.row and current.col == view.frame_size.col and
-        event.row <= current.row and event.col <= current.col;
-}
-
-fn placePromptCursor(editor: *EditorState, view: *ConversationView, size: std.posix.winsize, event: mouse.Event) !bool {
-    if (event.kind != .left or !mouseMatchesFrame(view, size, event)) return false;
-    const row = view.prompt_frame.rowAt(event.row) orelse return false;
-    const width = @as(usize, size.col) -| 1;
-    const display = try editor.displayText(width);
-    defer display.deinit(editor.allocator);
-    if (!std.mem.eql(u8, display.text, view.prompt_frame.text.items)) return false;
-    const offset = row.offsetAt(display.text, width, event.col -| 1);
-    editor.cursor = display.sourceOffset(offset);
-    editor.resetCompletionTrack();
-    view.clearMouseGesture();
-    view.clearCopiedNotice();
-    return true;
-}
-
-fn handleDrawerMouse(view: *ConversationView, painter: *const renderer.FullscreenRenderer, size: std.posix.winsize, event: mouse.Event) bool {
-    if (painter.needsFullPaint() or !mouseMatchesFrame(view, size, event)) {
-        view.tasks.drag_bottom = null;
-        return false;
-    }
-    if (!view.tasks.handleMouse(event)) return false;
-    view.clearMouseGesture();
-    return true;
-}
-
-const TranscriptMouse = union(enum) { other, handled, copy: []u8 };
-
-/// Handle scrollbar and selection gestures against the last painted frame.
-/// Return owned bytes so the caller can copy outside the live screen mutex.
-fn handleTranscriptMouse(view: *ConversationView, painter: *renderer.FullscreenRenderer, size: std.posix.winsize, event: mouse.Event, allocator: std.mem.Allocator) !TranscriptMouse {
-    if (painter.paintedRows() != view.hit_rows.items.len or painter.needsFullPaint() or !mouseMatchesFrame(view, size, event)) {
-        view.clearMouseGesture();
-        return .handled;
-    }
-    switch (event.kind) {
-        .left => if (view.pressScrollbar(event.row, event.col)) return .handled,
-        .left_motion, .left_release => if (view.scrollbar_grab != null) {
-            _ = view.dragScrollbar(event.row);
-            if (event.kind == .left_release) view.scrollbar_grab = null;
-            return .handled;
-        },
-        .wheel_up, .wheel_down => view.clearMouseGesture(),
-        .ignored => {},
-    }
-    const point: components.text_selection.Point = .{ .row = event.row, .col = event.col };
-    switch (event.kind) {
-        .left => {
-            view.clearCopiedNotice();
-            if (event.row == 0 or event.row > view.hit_rows.items.len) return .other;
-            view.mouse_gesture = null;
-            const hit = view.hit_rows.items[event.row - 1] orelse return .other;
-            const on_text = hit.selectable and event.col > hit.prefix and event.col <= hit.width;
-            if (!on_text and view.toolAtRow(event.row) == null) return .other;
-            view.mouse_gesture = .{ .anchor = point, .focus = point, .selectable = on_text };
-        },
-        .left_motion => {
-            if (view.mouse_gesture) |*gesture| {
-                gesture.move(point);
-            } else return .other;
-        },
-        .left_release => {
-            var gesture = view.mouse_gesture orelse return .handled;
-            view.mouse_gesture = null;
-            gesture.move(point);
-            if (!gesture.moved) {
-                if (view.toolAtRow(event.row)) |id| try view.toggleToolExpanded(id);
-            } else if (gesture.range()) |selection| {
-                if (try selection.copyAlloc(allocator, view.hit_rows.items, painter.rows.items)) |text| return .{ .copy = text };
-            }
-        },
-        .wheel_up, .wheel_down => return .other,
-        .ignored => {},
-    }
-    return .handled;
-}
+const mouse_interaction = @import("tui/mouse_interaction.zig");
+const TranscriptMouse = mouse_interaction.TranscriptMouse;
+const mouseMatchesFrame = mouse_interaction.mouseMatchesFrame;
+const placePromptCursor = mouse_interaction.placePromptCursor;
+const handleDrawerMouse = mouse_interaction.handleDrawerMouse;
+const handleTranscriptMouse = mouse_interaction.handleTranscriptMouse;
+const cancelTranscriptGesture = mouse_interaction.cancelTranscriptGesture;
+const navigateWithMouse = mouse_interaction.navigateWithMouse;
 
 fn copyTextSelection(submit: Submit, screen: ScreenIo, text: []u8) !bool {
     defer submit.allocator.free(text);
@@ -207,31 +138,6 @@ fn copyTextSelection(submit: Submit, screen: ScreenIo, text: []u8) !bool {
         });
         return false;
     };
-    return true;
-}
-
-/// Return whether canceling a gesture requires repainting its highlight.
-fn cancelTranscriptGesture(view: ?*ConversationView) bool {
-    const conversation = view orelse return false;
-    if (conversation.mouse_gesture == null) return false;
-    conversation.clearMouseGesture();
-    return true;
-}
-
-fn navigateWithMouse(view: *ConversationView, event: mouse.Event) bool {
-    switch (event.kind) {
-        .wheel_up => view.scrollUp(3),
-        .wheel_down => view.scrollDown(3),
-        .left_motion, .left_release => return false,
-        .left => {
-            if (view.jump_latest_row > 0 and event.row == view.jump_latest_row) {
-                view.followLatest();
-            } else if (view.pinned_header_rows > 0 and event.row <= view.pinned_header_rows) {
-                view.jumpToUserRow(view.pinned_hit_row orelse return false);
-            } else return false;
-        },
-        .ignored => return false,
-    }
     return true;
 }
 
@@ -253,8 +159,7 @@ test {
 }
 pub const writeText = terminal.writeSafeText;
 
-pub const max_prompt_bytes: usize = 64 * 1024;
-const max_history_entries: usize = 200;
+const max_prompt_bytes = editor_module.max_prompt_bytes;
 const max_queued_followups: usize = 32;
 
 fn isBangMode(text: []const u8) bool {
@@ -411,6 +316,10 @@ pub const Submit = struct {
     copy_selection: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     render_initial_history: ?*const fn (*anyopaque) anyerror!bool = null,
     render_fullscreen_history: ?*const fn (*anyopaque, *ConversationView) anyerror!bool = null,
+    load_older_history: ?*const fn (*anyopaque, *ConversationView) anyerror!bool = null,
+    load_newer_history: ?*const fn (*anyopaque, *ConversationView) anyerror!bool = null,
+    render_latest_history: ?*const fn (*anyopaque, *ConversationView) anyerror!bool = null,
+    render_all_history: ?*const fn (*anyopaque, *ConversationView) anyerror!bool = null,
     jobs_info: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     detach_bash: ?*const fn (*anyopaque) bool = null,
     set_theme: ?*const fn (*anyopaque, theme.Preset, bool) anyerror!?[]u8 = null,
@@ -423,6 +332,10 @@ pub const Submit = struct {
     goal_info: ?*const fn (*anyopaque) anyerror!void = null,
     rewind: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     plan_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    plan_mode_active: bool = false,
+    thinking_level: []const u8 = "off",
+    context_mode: []const u8 = "auto",
+    sandbox_mode: []const u8 = "off",
     todo_cmd: ?*const fn (*anyopaque) anyerror!void = null,
     /// Returns a snapshot owned by the supplied frame arena.
     task_items: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![]const TaskItem = null,
@@ -494,25 +407,6 @@ fn copyLastReply(submit: Submit, screen: ScreenIo) !void {
     });
     try screen.writeStderr("Copied last assistant reply to clipboard.\n");
 }
-
-const History = struct {
-    allocator: std.mem.Allocator,
-    items: std.ArrayList([]u8) = .empty,
-
-    fn deinit(self: *History) void {
-        for (self.items.items) |entry| self.allocator.free(entry);
-        self.items.deinit(self.allocator);
-    }
-
-    fn push(self: *History, text: []const u8) !void {
-        if (text.len == 0) return;
-        if (self.items.items.len > 0 and std.mem.eql(u8, self.items.items[self.items.items.len - 1], text)) return;
-        if (self.items.items.len >= max_history_entries) {
-            self.allocator.free(self.items.orderedRemove(0));
-        }
-        try self.items.append(self.allocator, try self.allocator.dupe(u8, text));
-    }
-};
 
 fn containsToolName(items: []const []const u8, target: []const u8) bool {
     for (items) |item| {
@@ -938,6 +832,29 @@ pub fn run(io: std.Io, options: Submit) !void {
 
         const text = std.mem.trim(u8, raw, " \t\r\n");
         if (text.len == 0) continue;
+        const transient_output_start: ?usize = if (submit.fullscreen and submit.conversation_view != null and commands_util.clearsLocalCommandOutput(text)) blk: {
+            _ = submit.conversation_view.?.clearTransientOutput(std.Io.Timestamp.now(io, .awake).toMilliseconds());
+            try submit.conversation_view.?.flush();
+            break :blk submit.conversation_view.?.end();
+        } else null;
+        defer if (transient_output_start) |start| {
+            const view = submit.conversation_view.?;
+            if (view.end() > start or view.pending.items.len > 0) {
+                var command_failed = std.mem.startsWith(u8, view.pending.items, "zpi:");
+                var row = start;
+                while (!command_failed and row < view.end()) : (row += 1) {
+                    if (view.lineAt(row)) |line| command_failed = std.mem.startsWith(u8, line, "zpi:");
+                }
+                if (command_failed) {
+                    view.showNotice("Command failed", std.Io.Timestamp.now(io, .awake).toMilliseconds());
+                } else {
+                    view.flush() catch {};
+                    const now = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+                    view.armTransientOutput(start, now, 4500);
+                    view.showNotice("Command output clears in 4s", now);
+                }
+            }
+        };
         var image_prompt = ImagePrompt{ .text = text };
         defer image_prompt.deinit(submit.allocator);
         if (!is_bg_wakeup and pasted_images.containsAttachment(text)) {
@@ -1211,13 +1128,28 @@ pub fn run(io: std.Io, options: Submit) !void {
             continue;
         }
         if (std.mem.eql(u8, text, "/thinking") or std.mem.startsWith(u8, text, "/thinking ")) {
-            const arg = if (text.len > "/thinking".len) std.mem.trim(u8, text["/thinking".len..], " \t") else "";
+            var arg = if (text.len > "/thinking".len) std.mem.trim(u8, text["/thinking".len..], " \t") else "";
             if (submit.set_thinking) |run_thinking| {
+                if (arg.len == 0 and color) {
+                    tc.invalidate();
+                    const picked = command_palette.selectMenuActive(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Thinking level", &command_palette.thinking, th, command_palette.indexForId(&command_palette.thinking, submit.thinking_level), submit.fullscreen) catch |err| switch (err) {
+                        error.Canceled => {
+                            queue.start = queue.end;
+                            continue;
+                        },
+                        else => return err,
+                    } orelse continue;
+                    if (queue.eof) return;
+                    arg = picked;
+                }
+                var applied = true;
                 run_thinking(submit.context, arg) catch |err| {
+                    applied = false;
                     var msg: [256]u8 = undefined;
                     const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
                     try tc.writeStderr(line);
                 };
+                if (applied and arg.len > 0) submit.thinking_level = arg;
             } else {
                 try tc.writeStderr("zpi: /thinking unavailable\n");
             }
@@ -1309,14 +1241,38 @@ pub fn run(io: std.Io, options: Submit) !void {
             continue;
         }
         if (std.mem.eql(u8, text, "/plan") or std.mem.startsWith(u8, text, "/plan ")) {
-            const arg = if (text.len > "/plan".len) std.mem.trim(u8, text["/plan".len..], " \t") else "";
+            var arg = if (text.len > "/plan".len) std.mem.trim(u8, text["/plan".len..], " \t") else "";
             if (submit.plan_cmd) |run_plan| {
+                if (arg.len == 0 and color) {
+                    tc.invalidate();
+                    const active_id = if (submit.plan_mode_active) "on" else "off";
+                    const picked = command_palette.selectMenuActive(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Plan Mode", &command_palette.plan, th, command_palette.indexForId(&command_palette.plan, active_id), submit.fullscreen) catch |err| switch (err) {
+                        error.Canceled => {
+                            queue.start = queue.end;
+                            continue;
+                        },
+                        else => return err,
+                    } orelse continue;
+                    if (queue.eof) return;
+                    arg = picked;
+                }
                 tc.invalidate();
+                var applied = true;
                 run_plan(submit.context, arg) catch |err| {
+                    applied = false;
                     var msg: [256]u8 = undefined;
                     const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
                     try tc.writeStderr(line);
                 };
+                if (applied) {
+                    if (std.mem.eql(u8, arg, "on")) {
+                        submit.plan_mode_active = true;
+                    } else if (std.mem.eql(u8, arg, "off")) {
+                        submit.plan_mode_active = false;
+                    } else if (std.mem.eql(u8, arg, "toggle")) {
+                        submit.plan_mode_active = !submit.plan_mode_active;
+                    }
+                }
             } else try tc.writeStderr("zpi: /plan unavailable\n");
             continue;
         }
@@ -1364,18 +1320,67 @@ pub fn run(io: std.Io, options: Submit) !void {
             continue;
         }
         if (std.mem.eql(u8, text, "/context") or std.mem.startsWith(u8, text, "/context ")) {
-            const arg = if (text.len > "/context".len) std.mem.trim(u8, text["/context".len..], " \t") else "";
+            var arg = if (text.len > "/context".len) std.mem.trim(u8, text["/context".len..], " \t") else "";
             if (submit.context_info) |show| {
+                if (arg.len == 0 and color) {
+                    tc.invalidate();
+                    const mode_id = try std.fmt.allocPrint(submit.allocator, "mode {s}", .{submit.context_mode});
+                    defer submit.allocator.free(mode_id);
+                    const picked = command_palette.selectMenuActive(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Context", &command_palette.context, th, command_palette.indexForId(&command_palette.context, mode_id), submit.fullscreen) catch |err| switch (err) {
+                        error.Canceled => {
+                            queue.start = queue.end;
+                            continue;
+                        },
+                        else => return err,
+                    } orelse continue;
+                    if (queue.eof) return;
+                    arg = if (std.mem.eql(u8, picked, "view")) "" else picked;
+                }
                 tc.invalidate();
+                var applied = true;
                 show(submit.context, arg) catch |err| {
+                    applied = false;
                     var msg: [256]u8 = undefined;
                     const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
                     try tc.writeStderr(line);
                 };
+                if (applied and std.mem.startsWith(u8, arg, "mode ")) {
+                    submit.context_mode = std.mem.trim(u8, arg["mode ".len..], " \t");
+                }
             }
             continue;
         }
         if (std.mem.eql(u8, text, "/security") or std.mem.startsWith(u8, text, "/security ")) {
+            if (std.mem.eql(u8, text, "/security") and color and submit.security_info != null) {
+                tc.invalidate();
+                const action = command_palette.chooseSecurityAction(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, submit.sandbox_mode, th, submit.fullscreen) catch |err| switch (err) {
+                    error.Canceled => {
+                        queue.start = queue.end;
+                        continue;
+                    },
+                    else => return err,
+                } orelse continue;
+                if (queue.eof) return;
+                switch (action) {
+                    .status => {
+                        tc.invalidate();
+                        try submit.security_info.?(submit.context);
+                    },
+                    .full_access => if (submit.full_access_cmd) |enable| enable(submit.context) catch |err| {
+                        const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
+                        defer submit.allocator.free(message);
+                        try writeConversationText(io, output, submit.conversation_view, message);
+                    },
+                    .sandbox => |sandbox_action| if (submit.sandbox_cmd) |run_sandbox| run_sandbox(submit.context, sandbox_action) catch |err| {
+                        const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
+                        defer submit.allocator.free(message);
+                        try writeConversationText(io, output, submit.conversation_view, message);
+                    },
+                    .startup_secure => if (submit.conversation_view) |view| view.showNotice("Secure mode needs restart + audit log", std.Io.Timestamp.now(io, .awake).toMilliseconds()),
+                    .startup_compatibility => if (submit.conversation_view) |view| view.showNotice("Compatibility mode takes effect after restart", std.Io.Timestamp.now(io, .awake).toMilliseconds()),
+                }
+                continue;
+            }
             if (!std.mem.eql(u8, text, "/security") and !std.mem.eql(u8, text, "/security status")) {
                 try writeConversationText(io, output, submit.conversation_view, "Usage: /security [status]. Change settings or CLI flags and restart Zpi to change the policy.\n");
                 continue;
@@ -1384,6 +1389,63 @@ pub fn run(io: std.Io, options: Submit) !void {
                 tc.invalidate();
                 try show(submit.context);
             } else try tc.writeStderr("zpi: /security unavailable\n");
+            continue;
+        }
+        if (std.mem.eql(u8, text, "/auth") and color) {
+            tc.invalidate();
+            const action = command_palette.selectMenu(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Provider authentication", &command_palette.auth, th, submit.fullscreen) catch |err| switch (err) {
+                error.Canceled => {
+                    queue.start = queue.end;
+                    continue;
+                },
+                else => return err,
+            } orelse continue;
+            if (queue.eof) return;
+            if (std.mem.eql(u8, action, "status")) {
+                if (submit.auth_info) |show| {
+                    tc.invalidate();
+                    show(submit.context) catch |err| {
+                        const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
+                        defer submit.allocator.free(message);
+                        try writeConversationText(io, output, submit.conversation_view, message);
+                    };
+                } else try tc.writeStderr("zpi: /auth unavailable\n");
+            } else {
+                const login = std.mem.eql(u8, action, "login");
+                const callback = if (login) submit.auth_login else submit.auth_logout;
+                if (callback) |run_auth_action| {
+                    tc.invalidate();
+                    const title = if (login) "Login Provider" else "Logout Provider";
+                    if (login) submit.status_transport.report(io, output, .auth);
+                    defer if (login) submit.status_transport.report(io, output, .idle);
+                    const provider = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, title, th) catch |err| switch (err) {
+                        error.Canceled => {
+                            queue.start = queue.end;
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    if (queue.eof) return;
+                    const chosen = provider orelse continue;
+                    const was_alt = alternate_screen and login;
+                    if (was_alt) {
+                        try output.writeStreamingAll(io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
+                        alternate_screen = false;
+                    }
+                    run_auth_action(submit.context, chosen) catch |err| {
+                        const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
+                        defer submit.allocator.free(message);
+                        if (was_alt) {
+                            if (submit.conversation_view) |view| view.appendText(message) catch {};
+                        } else try writeConversationText(io, output, submit.conversation_view, message);
+                    };
+                    if (was_alt) {
+                        try output.writeStreamingAll(io, "\x1b[?1049h");
+                        alternate_screen = true;
+                        tc.invalidate();
+                    }
+                } else try tc.writeStderr(if (login) "zpi: /login unavailable\n" else "zpi: /logout unavailable\n");
+            }
             continue;
         }
         if (std.mem.eql(u8, text, "/auth") or std.mem.eql(u8, text, "/auth status")) {
@@ -1506,7 +1568,20 @@ pub fn run(io: std.Io, options: Submit) !void {
             continue;
         }
         if (std.mem.eql(u8, text, "/theme") or std.mem.startsWith(u8, text, "/theme ")) {
-            const raw_arg = if (text.len > "/theme".len) std.mem.trim(u8, text["/theme".len..], " \t") else "";
+            var raw_arg = if (text.len > "/theme".len) std.mem.trim(u8, text["/theme".len..], " \t") else "";
+            var selected_theme_arg: [64]u8 = undefined;
+            if (raw_arg.len == 0 and color) {
+                tc.invalidate();
+                const picked = command_palette.selectMenuActive(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Theme", &command_palette.themes, th, command_palette.indexForId(&command_palette.themes, th.preset.name()), submit.fullscreen) catch |err| switch (err) {
+                    error.Canceled => {
+                        queue.start = queue.end;
+                        continue;
+                    },
+                    else => return err,
+                } orelse continue;
+                if (queue.eof) return;
+                raw_arg = try std.fmt.bufPrint(&selected_theme_arg, "{s}", .{picked});
+            }
             if (raw_arg.len == 0 or std.mem.eql(u8, raw_arg, "list") or std.mem.eql(u8, raw_arg, "--list")) {
                 const presets = [_]struct { p: theme.Preset, desc: []const u8 }{
                     .{ .p = .amber, .desc = "Obsidian × Zig Amber (default)" },
@@ -1606,7 +1681,15 @@ pub fn run(io: std.Io, options: Submit) !void {
                 try writeConversationText(io, output, submit.conversation_view, "Usage: /full-access\n");
             } else if (submit.full_access_cmd) |enable| {
                 tc.invalidate();
-                enable(submit.context) catch |err| {
+                const confirm = command_palette.selectMenu(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Confirm Full Access", &command_palette.full_access_confirmation, th, submit.fullscreen) catch |err| switch (err) {
+                    error.Canceled => {
+                        queue.start = queue.end;
+                        continue;
+                    },
+                    else => return err,
+                } orelse continue;
+                if (queue.eof) return;
+                if (std.mem.eql(u8, confirm, "enable")) enable(submit.context) catch |err| {
                     const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
                     defer submit.allocator.free(message);
                     try writeConversationText(io, output, submit.conversation_view, message);
@@ -1615,7 +1698,22 @@ pub fn run(io: std.Io, options: Submit) !void {
             continue;
         }
         if (std.mem.eql(u8, text, "/sandbox") or std.mem.startsWith(u8, text, "/sandbox ")) {
-            const arg = if (text.len > "/sandbox".len) std.mem.trim(u8, text["/sandbox".len..], " \t") else "";
+            var arg = if (text.len > "/sandbox".len) std.mem.trim(u8, text["/sandbox".len..], " \t") else "";
+            var selected_arg: ?[]const u8 = null;
+            defer if (selected_arg) |selected| submit.allocator.free(@constCast(selected));
+            if (arg.len == 0 and color and submit.sandbox_cmd != null) {
+                tc.invalidate();
+                const action = command_palette.chooseSandboxAction(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, submit.sandbox_mode, th, submit.fullscreen) catch |err| switch (err) {
+                    error.Canceled => {
+                        queue.start = queue.end;
+                        continue;
+                    },
+                    else => return err,
+                } orelse continue;
+                if (queue.eof) return;
+                selected_arg = try submit.allocator.dupe(u8, action);
+                arg = selected_arg.?;
+            }
             if (submit.sandbox_cmd) |run_sandbox| {
                 tc.invalidate();
                 run_sandbox(submit.context, arg) catch |err| {
@@ -1629,15 +1727,29 @@ pub fn run(io: std.Io, options: Submit) !void {
             continue;
         }
         if (std.mem.eql(u8, text, "/settings") or std.mem.startsWith(u8, text, "/settings ")) {
-            if (submit.settings_info) |show_settings| {
+            const arg = if (text.len > "/settings".len) std.mem.trim(u8, text["/settings".len..], " \t") else "";
+            const action = if (arg.len > 0) arg else if (color) blk: {
                 tc.invalidate();
-                show_settings(submit.context) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
+                const selected = command_palette.selectMenu(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Settings", &command_palette.settings, th, submit.fullscreen) catch |err| switch (err) {
+                    error.Canceled => {
+                        queue.start = queue.end;
+                        continue;
+                    },
+                    else => return err,
+                } orelse continue;
+                if (queue.eof) return;
+                break :blk selected;
+            } else "general";
+            const callback = if (std.mem.eql(u8, action, "general")) submit.settings_info else if (std.mem.eql(u8, action, "auth")) submit.auth_info else if (std.mem.eql(u8, action, "plugins")) submit.plugins_info else if (std.mem.eql(u8, action, "security")) submit.security_info else null;
+            if (callback) |show| {
+                tc.invalidate();
+                show(submit.context) catch |err| {
+                    const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
+                    defer submit.allocator.free(message);
+                    try writeConversationText(io, output, submit.conversation_view, message);
                 };
             } else {
-                try tc.writeStderr("zpi: /settings unavailable\n");
+                try tc.writeStderr("zpi: settings action unavailable\n");
             }
             continue;
         }
@@ -1765,630 +1877,21 @@ const selectModel = pickers.selectModel;
 const selectSession = pickers.selectSession;
 const summary_confirmation = pickers.summary_confirmation;
 
-const PasteFold = struct {
-    start: usize,
-    end: usize,
-    lines: usize,
+const editor_module = @import("tui/editor.zig");
+const PasteFold = editor_module.PasteFold;
+const PromptDisplay = editor_module.PromptDisplay;
+const EditorState = editor_module.EditorState;
+const History = editor_module.History;
 
-    fn label(self: PasteFold, buffer: *[64]u8, width: usize) []const u8 {
-        const summary = std.fmt.bufPrint(buffer, "[pasted {d} lines]", .{self.lines}) catch unreachable;
-        return summary[0..@min(summary.len, width -| 2)];
-    }
-};
-
-const PromptDisplay = struct {
-    text: []const u8,
-    cursor: usize,
-    folds: []const PasteFold = &.{},
-    width: usize = 0,
-
-    pub fn deinit(self: PromptDisplay, allocator: std.mem.Allocator) void {
-        if (self.folds.len != 0) allocator.free(self.text);
-    }
-
-    fn sourceOffset(self: PromptDisplay, offset: usize) usize {
-        var source_end: usize = 0;
-        var display_end: usize = 0;
-        for (self.folds) |fold| {
-            const start = display_end + fold.start - source_end;
-            if (offset <= start) return source_end + offset - display_end;
-            var buffer: [64]u8 = undefined;
-            const len = fold.label(&buffer, self.width).len;
-            display_end = start + len;
-            if (offset < display_end) return if (offset - start < len / 2) fold.start else fold.end;
-            source_end = fold.end;
-        }
-        return source_end + @min(offset, self.text.len) - display_end;
-    }
-};
-
-const EditorState = struct {
-    allocator: std.mem.Allocator,
-    paste_folds: std.ArrayList(PasteFold) = .empty,
-    paste_start: ?usize = null,
-    buf: std.ArrayList(u8) = .empty,
-    cursor: usize = 0,
-    history_idx: ?usize = null,
-    draft: ?[]u8 = null,
-    rendered_cursor_row: usize = 0,
-    last_tab_prefix: ?[]u8 = null,
-    completion_hint: ?[]u8 = null,
-
-    fn deinit(self: *EditorState) void {
-        self.buf.deinit(self.allocator);
-        self.paste_folds.deinit(self.allocator);
-        if (self.draft) |d| self.allocator.free(d);
-        if (self.last_tab_prefix) |p| self.allocator.free(p);
-        if (self.completion_hint) |h| self.allocator.free(h);
-    }
-
-    pub fn displayText(self: *const EditorState, width: usize) !PromptDisplay {
-        const folds = self.paste_folds.items;
-        if (folds.len == 0) return .{ .text = self.buf.items, .cursor = self.cursor };
-
-        var text: std.ArrayList(u8) = .empty;
-        errdefer text.deinit(self.allocator);
-        var cursor: ?usize = null;
-        var source_end: usize = 0;
-        for (folds) |fold| {
-            if (cursor == null and self.cursor <= fold.start) cursor = text.items.len + self.cursor - source_end;
-            try text.appendSlice(self.allocator, self.buf.items[source_end..fold.start]);
-            var buffer: [64]u8 = undefined;
-            try text.appendSlice(self.allocator, fold.label(&buffer, width));
-            if (cursor == null and self.cursor <= fold.end) cursor = text.items.len;
-            source_end = fold.end;
-        }
-        const display_cursor = cursor orelse text.items.len + self.cursor - source_end;
-        try text.appendSlice(self.allocator, self.buf.items[source_end..]);
-        return .{ .text = try text.toOwnedSlice(self.allocator), .cursor = display_cursor, .folds = folds, .width = width };
-    }
-
-    fn finishPaste(self: *EditorState) !void {
-        const start = self.paste_start orelse return;
-        self.paste_start = null;
-        if (start >= self.cursor) return;
-        const pasted = self.buf.items[start..self.cursor];
-        const breaks = std.mem.countScalar(u8, pasted, '\n');
-        if (breaks == 0) return;
-        const lines = breaks + @intFromBool(pasted[pasted.len - 1] != '\n');
-        var index: usize = 0;
-        while (index < self.paste_folds.items.len and self.paste_folds.items[index].end <= start) : (index += 1) {}
-        try self.paste_folds.insert(self.allocator, index, .{ .start = start, .end = self.cursor, .lines = lines });
-    }
-
-    fn revealPasteOnEdit(self: *EditorState) void {
-        self.paste_folds.clearRetainingCapacity();
-    }
-
-    fn refreshAutocomplete(self: *const EditorState, popup: *components.autocomplete.Popup, io: std.Io, submit: Submit) !void {
-        // A recalled /command is still a history entry. Keep Up/Down available
-        // for history until the draft is edited or completion is invoked.
-        if (self.paste_folds.items.len != 0 or self.history_idx != null) {
-            popup.clear();
-        } else {
-            try popup.refresh(io, self.buf.items, self.cursor, submit.commands, submit.cwd);
-        }
-    }
-
-    fn hasTrailingContinuation(self: *const EditorState) bool {
-        const end = self.buf.items.len;
-        if (self.cursor != end or end == 0 or self.buf.items[end - 1] != '\\') return false;
-        const folds = self.paste_folds.items;
-        return folds.len == 0 or folds[folds.len - 1].end != end;
-    }
-
-    fn detachHistory(self: *EditorState) void {
-        self.history_idx = null;
-        if (self.draft) |draft| self.allocator.free(draft);
-        self.draft = null;
-    }
-
-    fn resetCompletionTrack(self: *EditorState) void {
-        if (self.last_tab_prefix) |p| {
-            self.allocator.free(p);
-            self.last_tab_prefix = null;
-        }
-        if (self.completion_hint) |h| {
-            self.allocator.free(h);
-            self.completion_hint = null;
-        }
-    }
-
-    fn insertSlice(self: *EditorState, bytes: []const u8) !void {
-        if (bytes.len == 0) return;
-        if (self.buf.items.len + bytes.len > max_prompt_bytes) return error.StreamTooLong;
-        try self.buf.insertSlice(self.allocator, self.cursor, bytes);
-        var index: usize = 0;
-        while (index < self.paste_folds.items.len) {
-            const fold = &self.paste_folds.items[index];
-            if (self.cursor > fold.start and self.cursor < fold.end) {
-                _ = self.paste_folds.orderedRemove(index);
-                continue;
-            }
-            if (self.cursor <= fold.start) {
-                fold.start += bytes.len;
-                fold.end += bytes.len;
-            }
-            index += 1;
-        }
-        self.detachHistory();
-        self.resetCompletionTrack();
-        self.cursor += bytes.len;
-    }
-
-    fn moveLeft(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        if (self.cursor == 0) return;
-        self.cursor -= 1;
-        while (self.cursor > 0 and (self.buf.items[self.cursor] & 0xc0) == 0x80) : (self.cursor -= 1) {}
-    }
-
-    fn moveRight(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        if (self.cursor >= self.buf.items.len) return;
-        const seq_len = std.unicode.utf8ByteSequenceLength(self.buf.items[self.cursor]) catch 1;
-        self.cursor = @min(self.buf.items.len, self.cursor + seq_len);
-    }
-
-    fn moveHome(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        const line_start = if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |nl| nl + 1 else 0;
-        self.cursor = line_start;
-    }
-
-    fn moveEnd(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        const line_end = if (std.mem.indexOfScalarPos(u8, self.buf.items, self.cursor, '\n')) |nl| nl else self.buf.items.len;
-        self.cursor = line_end;
-    }
-
-    fn moveWordLeft(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        while (self.cursor > 0 and std.ascii.isWhitespace(self.buf.items[self.cursor - 1])) : (self.cursor -= 1) {}
-        while (self.cursor > 0 and !std.ascii.isWhitespace(self.buf.items[self.cursor - 1])) {
-            self.moveLeft();
-            if (self.cursor > 0 and std.ascii.isWhitespace(self.buf.items[self.cursor - 1])) break;
-        }
-    }
-
-    fn moveWordRight(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        while (self.cursor < self.buf.items.len and std.ascii.isWhitespace(self.buf.items[self.cursor])) : (self.cursor += 1) {}
-        while (self.cursor < self.buf.items.len and !std.ascii.isWhitespace(self.buf.items[self.cursor])) {
-            self.moveRight();
-        }
-    }
-
-    fn backspace(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        if (self.cursor == 0) return;
-        self.detachHistory();
-        const prev = self.cursor;
-        self.moveLeft();
-        const count = prev - self.cursor;
-        self.buf.replaceRange(self.allocator, self.cursor, count, &.{}) catch unreachable;
-    }
-
-    fn deleteAtCursor(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        if (self.cursor >= self.buf.items.len) return;
-        self.detachHistory();
-        const seq_len = @min(self.buf.items.len - self.cursor, std.unicode.utf8ByteSequenceLength(self.buf.items[self.cursor]) catch 1);
-        self.buf.replaceRange(self.allocator, self.cursor, seq_len, &.{}) catch unreachable;
-    }
-
-    fn killToLineStart(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        const line_start = if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |nl| nl + 1 else 0;
-        if (self.cursor > line_start) {
-            self.detachHistory();
-            self.buf.replaceRange(self.allocator, line_start, self.cursor - line_start, &.{}) catch unreachable;
-            self.cursor = line_start;
-        }
-    }
-
-    fn killToLineEnd(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        const line_end = if (std.mem.indexOfScalarPos(u8, self.buf.items, self.cursor, '\n')) |nl| nl else self.buf.items.len;
-        if (line_end > self.cursor) {
-            self.detachHistory();
-            self.buf.replaceRange(self.allocator, self.cursor, line_end - self.cursor, &.{}) catch unreachable;
-        }
-    }
-
-    fn killWordBack(self: *EditorState) void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        const orig = self.cursor;
-        while (self.cursor > 0 and std.ascii.isWhitespace(self.buf.items[self.cursor - 1])) : (self.cursor -= 1) {}
-        while (self.cursor > 0 and !std.ascii.isWhitespace(self.buf.items[self.cursor - 1])) : (self.cursor -= 1) {}
-        while (self.cursor > 0 and (self.buf.items[self.cursor] & 0xc0) == 0x80) : (self.cursor -= 1) {}
-        if (orig > self.cursor) {
-            self.detachHistory();
-            self.buf.replaceRange(self.allocator, self.cursor, orig - self.cursor, &.{}) catch unreachable;
-        }
-    }
-
-    fn moveUpLineOrHistory(self: *EditorState, history: *const History) !void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |cur_nl| {
-            const col = utf8Columns(self.buf.items[cur_nl + 1 .. self.cursor]);
-            const prev_start = if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..cur_nl], '\n')) |p| p + 1 else 0;
-            self.cursor = advanceByColumns(self.buf.items[prev_start..cur_nl], col) + prev_start;
-            return;
-        }
-        if (history.items.items.len == 0) return;
-        const next_idx = if (self.history_idx) |idx| (if (idx > 0) idx - 1 else return) else blk: {
-            if (self.draft) |d| self.allocator.free(d);
-            self.draft = try self.allocator.dupe(u8, self.buf.items);
-            break :blk history.items.items.len - 1;
-        };
-        try self.replaceBuffer(history.items.items[next_idx]);
-        self.history_idx = next_idx;
-    }
-
-    fn moveDownLineOrHistory(self: *EditorState, history: *const History) !void {
-        self.revealPasteOnEdit();
-        self.resetCompletionTrack();
-        if (std.mem.indexOfScalarPos(u8, self.buf.items, self.cursor, '\n')) |next_nl| {
-            const line_start = if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |p| p + 1 else 0;
-            const col = utf8Columns(self.buf.items[line_start..self.cursor]);
-            const next_end = if (std.mem.indexOfScalarPos(u8, self.buf.items, next_nl + 1, '\n')) |e| e else self.buf.items.len;
-            self.cursor = advanceByColumns(self.buf.items[next_nl + 1 .. next_end], col) + next_nl + 1;
-            return;
-        }
-        const idx = self.history_idx orelse return;
-        if (idx + 1 < history.items.items.len) {
-            try self.replaceBuffer(history.items.items[idx + 1]);
-            self.history_idx = idx + 1;
-        } else {
-            const saved = self.draft orelse "";
-            try self.replaceBuffer(saved);
-            if (self.draft) |d| {
-                self.allocator.free(d);
-                self.draft = null;
-            }
-            self.history_idx = null;
-        }
-    }
-
-    fn replaceBuffer(self: *EditorState, text: []const u8) !void {
-        self.revealPasteOnEdit();
-        self.paste_start = null;
-        self.buf.clearRetainingCapacity();
-        try self.buf.appendSlice(self.allocator, text);
-        self.cursor = self.buf.items.len;
-    }
-
-    fn render(self: *EditorState, io: std.Io, output: std.Io.File, cols: usize, color: bool) !void {
-        return self.renderWithFooter(io, output, cols, color, null);
-    }
-
-    fn renderWithFooter(self: *EditorState, io: std.Io, output: std.Io.File, cols: usize, color: bool, footer_line: ?[]const u8) !void {
-        const lines: []const []const u8 = if (footer_line) |fl| &.{fl} else &.{};
-        return self.renderWithOverlay(io, output, cols, color, theme.Theme.init(if (color) .ansi16 else .none), &.{}, &.{}, lines, false, false);
-    }
-
-    fn appendRuleLine(out: *std.ArrayList(u8), allocator: std.mem.Allocator, th: theme.Theme, cols: usize, editing_bang: bool) !usize {
-        const rule_w = @max(@as(usize, 4), cols -| 1);
-        try th.appendOpen(out, allocator, if (editing_bang) theme.Theme.tool_ok else theme.Theme.border);
-        var i: usize = 0;
-        while (i < rule_w) : (i += 1) try out.appendSlice(allocator, "─");
-        try th.appendClose(out, allocator);
-        return rule_w;
-    }
-
-    fn clearAll(self: *EditorState, io: std.Io, output: std.Io.File, th: theme.Theme) !void {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
-        if (th.mode != .none) try out.appendSlice(self.allocator, renderer.sync_begin);
-        if (self.rendered_cursor_row > 0) {
-            try out.print(self.allocator, "\x1b[{d}A", .{self.rendered_cursor_row});
-        }
-        try out.appendSlice(self.allocator, "\r\x1b[J");
-        if (th.mode != .none) try out.appendSlice(self.allocator, renderer.sync_end);
-        self.rendered_cursor_row = 0;
-        try output.writeStreamingAll(io, out.items);
-    }
-
-    fn renderWithOverlay(
-        self: *EditorState,
-        io: std.Io,
-        output: std.Io.File,
-        cols: usize,
-        use_sgr: bool,
-        th: theme.Theme,
-        dialog_lines: []const []const u8,
-        popup_lines: []const []const u8,
-        footer_lines: []const []const u8,
-        show_rules: bool,
-        shell_mode: bool,
-    ) !void {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
-        if (use_sgr or th.mode != .none) try out.appendSlice(self.allocator, renderer.sync_begin);
-        if (self.rendered_cursor_row > 0) {
-            try out.print(self.allocator, "\x1b[{d}A", .{self.rendered_cursor_row});
-        }
-        try out.appendSlice(self.allocator, "\r\x1b[J");
-
-        for (dialog_lines) |dline| {
-            try out.appendSlice(self.allocator, dline);
-            try out.appendSlice(self.allocator, "\r\n");
-        }
-        var rows_above = dialog_lines.len;
-
-        if (show_rules) {
-            _ = try appendRuleLine(&out, self.allocator, th, cols, shell_mode);
-            try out.appendSlice(self.allocator, "\r\n");
-            rows_above += 1;
-        }
-
-        if (shell_mode) {
-            try th.paint(&out, self.allocator, theme.Theme.tool_ok, "! ");
-        } else {
-            try out.appendSlice(self.allocator, if (use_sgr) "\x1b[36m>\x1b[0m " else "> ");
-        }
-
-        // Compute visual coordinates (prompt width = 2 on line 0) across newlines and soft wraps.
-        const display = try self.displayText(cols -| 1);
-        defer display.deinit(self.allocator);
-        const layout = computeLayout(display.text, display.cursor, cols, 2);
-        try appendSafeTerminalBytes(&out, self.allocator, display.text);
-
-        var total_end_row = layout.end_row;
-        var total_end_col = layout.end_col;
-        if (show_rules and footer_lines.len != 4) {
-            try out.appendSlice(self.allocator, "\r\n");
-            const rule_w = try appendRuleLine(&out, self.allocator, th, cols, shell_mode);
-            total_end_row += 1;
-            total_end_col = rule_w;
-        }
-        if (popup_lines.len > 0) {
-            for (popup_lines) |pl| {
-                try out.appendSlice(self.allocator, "\r\n");
-                try out.appendSlice(self.allocator, pl);
-                total_end_row += 1;
-                total_end_col = terminal.visibleWidth(pl);
-            }
-        } else if (self.completion_hint) |hint| {
-            if (hint.len > 0) {
-                try out.appendSlice(self.allocator, "\r\n");
-                var styled_hint: std.ArrayList(u8) = .empty;
-                defer styled_hint.deinit(self.allocator);
-                try th.paint(&styled_hint, self.allocator, theme.Theme.muted, hint);
-                try out.appendSlice(self.allocator, styled_hint.items);
-                total_end_row += 1;
-                total_end_col = terminal.visibleWidth(hint);
-            }
-        }
-        for (footer_lines) |fl| {
-            if (fl.len > 0) {
-                try out.appendSlice(self.allocator, "\r\n");
-                try out.appendSlice(self.allocator, fl);
-                total_end_row += 1;
-                total_end_col = terminal.visibleWidth(fl);
-            }
-        }
-
-        // Move from bottom rendered row back to cursor_row/cursor_col.
-        if (total_end_row > layout.cursor_row) {
-            try out.print(self.allocator, "\x1b[{d}A", .{total_end_row - layout.cursor_row});
-        }
-        if (total_end_col != layout.cursor_col or total_end_row != layout.cursor_row) {
-            try out.append(self.allocator, '\r');
-            if (layout.cursor_col > 0) {
-                try out.print(self.allocator, "\x1b[{d}C", .{layout.cursor_col});
-            }
-        }
-        if (use_sgr or th.mode != .none) try out.appendSlice(self.allocator, renderer.sync_end);
-        self.rendered_cursor_row = rows_above + layout.cursor_row;
-        try output.writeStreamingAll(io, out.items);
-    }
-};
-
-fn handleTab(editor: *EditorState, io: std.Io, submit: Submit, cols: usize, color: bool, allow_list: bool) !bool {
-    if (editor.paste_folds.items.len != 0) return false;
-    // Identify token immediately before cursor (bounded by whitespace).
-    var token_start = editor.cursor;
-    while (token_start > 0 and !std.ascii.isWhitespace(editor.buf.items[token_start - 1])) : (token_start -= 1) {}
-    const token = editor.buf.items[token_start..editor.cursor];
-    if (token.len == 0) return false;
-
-    var matches: std.ArrayList([]u8) = .empty;
-    defer {
-        for (matches.items) |m| editor.allocator.free(m);
-        matches.deinit(editor.allocator);
-    }
-
-    var is_command = false;
-    if (token_start == 0 and token[0] == '/') {
-        is_command = true;
-        for (components.autocomplete.builtin_commands) |cmd| {
-            if (std.mem.startsWith(u8, cmd.name, token)) try appendUnique(&matches, editor.allocator, cmd.name);
-        }
-        for (submit.commands) |cmd| {
-            if (std.mem.startsWith(u8, cmd, token)) try appendUnique(&matches, editor.allocator, cmd);
-        }
-    } else if (token[0] == '@') {
-        const raw_prefix = token[1..];
-        const base_dir = submit.cwd orelse ".";
-        const slash_pos = std.mem.lastIndexOfScalar(u8, raw_prefix, '/');
-        const dir_part = if (slash_pos) |idx| raw_prefix[0 .. idx + 1] else "";
-        const leaf_part = if (slash_pos) |idx| raw_prefix[idx + 1 ..] else raw_prefix;
-        const scan_dir = if (dir_part.len == 0) try editor.allocator.dupe(u8, base_dir) else try std.fs.path.resolveAlloc(editor.allocator, &.{ base_dir, dir_part });
-        defer editor.allocator.free(scan_dir);
-
-        if (std.Io.Dir.cwd().openDir(io, scan_dir, .{ .iterate = true })) |dir_handle| {
-            var dir = dir_handle;
-            defer dir.close(io);
-            var it = dir.iterate();
-            while (it.next(io) catch null) |entry| {
-                if (std.mem.eql(u8, entry.name, ".git")) continue;
-                if (leaf_part.len == 0 and entry.name.len > 0 and entry.name[0] == '.') continue;
-                if (!std.mem.startsWith(u8, entry.name, leaf_part)) continue;
-                const candidate = if (entry.kind == .directory)
-                    try std.fmt.allocPrint(editor.allocator, "@{s}{s}/", .{ dir_part, entry.name })
-                else
-                    try std.fmt.allocPrint(editor.allocator, "@{s}{s}", .{ dir_part, entry.name });
-                errdefer editor.allocator.free(candidate);
-                try appendUnique(&matches, editor.allocator, candidate);
-                editor.allocator.free(candidate);
-                if (matches.items.len >= 64) break;
-            }
-        } else |_| {}
-    } else return false;
-
-    if (matches.items.len == 0) return false;
-    std.mem.sort([]u8, matches.items, {}, struct {
-        fn less(_: void, l: []u8, r: []u8) bool {
-            return std.mem.order(u8, l, r) == .lt;
-        }
-    }.less);
-
-    if (matches.items.len == 1) {
-        const chosen = matches.items[0];
-        const suffix = chosen[token.len..];
-        if (suffix.len > 0) try editor.insertSlice(suffix);
-        if (is_command and editor.cursor == editor.buf.items.len) try editor.insertSlice(" ");
-        return true;
-    }
-
-    const lcp_len = commonPrefixLen(matches.items);
-    if (lcp_len > token.len) {
-        try editor.insertSlice(matches.items[0][token.len..lcp_len]);
-        return true;
-    }
-
-    // Multiple matches: insert any shared prefix and display a transient hint below the prompt.
-    if (!allow_list or !color) return false;
-    var list_out: std.ArrayList(u8) = .empty;
-    defer list_out.deinit(editor.allocator);
-    const max_cols = @max(12, cols -| 1);
-    const shown = @min(matches.items.len, 12);
-    for (matches.items[0..shown], 0..) |m, idx| {
-        if (idx > 0) try list_out.appendSlice(editor.allocator, "  ");
-        try list_out.appendSlice(editor.allocator, m);
-    }
-    if (matches.items.len > shown) {
-        try list_out.print(editor.allocator, "  (+{d} more)", .{matches.items.len - shown});
-    }
-    var clipped: std.ArrayList(u8) = .empty;
-    defer clipped.deinit(editor.allocator);
-    _ = try terminal.appendTruncatedAnsi(&clipped, editor.allocator, list_out.items, max_cols, "...");
-    if (editor.completion_hint) |old| editor.allocator.free(old);
-    editor.completion_hint = try clipped.toOwnedSlice(editor.allocator);
-    return true;
+fn completionContext(submit: Submit) editor_module.CompletionContext {
+    return .{ .commands = submit.commands, .cwd = submit.cwd };
 }
+const handleTab = editor_module.handleTab;
+const applyAutocomplete = editor_module.applyAutocomplete;
+const completeWithTab = editor_module.completeWithTab;
+const completeWithEnter = editor_module.completeWithEnter;
+const moveCompletionOrHistory = editor_module.moveCompletionOrHistory;
 
-fn appendUnique(list: *std.ArrayList([]u8), a: std.mem.Allocator, text: []const u8) !void {
-    for (list.items) |item| {
-        if (std.mem.eql(u8, item, text)) return;
-    }
-    try list.append(a, try a.dupe(u8, text));
-}
-
-fn commonPrefixLen(items: []const []u8) usize {
-    if (items.len == 0) return 0;
-    var len = items[0].len;
-    for (items[1..]) |item| {
-        len = @min(len, item.len);
-        var i: usize = 0;
-        while (i < len and items[0][i] == item[i]) : (i += 1) {}
-        len = i;
-    }
-    return len;
-}
-
-fn applyAutocomplete(
-    editor: *EditorState,
-    popup: *components.autocomplete.Popup,
-    io: std.Io,
-    submit: Submit,
-    cand: components.autocomplete.Candidate,
-) !void {
-    editor.resetCompletionTrack();
-    const start = @min(popup.token_start, editor.buf.items.len);
-    const end = @min(popup.token_end, editor.buf.items.len);
-    if (end < start) return;
-    const label = try editor.allocator.dupe(u8, cand.label);
-    defer editor.allocator.free(label);
-    const is_cmd = popup.kind == .command;
-    const is_dir = cand.is_dir;
-
-    try editor.buf.replaceRange(editor.allocator, start, end - start, label);
-    editor.revealPasteOnEdit();
-    editor.detachHistory();
-    editor.cursor = start + label.len;
-    if (is_cmd and editor.cursor == editor.buf.items.len) {
-        try editor.insertSlice(" ");
-        popup.clear();
-    } else if (!is_cmd and is_dir) {
-        try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
-    } else {
-        popup.clear();
-    }
-}
-
-fn completeWithTab(editor: *EditorState, popup: *components.autocomplete.Popup, io: std.Io, submit: Submit) !bool {
-    if (editor.paste_folds.items.len != 0) return false;
-    try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
-    if (popup.items.items.len == 0) return false;
-    popup.dismissed = false;
-    if (popup.user_navigated or popup.items.items.len == 1) {
-        try applyAutocomplete(editor, popup, io, submit, popup.selectedItem().?);
-    } else {
-        const prefix_len = popup.commonPrefixLen();
-        const token_len = popup.token_end - popup.token_start;
-        if (prefix_len > token_len) {
-            const start = popup.token_start;
-            try editor.buf.replaceRange(editor.allocator, start, token_len, popup.items.items[0].label[0..prefix_len]);
-            editor.detachHistory();
-            editor.cursor = start + prefix_len;
-            try popup.refresh(io, editor.buf.items, editor.cursor, submit.commands, submit.cwd);
-        } else {
-            popup.moveDown();
-        }
-    }
-    return true;
-}
-
-fn completeWithEnter(editor: *EditorState, popup: *components.autocomplete.Popup, io: std.Io, submit: Submit) !bool {
-    if (popup.selectedItem()) |candidate| {
-        if (popup.kind == .command and editor.cursor == editor.buf.items.len) {
-            const submit_now = components.autocomplete.isBuiltin(candidate.label) or std.mem.eql(u8, candidate.label, editor.buf.items);
-            try applyAutocomplete(editor, popup, io, submit, candidate);
-            return !submit_now;
-        }
-        if (popup.kind == .path and popup.user_navigated) {
-            try applyAutocomplete(editor, popup, io, submit, candidate);
-            return true;
-        }
-    }
-    return false;
-}
-
-fn moveCompletionOrHistory(editor: *EditorState, popup: *components.autocomplete.Popup, io: std.Io, submit: Submit, history: *const History, direction: enum { up, down }) !void {
-    try editor.refreshAutocomplete(popup, io, submit);
-    switch (direction) {
-        .up => if (popup.isOpen()) popup.moveUp() else try editor.moveUpLineOrHistory(history),
-        .down => if (popup.isOpen()) popup.moveDown() else try editor.moveDownLineOrHistory(history),
-    }
-}
-
-/// Fullscreen-only prompt navigation: walk marked user messages backward or
-/// forward without touching the draft, queue, steering or active turn.
 fn navigatePromptHistory(view: *ConversationView, forward: bool) bool {
     return if (forward) view.jumpToNextUserMessage() else view.jumpToPreviousUserMessage();
 }
@@ -2400,50 +1903,6 @@ fn promptHistoryIdle(editor: *const EditorState) bool {
 }
 
 const SearchKeyResult = enum { none, refresh, cancel, submit };
-
-/// Capture the current page so Esc can restore exactly the same viewport, then
-/// return to the live tail so the first match search starts from new output too.
-fn beginSearch(state: *components.search.SearchState, view: *ConversationView, popup: *components.autocomplete.Popup) !void {
-    state.clear();
-    state.capturePage(view);
-    view.search_hit_row = null;
-    popup.clear();
-}
-
-fn searchRefresh(state: *components.search.SearchState, view: *ConversationView) !void {
-    try view.collectMatches(state.query.items, &state.matches);
-    if (state.matches.items.len == 0) {
-        state.cursor = 0;
-        view.search_hit_row = null;
-        return;
-    }
-    // Keep the previous focused row when it is still a match.
-    if (view.search_hit_row) |hit| {
-        for (state.matches.items, 0..) |row, index| {
-            if (row == hit) {
-                state.cursor = index;
-                _ = view.jumpToSearchRow(row);
-                return;
-            }
-        }
-    }
-    state.cursor = state.matches.items.len - 1;
-    _ = view.jumpToSearchRow(state.matches.items[state.cursor]);
-}
-
-/// Focus the next (delta > 0) or previous match, wrapping at both ends.
-fn searchStep(state: *components.search.SearchState, view: *ConversationView, forward: bool) void {
-    const total = state.matches.items.len;
-    if (total == 0) return;
-    state.cursor = if (forward) (state.cursor + 1) % total else if (state.cursor == 0) total - 1 else state.cursor - 1;
-    if (!view.jumpToSearchRow(state.matches.items[state.cursor])) {
-        // The focused row was evicted between frames; rebuild from scratch.
-        view.collectMatches(state.query.items, &state.matches) catch return;
-        if (state.matches.items.len == 0) return;
-        if (state.cursor >= state.matches.items.len) state.cursor = state.matches.items.len - 1;
-        _ = view.jumpToSearchRow(state.matches.items[state.cursor]);
-    }
-}
 
 /// Bounded incremental search input. Returns the loop action so the caller can
 /// restore the viewport and exit search mode.
@@ -2466,15 +1925,15 @@ fn handleSearchKey(
         0x07 => return .cancel,
         '\r', '\n' => return .submit,
         0x7f, 0x08 => {
-            if (state.popByte()) try searchRefresh(state, view);
+            if (state.popByte()) try state.refresh(view);
             return .refresh;
         },
         0x0e => { // Ctrl-N and Down: next match
-            searchStep(state, view, true);
+            state.step(view, true);
             return .refresh;
         },
         0x10 => { // Ctrl-P and Up: previous match
-            searchStep(state, view, false);
+            state.step(view, false);
             return .refresh;
         },
         0x1b => {},
@@ -2487,18 +1946,18 @@ fn handleSearchKey(
             // Esc Esc also cancels; the first Esc already restored the page.
             '\x1b' => return .cancel,
             'A' => {
-                searchStep(state, view, false);
+                state.step(view, false);
                 return .refresh;
             },
             'B' => {
-                searchStep(state, view, true);
+                state.step(view, true);
                 return .refresh;
             },
             'O' => {
                 const code = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse return .none;
                 switch (code) {
-                    'A' => searchStep(state, view, false),
-                    'B' => searchStep(state, view, true),
+                    'A' => state.step(view, false),
+                    'B' => state.step(view, true),
                     else => return .none,
                 }
                 return .refresh;
@@ -2528,8 +1987,8 @@ fn handleSearchKey(
                         return .refresh;
                     }
                     switch (fin) {
-                        'A' => searchStep(state, view, false),
-                        'B' => searchStep(state, view, true),
+                        'A' => state.step(view, false),
+                        'B' => state.step(view, true),
                         else => {},
                     }
                 }
@@ -2553,7 +2012,7 @@ fn handleSearchKey(
         if (!std.unicode.utf8ValidateSlice(bytes[0..len])) return .none;
         if (!state.pushSlice(bytes[0..len])) return .none;
     } else return .none;
-    try searchRefresh(state, view);
+    try state.refresh(view);
     return .refresh;
 }
 
@@ -2796,6 +2255,7 @@ fn readPromptLine(
 
     const has_footer = (submit.fullscreen or th.mode != .none) and submit.status_info != null;
     var dialog = initial_dialog;
+    var dialog_scroll: usize = 0;
     var dialog_on_screen = false;
     var in_paste = false;
     var skip_popup_refresh = false;
@@ -2810,17 +2270,23 @@ fn readPromptLine(
     }
     // `/search` enters search on the next prompt read without redrawing first.
     if (start_search and submit.fullscreen and submit.conversation_view != null and editor.buf.items.len == 0 and dialog == null) {
-        try beginSearch(&search, submit.conversation_view.?, &popup);
+        if (submit.render_all_history) |render_all| _ = try render_all(submit.context, submit.conversation_view.?);
+        search.begin(submit.conversation_view.?);
         popup.clear();
         search_active = true;
         dirty = true;
     }
 
     while (true) {
+        if (submit.conversation_view) |view| {
+            const now = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+            if (view.expireCopiedNotice(now)) dirty = true;
+            if (view.expireTransientOutput(now)) dirty = true;
+        }
         if (!in_paste and ((dirty and !queue.hasBuffered()) or (dialog != null and !dialog_on_screen))) {
             cols = terminalColumns(output);
-            if (th.mode != .none and !in_paste) {
-                if (!skip_popup_refresh) try editor.refreshAutocomplete(&popup, io, submit);
+            if (term_ansi and !in_paste) {
+                if (!skip_popup_refresh) try editor.refreshAutocomplete(&popup, io, completionContext(submit));
             } else {
                 popup.clear();
             }
@@ -2850,9 +2316,22 @@ fn readPromptLine(
             const footer_slices: []const []const u8 = if (footer_buf) |*fb| fb else &.{};
 
             const dialog_lines: [][]u8 = if (dialog) |dk| blk: {
-                const spec: components.dialog.DialogSpec = switch (dk) {
+                const base: components.dialog.DialogSpec = switch (dk) {
                     .help => .{ .title = "Help", .lines = &components.dialog.help_lines },
                     .hotkeys => .{ .title = "Keyboard shortcuts", .lines = &components.dialog.hotkeys_lines },
+                };
+                const size = terminalSize(output);
+                const page_size = @max(@as(usize, 1), @as(usize, size.row) -| 12);
+                const range = components.dialog.visibleRange(base.lines.len, page_size, dialog_scroll);
+                dialog_scroll = range.start;
+                var title_buf: [96]u8 = undefined;
+                const title = if (base.lines.len > page_size)
+                    try std.fmt.bufPrint(&title_buf, "{s} ({d}-{d}/{d})", .{ base.title, range.start + 1, range.end, base.lines.len })
+                else
+                    base.title;
+                const spec = components.dialog.DialogSpec{
+                    .title = title,
+                    .lines = base.lines[range.start..range.end],
                 };
                 break :blk try components.dialog.renderLinesAlloc(allocator, th, spec, cols);
             } else &.{};
@@ -2948,15 +2427,24 @@ fn readPromptLine(
             continue;
         }
         if (dialog != null) {
-            dialog = null;
-            dirty = true;
-            if (b == 0x03) continue;
-            if ((b == '\r' or b == '\n' or b == 'q' or b == 'Q' or b == '?') and editor.buf.items.len == 0) continue;
-            if (b == 0x1b) {
-                const next = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse continue;
-                if (next == 0x1b) continue;
-                if (queue.start > 0) queue.start -= 1;
+            const size = terminalSize(output);
+            const dialog_page_size = @max(@as(usize, 1), @as(usize, size.row) -| 12);
+            const dialog_line_count = if (dialog.? == .help) components.dialog.help_lines.len else components.dialog.hotkeys_lines.len;
+            const dialog_action = try components.dialog.handleInput(input_fd, queue, submit.cancel, b, dialog_line_count, dialog_page_size, &dialog_scroll);
+            switch (dialog_action) {
+                .stay_open => {
+                    dirty = true;
+                    continue;
+                },
+                .dismiss => {
+                    dialog = null;
+                    dialog_scroll = 0;
+                    dirty = true;
+                },
             }
+            if (b == 0x03) continue;
+            if (b == 0x1b) continue;
+            if ((b == '\r' or b == '\n' or b == 'q' or b == 'Q' or b == '?') and editor.buf.items.len == 0) continue;
         }
 
         switch (b) {
@@ -2997,11 +2485,11 @@ fn readPromptLine(
                     dirty = true;
                     continue;
                 }
-                if (th.mode != .none and dirty) {
-                    try editor.refreshAutocomplete(&popup, io, submit);
+                if (term_ansi and dirty) {
+                    try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                 }
                 const had_popup = popup.isOpen();
-                if (try completeWithEnter(&editor, &popup, io, submit)) {
+                if (try completeWithEnter(&editor, &popup, io, completionContext(submit))) {
                     dirty = true;
                     continue;
                 }
@@ -3014,6 +2502,9 @@ fn readPromptLine(
                     continue;
                 }
                 const submitted = std.mem.trim(u8, editor.buf.items, " \t\r\n");
+                if (submitted.len > 0) if (submit.conversation_view) |view| {
+                    _ = view.clearTransientOutput(std.Io.Timestamp.now(io, .awake).toMilliseconds());
+                };
                 if (pasted_images.containsAttachment(submitted)) {
                     if (!submit.fullscreen) try editor.clearAll(io, output, th);
                     return .{ .text = try editor.buf.toOwnedSlice(allocator) };
@@ -3069,7 +2560,8 @@ fn readPromptLine(
                 if (submit.fullscreen and submit.conversation_view != null and !in_paste and
                     editor.buf.items.len == 0 and dialog == null and !popup.isOpen() and !search_active)
                 {
-                    try beginSearch(&search, submit.conversation_view.?, &popup);
+                    if (submit.render_all_history) |render_all| _ = try render_all(submit.context, submit.conversation_view.?);
+                    search.begin(submit.conversation_view.?);
                     popup.clear();
                     search_active = true;
                     dirty = true;
@@ -3079,8 +2571,8 @@ fn readPromptLine(
                 dirty = true;
             },
             0x10 => {
-                if (th.mode != .none and !in_paste and dirty) {
-                    try editor.refreshAutocomplete(&popup, io, submit);
+                if (term_ansi and !in_paste and dirty) {
+                    try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                 }
                 if (popup.isOpen()) {
                     popup.moveUp();
@@ -3092,8 +2584,8 @@ fn readPromptLine(
                 dirty = true;
             },
             0x0e => {
-                if (th.mode != .none and !in_paste and dirty) {
-                    try editor.refreshAutocomplete(&popup, io, submit);
+                if (term_ansi and !in_paste and dirty) {
+                    try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                 }
                 if (popup.isOpen()) {
                     popup.moveDown();
@@ -3136,10 +2628,10 @@ fn readPromptLine(
             '\t' => {
                 if (!in_paste) {
                     cols = terminalColumns(output);
-                    if (th.mode == .none) {
-                        if (try handleTab(&editor, io, submit, cols, term_ansi, false)) dirty = true;
+                    if (!term_ansi) {
+                        if (try handleTab(&editor, io, completionContext(submit), cols, term_ansi, false)) dirty = true;
                     } else {
-                        if (try completeWithTab(&editor, &popup, io, submit)) dirty = true;
+                        if (try completeWithTab(&editor, &popup, io, completionContext(submit))) dirty = true;
                     }
                 } else {
                     try editor.insertSlice("\t");
@@ -3155,14 +2647,15 @@ fn readPromptLine(
                         editor.buf.items.len == 0 and dialog == null and !popup.isOpen() and
                         editor.completion_hint == null)
                     {
-                        try beginSearch(&search, submit.conversation_view.?, &popup);
+                        if (submit.render_all_history) |render_all| _ = try render_all(submit.context, submit.conversation_view.?);
+                        search.begin(submit.conversation_view.?);
                         popup.clear();
                         search_active = true;
                         dirty = true;
                         continue;
                     }
-                    if (th.mode != .none and !in_paste and dirty) {
-                        try editor.refreshAutocomplete(&popup, io, submit);
+                    if (term_ansi and !in_paste and dirty) {
+                        try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                     }
                     if (popup.isOpen()) {
                         popup.dismiss();
@@ -3199,8 +2692,8 @@ fn readPromptLine(
                                 dirty = true;
                             },
                             'A' => {
-                                if (th.mode != .none and !in_paste and dirty) {
-                                    try editor.refreshAutocomplete(&popup, io, submit);
+                                if (term_ansi and !in_paste and dirty) {
+                                    try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                                 }
                                 if (popup.isOpen()) {
                                     popup.moveUp();
@@ -3210,8 +2703,8 @@ fn readPromptLine(
                                 dirty = true;
                             },
                             'B' => {
-                                if (th.mode != .none and !in_paste and dirty) {
-                                    try editor.refreshAutocomplete(&popup, io, submit);
+                                if (term_ansi and !in_paste and dirty) {
+                                    try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                                 }
                                 if (popup.isOpen()) {
                                     popup.moveDown();
@@ -3264,7 +2757,7 @@ fn readPromptLine(
                                         if (event.row >= view.popup_row and index < view.popup_rows and popup.isOpen() and popup.kind == .command) {
                                             const item = popup.scroll + index;
                                             if (index < components.autocomplete.Popup.max_visible and item < popup.items.items.len) {
-                                                try applyAutocomplete(&editor, &popup, io, submit, popup.items.items[item]);
+                                                try applyAutocomplete(&editor, &popup, io, completionContext(submit), popup.items.items[item]);
                                             }
                                         }
                                     },
@@ -3272,7 +2765,27 @@ fn readPromptLine(
                                 dirty = true;
                                 continue;
                             }
+                            const previous_page_end = view.pageEnd();
                             if (view.handleScrollKey(fin, params)) {
+                                if (shouldLoadOlderHistory(fin, params, previous_page_end, view.pageEnd(), view.first_id, view.body_height)) {
+                                    if (submit.load_older_history) |load| {
+                                        _ = load(submit.context, view) catch {
+                                            view.showNotice("Could not load older history", std.Io.Timestamp.now(io, .awake).toMilliseconds());
+                                        };
+                                    }
+                                } else if (shouldLoadNewerHistory(fin, params, view.isFollowing())) {
+                                    if (submit.load_newer_history) |load| {
+                                        _ = load(submit.context, view) catch {
+                                            view.showNotice("Could not load newer history", std.Io.Timestamp.now(io, .awake).toMilliseconds());
+                                        };
+                                    }
+                                } else if (isLatestHistoryKey(fin, params)) {
+                                    if (submit.render_latest_history) |render_latest| {
+                                        _ = render_latest(submit.context, view) catch {
+                                            view.showNotice("Could not render latest history", std.Io.Timestamp.now(io, .awake).toMilliseconds());
+                                        };
+                                    }
+                                }
                                 dirty = true;
                                 continue;
                             }
@@ -3282,7 +2795,7 @@ fn readPromptLine(
                             'A' => {
                                 // Alt+Up (CSI 1;3A / 1;5A) walks earlier user
                                 // messages; plain Up keeps history/line editing.
-                                if (submit.fullscreen and promptHistoryIdle(&editor) and th.mode != .none and
+                                if (submit.fullscreen and promptHistoryIdle(&editor) and term_ansi and
                                     submit.conversation_view != null and !popup.isOpen() and
                                     (std.mem.eql(u8, params, "1;3") or std.mem.eql(u8, params, "1;5")) and
                                     navigatePromptHistory(submit.conversation_view.?, false))
@@ -3290,8 +2803,8 @@ fn readPromptLine(
                                     dirty = true;
                                     continue;
                                 }
-                                if (th.mode != .none and !in_paste and dirty) {
-                                    try editor.refreshAutocomplete(&popup, io, submit);
+                                if (term_ansi and !in_paste and dirty) {
+                                    try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                                 }
                                 if (popup.isOpen()) {
                                     popup.moveUp();
@@ -3301,7 +2814,7 @@ fn readPromptLine(
                                 dirty = true;
                             },
                             'B' => {
-                                if (submit.fullscreen and promptHistoryIdle(&editor) and th.mode != .none and
+                                if (submit.fullscreen and promptHistoryIdle(&editor) and term_ansi and
                                     submit.conversation_view != null and !popup.isOpen() and
                                     (std.mem.eql(u8, params, "1;3") or std.mem.eql(u8, params, "1;5")) and
                                     navigatePromptHistory(submit.conversation_view.?, true))
@@ -3309,8 +2822,8 @@ fn readPromptLine(
                                     dirty = true;
                                     continue;
                                 }
-                                if (th.mode != .none and !in_paste and dirty) {
-                                    try editor.refreshAutocomplete(&popup, io, submit);
+                                if (term_ansi and !in_paste and dirty) {
+                                    try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                                 }
                                 if (popup.isOpen()) {
                                     popup.moveDown();
@@ -3496,19 +3009,19 @@ test "recalled slash commands leave arrow keys available for history" {
     var popup = components.autocomplete.Popup.init(a);
     defer popup.deinit();
     for ([_][]const u8{ "/help", "earlier prompt" }) |expected| {
-        try moveCompletionOrHistory(&editor, &popup, std.testing.io, submit, &history, .up);
+        try moveCompletionOrHistory(&editor, &popup, std.testing.io, completionContext(submit), &history, .up);
         try std.testing.expectEqualStrings(expected, editor.buf.items);
-        try editor.refreshAutocomplete(&popup, std.testing.io, submit);
+        try editor.refreshAutocomplete(&popup, std.testing.io, completionContext(submit));
         try std.testing.expect(!popup.isOpen());
     }
     for ([_][]const u8{ "/help", "" }) |expected| {
-        try moveCompletionOrHistory(&editor, &popup, std.testing.io, submit, &history, .down);
+        try moveCompletionOrHistory(&editor, &popup, std.testing.io, completionContext(submit), &history, .down);
         try std.testing.expectEqualStrings(expected, editor.buf.items);
-        try editor.refreshAutocomplete(&popup, std.testing.io, submit);
+        try editor.refreshAutocomplete(&popup, std.testing.io, completionContext(submit));
         try std.testing.expect(!popup.isOpen());
     }
     try editor.insertSlice("/h");
-    try editor.refreshAutocomplete(&popup, std.testing.io, submit);
+    try editor.refreshAutocomplete(&popup, std.testing.io, completionContext(submit));
     try std.testing.expect(popup.isOpen());
 }
 
@@ -3903,7 +3416,31 @@ const LiveScreen = struct {
             defer self.mutex.unlock(self.io);
             const event = mouse.Event.parse(final, params) orelse {
                 view.clearMouseGesture();
-                return view.handleScrollKey(final, params);
+                const previous_page_end = view.pageEnd();
+                const handled = view.handleScrollKey(final, params);
+                if (handled and shouldLoadOlderHistory(final, params, previous_page_end, view.pageEnd(), view.first_id, view.body_height)) {
+                    if (submit.load_older_history) |load| {
+                        _ = load(submit.context, view) catch {
+                            view.showNotice("Could not load older history", std.Io.Timestamp.now(self.io, .awake).toMilliseconds());
+                            return true;
+                        };
+                    }
+                } else if (handled and shouldLoadNewerHistory(final, params, view.isFollowing())) {
+                    if (submit.load_newer_history) |load| {
+                        _ = load(submit.context, view) catch {
+                            view.showNotice("Could not load newer history", std.Io.Timestamp.now(self.io, .awake).toMilliseconds());
+                            return true;
+                        };
+                    }
+                } else if (handled and isLatestHistoryKey(final, params)) {
+                    if (submit.render_latest_history) |render_latest| {
+                        _ = render_latest(submit.context, view) catch {
+                            view.showNotice("Could not render latest history", std.Io.Timestamp.now(self.io, .awake).toMilliseconds());
+                            return true;
+                        };
+                    }
+                }
+                return handled;
             };
             const size = terminalSize(self.output);
             if (try placePromptCursor(editor, view, size, event)) return true;
@@ -3923,7 +3460,7 @@ const LiveScreen = struct {
                         const index = event.row -| view.popup_row;
                         const item = popup.scroll + index;
                         if (event.row >= view.popup_row and index < view.popup_rows and index < components.autocomplete.Popup.max_visible and item < popup.items.items.len) {
-                            try applyAutocomplete(editor, popup, self.io, submit, popup.items.items[item]);
+                            try applyAutocomplete(editor, popup, self.io, completionContext(submit), popup.items.items[item]);
                         }
                     }
                 },
@@ -4421,135 +3958,90 @@ fn updatePendingLine(pending: *std.ArrayList(u8), a: std.mem.Allocator, chunk: [
     try pending.appendSlice(a, chunk);
 }
 
-const LiveOverlayFrame = struct { bytes: []u8, cursor_row: usize };
-
-fn renderLiveOverlayFrame(
-    allocator: std.mem.Allocator,
-    editor: *const EditorState,
-    followups: []const []const u8,
-    cols_raw: usize,
-    color: bool,
-) !LiveOverlayFrame {
-    const previews = try allocator.alloc(PendingPreview, followups.len);
-    defer allocator.free(previews);
-    for (followups, previews, 0..) |text, *preview, i| {
-        preview.* = .{ .key = .{ .kind = .queued, .id = i }, .text = text, .number = i + 1 };
-    }
-    return renderLiveOverlayFrameWithChrome(allocator, editor, previews, cols_raw, color, theme.Theme.init(if (color) .ansi16 else .none), null, &.{}, &.{});
+fn shouldLoadOlderHistory(
+    final: u8,
+    params: []const u8,
+    previous_page_end: usize,
+    page_end: usize,
+    first_id: usize,
+    body_height: usize,
+) bool {
+    if (final != '~' or !std.mem.eql(u8, params, "5")) return false;
+    const oldest_visible_edge = first_id +| body_height +| 1;
+    return page_end <= oldest_visible_edge or page_end == previous_page_end;
 }
 
-fn renderLiveOverlayFrameWithChrome(
-    allocator: std.mem.Allocator,
-    editor: *const EditorState,
-    followups: []const PendingPreview,
-    cols_raw: usize,
-    color: bool,
-    th: theme.Theme,
-    loader_line: ?[]const u8,
-    footer_lines: []const []const u8,
-    popup_lines: []const []const u8,
-) !LiveOverlayFrame {
-    const show_editor = loader_line != null or editor.buf.items.len > 0;
-    if (followups.len == 0 and !show_editor) {
-        return .{ .bytes = try allocator.alloc(u8, 0), .cursor_row = 0 };
-    }
-    const cols = @max(cols_raw, 4);
-    const max_preview_cols = @max(1, cols -| 1);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    var rows_above: usize = 0;
-    if (loader_line) |line| {
-        try out.appendSlice(allocator, line);
-        try out.appendSlice(allocator, "\r\n");
-        rows_above += 1;
-    }
-    if (followups.len > 0) {
-        const shown = @min(followups.len, pending_message.max_visible);
-        for (followups[0..shown]) |item| {
-            if (color) try out.appendSlice(allocator, "\x1b[2m");
-            try pending_message.appendPreview(&out, allocator, item, max_preview_cols);
-            if (color) try out.appendSlice(allocator, "\x1b[0m");
-            try out.appendSlice(allocator, "\r\n");
-            rows_above += 1;
-        }
-        if (followups.len > shown) {
-            var more_buf: [48]u8 = undefined;
-            const has_steering = for (followups) |item| {
-                if (item.key.kind == .steer) break true;
-            } else false;
-            const more = try std.fmt.bufPrint(&more_buf, "  (+{d} more {s})", .{ followups.len - shown, if (has_steering) "pending" else "queued" });
-            if (color) try out.appendSlice(allocator, "\x1b[2m");
-            _ = try appendTreeText(&out, allocator, more, max_preview_cols);
-            if (color) try out.appendSlice(allocator, "\x1b[0m");
-            try out.appendSlice(allocator, "\r\n");
-            rows_above += 1;
-        }
-        if (editor.buf.items.len == 0) {
-            if (color) try out.appendSlice(allocator, "\x1b[2m");
-            var has_steer = false;
-            var has_queued = false;
-            for (followups) |item| switch (item.key.kind) {
-                .steer => has_steer = true,
-                .queued => has_queued = true,
-            };
-            const hint = if (has_steer and has_queued) "  Alt+Up edit queued · Alt+Down edit steer" else if (has_steer) "  Alt+Down edit steer" else "  Alt+Up edit queued";
-            _ = try appendTreeText(&out, allocator, hint, max_preview_cols);
-            if (color) try out.appendSlice(allocator, "\x1b[0m");
-            if (!show_editor) return .{ .bytes = try out.toOwnedSlice(allocator), .cursor_row = rows_above };
-            try out.appendSlice(allocator, "\r\n");
-            rows_above += 1;
-        }
-    }
-
-    if (show_editor) {
-        const shell_mode = isBangMode(editor.buf.items);
-        const display = try editor.displayText(cols -| 1);
-        defer display.deinit(editor.allocator);
-        if (th.mode != .none) {
-            _ = try EditorState.appendRuleLine(&out, allocator, th, cols, shell_mode);
-            try out.appendSlice(allocator, "\r\n");
-            rows_above += 1;
-        }
-        if (shell_mode) {
-            try th.paint(&out, allocator, theme.Theme.tool_ok, "! ");
-        } else {
-            try out.appendSlice(allocator, if (color) "\x1b[36m>\x1b[0m " else "> ");
-        }
-        const layout = computeLayout(display.text, display.cursor, cols, 2);
-        try appendSafeTerminalBytes(&out, allocator, display.text);
-        var bottom_row = layout.end_row;
-        var bottom_col = layout.end_col;
-        if (th.mode != .none and footer_lines.len != 4) {
-            try out.appendSlice(allocator, "\r\n");
-            bottom_col = try EditorState.appendRuleLine(&out, allocator, th, cols, shell_mode);
-            bottom_row += 1;
-        }
-        for (popup_lines) |line| {
-            try out.appendSlice(allocator, "\r\n");
-            try out.appendSlice(allocator, line);
-            bottom_row += 1;
-            bottom_col = terminal.visibleWidth(line);
-        }
-        for (footer_lines) |line| {
-            if (line.len == 0) continue;
-            try out.appendSlice(allocator, "\r\n");
-            try out.appendSlice(allocator, line);
-            bottom_row += 1;
-            bottom_col = terminal.visibleWidth(line);
-        }
-        if (bottom_row > layout.cursor_row) {
-            try out.print(allocator, "\x1b[{d}A", .{bottom_row - layout.cursor_row});
-        }
-        if (bottom_col != layout.cursor_col or bottom_row != layout.cursor_row) {
-            try out.append(allocator, '\r');
-            if (layout.cursor_col > 0) try out.print(allocator, "\x1b[{d}C", .{layout.cursor_col});
-        }
-        return .{ .bytes = try out.toOwnedSlice(allocator), .cursor_row = rows_above + layout.cursor_row };
-    }
-
-    return .{ .bytes = try out.toOwnedSlice(allocator), .cursor_row = 0 };
+fn shouldLoadNewerHistory(final: u8, params: []const u8, is_following: bool) bool {
+    return final == '~' and std.mem.eql(u8, params, "6") and is_following;
 }
+
+fn isLatestHistoryKey(final: u8, params: []const u8) bool {
+    return final == 'F' and params.len == 0 or final == '~' and
+        (std.mem.eql(u8, params, "4") or std.mem.eql(u8, params, "8"));
+}
+
+test "older history loads when page-up reaches or is pinned at loaded head" {
+    try std.testing.expect(shouldLoadOlderHistory('~', "5", 40, 40, 0, 16));
+    try std.testing.expect(shouldLoadOlderHistory('~', "5", 40, 17, 0, 16));
+    try std.testing.expect(!shouldLoadOlderHistory('~', "5", 40, 24, 0, 16));
+    try std.testing.expect(!shouldLoadOlderHistory('~', "6", 40, 40, 0, 16));
+}
+
+test "page-down at a history window tail loads newer entries and End selects latest" {
+    try std.testing.expect(shouldLoadNewerHistory('~', "6", true));
+    try std.testing.expect(!shouldLoadNewerHistory('~', "6", false));
+    try std.testing.expect(!shouldLoadNewerHistory('~', "5", true));
+    try std.testing.expect(isLatestHistoryKey('F', ""));
+    try std.testing.expect(isLatestHistoryKey('~', "4"));
+    try std.testing.expect(isLatestHistoryKey('~', "8"));
+    try std.testing.expect(!isLatestHistoryKey('~', "6"));
+}
+
+test "page-up invokes older history loader after reaching the loaded head" {
+    const CallbackState = struct {
+        calls: usize = 0,
+
+        fn run(context: *anyopaque, _: *ConversationView) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            return true;
+        }
+    };
+    const noop = struct {
+        fn run(_: *anyopaque, _: []const u8) anyerror!void {}
+    }.run;
+
+    const a = std.testing.allocator;
+    var view = ConversationView.init(a);
+    defer view.deinit();
+    view.body_height = 16;
+    for (0..40) |_| try view.appendText("line\n");
+    try view.flush();
+
+    var screen = LiveScreen.init(a, std.testing.io, std.Io.File.stdout(), false, theme.Theme.init(.none), &view, null, .disabled);
+    defer screen.deinit();
+    var callback: CallbackState = .{};
+    const submit: Submit = .{
+        .context = &callback,
+        .run = noop,
+        .load_older_history = CallbackState.run,
+    };
+    var editor: EditorState = .{ .allocator = a };
+    defer editor.deinit();
+    var popup = components.autocomplete.Popup.init(a);
+    defer popup.deinit();
+    var followups: Followups = .{};
+    defer followups.deinit(a);
+
+    while (callback.calls == 0) {
+        _ = try screen.handleScrollKey('~', "5", submit, &editor, &popup, false, &followups);
+    }
+    try std.testing.expectEqual(@as(usize, 1), callback.calls);
+}
+
+const LiveOverlayFrame = prompt_overlay.Frame;
+const renderLiveOverlayFrame = prompt_overlay.render;
+const renderLiveOverlayFrameWithChrome = prompt_overlay.renderWithChrome;
 
 const Followups = std.MultiArrayList(struct { id: u64 = 0, text: []u8, plugin_epoch: ?u64 = null });
 
@@ -4794,7 +4286,7 @@ fn runTurnWithLiveEditor(
         }
     };
     errdefer screen.clearOverlay() catch {};
-    if (th.mode != .none) try editor.refreshAutocomplete(&popup, io, submit);
+    if (th.mode != .none) try editor.refreshAutocomplete(&popup, io, completionContext(submit));
     try screen.renderLive(&editor, followups.*, submit, cols, &popup);
     submit.status_transport.report(io, output, .working);
     if (initial_phase != .tool) if (submit.set_turn_active) |set_active| set_active(submit.context, true);
@@ -4845,7 +4337,7 @@ fn runTurnWithLiveEditor(
             if (dirty or resized or animate or notice_expired or transient_notice_expired or (update_pending and now >= update_deadline)) {
                 cols = current_size.col;
                 last_size = current_size;
-                if (th.mode != .none and !in_paste and dirty) try editor.refreshAutocomplete(&popup, io, submit);
+                if (th.mode != .none and !in_paste and dirty) try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                 try screen.renderLive(&editor, followups.*, submit, cols, &popup);
                 last_paint_ms = now;
                 dirty = false;
@@ -5187,9 +4679,9 @@ fn runTurnWithLiveEditor(
                     continue;
                 }
                 if (th.mode != .none) {
-                    try editor.refreshAutocomplete(&popup, io, submit);
+                    try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                     if (popup.isOpen()) dirty = true;
-                    if (try completeWithEnter(&editor, &popup, io, submit)) continue;
+                    if (try completeWithEnter(&editor, &popup, io, completionContext(submit))) continue;
                 }
                 const trimmed = std.mem.trim(u8, editor.buf.items, " \t\r\n");
                 if (runBusyCommand(submit, &screen, trimmed) catch |err| blk: {
@@ -5334,9 +4826,9 @@ fn runTurnWithLiveEditor(
                 if (!in_paste) {
                     cols = terminalColumns(output);
                     const completed = if (th.mode == .none)
-                        try handleTab(&editor, io, submit, cols, use_sgr, false)
+                        try handleTab(&editor, io, completionContext(submit), cols, use_sgr, false)
                     else
-                        try completeWithTab(&editor, &popup, io, submit);
+                        try completeWithTab(&editor, &popup, io, completionContext(submit));
                     dirty = dirty or completed;
                 } else {
                     try editor.insertSlice("\t");
@@ -5347,7 +4839,7 @@ fn runTurnWithLiveEditor(
                 const next = try queue.readByteWithWake(input_fd, wake, 25) orelse {
                     if (submit.conversation_view) |view| view.clearMouseGesture();
                     if (done.isCanceled()) break;
-                    if (th.mode != .none and dirty and !in_paste) try editor.refreshAutocomplete(&popup, io, submit);
+                    if (th.mode != .none and dirty and !in_paste) try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                     if (popup.isOpen()) {
                         popup.dismiss();
                         dirty = true;
@@ -5399,7 +4891,7 @@ fn runTurnWithLiveEditor(
                             },
                             'A' => {
                                 if (th.mode != .none and !in_paste) {
-                                    try moveCompletionOrHistory(&editor, &popup, io, submit, history, .up);
+                                    try moveCompletionOrHistory(&editor, &popup, io, completionContext(submit), history, .up);
                                 } else {
                                     try editor.moveUpLineOrHistory(history);
                                 }
@@ -5407,7 +4899,7 @@ fn runTurnWithLiveEditor(
                             },
                             'B' => {
                                 if (th.mode != .none and !in_paste) {
-                                    try moveCompletionOrHistory(&editor, &popup, io, submit, history, .down);
+                                    try moveCompletionOrHistory(&editor, &popup, io, completionContext(submit), history, .down);
                                 } else {
                                     try editor.moveDownLineOrHistory(history);
                                 }
@@ -5451,7 +4943,7 @@ fn runTurnWithLiveEditor(
                                     restoreFollowupsToEditor(&editor, followups, submit) catch |err| screen.reportRecallError(err);
                                 } else {
                                     if (th.mode != .none and !in_paste) {
-                                        try moveCompletionOrHistory(&editor, &popup, io, submit, history, .up);
+                                        try moveCompletionOrHistory(&editor, &popup, io, completionContext(submit), history, .up);
                                     } else {
                                         try editor.moveUpLineOrHistory(history);
                                     }
@@ -5462,7 +4954,7 @@ fn runTurnWithLiveEditor(
                                 if (std.mem.eql(u8, params, "1;3")) {
                                     recallOldestSteering(&editor, followups, submit) catch |err| screen.reportRecallError(err);
                                 } else if (th.mode != .none and !in_paste) {
-                                    try moveCompletionOrHistory(&editor, &popup, io, submit, history, .down);
+                                    try moveCompletionOrHistory(&editor, &popup, io, completionContext(submit), history, .down);
                                 } else {
                                     try editor.moveDownLineOrHistory(history);
                                 }

@@ -1,19 +1,96 @@
 //! Dismissible inline dialog box component for `/help` and `/hotkeys`.
 //! Renders inside the main screen viewport and retracts cleanly on dismiss.
 const std = @import("std");
+const agent = @import("agent");
+const InputQueue = @import("../terminal.zig").InputQueue;
 const terminal = @import("../terminal.zig");
 const theme = @import("../theme.zig");
 
 pub const DialogSpec = struct {
     title: []const u8,
     lines: []const []const u8,
-    hint: []const u8 = "Esc/Enter/type to close",
+    hint: []const u8 = "↑/↓ scroll · PgUp/PgDn page · Esc close",
 };
+
+pub const Range = struct { start: usize, end: usize };
+
+pub fn visibleRange(total: usize, page_size_raw: usize, offset: usize) Range {
+    const page_size = @max(@as(usize, 1), page_size_raw);
+    const start = @min(offset, total -| page_size);
+    return .{ .start = start, .end = @min(total, start + page_size) };
+}
+
+pub fn isScrollKey(key: u8) bool {
+    return key == 'j' or key == 'k' or key == ' ' or key == '[' or key == ']';
+}
+
+pub fn scrollKeyForEscape(sequence: []const u8) ?u8 {
+    if (std.mem.eql(u8, sequence, "[A") or std.mem.eql(u8, sequence, "OA")) return 'k';
+    if (std.mem.eql(u8, sequence, "[B") or std.mem.eql(u8, sequence, "OB")) return 'j';
+    if (std.mem.eql(u8, sequence, "[5~")) return '[';
+    if (std.mem.eql(u8, sequence, "[6~")) return ']';
+    return null;
+}
+
+pub fn scrollOffset(current: usize, total: usize, page_size_raw: usize, key: u8) usize {
+    const page_size = @max(@as(usize, 1), page_size_raw);
+    const max_offset = total -| page_size;
+    return switch (key) {
+        'j' => @min(max_offset, current + 1),
+        ']', ' ' => @min(max_offset, current + page_size),
+        'k' => current -| 1,
+        '[' => current -| page_size,
+        else => current,
+    };
+}
+
+pub const InputAction = enum { stay_open, dismiss };
+
+/// Consume one dialog key, including the escape sequence that follows arrows
+/// and page keys. The caller owns redraw and dialog lifetime.
+pub fn handleInput(
+    input_fd: std.posix.fd_t,
+    queue: *InputQueue,
+    cancel: ?agent.model.Cancel,
+    key: u8,
+    total: usize,
+    page_size: usize,
+    offset: *usize,
+) !InputAction {
+    if (key == 0x1b) {
+        const introducer = try queue.readByteTimeout(input_fd, cancel, 25) orelse return .dismiss;
+        const scroll_key: ?u8 = if (introducer == '[' or introducer == 'O') blk: {
+            const first = try queue.readByteTimeout(input_fd, cancel, 25) orelse break :blk null;
+            var sequence: [3]u8 = undefined;
+            sequence[0] = introducer;
+            sequence[1] = first;
+            var sequence_len: usize = 2;
+            if (introducer == '[' and (first == '5' or first == '6')) {
+                const final = try queue.readByteTimeout(input_fd, cancel, 25) orelse break :blk null;
+                sequence[2] = final;
+                sequence_len = 3;
+            }
+            break :blk scrollKeyForEscape(sequence[0..sequence_len]);
+        } else null;
+        if (scroll_key) |scroll_key_value| {
+            offset.* = scrollOffset(offset.*, total, page_size, scroll_key_value);
+            return .stay_open;
+        }
+        if (introducer != '[' and introducer != 'O' and queue.start > 0) queue.start -= 1;
+        return .dismiss;
+    }
+    if (isScrollKey(key)) {
+        offset.* = scrollOffset(offset.*, total, page_size, key);
+        return .stay_open;
+    }
+    return .dismiss;
+}
 
 pub const help_lines = [_][]const u8{
     "Enter a task to stream a response and run tools. /exit leaves.",
     "Use --session PATH to reopen; --branch ENTRY-ID switches branches.",
-    "Tab completes /commands and @paths; Up/Down history; Alt+Enter newline.",
+    "Type / to browse commands; Tab/Enter accepts; Tab completes @paths.",
+    "Up/Down navigate; Alt+Enter inserts a newline.",
     "Fullscreen: Ctrl-F or Esc on an empty prompt searches (/search);",
     "Ctrl-P/Ctrl-N or Alt+Up/Alt+Down jump between your messages.",
 };
@@ -52,6 +129,8 @@ pub const hotkeys_lines = [_][]const u8{
     "/rename     Name current session for /resume (/rename <title>)",
     "/plugins    Show loaded plugins & hooks  ·  /mcp  MCP status (/mcp ping)",
     "/sandbox    Toggle or manage sandbox (/sandbox [off|on|mode|allow|remove] [--save])",
+    "/security   Security status, policy guidance, sandbox menu, and Full Access",
+    "/full-access  Enable compatibility security, sandbox off, and inherited child environment",
     "!cmd / !!   Run shell command (! adds output to context; !sudo runs interactively)",
     "/settings   Show active settings.json configuration",
     "/changelog  Show release notes for this version  ·  /help  Help",
@@ -182,4 +261,18 @@ test "PopupDialog renders width-bounded bordered cards and honors NO_COLOR" {
     for (narrow) |l| {
         try std.testing.expect(terminal.visibleWidth(l) <= 23);
     }
+}
+
+test "dialog pages stay in bounds and support line and page navigation" {
+    try std.testing.expectEqual(Range{ .start = 10, .end = 20 }, visibleRange(39, 10, 10));
+    try std.testing.expectEqual(Range{ .start = 29, .end = 39 }, visibleRange(39, 10, 99));
+    try std.testing.expectEqual(Range{ .start = 0, .end = 3 }, visibleRange(3, 10, 5));
+    try std.testing.expectEqual(@as(usize, 11), scrollOffset(10, 39, 10, 'j'));
+    try std.testing.expectEqual(@as(usize, 20), scrollOffset(10, 39, 10, ']'));
+    try std.testing.expectEqual(@as(usize, 0), scrollOffset(4, 39, 10, '['));
+    try std.testing.expect(isScrollKey(' '));
+    try std.testing.expect(!isScrollKey('x'));
+    try std.testing.expectEqual(@as(?u8, 'k'), scrollKeyForEscape("[A"));
+    try std.testing.expectEqual(@as(?u8, ']'), scrollKeyForEscape("[6~"));
+    try std.testing.expectEqual(@as(?u8, null), scrollKeyForEscape("[C"));
 }

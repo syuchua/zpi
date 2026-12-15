@@ -80,6 +80,48 @@ pub const SearchState = struct {
         view.search_hit_row = null;
     }
 
+    /// Capture the current viewport before search starts.
+    pub fn begin(self: *SearchState, view: anytype) void {
+        self.clear();
+        self.capturePage(view);
+        view.search_hit_row = null;
+    }
+
+    /// Rebuild matches and focus the previous hit when it remains in the result.
+    pub fn refresh(self: *SearchState, view: anytype) !void {
+        try view.collectMatches(self.query.items, &self.matches);
+        if (self.matches.items.len == 0) {
+            self.cursor = 0;
+            view.search_hit_row = null;
+            return;
+        }
+        if (view.search_hit_row) |hit| {
+            for (self.matches.items, 0..) |row, index| {
+                if (row == hit) {
+                    self.cursor = index;
+                    _ = view.jumpToSearchRow(row);
+                    return;
+                }
+            }
+        }
+        self.cursor = self.matches.items.len - 1;
+        _ = view.jumpToSearchRow(self.matches.items[self.cursor]);
+    }
+
+    /// Focus the next or previous result, wrapping at both ends.
+    pub fn step(self: *SearchState, view: anytype, forward: bool) void {
+        const total = self.matches.items.len;
+        if (total == 0) return;
+        self.cursor = if (forward) (self.cursor + 1) % total else if (self.cursor == 0) total - 1 else self.cursor - 1;
+        if (!view.jumpToSearchRow(self.matches.items[self.cursor])) {
+            // The focused row was evicted between frames. Rebuild the result set.
+            view.collectMatches(self.query.items, &self.matches) catch return;
+            if (self.matches.items.len == 0) return;
+            if (self.cursor >= self.matches.items.len) self.cursor = self.matches.items.len - 1;
+            _ = view.jumpToSearchRow(self.matches.items[self.cursor]);
+        }
+    }
+
     pub fn pushByte(self: *SearchState, byte: u8) bool {
         if (self.query.items.len >= max_query_bytes) return false;
         self.query.append(self.allocator, byte) catch return false;
@@ -304,6 +346,27 @@ test "page snapshot distinguishes live-follow mode from paused-at-tail mode" {
     paused_state.restorePage(&paused);
     try std.testing.expect(!paused.isFollowing());
     try std.testing.expectEqual(@as(usize, 1), paused.pageEnd());
+}
+
+test "search refresh retains the focused row, wraps navigation, and focuses new queries at the tail" {
+    var view = ConversationView.init(std.testing.allocator);
+    defer view.deinit();
+    try view.appendText("needle one\nother\nneedle two\n");
+    var state = SearchState.init(std.testing.allocator);
+    defer state.deinit();
+    state.begin(&view);
+    try std.testing.expect(state.pushSlice("needle"));
+    try state.refresh(&view);
+    try std.testing.expectEqual(@as(usize, 2), state.count());
+    try std.testing.expectEqual(@as(usize, 1), state.cursor);
+    state.step(&view, false);
+    try std.testing.expectEqual(@as(usize, 0), state.cursor);
+    const first_match = state.current().?;
+    try state.refresh(&view);
+    try std.testing.expectEqual(first_match, state.current().?);
+
+    state.step(&view, false);
+    try std.testing.expectEqual(@as(usize, 1), state.cursor);
 }
 
 test "literal search is case-insensitive for ASCII and exact for non-ASCII" {

@@ -24,6 +24,7 @@ pub const Source = struct {
     context: *const anyopaque,
     len: usize,
     active: ?usize,
+    initial_selection: ?usize = null,
     item: *const fn (*const anyopaque, usize) Item,
 };
 
@@ -34,6 +35,8 @@ pub const Mode = enum {
     direct_filter,
 };
 
+pub const Presentation = enum { list, drawer };
+
 pub const Options = struct {
     title: []const u8,
     title_hint: []const u8 = "",
@@ -43,6 +46,7 @@ pub const Options = struct {
     footer_narrow: []const u8 = "Up/Down Enter Esc",
     confirm_prompt: ?[]const u8 = null,
     status_transport: program_status.Transport = .disabled,
+    presentation: Presentation = .list,
     max_visible: usize = 20,
 };
 
@@ -128,11 +132,11 @@ pub const FilteredList = struct {
                 self.indices.appendAssumeCapacity(idx);
             }
             if (prefer_active) {
-                self.selected_pos = source.active orelse (source.len -| 1);
+                self.selected_pos = @min(source.initial_selection orelse source.active orelse (source.len -| 1), source.len -| 1);
             } else if (previous_item_idx) |target| {
                 self.selected_pos = @min(target, self.indices.items.len -| 1);
             } else {
-                self.selected_pos = source.active orelse (source.len -| 1);
+                self.selected_pos = @min(source.initial_selection orelse source.active orelse (source.len -| 1), source.len -| 1);
             }
             return;
         }
@@ -223,15 +227,18 @@ pub fn run(
     try list.rebuild(source, true);
 
     var previous_size: ?std.posix.winsize = null;
+    var previous_drawer_rows: usize = 0;
     var dirty = true;
     var in_paste = false;
     var confirm_summary = false;
     var question_reported = false;
     defer if (question_reported) options.status_transport.report(io, output, .idle);
+    defer if (previous_drawer_rows > 0) clearDrawerAtCursor(io, output, previous_drawer_rows) catch {};
     var filtering = options.mode == .direct_filter;
 
     while (true) {
         const size = terminal.terminalSize(output);
+        const use_drawer = options.presentation == .drawer and size.col >= 40 and size.row >= 12;
         const can_confirm = if (options.confirm_prompt) |cp|
             size.row >= 2 and size.col > cp.len
         else
@@ -248,7 +255,10 @@ pub fn run(
         const header_rows: usize = @as(usize, @intFromBool(size.row >= 3)) + @as(usize, @intFromBool(show_filter_bar and size.row >= 4));
         const footer_rows: usize = @intFromBool(size.row >= 2);
         const chrome = header_rows + footer_rows;
-        const visible = @max(1, @min(options.max_visible, @as(usize, size.row) -| chrome));
+        const visible = if (use_drawer)
+            @max(1, @min(@min(options.max_visible, list.indices.items.len), @as(usize, size.row) -| 7))
+        else
+            @max(1, @min(options.max_visible, @as(usize, size.row) -| chrome));
 
         if (list.indices.items.len == 0) {
             list.selected_pos = 0;
@@ -261,6 +271,10 @@ pub fn run(
 
         const resized = if (previous_size) |old| old.col != size.col or old.row != size.row else false;
         if (dirty or resized) {
+            if (!use_drawer and previous_drawer_rows > 0) {
+                try clearDrawerAtCursor(io, output, previous_drawer_rows);
+                previous_drawer_rows = 0;
+            }
             const end = @min(list.indices.items.len, list.first_pos + visible);
             const lines = try renderLinesAlloc(
                 allocator,
@@ -282,7 +296,11 @@ pub fn run(
             for (lines, slices) |l, *s| s.* = l;
             const end_row = if (lines.len > 0) lines.len - 1 else 0;
             const end_col = if (lines.len > 0) terminal.visibleWidth(lines[end_row]) else 0;
-            try renderer.renderViewport(io, output, slices, .{ .row = end_row, .col = end_col }, size.col);
+            if (use_drawer) {
+                previous_drawer_rows = try renderDrawerAtCursor(allocator, io, output, source, &list, .{ list.first_pos, end }, size, visible, show_filter_bar, options, th, previous_drawer_rows);
+            } else {
+                try renderer.renderViewport(io, output, slices, .{ .row = end_row, .col = end_col }, size.col);
+            }
             previous_size = size;
             dirty = false;
         }
@@ -488,6 +506,153 @@ pub fn run(
     }
 }
 
+fn renderDrawerAtCursor(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    output: std.Io.File,
+    source: Source,
+    list: *const FilteredList,
+    range: struct { usize, usize },
+    size: std.posix.winsize,
+    visible: usize,
+    show_filter_bar: bool,
+    options: Options,
+    th: theme.Theme,
+    previous_rows: usize,
+) !usize {
+    const lines = try drawerLinesAlloc(allocator, source, list, range, size.col, visible, show_filter_bar, options, th);
+    defer {
+        for (lines) |line| allocator.free(line);
+        allocator.free(lines);
+    }
+    const rows = @max(previous_rows, lines.len);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator, "\x1b[s");
+    if (rows > 0) try out.print(allocator, "\x1b[{d}A", .{rows});
+    for (0..rows) |index| {
+        try out.appendSlice(allocator, "\r\x1b[2K");
+        const left_padding = @as(usize, size.col) -| @min(@as(usize, size.col), @max(@as(usize, 1), terminal.visibleWidth(lines[0])));
+        const pad = left_padding / 2;
+        for (0..pad) |_| try out.append(allocator, ' ');
+        if (index < lines.len) try out.appendSlice(allocator, lines[index]);
+        if (index + 1 < rows) try out.appendSlice(allocator, "\r\n");
+    }
+    try out.appendSlice(allocator, "\x1b[u");
+    try output.writeStreamingAll(io, out.items);
+    return lines.len;
+}
+
+fn clearDrawerAtCursor(io: std.Io, output: std.Io.File, rows: usize) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.heap.page_allocator);
+    try out.appendSlice(std.heap.page_allocator, "\x1b[s");
+    try out.print(std.heap.page_allocator, "\x1b[{d}A", .{rows});
+    for (0..rows) |index| {
+        try out.appendSlice(std.heap.page_allocator, "\r\x1b[2K");
+        if (index + 1 < rows) try out.appendSlice(std.heap.page_allocator, "\r\n");
+    }
+    try out.appendSlice(std.heap.page_allocator, "\x1b[u");
+    try output.writeStreamingAll(io, out.items);
+}
+
+fn drawerLinesAlloc(
+    allocator: std.mem.Allocator,
+    source: Source,
+    list: *const FilteredList,
+    range: struct { usize, usize },
+    cols_raw: usize,
+    visible: usize,
+    show_filter_bar: bool,
+    options: Options,
+    th: theme.Theme,
+) ![][]u8 {
+    const cols = @max(@as(usize, 5), @min(@as(usize, 68), @as(usize, cols_raw) -| 2));
+    const inner = cols -| 4;
+    var lines: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (lines.items) |line| allocator.free(line);
+        lines.deinit(allocator);
+    }
+
+    var top: std.ArrayList(u8) = .empty;
+    errdefer top.deinit(allocator);
+    try top.appendSlice(allocator, "╭─ ");
+    const title_width = @min(terminal.visibleWidth(options.title), cols -| 5);
+    _ = try terminal.appendClippedText(&top, allocator, options.title, title_width);
+    const hint = "   ↑↓ move · enter select · esc close";
+    const used = terminal.visibleWidth(top.items);
+    const hint_width = if (cols >= used + hint.len + 3) hint.len else 0;
+    if (hint_width > 0) {
+        try th.paint(&top, allocator, theme.Theme.muted, hint[0..hint_width]);
+    }
+    const top_content = terminal.visibleWidth(top.items);
+    for (top_content..cols -| 1) |_| try top.appendSlice(allocator, "─");
+    try top.appendSlice(allocator, "╮");
+    try lines.append(allocator, try top.toOwnedSlice(allocator));
+
+    var filter_row: std.ArrayList(u8) = .empty;
+    errdefer filter_row.deinit(allocator);
+    try th.paint(&filter_row, allocator, theme.Theme.border, "│");
+    const filter_label = if (show_filter_bar) "  Filter  " else "  ";
+    try th.paint(&filter_row, allocator, theme.Theme.muted, filter_label);
+    _ = try terminal.appendClippedText(&filter_row, allocator, list.filter.items, inner -| terminal.visibleWidth(filter_label));
+    const filter_width = terminal.visibleWidth(filter_row.items);
+    for (filter_width..cols -| 1) |_| try filter_row.append(allocator, ' ');
+    try th.paint(&filter_row, allocator, theme.Theme.border, "│");
+    try lines.append(allocator, try filter_row.toOwnedSlice(allocator));
+
+    const count = @min(visible, range[1] -| range[0]);
+    for (0..visible) |offset| {
+        var row: std.ArrayList(u8) = .empty;
+        errdefer row.deinit(allocator);
+        const pos = range[0] + offset;
+        const is_selected = offset < count and pos == list.selected_pos;
+        try th.paint(&row, allocator, theme.Theme.border, "│");
+        try row.append(allocator, ' ');
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(allocator);
+        if (offset < count) {
+            const index = list.indices.items[pos];
+            const item = source.item(source.context, index);
+            const is_active = (if (source.active) |active| active == index else false) or item.is_active;
+            const marker: []const u8 = if (is_selected) "› " else if (is_active) "* " else "  ";
+            try th.paint(&content, allocator, if (is_selected) theme.Theme.accent else theme.Theme.muted, marker);
+            const label_space = inner -| 3;
+            const label_len = @min(terminal.visibleWidth(item.role), label_space);
+            try th.appendOpen(&content, allocator, if (is_selected) theme.Theme.accent else theme.Theme.bold_only);
+            _ = try terminal.appendClippedText(&content, allocator, item.role, label_space);
+            try th.appendClose(&content, allocator);
+            if (item.preview.len > 0 and label_space > label_len + 2) {
+                try th.paint(&content, allocator, theme.Theme.muted, "  ");
+                _ = try terminal.appendClippedText(&content, allocator, item.preview, label_space -| label_len -| 2);
+            }
+        } else if (count == 0 and offset == 0) {
+            try th.paint(&content, allocator, theme.Theme.muted, "  No matching actions");
+        }
+        if (is_selected and th.mode != .none) try th.appendOpen(&row, allocator, theme.Theme.selection);
+        try row.appendSlice(allocator, content.items);
+        const content_width = terminal.visibleWidth(content.items);
+        const padding = inner -| content_width;
+        for (0..padding) |_| try row.append(allocator, ' ');
+        if (is_selected and th.mode != .none) try th.appendClose(&row, allocator);
+        try row.append(allocator, ' ');
+        try th.paint(&row, allocator, theme.Theme.border, "│");
+        try lines.append(allocator, try row.toOwnedSlice(allocator));
+    }
+
+    var footer: std.ArrayList(u8) = .empty;
+    errdefer footer.deinit(allocator);
+    try th.paint(&footer, allocator, theme.Theme.border, "╰─");
+    const footer_hint = if (list.filter.items.len > 0) " type to refine · backspace clear" else " type to filter actions";
+    try th.paint(&footer, allocator, theme.Theme.muted, footer_hint);
+    const footer_width = terminal.visibleWidth(footer.items);
+    for (footer_width..cols -| 1) |_| try footer.appendSlice(allocator, "─");
+    try footer.appendSlice(allocator, "╯");
+    try lines.append(allocator, try footer.toOwnedSlice(allocator));
+    return try lines.toOwnedSlice(allocator);
+}
+
 pub fn renderLinesAlloc(
     allocator: std.mem.Allocator,
     source: Source,
@@ -546,7 +711,8 @@ pub fn renderLinesAlloc(
             const index = list.indices.items[pos];
             const item = source.item(source.context, index);
             const is_selected = pos == list.selected_pos;
-            if (is_selected) try row.appendSlice(allocator, "\x1b[7m");
+            const invert_selection = is_selected and th.mode != .none;
+            if (invert_selection) try row.appendSlice(allocator, "\x1b[7m");
             const marker: u8 = if (is_selected) '>' else ' ';
             const active: u8 = if (source.active == index or item.is_active) '*' else ' ';
             var remaining = width;
@@ -565,7 +731,7 @@ pub fn renderLinesAlloc(
                 remaining -= try terminal.appendClippedText(&row, allocator, "  ", remaining);
                 _ = try terminal.appendClippedText(&row, allocator, item.preview, remaining);
             }
-            if (is_selected) try row.appendSlice(allocator, "\x1b[0m");
+            if (invert_selection) try row.appendSlice(allocator, "\x1b[0m");
             try lines.append(allocator, try row.toOwnedSlice(allocator));
         }
     }
@@ -661,5 +827,68 @@ test "fuzzyMatch ranks prefix and boundary matches and FilteredList filters and 
         theme.Theme.init(.none),
     );
     try std.testing.expect(std.mem.indexOf(u8, frame.items, "Filter: zig") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frame.items, "\x1b[7m>* 2 assistant") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame.items, ">* 2 assistant") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame.items, "\x1b[7m") == null);
+}
+
+test "a menu may start at its first item without marking it as the current value" {
+    const a = std.testing.allocator;
+    const entries = [_]Item{
+        .{ .id = "status", .role = "Status" },
+        .{ .id = "logout", .role = "Log out" },
+    };
+    const SourceAdapter = struct {
+        fn item(ctx: *const anyopaque, index: usize) Item {
+            const values: *const [2]Item = @ptrCast(@alignCast(ctx));
+            return values[index];
+        }
+    };
+    const source = Source{
+        .context = &entries,
+        .len = entries.len,
+        .active = null,
+        .initial_selection = 0,
+        .item = SourceAdapter.item,
+    };
+    var list = FilteredList.init(a);
+    defer list.deinit();
+    try list.rebuild(source, true);
+    try std.testing.expectEqual(@as(?usize, 0), list.currentItemIndex());
+
+    const lines = try renderLinesAlloc(a, source, &list, .{ 0, 2 }, .{ .row = 6, .col = 40, .xpixel = 0, .ypixel = 0 }, false, false, .{ .title = "Authentication" }, theme.Theme.init(.none));
+    defer {
+        for (lines) |line| a.free(line);
+        a.free(lines);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, lines[1], ">  status") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[1], ">* status") == null);
+}
+
+test "card drawer rendering keeps a fixed width and highlights the selected action" {
+    const a = std.testing.allocator;
+    const entries = [_]Item{
+        .{ .id = "status", .role = "Current security status", .preview = "Review active settings" },
+        .{ .id = "full-access", .role = "Enable Full Access", .preview = "Requires confirmation" },
+    };
+    const SourceAdapter = struct {
+        fn item(ctx: *const anyopaque, index: usize) Item {
+            const values: *const [2]Item = @ptrCast(@alignCast(ctx));
+            return values[index];
+        }
+    };
+    const source = Source{ .context = &entries, .len = entries.len, .active = 1, .item = SourceAdapter.item };
+    var list = FilteredList.init(a);
+    defer list.deinit();
+    try list.rebuild(source, true);
+    list.selected_pos = 0;
+    const lines = try drawerLinesAlloc(a, source, &list, .{ 0, 2 }, 80, 2, true, .{ .title = "Security" }, theme.Theme.init(.ansi256));
+    defer {
+        for (lines) |line| a.free(line);
+        a.free(lines);
+    }
+    try std.testing.expectEqual(@as(usize, 5), lines.len);
+    try std.testing.expect(std.mem.indexOf(u8, lines[0], "╭─ Security") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[2], "\x1b[7m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[3], "* ") != null);
+    for (lines) |line| try std.testing.expectEqual(@as(usize, 68), terminal.visibleWidth(line));
 }

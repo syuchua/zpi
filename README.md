@@ -170,7 +170,7 @@ zpi plugin update                 # or: zpi update --plugins
 <summary><strong>Interactive Commands, Keybindings &amp; Subagent Example</strong></summary>
 
 ### Slash Commands
-`/help`, `/hotkeys`, `/changelog`, `/model`, `/login`, `/logout`, `/auth`, `/security`, `/sandbox [status|off|on|mode|allow|remove]`, `/settings`, `/thinking`, `/theme [amber|default|nord|catppuccin] [--save]`, `/cost`, `/context [trust [--save]]`, `/plan [on|off|toggle|status]`, `/todo`, `/diff [--staged|--stat]`, `/export [path.md]`, `/history [N|full|compact]`, `/rewind [list|last|<N>] [--branch]`, `/resume`, `/rename <title>`, `/new`, `/tree`, `/compact`, `/goal [--max-iterations N] [--verify "<cmd>"] <objective>`, `/copy`, `/session`, `/jobs [list|run|logs|kill|clear]`, `/plugins`, `/mcp [ping]`, `/search`, `/exit`.
+`/help`, `/hotkeys`, `/changelog`, `/model`, `/login`, `/logout`, `/auth`, `/security` (interactive policy and sandbox menu), `/full-access` (confirmed unrestricted mode), `/sandbox [status|off|on|mode|allow|remove]`, `/settings`, `/thinking` (level menu or explicit level), `/theme` (palette and save menu, or `/theme [amber|default|nord|catppuccin] [--save]`), `/cost`, `/context` (overview and mode menu, or `/context [trust [--save]]`), `/plan` (action menu or `/plan [on|off|toggle|status]`), `/todo`, `/diff [--staged|--stat]`, `/export [path.md]`, `/history [N|full|compact]`, `/rewind [list|last|<N>] [--branch]`, `/resume`, `/rename <title>`, `/new`, `/tree`, `/compact`, `/goal [--max-iterations N] [--verify "<cmd>"] <objective>`, `/copy`, `/session`, `/jobs [list|run|logs|kill|clear]`, `/plugins`, `/mcp [ping]`, `/search`, `/exit`.
 
 ### Keybindings
 - `Shift+Tab` — cycle thinking levels
@@ -182,6 +182,8 @@ zpi plugin update                 # or: zpi update --plugins
 - `Ctrl+V` — paste clipboard image (`pbcopy`/`wl-paste`/`xclip`)
 - `Ctrl+X` — copy last assistant reply as raw Markdown
 - `@git:diff`, `@git:staged`, `@path` — inline git & `fd`-backed fuzzy file context expansion
+
+In fullscreen mode, typing `/` opens a searchable command drawer. Enter accepts a partial command suggestion, and a second Enter runs it. `/security`, `/sandbox`, `/thinking`, `/plan`, `/context`, and `/theme` open searchable settings menus that highlight the current value. Full Access and sandbox removal require confirmation. Short status output clears automatically while command errors remain visible. The `/help` and `/hotkeys` dialogs support arrow-key scrolling and Page Up/Page Down navigation.
 
 ### Parallel Subagent Call Example
 ```json

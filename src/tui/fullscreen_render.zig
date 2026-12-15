@@ -244,7 +244,7 @@ pub fn renderFullscreenConversation(
     const queued_rows = layout.queued_rows;
     const body_rows = layout.body_rows;
     const input_rows = layout.input_rows;
-    const notice_label = "Copied";
+    const notice_label = view.noticeText();
     const prefix_width = prompt_layout.prefixWidth(width);
     const show_notice = view.copy_notice_until_ms != null and width >= notice_label.len and dialog.len == 0;
     const notice_on_footer = show_notice and chrome_rows >= 3;

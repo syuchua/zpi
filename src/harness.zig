@@ -3,6 +3,7 @@
 //! return values and `Event` callbacks.
 const std = @import("std");
 const zpi = @import("zpi");
+const perf_trace = zpi.perf_trace;
 const config = @import("config");
 const oauth = @import("oauth");
 const settings_mod = @import("settings");
@@ -233,6 +234,7 @@ pub const Harness = struct {
     arena: std.heap.ArenaAllocator,
     io: std.Io,
     environ: *const std.process.Environ.Map,
+    trace_perf: bool = false,
     host_cwd: []const u8,
     home: ?[]const u8,
     session_dir_override: ?[]const u8,
@@ -347,6 +349,7 @@ pub const Harness = struct {
             .arena = .init(gpa),
             .io = io,
             .environ = environ,
+            .trace_perf = perf_trace.isEnabled(environ),
             .host_cwd = "",
             .home = null,
             .session_dir_override = null,
@@ -1132,8 +1135,16 @@ pub const Harness = struct {
     }
 
     pub fn deinit(self: *Harness) void {
+        const total_started = perf_trace.now(self.io);
+        const trace_io = self.io;
+        const trace_enabled = self.trace_perf;
+        var phase_started = total_started;
         self.subagent_manager.deinit(self.gpa, self.io);
+        perf_trace.report(self.io, self.trace_perf, "quit.subagents", phase_started);
+        phase_started = perf_trace.now(self.io);
         self.closePlugins();
+        perf_trace.report(self.io, self.trace_perf, "quit.plugins", phase_started);
+        phase_started = perf_trace.now(self.io);
         self.goal_record.deinit(self.gpa);
         self.checkpoints.deinit(self.gpa);
         self.todo_store.deinit(self.gpa);
@@ -1141,10 +1152,14 @@ pub const Harness = struct {
         for (self.steering_queue.items) |msg| self.gpa.free(msg.text);
         self.steering_queue.deinit(self.gpa);
         self.runtime.deinit();
+        perf_trace.report(self.io, self.trace_perf, "quit.agent", phase_started);
+        phase_started = perf_trace.now(self.io);
         if (self.extension_host) |*host| {
             host.shutdown() catch {};
             host.deinit();
         }
+        perf_trace.report(self.io, self.trace_perf, "quit.extension_host", phase_started);
+        phase_started = perf_trace.now(self.io);
         self.audit_sink.deinit();
         for (self.native_modules[0..self.native_loaded]) |*module| {
             module.close() catch {
@@ -1155,9 +1170,15 @@ pub const Harness = struct {
         self.bg_wake_interrupt.deinit(self.io);
         skills.freeSkills(self.arena.allocator(), self.discovered_skills);
         for (self.mcp_clients[0..self.mcp_started]) |*client| client.deinit();
+        perf_trace.report(self.io, self.trace_perf, "quit.mcp", phase_started);
+        phase_started = perf_trace.now(self.io);
         self.store.deinit();
+        perf_trace.report(self.io, self.trace_perf, "quit.session_store", phase_started);
+        phase_started = perf_trace.now(self.io);
         self.http_pool.deinit();
+        perf_trace.report(self.io, self.trace_perf, "quit.http_pool", phase_started);
         self.arena.deinit();
+        perf_trace.report(trace_io, trace_enabled, "quit.total", total_started);
         self.gpa.destroy(self);
     }
 
@@ -1957,12 +1978,21 @@ pub const Harness = struct {
             }
         }
 
+        var phase_started = perf_trace.now(self.io);
         var next_store = try zpi.session.Store.openForWorkspace(self.gpa, self.io, resolved, cwd);
+        perf_trace.report(self.io, self.trace_perf, "resume.session_open_parse", phase_started);
+        phase_started = perf_trace.now(self.io);
         var installed = false;
         errdefer if (!installed) next_store.deinit();
 
         const saved = next_store.session_config;
-        const selection = if (saved) |value| try self.loadSavedSelection(value) else self.selection;
+        phase_started = perf_trace.now(self.io);
+        const selection = if (saved) |value| self.loadSavedSelection(value) catch |err| {
+            perf_trace.report(self.io, self.trace_perf, "resume.model_selection", phase_started);
+            return err;
+        } else self.selection;
+        perf_trace.report(self.io, self.trace_perf, "resume.model_selection", phase_started);
+        phase_started = perf_trace.now(self.io);
         const next_compaction = if (saved != null)
             try self.settings.compactionFor(self.arena.allocator(), selection.provider, selection.model)
         else
@@ -1994,7 +2024,9 @@ pub const Harness = struct {
             _ = try next_store.appendMessage(staged.messages.items[0]);
         }
         try self.attachSkills(&staged);
+        perf_trace.report(self.io, self.trace_perf, "resume.restore_runtime", phase_started);
 
+        phase_started = perf_trace.now(self.io);
         self.runtime.deinit();
         self.store.deinit();
         self.store = next_store;
@@ -2006,12 +2038,15 @@ pub const Harness = struct {
             self.compaction_settings = next_compaction;
             self.syncClients();
         }
+        perf_trace.report(self.io, self.trace_perf, "resume.replace_runtime", phase_started);
+        phase_started = perf_trace.now(self.io);
         self.expireSessionGrants();
         self.usage_anchor = null;
         self.context_store.clear();
         installed = true;
         self.replacePluginScope("resume");
         try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
+        perf_trace.report(self.io, self.trace_perf, "resume.plugin_reconcile", phase_started);
         return self.statusSummary();
     }
 

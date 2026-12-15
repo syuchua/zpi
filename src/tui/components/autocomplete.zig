@@ -31,25 +31,26 @@ pub const builtin_commands = [_]BuiltinCommandDesc{
     .{ .name = "/rename", .description = "Rename current session (/rename <title>)" },
     .{ .name = "/cost", .description = "Show token usage, cache hit rate & cost" },
     .{ .name = "/stats", .description = "Show token, cache, cost & Context Mode analytics" },
-    .{ .name = "/context", .description = "Context breakdown & Context Mode (mode|list|clear|trust)" },
+    .{ .name = "/context", .description = "Context overview and Context Mode menu" },
     .{ .name = "/resume", .description = "Switch session" },
     .{ .name = "/new", .description = "Start a fresh session" },
     .{ .name = "/tree", .description = "Browse session branches" },
     .{ .name = "/model", .description = "Switch model" },
     .{ .name = "/login", .description = "Log in to an OAuth / subscription provider" },
     .{ .name = "/logout", .description = "Remove stored OAuth login" },
-    .{ .name = "/auth", .description = "Show provider auth & OAuth status" },
-    .{ .name = "/security", .description = "Show active security and sandbox settings" },
-    .{ .name = "/sandbox", .description = "Toggle or manage sandbox (/sandbox [off|on|mode|allow|remove] [--save])" },
-    .{ .name = "/settings", .description = "Show active Zpi settings and config path" },
-    .{ .name = "/thinking", .description = "Set thinking level" },
-    .{ .name = "/theme", .description = "Switch TUI theme (/theme [amber|default|nord|catppuccin] [--save])" },
+    .{ .name = "/auth", .description = "Provider status, login, and logout actions" },
+    .{ .name = "/security", .description = "Security policy, sandbox options, and confirmed Full Access" },
+    .{ .name = "/full-access", .description = "Enable Full Access after confirmation" },
+    .{ .name = "/sandbox", .description = "Choose sandbox mode, save a default, or show status" },
+    .{ .name = "/settings", .description = "Open settings, authentication, plugin, and security status" },
+    .{ .name = "/thinking", .description = "Choose a thinking level" },
+    .{ .name = "/theme", .description = "Choose a theme and optionally save it as default" },
     .{ .name = "/plugins", .description = "Show loaded plugins, hooks, and commands" },
     .{ .name = "/mcp", .description = "Show MCP servers and status (/mcp [ping])" },
     .{ .name = "/compact", .description = "Compact conversation context" },
     .{ .name = "/goal", .description = "Run autonomous goal loop until verified" },
     .{ .name = "/rewind", .description = "Undo file edits from recent turns" },
-    .{ .name = "/plan", .description = "Toggle read-only Plan Mode (/plan [on|off|status])" },
+    .{ .name = "/plan", .description = "Open Plan Mode actions or use /plan [on|off|toggle|status]" },
     .{ .name = "/todo", .description = "Show current session task list" },
     .{ .name = "/diff", .description = "Show workspace git diff (/diff [--staged|--stat])" },
     .{ .name = "/export", .description = "Export full session history to Markdown" },
@@ -433,8 +434,7 @@ pub const Popup = struct {
         const start = @min(self.scroll, total -| 1);
         const end = @min(total, start + max_visible);
         const count = end - start;
-        const has_more = total > max_visible;
-        const total_lines = count + @as(usize, if (has_more) 1 else 0);
+        const total_lines = count + 1;
 
         var out = try allocator.alloc([]u8, total_lines);
         var built: usize = 0;
@@ -468,18 +468,16 @@ pub const Popup = struct {
             out[built] = try clipped.toOwnedSlice(allocator);
             built += 1;
         }
-        if (has_more) {
-            var info_buf: [64]u8 = undefined;
-            const info = try std.fmt.bufPrint(&info_buf, "  ({d}/{d} · ↑/↓ select, Tab/Enter accept, Esc close)", .{ self.selected + 1, total });
-            var raw: std.ArrayList(u8) = .empty;
-            defer raw.deinit(allocator);
-            try th.paint(&raw, allocator, theme.Theme.muted, info);
-            var clipped: std.ArrayList(u8) = .empty;
-            errdefer clipped.deinit(allocator);
-            _ = try terminal.appendTruncatedAnsi(&clipped, allocator, raw.items, max_cols, "...");
-            out[built] = try clipped.toOwnedSlice(allocator);
-            built += 1;
-        }
+        var info_buf: [96]u8 = undefined;
+        const info = try std.fmt.bufPrint(&info_buf, "  {d}/{d} · ↑/↓ select · Tab/Enter accept · Esc close", .{ self.selected + 1, total });
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(allocator);
+        try th.paint(&raw, allocator, theme.Theme.muted, info);
+        var clipped: std.ArrayList(u8) = .empty;
+        errdefer clipped.deinit(allocator);
+        _ = try terminal.appendTruncatedAnsi(&clipped, allocator, raw.items, max_cols, "...");
+        out[built] = try clipped.toOwnedSlice(allocator);
+        built += 1;
         return out;
     }
 };
@@ -558,7 +556,15 @@ test "AutocompletePopup filters /commands and @paths with fuzzy match and Up/Dow
         for (rendered) |line| a.free(line);
         a.free(rendered);
     }
-    try std.testing.expectEqual(@as(usize, 1), rendered.len);
+    try std.testing.expectEqual(@as(usize, 2), rendered.len);
     try std.testing.expect(std.mem.indexOf(u8, rendered[0], "@sub/inside.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered[1], "Tab/Enter accept") != null);
     try std.testing.expect(terminal.visibleWidth(rendered[0]) <= 60);
+
+    const plain = try popup.renderLinesAlloc(a, theme.Theme.init(.none), 60);
+    defer {
+        for (plain) |line| a.free(line);
+        a.free(plain);
+    }
+    for (plain) |line| try std.testing.expect(std.mem.indexOf(u8, line, "\x1b[") == null);
 }

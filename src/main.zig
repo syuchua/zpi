@@ -1,6 +1,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const zpi = @import("zpi");
+const perf_trace = zpi.perf_trace;
 const harness = @import("harness");
 const args_module = @import("cli/args.zig");
 const completion = @import("cli/completion.zig");
@@ -115,6 +116,7 @@ const help =
     \\  --enable-project-context   Load AGENTS.md/CLAUDE.md as inert data
     \\  --no-context-files         Disable project context loading
     \\  --verbose                  Static build details and hints for every error (stderr)
+    \\  ZPI_TRACE_PERF=1           Trace resume, history render, and shutdown phase timings to stderr
     \\  -h, --help             Show help
     \\  -v, --version          Show version
     \\
@@ -497,6 +499,7 @@ fn run(init: std.process.Init) !void {
         .allocator = init.gpa,
         .arena = a,
         .io = init.io,
+        .trace_perf = perf_trace.isEnabled(init.environ_map),
         .mode = options.mode,
         .show_thinking = options.show_thinking,
         .output_schema = loaded_output_schema,
@@ -660,6 +663,10 @@ fn run(init: std.process.Init) !void {
                 .copy_selection = CliAdapter.copySelectionErased,
                 .render_initial_history = CliAdapter.renderInitialHistoryErased,
                 .render_fullscreen_history = CliAdapter.renderFullscreenHistoryErased,
+                .load_older_history = CliAdapter.loadOlderHistoryErased,
+                .load_newer_history = CliAdapter.loadNewerHistoryErased,
+                .render_latest_history = CliAdapter.renderLatestHistoryErased,
+                .render_all_history = CliAdapter.renderAllHistoryErased,
                 .render_saved_session_on_exit = CliAdapter.renderSavedSessionOnExitErased,
                 .jobs_info = CliAdapter.jobsErased,
                 .detach_bash = CliAdapter.detachBashErased,
@@ -673,6 +680,10 @@ fn run(init: std.process.Init) !void {
                 .goal_info = CliAdapter.goalInfoErased,
                 .rewind = CliAdapter.rewindErased,
                 .plan_cmd = CliAdapter.planErased,
+                .plan_mode_active = h.plan_mode,
+                .thinking_level = @tagName(h.thinking_level),
+                .context_mode = h.contextModeStats().mode.name(),
+                .sandbox_mode = h.sandbox.mode.name(),
                 .todo_cmd = CliAdapter.todoErased,
                 .task_items = CliAdapter.taskItemsErased,
                 .diff_cmd = CliAdapter.diffErased,
@@ -753,6 +764,7 @@ const CliAdapter = struct {
     allocator: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
+    trace_perf: bool = false,
     mode: args_module.OutputMode,
     show_thinking: bool = false,
     output_schema: ?output_schema_mod.Loaded = null,
@@ -777,6 +789,12 @@ const CliAdapter = struct {
     pending_model: ?[]u8 = null,
     in_goal: bool = false,
     show_full_history: bool = true,
+    history_pagination_initialized: bool = false,
+    history_source_full: bool = true,
+    history_render_start: usize = 0,
+    history_page_size: usize = 8,
+    history_render_end: usize = 0,
+    history_total_count: usize = 0,
     status_mutex: std.Io.Mutex = .init,
     path_prompt_mutex: std.Io.Mutex = .init,
     cached_tokens: u64 = 0,
@@ -1584,6 +1602,7 @@ const CliAdapter = struct {
             .already_active => try self.historyText("[already at this entry]\n", false),
             .branched => |b| {
                 self.resetLiveUsageAndRefresh();
+                self.resetHistoryPagination();
                 if (self.fullscreen_view != null) _ = try self.renderSessionHistory();
                 const line = try std.fmt.allocPrint(self.allocator, "[branched to {s}{s}]\n", .{ b.target, if (b.summarized) " with summary" else "" });
                 defer self.allocator.free(line);
@@ -1857,6 +1876,7 @@ const CliAdapter = struct {
         defer self.allocator.free(text);
         if (std.mem.indexOf(u8, text, "branched conversation") != null) {
             self.resetLiveUsageAndRefresh();
+            self.resetHistoryPagination();
             if (self.fullscreen_view != null) _ = try self.renderSessionHistory();
         }
         try self.historyText(text, false);
@@ -2351,7 +2371,9 @@ const CliAdapter = struct {
     fn sessionSourceErased(context: *anyopaque) anyerror!?tui.SessionSource {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness.?;
+        const listing_started = perf_trace.now(self.io);
         const candidates = try h.listSessions(self.allocator);
+        perf_trace.report(self.io, self.trace_perf, "resume.list_sessions", listing_started);
         errdefer harness.freeSessionList(self.allocator, candidates);
 
         const State = struct {
@@ -2425,6 +2447,69 @@ const CliAdapter = struct {
         return self.renderSessionHistory();
     }
 
+    fn loadOlderHistoryErased(context: *anyopaque, view: *tui.ConversationView) anyerror!bool {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const load_started = perf_trace.now(self.io);
+        defer perf_trace.report(self.io, self.trace_perf, "history.load_older", load_started);
+        if (!self.history_pagination_initialized or self.history_render_start == 0) return false;
+        self.history_render_end = self.history_render_start;
+        self.history_render_start = self.history_render_end -| self.history_page_size;
+        self.fullscreen_view = view;
+        _ = try self.renderSessionHistory();
+        return true;
+    }
+
+    fn loadNewerHistoryErased(context: *anyopaque, view: *tui.ConversationView) anyerror!bool {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const load_started = perf_trace.now(self.io);
+        defer perf_trace.report(self.io, self.trace_perf, "history.load_newer", load_started);
+        if (!self.history_pagination_initialized or self.history_render_end >= self.history_total_count) return false;
+        self.history_total_count = try self.currentHistoryCount();
+        if (self.history_render_end >= self.history_total_count) return false;
+        self.history_render_start = self.history_render_end;
+        self.history_render_end = @min(self.history_total_count, self.history_render_start +| self.history_page_size);
+        self.fullscreen_view = view;
+        _ = try self.renderSessionHistory();
+        return true;
+    }
+
+    fn renderLatestHistoryErased(context: *anyopaque, view: *tui.ConversationView) anyerror!bool {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const total = try self.currentHistoryCount();
+        const already_latest = self.history_pagination_initialized and
+            self.history_render_end >= total and self.history_render_start >= total -| self.history_page_size;
+        if (already_latest) return false;
+        self.history_total_count = total;
+        self.history_render_end = self.history_total_count;
+        self.history_render_start = self.history_render_end -| self.history_page_size;
+        self.history_pagination_initialized = true;
+        self.history_source_full = self.show_full_history;
+        self.fullscreen_view = view;
+        _ = try self.renderSessionHistory();
+        return true;
+    }
+
+    fn renderAllHistoryErased(context: *anyopaque, view: *tui.ConversationView) anyerror!bool {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        self.history_total_count = try self.currentHistoryCount();
+        self.history_render_start = 0;
+        self.history_render_end = self.history_total_count;
+        self.history_pagination_initialized = true;
+        self.history_source_full = self.show_full_history;
+        self.fullscreen_view = view;
+        return self.renderSessionHistory();
+    }
+
+    fn currentHistoryCount(self: *CliAdapter) !usize {
+        const h = self.harness orelse return 0;
+        const projected = if (self.show_full_history)
+            try h.store.activePath(self.allocator)
+        else
+            try h.store.projectedActivePath(self.allocator);
+        defer self.allocator.free(projected);
+        return projected.len;
+    }
+
     fn renderSavedSessionOnExitErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness orelse return;
@@ -2433,6 +2518,24 @@ const CliAdapter = struct {
         try std.Io.File.stdout().writeStreamingAll(self.io, "Saved session: ");
         try writeSafe(self.io, .stdout(), std.fs.path.basename(session_path));
         try std.Io.File.stdout().writeStreamingAll(self.io, "\n");
+    }
+
+    fn resetHistoryPagination(self: *CliAdapter) void {
+        self.history_pagination_initialized = false;
+        self.history_render_start = 0;
+        self.history_render_end = 0;
+        self.history_total_count = 0;
+        self.history_page_size = self.defaultHistoryPageSize();
+    }
+
+    fn defaultHistoryPageSize(self: *const CliAdapter) usize {
+        _ = self;
+        if (comptime build_options.enable_tui) {
+            const rows = tui.terminal.terminalSize(std.Io.File.stdout()).row;
+            // Projected entries average a few transcript rows. Keep initial
+            // work near one usable screen and cap redraw cost on tall terms.
+            return @min(24, @max(4, @as(usize, rows) / 3));
+        } else return 8;
     }
 
     fn historyTextOrLive(self: *CliAdapter, text: []const u8) !void {
@@ -2469,6 +2572,8 @@ const CliAdapter = struct {
     };
 
     fn renderSessionHistory(self: *CliAdapter) anyerror!bool {
+        const render_started = perf_trace.now(self.io);
+        defer perf_trace.report(self.io, self.trace_perf, "history.render", render_started);
         const h = self.harness orelse return false;
         const projected = if (self.show_full_history)
             try h.store.activePath(self.allocator)
@@ -2476,8 +2581,45 @@ const CliAdapter = struct {
             try h.store.projectedActivePath(self.allocator);
         defer self.allocator.free(projected);
 
+        // Keep one bounded history window in the transcript. Older and newer
+        // pages are swapped in at the scroll boundaries, so a long session
+        // does not grow into a full-history render as the user browses it.
+        const history_source_changed = self.history_pagination_initialized and self.history_source_full != self.show_full_history;
+        if (!self.history_pagination_initialized or history_source_changed) {
+            self.history_pagination_initialized = true;
+            self.history_source_full = self.show_full_history;
+            self.history_page_size = self.defaultHistoryPageSize();
+            self.history_total_count = projected.len;
+            self.history_render_end = projected.len;
+            self.history_render_start = if (comptime build_options.enable_tui)
+                if (self.fullscreen_view != null) projected.len -| self.history_page_size else 0
+            else
+                0;
+        } else if (self.history_total_count != projected.len) {
+            const was_following_tail = self.history_render_end >= self.history_total_count;
+            self.history_total_count = projected.len;
+            if (was_following_tail) {
+                self.history_render_end = projected.len;
+                self.history_render_start = if (comptime build_options.enable_tui)
+                    if (self.fullscreen_view != null) projected.len -| self.history_page_size else 0
+                else
+                    0;
+            } else {
+                self.history_render_end = @min(self.history_render_end, projected.len);
+                self.history_render_start = @min(self.history_render_start, self.history_render_end);
+            }
+        }
+        const render_start = @min(self.history_render_start, projected.len);
+        const render_end = @min(@max(self.history_render_end, render_start), projected.len);
+
         if (comptime build_options.enable_tui) if (self.fullscreen_view) |view| view.clear();
         var has_visible = false;
+        for (projected) |entry| {
+            if (entry.message.role != .system) {
+                has_visible = true;
+                break;
+            }
+        }
 
         const stdout = std.Io.File.stdout();
         // Keep a fixed-size output buffer and flush the final chunk before the editor paints.
@@ -2491,6 +2633,8 @@ const CliAdapter = struct {
 
         var tool_outcome: std.StringHashMapUnmanaged(bool) = .empty;
         defer tool_outcome.deinit(self.allocator);
+        // Tool calls and outcomes can straddle a page boundary. Build status
+        // from the complete path while formatting only the current window.
         for (projected) |entry| {
             if (entry.message.role != .tool_result) continue;
             if (entry.message.tool_call_id) |tid| {
@@ -2498,9 +2642,8 @@ const CliAdapter = struct {
             }
         }
 
-        for (projected) |entry| {
+        for (projected[render_start..render_end]) |entry| {
             if (entry.message.role == .system) continue;
-            has_visible = true;
             if (entry.compaction) |comp| {
                 const line = try std.fmt.allocPrint(self.allocator, "[compacted history]\n{s}\n\n", .{comp.summary});
                 defer self.allocator.free(line);
@@ -2768,6 +2911,7 @@ const CliAdapter = struct {
     fn newSessionErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         _ = try self.harness.?.newSession();
+        self.resetHistoryPagination();
         self.resetLiveUsageAndRefresh();
         if (self.fullscreen_view) |view| {
             view.clear();
@@ -2778,6 +2922,8 @@ const CliAdapter = struct {
 
     fn resumeErased(context: *anyopaque, arg: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const resume_started = perf_trace.now(self.io);
+        defer perf_trace.report(self.io, self.trace_perf, "resume.total", resume_started);
         const h = self.harness.?;
         if (arg.len == 0) {
             const candidates = try h.listSessions(self.allocator);
@@ -2802,6 +2948,7 @@ const CliAdapter = struct {
             return;
         }
         _ = try h.resumeSession(arg);
+        self.resetHistoryPagination();
         self.status_mutex.lockUncancelable(self.io);
         self.expanded_details = h.settings.tool_outputs_expanded;
         const tools_expanded = self.expanded_details;

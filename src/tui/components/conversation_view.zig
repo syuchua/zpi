@@ -24,6 +24,10 @@ pub const ConversationView = struct {
     scrollbar_grab: ?usize = null,
     scroll_rows: std.ArrayList(ScrollRow) = .empty,
     copy_notice_until_ms: ?i64 = null,
+    notice_text: [96]u8 = undefined,
+    notice_len: usize = 0,
+    transient_output_start: ?usize = null,
+    transient_output_deadline_ms: ?i64 = null,
     popup_row: usize = 0,
     popup_rows: usize = 0,
     jump_latest_row: usize = 0,
@@ -215,17 +219,51 @@ pub const ConversationView = struct {
     }
 
     pub fn showCopiedNotice(self: *ConversationView, now_ms: i64) void {
+        self.showNotice("Copied", now_ms);
+    }
+
+    pub fn showNotice(self: *ConversationView, text: []const u8, now_ms: i64) void {
+        self.notice_len = @min(text.len, self.notice_text.len);
+        @memcpy(self.notice_text[0..self.notice_len], text[0..self.notice_len]);
         self.copy_notice_until_ms = now_ms + 1400;
+    }
+
+    pub fn noticeText(self: *const ConversationView) []const u8 {
+        return self.notice_text[0..self.notice_len];
+    }
+
+    pub fn armTransientOutput(self: *ConversationView, start: usize, now_ms: i64, duration_ms: i64) void {
+        self.transient_output_start = start;
+        self.transient_output_deadline_ms = now_ms + duration_ms;
+    }
+
+    pub fn clearTransientOutput(self: *ConversationView, now_ms: i64) bool {
+        const start = self.transient_output_start orelse return false;
+        self.transient_output_start = null;
+        self.transient_output_deadline_ms = null;
+        self.truncateFrom(start);
+        self.showNotice("Command output cleared", now_ms);
+        return true;
+    }
+
+    pub fn expireTransientOutput(self: *ConversationView, now_ms: i64) bool {
+        const deadline = self.transient_output_deadline_ms orelse return false;
+        if (now_ms < deadline) return false;
+        return self.clearTransientOutput(now_ms);
     }
 
     pub fn clearCopiedNotice(self: *ConversationView) void {
         self.copy_notice_until_ms = null;
+        self.notice_len = 0;
     }
 
     pub fn expireCopiedNotice(self: *ConversationView, now_ms: i64) bool {
         const deadline = self.copy_notice_until_ms orelse return false;
         if (now_ms < deadline) return false;
         self.copy_notice_until_ms = null;
+        self.notice_len = 0;
+        self.transient_output_start = null;
+        self.transient_output_deadline_ms = null;
         return true;
     }
 
@@ -243,6 +281,7 @@ pub const ConversationView = struct {
         self.dialog_frame = null;
         self.mouse_gesture = null;
         self.copy_notice_until_ms = null;
+        self.notice_len = 0;
         self.frame_size = std.mem.zeroes(std.posix.winsize);
         self.popup_rows = 0;
         self.jump_latest_row = 0;
@@ -750,6 +789,25 @@ pub const ConversationView = struct {
         return self.first_id + self.lines.items.len;
     }
 
+    pub fn truncateFrom(self: *ConversationView, target_raw: usize) void {
+        self.transient_output_start = null;
+        self.transient_output_deadline_ms = null;
+        self.pending.clearRetainingCapacity();
+        self.pending_clipped = false;
+        const target = @max(self.first_id, @min(target_raw, self.end()));
+        while (self.end() > target) {
+            const slot = (self.first + self.lines.items.len - 1) % self.max_lines_cap;
+            self.lines.items[slot].deinit(self.allocator);
+            self.lines.items.len -= 1;
+        }
+        self.tool_layout_end = @min(self.tool_layout_end, target);
+        self.followLatest();
+        self.hit_rows.clearRetainingCapacity();
+        self.scroll_rows.clearRetainingCapacity();
+        self.search_hit_row = null;
+        self.clearMouseGesture();
+    }
+
     pub fn pageEnd(self: *const ConversationView) usize {
         return @min(@max(self.anchor orelse self.end(), self.first_id), self.end());
     }
@@ -1084,6 +1142,25 @@ test "prompt navigation walks marked user messages in both directions" {
     try std.testing.expect(view.user_rows.len == 0);
     try std.testing.expect(!view.jumpToPreviousUserMessage());
     try std.testing.expectEqual(@as(?usize, null), view.userRowBefore(view.end()));
+}
+
+test "truncateFrom removes transient command output and notices expire" {
+    var view = ConversationView.init(std.testing.allocator);
+    defer view.deinit();
+    try view.appendText("kept\n");
+    const snapshot = view.end();
+    try view.appendText("temporary output\n");
+    try view.layoutTools(80);
+    view.armTransientOutput(snapshot, 100, 1000);
+    view.showNotice("Command output clears in 4s", 100);
+    try std.testing.expectEqualStrings("Command output clears in 4s", view.noticeText());
+    try std.testing.expect(!view.expireTransientOutput(1099));
+    try std.testing.expect(view.expireTransientOutput(1100));
+    try std.testing.expectEqual(snapshot, view.end());
+    try view.layoutTools(80);
+    try std.testing.expectEqualStrings("kept", view.lineAt(snapshot - 1).?);
+    try std.testing.expect(view.expireCopiedNotice(2600));
+    try std.testing.expectEqualStrings("", view.noticeText());
 }
 
 test "jumpToSearchRow keeps following when the match is inside the tail" {
