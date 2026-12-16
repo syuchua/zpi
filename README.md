@@ -131,10 +131,11 @@ Same-host loopback RPC and 80×24 PTY measurements from [docs/spec/performance-b
 - **Context Mode & Code Mode ([`docs/context-mode.md`](docs/context-mode.md))**: Pure-Zig session-scoped BM25 off-context indexing automatically turns bulky tool outputs into compact signal-preserving digests (`ctx_N`) retrievable via `context_search`/`context_read`, while `code_exec` runs Python/JS/shell scripts inside the OS sandbox with a zero-socket `zpi.call(...)` bridge to read-only, Context Mode, and authorized MCP tools. Live `/cost` (`/stats`) and footer badges track API-accurate prompt cache hit rate, dollar savings, and Context Mode token savings.
 - **Untrusted Project Context Protection**: `AGENTS.md` and `CLAUDE.md` are never silently trusted — opt in live via `/context trust [--save]` or `--enable-project-context` (bounded to 64 KiB/file, 128 KiB total, framed as data).
 - **Parallel Git-Worktree Subagents**: Enabled by default (`--subagent-isolation auto` isolates parallel batches in git worktrees automatically; disable with `--tools -subagent`). Runs up to 8 concurrent child agents with strict tool subsetting (`readOnly`, `tools`), auto-compaction, unified diff capture, and aggregated `/cost` reporting.
-- **MCP, JSONL RPC v1.1 & Zed ACP v1**:
+- **MCP, JSONL RPC v1.1, Zed ACP v1 & Opt-In Pi Extension Host**:
   - Persistent **stdio**, **Streamable HTTP**, and **Legacy SSE** MCP servers (`zpi mcp list|add|login|remove`) with pagination, resources, slash prompts, and progress notifications.
   - Schema-backed `--mode rpc` with zero-dependency TypeScript ([`packages/zpi-rpc-sdk`](packages/zpi-rpc-sdk/)) and Python ([`packages/zpi-rpc-sdk-py`](packages/zpi-rpc-sdk-py/)) SDKs.
   - Native `--mode acp` (Agent Client Protocol v1) for editors like **Zed** with model selection, streaming updates, permission prompts, and slash commands.
+  - Experimental opt-in **pi TypeScript/Node extension host** (`--pi-sdk` + `-e`) powered by your installed `@earendil-works/pi-coding-agent` SDK + `pi-ai` validator, plus offline **pi v3 session import** (`--import-pi-session`).
 - **Atomic Self-Updater**: `zpi update [--check] [--version vX.Y.Z] [--plugins] [--only-plugins]` verifies SHA-256 checksums, smoke-tests `--version`, and switches `~/.local/bin/zpi` atomically.
 
 ---
@@ -163,6 +164,22 @@ zpi plugin update                 # or: zpi update --plugins
   <img alt="zpi-browser demo — pure-Zig CDP headless Chrome worker returning multimodal screenshots" src="assets/browser.gif" width="800" /><br />
   <sub><code>zpi-browser</code> (pure-Zig CDP worker, zero Node.js/Playwright): open URL → DOM snapshot → multimodal screenshot analysis</sub>
 </p>
+
+### Pi TypeScript/Node Extensions &amp; SDK Compatibility (Opt-In)
+
+While Zpi's core and official Zig plugins require **zero Node.js**, Zpi also ships an opt-in Node extension host (`share/zpi/ts-host.mjs` + `pi-sdk.mjs`) that loads an explicitly supplied `@earendil-works/pi-coding-agent` SDK (verified with `1.5.2` / `1.6.0` and matching `pi-ai` TypeBox schema validation) and explicit pi TypeScript extensions:
+
+```sh
+# Run an unmodified pi TypeScript extension using your installed pi SDK
+zpi --pi-sdk /path/to/@earendil-works/pi-coding-agent \
+    -e /path/to/extension.ts \
+    -p "Use my extension tool"
+
+# Import a supported pi v3 JSONL session into Zpi
+zpi --import-pi-session /path/to/pi-session.jsonl --session ./imported.jsonl
+```
+
+Supported extension hooks cover `input` (transform/handle), `tool_call` (block/mutate), `tool_result` (transform), `session_start` / `session_shutdown`, and custom TypeBox-validated extension tools in print-mode context. Extensions run as explicit trusted user code outside the OS sandbox; pi TUI widgets, commands, provider registries, and auto-discovery are not implemented — see [`docs/spec/typescript-extension-host.md`](docs/spec/typescript-extension-host.md) for the exact contract.
 
 ---
 

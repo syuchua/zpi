@@ -57,6 +57,7 @@
         <a href="#sandbox">OS Sandbox &amp; Security</a>
         <a href="#settings">settings.json Reference</a>
         <a href="#plugins">Official Zig Plugins</a>
+        <a href="#pi-extensions">Pi Extensions &amp; SDK</a>
       </aside>
 
       <article class="doc-article">
@@ -140,6 +141,17 @@ print(f"TODOs={len(hits.splitlines())}, diag_found={bool(diag)}")</code></pre>
               <tr><td><code>zpi-browser</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/browser</code></td><td>Pure-Zig CDP browser automation: compact <code>[eN]</code> DOM snapshots, click/fill actions, multimodal screenshots, JS eval, and console/network error capture</td></tr>
             </tbody>
           </table>
+        </section>
+
+        <section id="pi-extensions">
+          <h2>Pi TypeScript Extensions &amp; SDK Compatibility (Opt-In)</h2>
+          <p>Zpi's core and official Zig plugins require zero Node.js, while an opt-in Node extension host (<code>share/zpi/ts-host.mjs</code>) supports running compatible <code>@earendil-works/pi-coding-agent</code> TypeScript extensions (verified with pi SDK 1.5.2 / 1.6.0 + <code>pi-ai</code> TypeBox validation) for <code>input</code>, <code>tool_call</code>, <code>tool_result</code>, session lifecycle hooks, and custom extension tools:</p>
+<pre><code>zpi --pi-sdk /path/to/@earendil-works/pi-coding-agent \
+    -e /path/to/extension.ts -p "Use my extension tool"
+
+# Import a supported pi v3 JSONL session
+zpi --import-pi-session /path/to/pi-session.jsonl --session ./imported.jsonl</code></pre>
+          <p>Extensions are opt-in trusted code (not OS-sandboxed) and expose print-mode context rather than pi TUI widgets. See <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/typescript-extension-host.md" target="_blank" rel="noopener">docs/spec/typescript-extension-host.md</a> for the exact supported subset.</p>
         </section>
       </article>
     </div>
