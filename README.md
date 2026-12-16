@@ -28,8 +28,8 @@
 </p>
 
 <p>
-  <img alt="Zpi terminal coding agent demo — OS sandbox, inline diff, BM25 Context Mode, and /cost cache analytics" src="assets/hero.gif" width="840" /><br />
-  <sub><code>zpi doctor</code> · fullscreen TUI · auto-expanded inline diff · pure-Zig BM25 Context Mode (<code>ctx -631</code>) · live <code>/cost</code> cache analytics</sub>
+  <img alt="Zpi v0.5.5 terminal coding agent demo — OS sandbox, inline diff, floating settings drawer, BM25 Context Mode, and /cost cache analytics" src="assets/hero.gif" width="840" /><br />
+  <sub><code>zpi doctor</code> · fullscreen TUI · auto-expanded inline diff · floating settings drawer · pure-Zig BM25 Context Mode (<code>ctx -631</code>) · live <code>/cost</code> cache analytics</sub>
 </p>
 
 </div>
@@ -160,8 +160,8 @@ zpi plugin update                 # or: zpi update --plugins
 ```
 
 <p align="center">
-  <img alt="zpi-browser demo — 486 KB pure-Zig CDP headless Chrome worker returning multimodal screenshots" src="assets/browser.gif" width="800" /><br />
-  <sub><code>zpi-browser</code> (~486 KB pure-Zig CDP worker, zero Node.js/Playwright): open URL → DOM snapshot → multimodal screenshot analysis</sub>
+  <img alt="zpi-browser demo — pure-Zig CDP headless Chrome worker returning multimodal screenshots" src="assets/browser.gif" width="800" /><br />
+  <sub><code>zpi-browser</code> (pure-Zig CDP worker, zero Node.js/Playwright): open URL → DOM snapshot → multimodal screenshot analysis</sub>
 </p>
 
 ---
