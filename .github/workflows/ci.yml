@@ -166,7 +166,8 @@ jobs:
         run: |
           mkdir -p .zig-cache/tmp
           zig build test -Ddebug --summary all
-          zig build install native-fixtures --summary all
+          # Measure the same stripped executable format shipped in release archives.
+          zig build install native-fixtures -Dstrip --summary all
           rm -rf .zig-cache/tmp/*
 
       - name: Run offline CLI, SDK and context-budget fixtures
