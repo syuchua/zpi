@@ -240,13 +240,14 @@ Zpi is a daily-usable native coding agent with automated 4-platform CI (`macos-a
 - **Guides & Operations**: [Install, upgrade & remove](docs/install.md) · [Configuration (`settings.json`)](docs/settings.md) · [Security notes](docs/security.md) · [Capability & audit contract](docs/spec/security-capabilities.md) · [Execution boundaries](docs/spec/security-boundaries.md)
 - **Specs & Benchmarks**: [Compatibility matrix](docs/spec/compatibility-matrix.md) · [Performance baseline](docs/spec/performance-baseline.md) · [Platform verification](docs/spec/platform-verification.md) · [Implementation spec](docs/spec/implementation-spec.md)
 - **Plugins & Protocols**: [Zpi plugin contract](docs/spec/zpi-plugin-contract.md) · [Manifest schema](docs/spec/zpi-plugin-manifest.schema.json) · [Worker protocol](docs/spec/zpi-plugin-protocol.md) · [JSONL RPC v1](docs/spec/zpi-rpc-v1.md) · [Native C/Zig ABI](docs/spec/native-plugin-abi.md) · [TypeScript extension host](docs/spec/typescript-extension-host.md)
-- **Recent Releases**: [v0.5.5](docs/releases/v0.5.5.md) · [v0.5.4](docs/releases/v0.5.4.md) · [v0.5.3](docs/releases/v0.5.3.md) · [v0.5.2](docs/releases/v0.5.2.md) · [v0.5.1](docs/releases/v0.5.1.md) · [v0.5.0](docs/releases/v0.5.0.md) · [v0.4.4](docs/releases/v0.4.4.md) · [v0.4.3](docs/releases/v0.4.3.md) · [v0.4.2](docs/releases/v0.4.2.md) · [v0.4.1](docs/releases/v0.4.1.md) · [v0.4.0](docs/releases/v0.4.0.md) · [v0.3.7](docs/releases/v0.3.7.md) · [v0.3.6](docs/releases/v0.3.6.md) · [v0.3.5](docs/releases/v0.3.5.md) · [v0.3.4](docs/releases/v0.3.4.md) · [v0.3.3](docs/releases/v0.3.3.md) · [v0.3.2](docs/releases/v0.3.2.md) · [v0.3.1](docs/releases/v0.3.1.md) · [v0.3.0](docs/releases/v0.3.0.md) · [All releases](https://github.com/syuchua/zpi/releases)
+- **Recent Releases**: [v0.5.6](docs/releases/v0.5.6.md) · [v0.5.5](docs/releases/v0.5.5.md) · [v0.5.4](docs/releases/v0.5.4.md) · [v0.5.3](docs/releases/v0.5.3.md) · [v0.5.2](docs/releases/v0.5.2.md) · [v0.5.1](docs/releases/v0.5.1.md) · [v0.5.0](docs/releases/v0.5.0.md) · [v0.4.4](docs/releases/v0.4.4.md) · [v0.4.3](docs/releases/v0.4.3.md) · [v0.4.2](docs/releases/v0.4.2.md) · [v0.4.1](docs/releases/v0.4.1.md) · [v0.4.0](docs/releases/v0.4.0.md) · [v0.3.7](docs/releases/v0.3.7.md) · [v0.3.6](docs/releases/v0.3.6.md) · [v0.3.5](docs/releases/v0.3.5.md) · [v0.3.4](docs/releases/v0.3.4.md) · [v0.3.3](docs/releases/v0.3.3.md) · [v0.3.2](docs/releases/v0.3.2.md) · [v0.3.1](docs/releases/v0.3.1.md) · [v0.3.0](docs/releases/v0.3.0.md) · [All releases](https://github.com/syuchua/zpi/releases)
 
 ## Development Checks
 
 ```sh
 zig fmt --check build.zig build.zig.zon src
 zig build test -Ddebug
+zig build wasm && node scripts/test-wasm-core.mjs
 zig build install native-fixtures
 python3 scripts/run-e2e-suites.py --zpi ./zig-out/bin/zpi
 ```

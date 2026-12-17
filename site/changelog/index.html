@@ -50,8 +50,19 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.5.5 — Settings Drawers &amp; Session History</h2>
+          <h2>v0.5.6 — Freestanding WASM Core (<code>zpi-core.wasm</code>)</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li>Decoupled Zpi's core provider codecs (OpenAI Chat/Responses, Anthropic, Gemini), SSE decoder, pure-Zig BM25 Context Mode, observation masking, and schema validator from POSIX/OS APIs.</li>
+          <li>Added <code>zig build wasm</code> targeting <code>wasm32-freestanding</code>: produces a ~269 KiB (~98 KiB gzip) standalone <code>zpi-core.wasm</code> with zero host imports and built-in in-WASM <code>context_search</code> / <code>context_read</code> execution.</li>
+          <li>Added universal JS host bindings (<code>examples/wasm-browser/zpi-wasm.js</code>), an interactive Browser Agent Playground (<code>examples/wasm-browser/</code>), a Cloudflare Workers edge example (<code>examples/wasm-cf-worker/</code>), and V8 WebAssembly CI tests.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.5.5 — Settings Drawers &amp; Session History</h2>
         </div>
         <ul>
           <li>Browse slash commands and filter settings in fullscreen drawers. Full Access asks for confirmation.</li>
