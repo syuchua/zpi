@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 /**
- * End-to-end V8 WebAssembly verification for `zig-out/bin/zpi-core.wasm`.
- * Verifies zero host imports, multi-provider encoding/SSE decoding (OpenAI,
- * Anthropic, Gemini), pure-Zig BM25 Context Mode indexing + built-in
- * `context_search` auto-execution inside WASM, and image sliding-window pruning.
+ * End-to-end V8 WebAssembly verification for `zig-out/bin/zpi-core.wasm` and `packages/zpi-core`.
+ * Verifies zero host imports, multi-provider encoding/SSE decoding (OpenAI, Anthropic, Gemini),
+ * pure-Zig BM25 Context Mode indexing + built-in `context_search`, full session state
+ * export/import persistence (including BM25 `ctx_N` entries), and manual + auto compaction.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ZpiWasmRuntime } from '../examples/wasm-browser/zpi-wasm.js';
+import { ZpiWasmRuntime } from '../packages/zpi-core/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.resolve(__dirname, '../zig-out/bin/zpi-core.wasm');
@@ -28,9 +28,9 @@ assert.equal(ver.target, 'wasm32-freestanding');
 assert.ok(ver.version.length > 0);
 console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
 
-// 2. OpenAI full multi-turn loop + bulky tool output -> BM25 Context Mode -> built-in context_search.
+// 2. OpenAI multi-turn loop + bulky BM25 Context Mode + export/import state + manual compaction.
 {
-  const session = rt.createSession({
+  const baseCfg = {
     provider: 'openai',
     endpoint: 'https://api.example.test/v1/chat/completions',
     model: 'gpt-4.1-mini',
@@ -48,8 +48,9 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
         },
       },
     ],
-  });
+  };
 
+  const session = rt.createSession(baseCfg);
   let reqCount = 0;
   const seenEvents = [];
   const toolMetas = [];
@@ -60,6 +61,7 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
     transport: async (httpReq, onChunk) => {
       reqCount++;
       assert.equal(httpReq.method, 'POST');
+      assert.equal(httpReq.purpose, 'turn');
       assert.equal(httpReq.headers.authorization, 'Bearer sk-demo');
       const parsedBody = JSON.parse(httpReq.body);
 
@@ -68,7 +70,6 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
         assert.ok(names.includes('dom_inspect'));
         assert.ok(names.includes('context_search'));
         assert.ok(names.includes('context_read'));
-        // Feed chunked SSE across arbitrary byte boundaries.
         const sse1 =
           'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_dom","type":"function","function":{"name":"dom_inspect","arguments":"{\\"selector\\":\\"script\\"}"}}]}}]}\n\n' +
           'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":200,"completion_tokens":24,"total_tokens":224,"prompt_tokens_details":{"cached_tokens":100}}}\n\n' +
@@ -79,7 +80,6 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
         const toolMsg = parsedBody.messages.find((m) => m.role === 'tool');
         assert.ok(toolMsg.content.includes('ctx_1'), 'Expected bulky output to be BM25-indexed as ctx_1');
         assert.ok(!toolMsg.content.includes('/api/internal/netrunner_token'), 'Hidden line should remain off-context until searched');
-        // Model calls built-in `context_search` -> WASM executes it internally!
         const sse2 =
           'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_bm25","type":"function","function":{"name":"context_search","arguments":"{\\"query\\":\\"netrunner_token\\"}"}}]}}]}\n\n' +
           'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n' +
@@ -128,16 +128,114 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
   assert.ok(stats.context_mode.tokens_saved_estimate > 1000);
   assert.ok(stats.usage.cache_hit_ratio > 0.3);
 
-  const directSearch = session.searchContext('netrunner_token');
-  assert.ok(directSearch.includes('netrunner_token'));
-
+  // 2b. Export complete session state -> restore into fresh session -> verify BM25 ctx_1 survives!
+  const snapshot = session.exportState();
+  assert.equal(snapshot.schema_version, 1);
+  assert.equal(snapshot.turns, 3);
+  assert.equal(snapshot.context_entries.length, 1);
+  assert.equal(snapshot.context_entries[0].id, 'ctx_1');
   session.destroy();
+
+  const restored = rt.createSession(baseCfg);
+  const imp = restored.importState(snapshot);
+  assert.equal(imp.ok, true);
+  assert.equal(imp.context_entries, 1);
+  assert.equal(imp.turns, 3);
+
+  const bm25HitAfterRestore = restored.searchContext('netrunner_token');
+  assert.ok(bm25HitAfterRestore.includes('/api/internal/netrunner_token'), 'BM25 ctx_1 should remain searchable after restore');
+
+  // 2c. Manual compaction on restored session!
+  const compactRes = await restored.compact({
+    force: true,
+    instructions: 'Preserve all discovered endpoint paths',
+    transport: async (httpReq, onChunk) => {
+      assert.equal(httpReq.purpose, 'compaction');
+      const body = JSON.parse(httpReq.body);
+      assert.equal(body.tools, undefined, 'Compaction request should omit tools');
+      assert.ok(body.messages[1].content.includes('Preserve all discovered endpoint paths'));
+      onChunk(
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"## Goal\\nAudit page scripts.\\n## Critical Context\\n- /api/internal/netrunner_token"}}]}\n\n' +
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":30,"total_tokens":180}}\n\n' +
+          'data: [DONE]\n\n',
+      );
+    },
+  });
+
+  assert.equal(compactRes.compacted, true);
+  assert.equal(compactRes.compactions, 1);
+  assert.ok(compactRes.after_messages < compactRes.before_messages);
+  assert.ok(compactRes.summary.includes('/api/internal/netrunner_token'));
+
+  const postCompactSnapshot = restored.exportState();
+  assert.equal(postCompactSnapshot.compactions, 1);
+  assert.ok(postCompactSnapshot.messages.some((m) => m.texts?.some((t) => t.includes('<summary>'))));
+  restored.destroy();
+
   console.log(
-    `[ok] OpenAI + BM25 Context Mode loop passed (saved ${stats.context_mode.bytes_saved_total} B / ~${stats.context_mode.tokens_saved_estimate} tok, cache hit ${(stats.usage.cache_hit_ratio * 100).toFixed(1)}%)`,
+    `[ok] OpenAI + BM25 + export/import + manual compaction passed (saved ${stats.context_mode.bytes_saved_total} B, compacted ${compactRes.before_messages}->${compactRes.after_messages} msgs)`,
   );
 }
 
-// 3. Anthropic Messages streaming + prompt cache + thinking + browser_direct header.
+// 3. Auto-compaction triggered automatically inside runTurn() when context_window budget is exceeded.
+{
+  const session = rt.createSession({
+    provider: 'openai',
+    endpoint: 'https://api.example.test/v1/chat/completions',
+    model: 'gpt-4.1-mini',
+    api_key: 'sk-demo',
+    context_window: 300,
+    compaction: { enabled: true, reserve_tokens: 100, keep_recent_tokens: 40 },
+    context_mode: 'off',
+  });
+
+  // Seed enough history to push estimated tokens over (300 - 100 = 200).
+  const filler = 'alpha beta gamma delta epsilon zeta eta theta '.repeat(14);
+  session.importState({
+    schema_version: 1,
+    turns: 2,
+    compactions: 0,
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+    messages: [
+      { role: 'system', texts: ['Be concise.'] },
+      { role: 'user', texts: [filler] },
+      { role: 'assistant', texts: [filler] },
+      { role: 'user', texts: [filler] },
+      { role: 'assistant', texts: [filler] },
+    ],
+    context_entries: [],
+  });
+
+  const purposes = [];
+  const done = await session.runTurn('Now summarize next step.', {
+    transport: async (httpReq, onChunk) => {
+      purposes.push(httpReq.purpose);
+      if (httpReq.purpose === 'compaction') {
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"## Goal\\nKeep going."}}]}\n\n' +
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+            'data: [DONE]\n\n',
+        );
+      } else {
+        const body = JSON.parse(httpReq.body);
+        assert.ok(body.messages.some((m) => typeof m.content === 'string' && m.content.includes('<summary>')));
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Next step ready after auto-compaction."}}]}\n\n' +
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+            'data: [DONE]\n\n',
+        );
+      }
+    },
+  });
+
+  assert.deepEqual(purposes, ['compaction', 'turn']);
+  assert.equal(done.text, 'Next step ready after auto-compaction.');
+  assert.equal(done.stats.compactions, 1);
+  session.destroy();
+  console.log('[ok] Auto-compaction inside runTurn() passed');
+}
+
+// 4. Anthropic Messages streaming + prompt cache + thinking + browser_direct header.
 {
   const session = rt.createSession({
     provider: 'anthropic',
@@ -179,7 +277,7 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
   console.log('[ok] Anthropic Messages SSE + thinking + prompt cache passed');
 }
 
-// 4. Gemini SSE encoding & decoding.
+// 5. Gemini SSE encoding & decoding.
 {
   const session = rt.createSession({
     provider: 'gemini',

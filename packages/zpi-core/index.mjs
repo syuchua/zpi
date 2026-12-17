@@ -1,6 +1,9 @@
 /**
- * Universal zero-dependency JS host binding for `zpi-core.wasm` (`wasm32-freestanding`).
- * Works identically in browsers, Chrome Extensions (MV3), Node.js, and Cloudflare Workers.
+ * `@zpi/core` — Universal zero-dependency JS/TS host binding for `zpi-core.wasm`
+ * (`wasm32-freestanding`, 0 host imports).
+ *
+ * Runs identically in browsers, Chrome Extensions (MV3), Cloudflare Workers /
+ * Durable Objects, Deno, Bun, and Node.js.
  */
 
 const encoder = new TextEncoder();
@@ -13,7 +16,7 @@ export class ZpiWasmRuntime {
   }
 
   /**
-   * Instantiate from a `Uint8Array` / `ArrayBuffer`, a `WebAssembly.Module`, or a `Response`.
+   * Instantiate from a `WebAssembly.Module`, `Response`, `Uint8Array`, or `ArrayBuffer`.
    */
   static async load(source) {
     if (source instanceof WebAssembly.Module) {
@@ -158,16 +161,89 @@ export class ZpiWasmSession {
     const text = this.rt._readResultText();
     if (rc !== 0) {
       let errMsg = text;
-      try { errMsg = JSON.parse(text)?.error || text; } catch {}
+      try {
+        errMsg = JSON.parse(text)?.error || text;
+      } catch {}
       throw new Error(errMsg || `searchContext failed (${rc})`);
     }
     return text;
   }
 
   /**
-   * High-level async driver loop: runs `step()` until `done`, invoking
-   * `transport(httpReq, onChunk)` for LLM HTTP SSE requests and `executeTool(call)`
-   * for host tools. Built-in `context_search` / `context_read` run purely in WASM.
+   * Plans context compaction. If `needed: true`, the session transitions to
+   * `needs_compaction_request` so `step()` emits a compaction `http_request`.
+   */
+  requestCompaction(options = {}) {
+    this._ensureOpen();
+    const payload = JSON.stringify(options);
+    const rc = this.rt._withBytes(payload, (ptr, len) => this.rt.exports.zpi_session_compact(this.handle, ptr, len));
+    const res = this.rt._readResultJson();
+    if (rc !== 0) throw new Error(res?.error || `requestCompaction failed (${rc})`);
+    return res;
+  }
+
+  /**
+   * High-level helper to run a full manual (or threshold-checked) compaction pass
+   * over the provided SSE `transport`.
+   */
+  async compact({ force = true, instructions, transport, onEvent, onAction } = {}) {
+    const plan = this.requestCompaction({ force, instructions });
+    if (!plan.needed) return { compacted: false, plan };
+    const req = this.step();
+    if (onAction) onAction(req);
+    if (req.action !== 'http_request') {
+      throw new Error(`Expected http_request for compaction, got: ${req.action}`);
+    }
+    await transport(req, (chunk) => {
+      const events = this.feedSse(chunk);
+      if (onEvent) {
+        for (const ev of events) onEvent(ev);
+      }
+    });
+    const fin = this.finishStream();
+    if (onAction) onAction({ action: 'stream_finished', ...fin });
+    const done = this.step();
+    return {
+      compacted: Boolean(fin.compacted),
+      plan,
+      before_messages: fin.before_messages,
+      after_messages: fin.after_messages,
+      compactions: fin.compactions,
+      summary: done.text || '',
+      stats: done.stats || this.stats(),
+    };
+  }
+
+  /**
+   * Exports the full session snapshot (messages, thinking signatures, tool calls,
+   * images, cumulative usage/compaction counters, and all BM25 `ctx_N` entries).
+   */
+  exportState() {
+    this._ensureOpen();
+    const rc = this.rt.exports.zpi_session_export_state(this.handle);
+    const res = this.rt._readResultJson();
+    if (rc !== 0) throw new Error(res?.error || `exportState failed (${rc})`);
+    return res;
+  }
+
+  /**
+   * Restores a previously exported session snapshot JSON/object into this session.
+   */
+  importState(state) {
+    this._ensureOpen();
+    const payload = typeof state === 'string' ? state : JSON.stringify(state);
+    const rc = this.rt._withBytes(payload, (ptr, len) =>
+      this.rt.exports.zpi_session_import_state(this.handle, ptr, len),
+    );
+    const res = this.rt._readResultJson();
+    if (rc !== 0) throw new Error(res?.error || `importState failed (${rc})`);
+    return res;
+  }
+
+  /**
+   * High-level async driver loop: pushes `userInput` and drives `step()` until
+   * `done`, handling streaming LLM requests, automatic context compaction,
+   * built-in in-WASM `context_search`/`context_read` calls, and host tool calls.
    */
   async runTurn(userInput, { transport, executeTool, onEvent, onAction, onToolResult, maxSteps = 16 } = {}) {
     this.pushUser(userInput);
@@ -214,7 +290,7 @@ export class ZpiWasmSession {
 }
 
 /**
- * Default browser/Workers `fetch()` SSE transport.
+ * Default browser / Cloudflare Workers / Node 20+ `fetch()` SSE transport.
  */
 export async function fetchSseTransport(httpReq, onChunk, { signal } = {}) {
   const resp = await fetch(httpReq.url, {

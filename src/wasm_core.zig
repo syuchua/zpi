@@ -15,6 +15,7 @@ const model = @import("model");
 const sse = @import("sse");
 const schema = @import("schema");
 const context_budget = @import("context_budget");
+const compaction = @import("compaction");
 const context_store = @import("context_store");
 const observation_mask = @import("observation_mask");
 const openai = @import("openai");
@@ -50,9 +51,21 @@ pub const ProviderKind = enum {
 pub const Phase = enum {
     idle,
     needs_request,
+    needs_compaction_request,
     streaming,
     needs_tool_results,
     done,
+};
+
+const PendingCompaction = struct {
+    cut_index: usize,
+    summarize_start: usize,
+    manual: bool,
+    instructions: ?[]u8 = null,
+
+    fn deinit(self: *PendingCompaction, a: std.mem.Allocator) void {
+        if (self.instructions) |s| a.free(s);
+    }
 };
 
 const OwnedToolDef = struct {
@@ -415,10 +428,13 @@ pub const CoreSession = struct {
     pending_calls: std.ArrayList(PendingHostCall) = .empty,
     store: context_store.ContextStore,
     mask_policy: observation_mask.Policy = .{},
+    compaction_settings: compaction.Settings = .{},
+    pending_compaction: ?PendingCompaction = null,
 
     phase: Phase = .idle,
     stream: ?*StreamState = null,
     turns: u64 = 0,
+    compactions: u64 = 0,
     total_usage: model.Usage = .{},
     last_stop_reason: model.StopReason = .stop,
     last_assistant_text: []u8 = &.{},
@@ -460,6 +476,17 @@ pub const CoreSession = struct {
         if (getUsize(obj, "keep_recent_images")) |v| mask_policy.keep_recent_images = v;
         if (getUsize(obj, "keep_recent_tool_results")) |v| mask_policy.keep_recent_tool_results = v;
 
+        var compaction_settings: compaction.Settings = .{};
+        if (obj.get("compaction")) |cv| switch (cv) {
+            .bool => |b| compaction_settings.enabled = b,
+            .object => |co| {
+                if (getBool(co, "enabled")) |b| compaction_settings.enabled = b;
+                if (getUsize(co, "reserve_tokens")) |v| compaction_settings.reserve_tokens = v;
+                if (getUsize(co, "keep_recent_tokens")) |v| compaction_settings.keep_recent_tokens = v;
+            },
+            else => {},
+        };
+
         const self = try allocator.create(CoreSession);
         errdefer allocator.destroy(self);
 
@@ -492,6 +519,7 @@ pub const CoreSession = struct {
             .openai_compat = openai_compat,
             .store = context_store.ContextStore.init(allocator, store_io, ctx_policy),
             .mask_policy = mask_policy,
+            .compaction_settings = compaction_settings,
         };
         errdefer self.deinit();
 
@@ -542,6 +570,7 @@ pub const CoreSession = struct {
     pub fn deinit(self: *CoreSession) void {
         const a = self.allocator;
         if (self.stream) |s| s.deinit();
+        if (self.pending_compaction) |*pc| pc.deinit(a);
         a.free(self.endpoint);
         a.free(self.model_id);
         a.free(self.api_key);
@@ -630,14 +659,124 @@ pub const CoreSession = struct {
         return switch (self.phase) {
             .idle => a.dupe(u8, "{\"action\":\"idle\"}"),
             .streaming => a.dupe(u8, "{\"action\":\"streaming\"}"),
-            .needs_request => try self.buildHttpRequestActionAlloc(),
+            .needs_compaction_request => try self.buildCompactionRequestActionAlloc(),
+            .needs_request => blk: {
+                if (try self.maybePrepareAutoCompaction()) {
+                    break :blk try self.buildCompactionRequestActionAlloc();
+                }
+                break :blk try self.buildHttpRequestActionAlloc();
+            },
             .needs_tool_results => try self.buildToolCallsActionAlloc(),
             .done => try self.buildDoneActionAlloc(),
         };
     }
 
-    fn buildHttpRequestActionAlloc(self: *CoreSession) ![]u8 {
+    fn maybePrepareAutoCompaction(self: *CoreSession) !bool {
+        if (!self.compaction_settings.enabled or self.context_window == 0) return false;
+        if (self.pending_compaction != null) return true;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        const raw_msgs = try tmp.alloc(model.Message, self.messages.items.len);
+        for (self.messages.items, 0..) |*m, i| {
+            raw_msgs[i] = .{
+                .role = m.role,
+                .content = try m.buildModelContent(tmp),
+                .tool_call_id = m.tool_call_id,
+                .tool_name = m.tool_name,
+                .is_error = m.is_error,
+            };
+        }
+        const tool_defs = try tmp.alloc(model.ToolDefinition, self.tools.items.len);
+        for (self.tools.items, 0..) |*t, i| tool_defs[i] = t.asModel();
+
+        if (!try compaction.shouldCompact(tmp, raw_msgs, tool_defs, self.context_window, self.compaction_settings)) {
+            return false;
+        }
+        const plan = (try compaction.findPlan(tmp, raw_msgs, self.compaction_settings.keep_recent_tokens, false)) orelse return false;
+        self.pending_compaction = .{
+            .cut_index = plan.cut_index,
+            .summarize_start = plan.summarize_start,
+            .manual = false,
+        };
+        self.phase = .needs_compaction_request;
+        return true;
+    }
+
+    /// Requests manual (or threshold-checked) compaction. If compaction is needed,
+    /// transitions phase to `.needs_compaction_request` so the standard `step()` ->
+    /// `feedSse()` -> `finishStream()` loop executes it seamlessly.
+    pub fn requestCompactionAlloc(self: *CoreSession, opts_json: []const u8) ![]u8 {
         const a = self.allocator;
+        var force = true;
+        var instructions: ?[]u8 = null;
+        errdefer if (instructions) |s| a.free(s);
+
+        const trimmed = std.mem.trim(u8, opts_json, " \t\r\n");
+        if (trimmed.len > 0) {
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, trimmed, .{ .parse_numbers = false });
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (getBool(parsed.value.object, "force")) |b| force = b;
+                if (getString(parsed.value.object, "instructions")) |s| {
+                    if (s.len > 0) instructions = try a.dupe(u8, s);
+                }
+            }
+        }
+
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        const raw_msgs = try tmp.alloc(model.Message, self.messages.items.len);
+        for (self.messages.items, 0..) |*m, i| {
+            raw_msgs[i] = .{
+                .role = m.role,
+                .content = try m.buildModelContent(tmp),
+                .tool_call_id = m.tool_call_id,
+                .tool_name = m.tool_name,
+                .is_error = m.is_error,
+            };
+        }
+        const tool_defs = try tmp.alloc(model.ToolDefinition, self.tools.items.len);
+        for (self.tools.items, 0..) |*t, i| tool_defs[i] = t.asModel();
+
+        const est_before = try context_budget.estimateInputTokens(tmp, raw_msgs, tool_defs);
+        if (!force) {
+            const needed = try compaction.shouldCompact(tmp, raw_msgs, tool_defs, self.context_window, self.compaction_settings);
+            if (!needed) {
+                if (instructions) |s| a.free(s);
+                return a.print("{{\"needed\":false,\"messages\":{d},\"estimated_tokens\":{d}}}", .{ self.messages.items.len, est_before });
+            }
+        }
+        const plan = (try compaction.findPlan(tmp, raw_msgs, self.compaction_settings.keep_recent_tokens, force)) orelse {
+            if (instructions) |s| a.free(s);
+            return a.print("{{\"needed\":false,\"messages\":{d},\"estimated_tokens\":{d}}}", .{ self.messages.items.len, est_before });
+        };
+
+        if (self.pending_compaction) |*old| old.deinit(a);
+        self.pending_compaction = .{
+            .cut_index = plan.cut_index,
+            .summarize_start = plan.summarize_start,
+            .manual = true,
+            .instructions = instructions,
+        };
+        instructions = null;
+        self.phase = .needs_compaction_request;
+
+        const summarize_count = plan.cut_index -| plan.summarize_start;
+        const kept_count = self.messages.items.len -| plan.cut_index;
+        return a.print(
+            "{{\"needed\":true,\"cut_index\":{d},\"summarize_count\":{d},\"kept_count\":{d},\"estimated_tokens_before\":{d},\"phase\":\"needs_compaction_request\"}}",
+            .{ plan.cut_index, summarize_count, kept_count, est_before },
+        );
+    }
+
+    fn buildCompactionRequestActionAlloc(self: *CoreSession) ![]u8 {
+        const a = self.allocator;
+        const pc = self.pending_compaction orelse return error.NoPendingCompaction;
+
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const tmp = arena.allocator();
@@ -653,15 +792,37 @@ pub const CoreSession = struct {
             };
         }
 
-        const masked = try observation_mask.apply(tmp, raw_msgs, self.mask_policy);
-        self.last_masked_count = masked.masked_count;
-        self.last_images_pruned = masked.images_pruned;
-        self.last_mask_bytes_saved = masked.bytes_saved;
+        // Check for a prior compaction summary right before summarize_start.
+        var prev_summary: ?[]const u8 = null;
+        if (pc.summarize_start > 0 and pc.summarize_start <= raw_msgs.len) {
+            prev_summary = compaction.extractSummaryText(raw_msgs[pc.summarize_start - 1]);
+        }
 
-        const tool_defs = try tmp.alloc(model.ToolDefinition, self.tools.items.len);
-        for (self.tools.items, 0..) |*t, i| tool_defs[i] = t.asModel();
+        const slice_start = @min(pc.summarize_start, raw_msgs.len);
+        const slice_end = @min(pc.cut_index, raw_msgs.len);
+        const prompt_text = try compaction.buildSummarizationUserPrompt(
+            tmp,
+            raw_msgs[slice_start..slice_end],
+            prev_summary,
+            pc.instructions,
+        );
 
-        const body = switch (self.provider) {
+        const req_msgs = [_]model.Message{
+            .{ .role = .system, .content = &.{.{ .text = compaction.summarization_system_prompt }} },
+            .{ .role = .user, .content = &.{.{ .text = prompt_text }} },
+        };
+
+        const body = try self.encodeProviderRequest(tmp, &req_msgs, &.{});
+        return self.emitHttpRequestActionAlloc(tmp, body, "compaction");
+    }
+
+    fn encodeProviderRequest(
+        self: *const CoreSession,
+        tmp: std.mem.Allocator,
+        messages: []const model.Message,
+        tool_defs: []const model.ToolDefinition,
+    ) ![]u8 {
+        return switch (self.provider) {
             .openai => try openai.encodeRequest(tmp, .{
                 .endpoint = self.endpoint,
                 .model_id = self.model_id,
@@ -670,7 +831,7 @@ pub const CoreSession = struct {
                 .context_window = self.context_window,
                 .thinking_level = self.thinking_level,
                 .compat = self.openai_compat,
-            }, masked.messages, tool_defs),
+            }, messages, tool_defs),
             .openai_responses => try openai_responses.encodeRequest(tmp, .{
                 .endpoint = self.endpoint,
                 .model_id = self.model_id,
@@ -678,7 +839,7 @@ pub const CoreSession = struct {
                 .max_tokens = self.max_tokens,
                 .context_window = self.context_window,
                 .thinking_level = self.thinking_level,
-            }, masked.messages, tool_defs),
+            }, messages, tool_defs),
             .anthropic => try anthropic.encodeRequest(tmp, .{
                 .endpoint = self.endpoint,
                 .model_id = self.model_id,
@@ -686,7 +847,7 @@ pub const CoreSession = struct {
                 .max_tokens = self.max_tokens,
                 .context_window = self.context_window,
                 .thinking_level = self.thinking_level,
-            }, masked.messages, tool_defs),
+            }, messages, tool_defs),
             .gemini => try gemini.encodeRequest(tmp, .{
                 .endpoint = self.endpoint,
                 .model_id = self.model_id,
@@ -694,9 +855,12 @@ pub const CoreSession = struct {
                 .max_tokens = self.max_tokens,
                 .context_window = self.context_window,
                 .thinking_level = self.thinking_level,
-            }, masked.messages, tool_defs),
+            }, messages, tool_defs),
         };
+    }
 
+    fn emitHttpRequestActionAlloc(self: *CoreSession, tmp: std.mem.Allocator, body: []const u8, purpose: []const u8) ![]u8 {
+        const a = self.allocator;
         if (self.stream) |old| old.deinit();
         self.stream = try StreamState.init(a, self.provider, self.openai_compat.supports_finish_reason);
         self.phase = .streaming;
@@ -707,6 +871,8 @@ pub const CoreSession = struct {
         try json.beginObject();
         try json.objectField("action");
         try json.write("http_request");
+        try json.objectField("purpose");
+        try json.write(purpose);
         try json.objectField("provider");
         try json.write(self.provider.wireName());
         try json.objectField("method");
@@ -753,6 +919,35 @@ pub const CoreSession = struct {
         return a.dupe(u8, out.written());
     }
 
+    fn buildHttpRequestActionAlloc(self: *CoreSession) ![]u8 {
+        const a = self.allocator;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        const raw_msgs = try tmp.alloc(model.Message, self.messages.items.len);
+        for (self.messages.items, 0..) |*m, i| {
+            raw_msgs[i] = .{
+                .role = m.role,
+                .content = try m.buildModelContent(tmp),
+                .tool_call_id = m.tool_call_id,
+                .tool_name = m.tool_name,
+                .is_error = m.is_error,
+            };
+        }
+
+        const masked = try observation_mask.apply(tmp, raw_msgs, self.mask_policy);
+        self.last_masked_count = masked.masked_count;
+        self.last_images_pruned = masked.images_pruned;
+        self.last_mask_bytes_saved = masked.bytes_saved;
+
+        const tool_defs = try tmp.alloc(model.ToolDefinition, self.tools.items.len);
+        for (self.tools.items, 0..) |*t, i| tool_defs[i] = t.asModel();
+
+        const body = try self.encodeProviderRequest(tmp, masked.messages, tool_defs);
+        return self.emitHttpRequestActionAlloc(tmp, body, "turn");
+    }
+
     /// Feeds raw SSE response bytes into the active stream decoder and returns a JSON array of events.
     pub fn feedSseAlloc(self: *CoreSession, chunk: []const u8) ![]u8 {
         const a = self.allocator;
@@ -783,12 +978,38 @@ pub const CoreSession = struct {
         try stream.sse_decoder.finish();
         if (!stream.provider_decoder.isDone()) return error.IncompleteStream;
 
-        self.turns += 1;
         self.total_usage.input_tokens += stream.turn_usage.input_tokens;
         self.total_usage.output_tokens += stream.turn_usage.output_tokens;
         self.total_usage.total_tokens += stream.turn_usage.total_tokens;
         self.total_usage.cache_read_tokens += stream.turn_usage.cache_read_tokens;
         self.total_usage.cache_write_tokens += stream.turn_usage.cache_write_tokens;
+
+        // If this stream was a compaction summarization pass, rewrite history in place.
+        if (self.pending_compaction) |*pc| {
+            const cut_index = pc.cut_index;
+            const manual = pc.manual;
+            pc.deinit(a);
+            self.pending_compaction = null;
+
+            const summary_raw = std.mem.trim(u8, stream.text_buf.items, " \t\r\n");
+            const before_msgs = self.messages.items.len;
+            try self.applyCompactionSummary(cut_index, summary_raw);
+            self.compactions += 1;
+
+            if (self.last_assistant_text.len > 0) a.free(self.last_assistant_text);
+            self.last_assistant_text = try a.dupe(u8, summary_raw);
+            if (self.last_assistant_thinking.len > 0) a.free(self.last_assistant_thinking);
+            self.last_assistant_thinking = &.{};
+            self.last_stop_reason = .stop;
+            self.phase = if (manual) .done else .needs_request;
+
+            return a.print(
+                "{{\"phase\":\"{s}\",\"compacted\":true,\"before_messages\":{d},\"after_messages\":{d},\"compactions\":{d}}}",
+                .{ @tagName(self.phase), before_msgs, self.messages.items.len, self.compactions },
+            );
+        }
+
+        self.turns += 1;
         self.last_stop_reason = stream.stop_reason orelse .stop;
 
         if (self.last_assistant_text.len > 0) a.free(self.last_assistant_text);
@@ -1098,6 +1319,8 @@ pub const CoreSession = struct {
         try json.write(@tagName(self.phase));
         try json.objectField("turns");
         try json.write(self.turns);
+        try json.objectField("compactions");
+        try json.write(self.compactions);
         try json.objectField("messages");
         try json.write(self.messages.items.len);
         try json.objectField("estimated_context_tokens");
@@ -1151,11 +1374,392 @@ pub const CoreSession = struct {
         return a.dupe(u8, out.written());
     }
 
+    fn applyCompactionSummary(self: *CoreSession, cut_index: usize, summary_text: []const u8) !void {
+        const a = self.allocator;
+        const clamped_cut = @min(cut_index, self.messages.items.len);
+
+        var new_messages: std.ArrayList(OwnedMessage) = .empty;
+        errdefer {
+            for (new_messages.items) |*m| m.deinit(a);
+            new_messages.deinit(a);
+        }
+
+        // Preserve leading system messages verbatim.
+        var sys_end: usize = 0;
+        while (sys_end < self.messages.items.len and self.messages.items[sys_end].role == .system) : (sys_end += 1) {
+            try new_messages.append(a, try cloneOwnedMessage(a, &self.messages.items[sys_end]));
+        }
+
+        // Insert formatted compaction summary user message.
+        const formatted = try compaction.formatSummaryUserText(a, summary_text);
+        errdefer a.free(formatted);
+        var sum_msg: OwnedMessage = .{ .role = .user };
+        errdefer sum_msg.deinit(a);
+        try sum_msg.texts.append(a, formatted);
+        try new_messages.append(a, sum_msg);
+
+        // Preserve trailing messages from cut_index onwards.
+        const keep_start = @max(sys_end, clamped_cut);
+        for (self.messages.items[keep_start..]) |*m| {
+            try new_messages.append(a, try cloneOwnedMessage(a, m));
+        }
+
+        for (self.messages.items) |*m| m.deinit(a);
+        self.messages.deinit(a);
+        self.messages = new_messages;
+    }
+
+    /// Exports the complete session state (conversation history, thinking blocks,
+    /// tool calls, base64 images, cumulative usage/compaction counters, and all
+    /// active BM25 Context Mode entries) as versioned JSON for persistence in
+    /// browser localStorage, IndexedDB, or Cloudflare Durable Objects.
+    pub fn exportStateAlloc(self: *CoreSession) ![]u8 {
+        const a = self.allocator;
+        const entries = try self.store.exportEntriesAlloc(a);
+        defer context_store.ContextStore.freeSerializedEntries(a, entries);
+
+        var out = std.Io.Writer.Allocating.init(a);
+        defer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+        try json.beginObject();
+        try json.objectField("schema_version");
+        try json.write(@as(u32, 1));
+        try json.objectField("version");
+        try json.write(version.VERSION);
+        try json.objectField("provider");
+        try json.write(self.provider.wireName());
+        try json.objectField("model");
+        try json.write(self.model_id);
+        try json.objectField("turns");
+        try json.write(self.turns);
+        try json.objectField("compactions");
+        try json.write(self.compactions);
+        try json.objectField("usage");
+        try json.beginObject();
+        try json.objectField("input_tokens");
+        try json.write(self.total_usage.input_tokens);
+        try json.objectField("output_tokens");
+        try json.write(self.total_usage.output_tokens);
+        try json.objectField("total_tokens");
+        try json.write(self.total_usage.total_tokens);
+        try json.objectField("cache_read_tokens");
+        try json.write(self.total_usage.cache_read_tokens);
+        try json.objectField("cache_write_tokens");
+        try json.write(self.total_usage.cache_write_tokens);
+        try json.endObject();
+
+        try json.objectField("messages");
+        try json.beginArray();
+        for (self.messages.items) |*m| {
+            try json.beginObject();
+            try json.objectField("role");
+            try json.write(@tagName(m.role));
+            if (m.tool_call_id) |id| {
+                try json.objectField("tool_call_id");
+                try json.write(id);
+            }
+            if (m.tool_name) |tn| {
+                try json.objectField("tool_name");
+                try json.write(tn);
+            }
+            if (m.is_error) {
+                try json.objectField("is_error");
+                try json.write(true);
+            }
+            if (m.texts.items.len > 0) {
+                try json.objectField("texts");
+                try json.beginArray();
+                for (m.texts.items) |t| try json.write(t);
+                try json.endArray();
+            }
+            if (m.thinkings.items.len > 0) {
+                try json.objectField("thinkings");
+                try json.beginArray();
+                for (m.thinkings.items) |th| {
+                    try json.beginObject();
+                    try json.objectField("text");
+                    try json.write(th.text);
+                    if (th.signature) |s| {
+                        try json.objectField("signature");
+                        try json.write(s);
+                    }
+                    if (th.redacted_data) |s| {
+                        try json.objectField("redacted_data");
+                        try json.write(s);
+                    }
+                    if (th.item_id) |s| {
+                        try json.objectField("item_id");
+                        try json.write(s);
+                    }
+                    if (th.encrypted_content) |s| {
+                        try json.objectField("encrypted_content");
+                        try json.write(s);
+                    }
+                    try json.endObject();
+                }
+                try json.endArray();
+            }
+            if (m.images.items.len > 0) {
+                try json.objectField("images");
+                try json.beginArray();
+                for (m.images.items) |img| {
+                    const mimg: model.Image = .{ .bytes = img.bytes, .mime_type = img.mime_type };
+                    try mimg.jsonStringify(&json);
+                }
+                try json.endArray();
+            }
+            if (m.tool_calls.items.len > 0) {
+                try json.objectField("tool_calls");
+                try json.beginArray();
+                for (m.tool_calls.items) |tc| {
+                    try json.beginObject();
+                    try json.objectField("id");
+                    try json.write(tc.id);
+                    try json.objectField("name");
+                    try json.write(tc.name);
+                    try json.objectField("arguments");
+                    try json.beginWriteRaw();
+                    try json.writer.writeAll(tc.arguments_json);
+                    json.endWriteRaw();
+                    if (tc.thought_signature) |sig| {
+                        try json.objectField("thought_signature");
+                        try json.write(sig);
+                    }
+                    try json.endObject();
+                }
+                try json.endArray();
+            }
+            try json.endObject();
+        }
+        try json.endArray();
+
+        try json.objectField("context_entries");
+        try json.beginArray();
+        for (entries) |entry| {
+            try json.beginObject();
+            try json.objectField("id");
+            try json.write(entry.id);
+            try json.objectField("tool_name");
+            try json.write(entry.tool_name);
+            try json.objectField("hint");
+            try json.write(entry.hint);
+            try json.objectField("content");
+            try json.write(entry.content);
+            try json.objectField("digest_bytes");
+            try json.write(entry.digest_bytes);
+            try json.objectField("is_error");
+            try json.write(entry.is_error);
+            try json.endObject();
+        }
+        try json.endArray();
+        try json.endObject();
+        return a.dupe(u8, out.written());
+    }
+
+    /// Restores a previously exported session snapshot JSON into this session.
+    pub fn importStateAlloc(self: *CoreSession, state_json: []const u8) ![]u8 {
+        const a = self.allocator;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, state_json, .{ .parse_numbers = false });
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidState;
+        const obj = parsed.value.object;
+
+        const schema_ver = getUsize(obj, "schema_version") orelse 1;
+        if (schema_ver != 1) return error.UnsupportedStateVersion;
+
+        var restored_msgs: std.ArrayList(OwnedMessage) = .empty;
+        errdefer {
+            for (restored_msgs.items) |*m| m.deinit(a);
+            restored_msgs.deinit(a);
+        }
+
+        if (obj.get("messages")) |mv| if (mv == .array) {
+            for (mv.array.items) |item| {
+                if (item != .object) return error.InvalidState;
+                const mobj = item.object;
+                const role_str = getString(mobj, "role") orelse return error.InvalidState;
+                const role = parseRole(role_str) orelse return error.InvalidState;
+
+                var msg: OwnedMessage = .{
+                    .role = role,
+                    .tool_call_id = if (getString(mobj, "tool_call_id")) |s| try a.dupe(u8, s) else null,
+                    .tool_name = if (getString(mobj, "tool_name")) |s| try a.dupe(u8, s) else null,
+                    .is_error = getBool(mobj, "is_error") orelse false,
+                };
+                errdefer msg.deinit(a);
+
+                if (mobj.get("texts")) |tv| if (tv == .array) {
+                    for (tv.array.items) |t| if (t == .string) {
+                        try msg.texts.append(a, try a.dupe(u8, t.string));
+                    };
+                };
+                if (mobj.get("thinkings")) |thv| if (thv == .array) {
+                    for (thv.array.items) |th_item| if (th_item == .object) {
+                        const to = th_item.object;
+                        const text = getString(to, "text") orelse "";
+                        try msg.thinkings.append(a, .{
+                            .text = try a.dupe(u8, text),
+                            .signature = if (getString(to, "signature")) |s| try a.dupe(u8, s) else null,
+                            .redacted_data = if (getString(to, "redacted_data")) |s| try a.dupe(u8, s) else null,
+                            .item_id = if (getString(to, "item_id")) |s| try a.dupe(u8, s) else null,
+                            .encrypted_content = if (getString(to, "encrypted_content")) |s| try a.dupe(u8, s) else null,
+                        });
+                    };
+                };
+                if (mobj.get("images")) |iv| if (iv == .array) {
+                    for (iv.array.items) |img_val| if (img_val == .object) {
+                        const mime = getString(img_val.object, "mime_type") orelse continue;
+                        const b64 = getString(img_val.object, "data") orelse continue;
+                        const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidImageBase64;
+                        const bytes = try a.alloc(u8, size);
+                        errdefer a.free(bytes);
+                        std.base64.standard.Decoder.decode(bytes, b64) catch return error.InvalidImageBase64;
+                        const img: model.Image = .{ .bytes = bytes, .mime_type = mime };
+                        try img.validate();
+                        const dup_mime = try a.dupe(u8, mime);
+                        errdefer a.free(dup_mime);
+                        try msg.images.append(a, .{ .bytes = bytes, .mime_type = dup_mime });
+                    };
+                };
+                if (mobj.get("tool_calls")) |tcv| if (tcv == .array) {
+                    for (tcv.array.items) |tc_val| if (tc_val == .object) {
+                        const tco = tc_val.object;
+                        const id = getString(tco, "id") orelse return error.InvalidState;
+                        const name = getString(tco, "name") orelse return error.InvalidState;
+                        const args_val = tco.get("arguments") orelse std.json.Value{ .object = .empty };
+                        var args_out = std.Io.Writer.Allocating.init(a);
+                        defer args_out.deinit();
+                        var json_w: std.json.Stringify = .{ .writer = &args_out.writer };
+                        try json_w.write(args_val);
+                        const args_json = try a.dupe(u8, args_out.written());
+                        errdefer a.free(args_json);
+                        const args_parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{ .parse_numbers = false });
+                        errdefer args_parsed.deinit();
+                        try msg.tool_calls.append(a, .{
+                            .id = try a.dupe(u8, id),
+                            .name = try a.dupe(u8, name),
+                            .arguments_json = args_json,
+                            .arguments_parsed = args_parsed,
+                            .thought_signature = if (getString(tco, "thought_signature")) |s| try a.dupe(u8, s) else null,
+                        });
+                    };
+                };
+                try restored_msgs.append(a, msg);
+            }
+        };
+
+        // Commit state cleanly.
+        if (self.stream) |s| {
+            s.deinit();
+            self.stream = null;
+        }
+        if (self.pending_compaction) |*pc| {
+            pc.deinit(a);
+            self.pending_compaction = null;
+        }
+        self.clearPendingCalls();
+        for (self.messages.items) |*m| m.deinit(a);
+        self.messages.deinit(a);
+        self.messages = restored_msgs;
+
+        self.turns = getU64(obj, "turns") orelse 0;
+        self.compactions = getU64(obj, "compactions") orelse 0;
+        self.total_usage = .{};
+        if (obj.get("usage")) |uv| if (uv == .object) {
+            self.total_usage.input_tokens = getU64(uv.object, "input_tokens") orelse 0;
+            self.total_usage.output_tokens = getU64(uv.object, "output_tokens") orelse 0;
+            self.total_usage.total_tokens = getU64(uv.object, "total_tokens") orelse 0;
+            self.total_usage.cache_read_tokens = getU64(uv.object, "cache_read_tokens") orelse 0;
+            self.total_usage.cache_write_tokens = getU64(uv.object, "cache_write_tokens") orelse 0;
+        };
+
+        self.store.clear();
+        var restored_entries: usize = 0;
+        if (obj.get("context_entries")) |cev| if (cev == .array) {
+            for (cev.array.items) |ce| if (ce == .object) {
+                const eo = ce.object;
+                const id = getString(eo, "id") orelse continue;
+                const tn = getString(eo, "tool_name") orelse "tool";
+                const hint = getString(eo, "hint") orelse "";
+                const content = getString(eo, "content") orelse "";
+                const digest_bytes = getUsize(eo, "digest_bytes") orelse @min(content.len, 1024);
+                const is_err = getBool(eo, "is_error") orelse false;
+                try self.store.restoreEntry(id, tn, hint, content, digest_bytes, is_err);
+                restored_entries += 1;
+            };
+        };
+
+        self.phase = .idle;
+        return a.print(
+            "{{\"ok\":true,\"messages\":{d},\"context_entries\":{d},\"turns\":{d},\"compactions\":{d}}}",
+            .{ self.messages.items.len, restored_entries, self.turns, self.compactions },
+        );
+    }
+
     fn clearPendingCalls(self: *CoreSession) void {
         for (self.pending_calls.items) |*c| c.deinit(self.allocator);
         self.pending_calls.clearRetainingCapacity();
     }
 };
+
+fn cloneOwnedMessage(a: std.mem.Allocator, src: *const OwnedMessage) !OwnedMessage {
+    var dst: OwnedMessage = .{
+        .role = src.role,
+        .tool_call_id = if (src.tool_call_id) |s| try a.dupe(u8, s) else null,
+        .tool_name = if (src.tool_name) |s| try a.dupe(u8, s) else null,
+        .is_error = src.is_error,
+    };
+    errdefer dst.deinit(a);
+    for (src.texts.items) |t| try dst.texts.append(a, try a.dupe(u8, t));
+    for (src.thinkings.items) |th| {
+        try dst.thinkings.append(a, .{
+            .text = try a.dupe(u8, th.text),
+            .signature = if (th.signature) |s| try a.dupe(u8, s) else null,
+            .redacted_data = if (th.redacted_data) |s| try a.dupe(u8, s) else null,
+            .item_id = if (th.item_id) |s| try a.dupe(u8, s) else null,
+            .encrypted_content = if (th.encrypted_content) |s| try a.dupe(u8, s) else null,
+        });
+    }
+    for (src.images.items) |img| {
+        try dst.images.append(a, .{
+            .bytes = try a.dupe(u8, img.bytes),
+            .mime_type = try a.dupe(u8, img.mime_type),
+        });
+    }
+    for (src.tool_calls.items) |*tc| {
+        const args_json = try a.dupe(u8, tc.arguments_json);
+        errdefer a.free(args_json);
+        const args_parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{ .parse_numbers = false });
+        errdefer args_parsed.deinit();
+        try dst.tool_calls.append(a, .{
+            .id = try a.dupe(u8, tc.id),
+            .name = try a.dupe(u8, tc.name),
+            .arguments_json = args_json,
+            .arguments_parsed = args_parsed,
+            .thought_signature = if (tc.thought_signature) |s| try a.dupe(u8, s) else null,
+        });
+    }
+    return dst;
+}
+
+fn parseRole(name: []const u8) ?model.Role {
+    if (std.mem.eql(u8, name, "system")) return .system;
+    if (std.mem.eql(u8, name, "user")) return .user;
+    if (std.mem.eql(u8, name, "assistant")) return .assistant;
+    if (std.mem.eql(u8, name, "tool_result")) return .tool_result;
+    return null;
+}
+
+fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const v = obj.get(key) orelse return null;
+    const n: i64 = switch (v) {
+        .integer => |i| i,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return null,
+        else => return null,
+    };
+    if (n < 0) return null;
+    return @intCast(n);
+}
 
 fn defaultEndpoint(kind: ProviderKind) []const u8 {
     return switch (kind) {
@@ -1316,6 +1920,31 @@ const wasm_abi = if (is_wasm) struct {
         setResult(out);
         return 0;
     }
+
+    pub export fn zpi_session_compact(handle: usize, ptr: ?[*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const opts: []const u8 = if (ptr) |p| p[0..len] else "";
+        const out = session.requestCompactionAlloc(opts) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_export_state(handle: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const out = session.exportStateAlloc() catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_import_state(handle: usize, ptr: [*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const out = session.importStateAlloc(ptr[0..len]) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
 } else struct {};
 
 comptime {
@@ -1334,6 +1963,9 @@ comptime {
         _ = &wasm_abi.zpi_session_submit_tool_result;
         _ = &wasm_abi.zpi_session_stats;
         _ = &wasm_abi.zpi_session_search_context;
+        _ = &wasm_abi.zpi_session_compact;
+        _ = &wasm_abi.zpi_session_export_state;
+        _ = &wasm_abi.zpi_session_import_state;
     }
 }
 
@@ -1457,4 +2089,42 @@ test "wasm_core sans-IO loop with OpenAI SSE, bulky BM25 Context Mode, and built
     try std.testing.expect(std.mem.indexOf(u8, done_act, "\"action\":\"done\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, done_act, "debug_flags") != null);
     try std.testing.expect(std.mem.indexOf(u8, done_act, "\"search_calls\":1") != null);
+
+    // Export full session state (messages + BM25 ctx_1 entry), restore into a brand new session,
+    // verify BM25 search still works, then run manual compaction cleanly.
+    const exported = try sess.exportStateAlloc();
+    defer a.free(exported);
+    try std.testing.expect(std.mem.indexOf(u8, exported, "\"schema_version\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exported, "\"context_entries\":[") != null);
+
+    var restored = try CoreSession.createFromJson(a, cfg);
+    defer restored.deinit();
+    const imp = try restored.importStateAlloc(exported);
+    defer a.free(imp);
+    try std.testing.expect(std.mem.indexOf(u8, imp, "\"context_entries\":1") != null);
+
+    const bm25_after = try restored.searchContextAlloc("{\"query\":\"debug_flags\"}");
+    defer a.free(bm25_after);
+    try std.testing.expect(std.mem.indexOf(u8, bm25_after, "debug_flags") != null);
+
+    // Manual compaction on restored session.
+    const plan_json = try restored.requestCompactionAlloc("{\"force\":true,\"instructions\":\"Keep endpoint paths\"}");
+    defer a.free(plan_json);
+    try std.testing.expect(std.mem.indexOf(u8, plan_json, "\"needed\":true") != null);
+
+    const comp_req = try restored.stepAlloc();
+    defer a.free(comp_req);
+    try std.testing.expect(std.mem.indexOf(u8, comp_req, "\"purpose\":\"compaction\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_req, "Keep endpoint paths") != null);
+
+    const comp_sse =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"## Goal\\nAudit scripts.\\n## Critical Context\\n- /api/v2/internal/debug_flags\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const cev = try restored.feedSseAlloc(comp_sse);
+    defer a.free(cev);
+    const cfin = try restored.finishStreamAlloc();
+    defer a.free(cfin);
+    try std.testing.expect(std.mem.indexOf(u8, cfin, "\"compacted\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfin, "\"compactions\":1") != null);
 }

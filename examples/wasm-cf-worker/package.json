@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "sync:wasm": "cp ../../zig-out/bin/zpi-core.wasm src/zpi-core.wasm && cp ../wasm-browser/zpi-wasm.js src/zpi-wasm.js",
+    "sync:wasm": "cp ../../zig-out/bin/zpi-core.wasm src/zpi-core.wasm && cp ../../packages/zpi-core/index.mjs src/zpi-wasm.js",
     "predev": "npm run sync:wasm",
     "dev": "cf dev",
     "prebuild": "npm run sync:wasm",

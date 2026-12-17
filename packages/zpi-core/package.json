@@ -1,0 +1,39 @@
+{
+  "name": "@zpi/core",
+  "version": "0.5.6",
+  "description": "Zero-dependency (~110 KiB gzip) freestanding Zig/WASM sans-I/O coding & web agent kernel with 4-provider streaming codecs, pure-Zig BM25 Context Mode, observation masking, auto-compaction, and session state snapshots.",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./wasm": "./zpi-core.wasm"
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "zpi-core.wasm",
+    "README.md"
+  ],
+  "keywords": [
+    "ai",
+    "agent",
+    "coding-agent",
+    "wasm",
+    "webassembly",
+    "zig",
+    "bm25",
+    "cloudflare-workers",
+    "browser-agent",
+    "sans-io"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/syuchua/zpi.git",
+    "directory": "packages/zpi-core"
+  }
+}

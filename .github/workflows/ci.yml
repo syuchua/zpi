@@ -142,7 +142,7 @@ jobs:
           node --check scripts/test-pi-session-parity.mjs
           node --check scripts/test-rpc-client.mjs
           node --check scripts/test-wasm-core.mjs
-          node --check examples/wasm-browser/zpi-wasm.js
+          node --check packages/zpi-core/index.mjs
           node --check examples/wasm-browser/serve.mjs
           node --check examples/wasm-cf-worker/src/index.js
           node --check packages/zpi-plugin-sdk/index.mjs

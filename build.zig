@@ -258,6 +258,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mcp_tools", .module = mcp_tools },
             .{ .name = "skill_tools", .module = skill_tools },
             .{ .name = "context_budget", .module = context_budget },
+            .{ .name = "compaction", .module = compaction },
             .{ .name = "context_store", .module = context_store },
             .{ .name = "code_mode", .module = code_mode },
             .{ .name = "compaction", .module = compaction },
@@ -780,6 +781,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "sse", .module = sse },
             .{ .name = "schema", .module = schema_mod },
             .{ .name = "context_budget", .module = context_budget },
+            .{ .name = "compaction", .module = compaction },
             .{ .name = "context_store", .module = context_store },
             .{ .name = "observation_mask", .module = observation_mask_mod },
             .{ .name = "openai", .module = openai },
@@ -803,6 +805,15 @@ pub fn build(b: *std.Build) void {
         .target = wasm_target,
         .optimize = wasm_optimize,
         .imports = &.{.{ .name = "model", .module = wasm_model }},
+    });
+    const wasm_compaction = b.createModule(.{
+        .root_source_file = b.path("src/compaction.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .imports = &.{
+            .{ .name = "model", .module = wasm_model },
+            .{ .name = "context_budget", .module = wasm_context_budget },
+        },
     });
     const wasm_observation_mask = b.createModule(.{
         .root_source_file = b.path("src/observation_mask.zig"),
@@ -872,6 +883,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "sse", .module = wasm_sse },
                 .{ .name = "schema", .module = wasm_schema },
                 .{ .name = "context_budget", .module = wasm_context_budget },
+                .{ .name = "compaction", .module = wasm_compaction },
                 .{ .name = "context_store", .module = wasm_context_store },
                 .{ .name = "observation_mask", .module = wasm_observation_mask },
                 .{ .name = "openai", .module = wasm_openai },

@@ -328,20 +328,19 @@ pub fn summarize(
     return res.summary;
 }
 
-pub fn summarizeWithUsage(
+pub fn buildSummarizationUserPrompt(
     allocator: std.mem.Allocator,
-    provider: model.Provider,
     messages_to_summarize: []const model.Message,
     previous_summary: ?[]const u8,
     custom_instructions: ?[]const u8,
-) !SummarizeResult {
+) ![]u8 {
     const transcript = try serializeMessages(allocator, messages_to_summarize);
     defer allocator.free(transcript);
     const touched_files = try collectTouchedFiles(allocator, messages_to_summarize);
     defer if (touched_files) |tf| allocator.free(tf);
 
     var prompt_buf: std.ArrayList(u8) = .empty;
-    defer prompt_buf.deinit(allocator);
+    errdefer prompt_buf.deinit(allocator);
     try prompt_buf.appendSlice(allocator, "<conversation>\n");
     try prompt_buf.appendSlice(allocator, transcript);
     try prompt_buf.appendSlice(allocator, "</conversation>\n\n");
@@ -361,10 +360,22 @@ pub fn summarizeWithUsage(
             try prompt_buf.appendSlice(allocator, trimmed);
         }
     }
+    return prompt_buf.toOwnedSlice(allocator);
+}
+
+pub fn summarizeWithUsage(
+    allocator: std.mem.Allocator,
+    provider: model.Provider,
+    messages_to_summarize: []const model.Message,
+    previous_summary: ?[]const u8,
+    custom_instructions: ?[]const u8,
+) !SummarizeResult {
+    const prompt_text = try buildSummarizationUserPrompt(allocator, messages_to_summarize, previous_summary, custom_instructions);
+    defer allocator.free(prompt_text);
 
     const request_msgs = [_]model.Message{
         .{ .role = .system, .content = &.{.{ .text = summarization_system_prompt }} },
-        .{ .role = .user, .content = &.{.{ .text = prompt_buf.items }} },
+        .{ .role = .user, .content = &.{.{ .text = prompt_text }} },
     };
 
     const Capture = struct {

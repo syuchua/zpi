@@ -233,6 +233,103 @@ pub const ContextStore = struct {
         allocator.free(items);
     }
 
+    pub const SerializedEntry = struct {
+        id: []u8,
+        tool_name: []u8,
+        hint: []u8,
+        content: []u8,
+        raw_bytes: usize,
+        digest_bytes: usize,
+        is_error: bool,
+    };
+
+    pub fn exportEntriesAlloc(self: *ContextStore, allocator: std.mem.Allocator) ![]SerializedEntry {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var list = try allocator.alloc(SerializedEntry, self.entries.items.len);
+        var filled: usize = 0;
+        errdefer {
+            for (list[0..filled]) |item| {
+                allocator.free(item.id);
+                allocator.free(item.tool_name);
+                allocator.free(item.hint);
+                allocator.free(item.content);
+            }
+            allocator.free(list);
+        }
+        for (self.entries.items, 0..) |entry, i| {
+            list[i] = .{
+                .id = try allocator.dupe(u8, entry.id),
+                .tool_name = try allocator.dupe(u8, entry.tool_name),
+                .hint = try allocator.dupe(u8, entry.hint),
+                .content = try allocator.dupe(u8, entry.content),
+                .raw_bytes = entry.raw_bytes,
+                .digest_bytes = entry.digest_bytes,
+                .is_error = entry.is_error,
+            };
+            filled += 1;
+        }
+        return list;
+    }
+
+    pub fn freeSerializedEntries(allocator: std.mem.Allocator, items: []SerializedEntry) void {
+        for (items) |item| {
+            allocator.free(item.id);
+            allocator.free(item.tool_name);
+            allocator.free(item.hint);
+            allocator.free(item.content);
+        }
+        allocator.free(items);
+    }
+
+    /// Restores a previously exported entry (preserving its `ctx_N` ID and line index).
+    pub fn restoreEntry(
+        self: *ContextStore,
+        id: []const u8,
+        tool_name: []const u8,
+        hint: []const u8,
+        content: []const u8,
+        digest_bytes: usize,
+        is_error: bool,
+    ) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const id_dup = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(id_dup);
+        const tn_dup = try self.allocator.dupe(u8, tool_name);
+        errdefer self.allocator.free(tn_dup);
+        const hint_dup = try self.allocator.dupe(u8, hint);
+        errdefer self.allocator.free(hint_dup);
+        const content_dup = try self.allocator.dupe(u8, content);
+        errdefer self.allocator.free(content_dup);
+        const line_offsets = try buildLineOffsets(self.allocator, content_dup);
+        errdefer self.allocator.free(line_offsets);
+
+        try self.entries.append(self.allocator, .{
+            .id = id_dup,
+            .tool_name = tn_dup,
+            .hint = hint_dup,
+            .content = content_dup,
+            .line_offsets = line_offsets,
+            .raw_bytes = content_dup.len,
+            .digest_bytes = digest_bytes,
+            .is_error = is_error,
+        });
+        self.active_raw_bytes += content_dup.len;
+        self.indexed_count += 1;
+        self.raw_bytes_total += content_dup.len;
+        self.digest_bytes_total += digest_bytes;
+        self.bytes_saved_total += content_dup.len -| digest_bytes;
+        self.tokens_saved_estimate += (content_dup.len -| digest_bytes) * 2 / 7;
+
+        if (std.mem.startsWith(u8, id, "ctx_")) {
+            if (std.fmt.parseInt(u64, id["ctx_".len..], 10)) |num| {
+                if (num >= self.next_id) self.next_id = num + 1;
+            } else |_| {}
+        }
+    }
+
     pub fn isExcludedTool(tool_name: []const u8) bool {
         inline for (.{ "context_search", "context_read", "todo", "ask_user" }) |excluded| {
             if (std.mem.eql(u8, tool_name, excluded)) return true;

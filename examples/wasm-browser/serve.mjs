@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.resolve(__dirname, '../../zig-out/bin/zpi-core.wasm');
+const bindingPath = path.resolve(__dirname, '../../packages/zpi-core/index.mjs');
 const port = Number(process.env.PORT || 4177);
 
 const mimeTypes = {
@@ -186,7 +187,7 @@ const server = http.createServer(async (req, res) => {
   if (urlPath === '/' || urlPath === '/index.html') {
     filePath = path.join(__dirname, 'index.html');
   } else if (urlPath === '/zpi-wasm.js') {
-    filePath = path.join(__dirname, 'zpi-wasm.js');
+    filePath = bindingPath;
   } else if (urlPath === '/zpi-core.wasm') {
     filePath = wasmPath;
   } else {
