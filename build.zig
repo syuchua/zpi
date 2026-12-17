@@ -60,11 +60,17 @@ pub fn build(b: *std.Build) void {
     const worktree = b.addModule("worktree", .{ .root_source_file = b.path("src/worktree.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "sandbox", .module = sandbox }} });
     const audit = b.addModule("audit", .{ .root_source_file = b.path("src/audit.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "security", .module = security }} });
     const schema_mod = b.addModule("schema", .{ .root_source_file = b.path("src/schema.zig"), .target = target, .optimize = optimize });
+    const observation_mask_mod = b.addModule("observation_mask", .{
+        .root_source_file = b.path("src/observation_mask.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "model", .module = model }},
+    });
     const agent = b.addModule("agent", .{
         .root_source_file = b.path("src/agent.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "security", .module = security }, .{ .name = "schema", .module = schema_mod } },
+        .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "security", .module = security }, .{ .name = "schema", .module = schema_mod }, .{ .name = "observation_mask", .module = observation_mask_mod } },
     });
     const context_store = b.addModule("context_store", .{
         .root_source_file = b.path("src/context_store.zig"),
@@ -763,6 +769,124 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(changelog_tests).step);
+
+    // Sans-I/O WASM Core: native unit tests + `zig build wasm` (`wasm32-freestanding`).
+    const wasm_core_native = b.createModule(.{
+        .root_source_file = b.path("src/wasm_core.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "model", .module = model },
+            .{ .name = "sse", .module = sse },
+            .{ .name = "schema", .module = schema_mod },
+            .{ .name = "context_budget", .module = context_budget },
+            .{ .name = "context_store", .module = context_store },
+            .{ .name = "observation_mask", .module = observation_mask_mod },
+            .{ .name = "openai", .module = openai },
+            .{ .name = "openai_responses", .module = openai_responses },
+            .{ .name = "anthropic", .module = anthropic },
+            .{ .name = "gemini", .module = gemini },
+            .{ .name = "version", .module = version },
+        },
+    });
+    const wasm_core_tests = b.addTest(.{ .name = "wasm-core-tests", .root_module = wasm_core_native });
+    test_step.dependOn(&b.addRunArtifact(wasm_core_tests).step);
+
+    const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const wasm_optimize = b.option(std.builtin.Optimize, "wasm-optimize", "Optimize mode for zpi-core.wasm (default: small)") orelse .small;
+    const wasm_http_headers = b.createModule(.{ .root_source_file = b.path("src/http_headers.zig"), .target = wasm_target, .optimize = wasm_optimize });
+    const wasm_sse = b.createModule(.{ .root_source_file = b.path("src/sse.zig"), .target = wasm_target, .optimize = wasm_optimize });
+    const wasm_model = b.createModule(.{ .root_source_file = b.path("src/model.zig"), .target = wasm_target, .optimize = wasm_optimize });
+    const wasm_schema = b.createModule(.{ .root_source_file = b.path("src/schema.zig"), .target = wasm_target, .optimize = wasm_optimize });
+    const wasm_context_budget = b.createModule(.{
+        .root_source_file = b.path("src/context_budget.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .imports = &.{.{ .name = "model", .module = wasm_model }},
+    });
+    const wasm_observation_mask = b.createModule(.{
+        .root_source_file = b.path("src/observation_mask.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .imports = &.{.{ .name = "model", .module = wasm_model }},
+    });
+    const wasm_context_store = b.createModule(.{
+        .root_source_file = b.path("src/context_store.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .imports = &.{.{ .name = "context_budget", .module = wasm_context_budget }},
+    });
+    const wasm_openai = b.createModule(.{
+        .root_source_file = b.path("src/openai.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .imports = &.{
+            .{ .name = "sse", .module = wasm_sse },
+            .{ .name = "model", .module = wasm_model },
+            .{ .name = "http_headers", .module = wasm_http_headers },
+            .{ .name = "context_budget", .module = wasm_context_budget },
+        },
+    });
+    const wasm_openai_responses = b.createModule(.{
+        .root_source_file = b.path("src/openai_responses.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .imports = &.{
+            .{ .name = "sse", .module = wasm_sse },
+            .{ .name = "model", .module = wasm_model },
+            .{ .name = "http_headers", .module = wasm_http_headers },
+            .{ .name = "context_budget", .module = wasm_context_budget },
+        },
+    });
+    const wasm_anthropic = b.createModule(.{
+        .root_source_file = b.path("src/anthropic.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .imports = &.{
+            .{ .name = "sse", .module = wasm_sse },
+            .{ .name = "model", .module = wasm_model },
+            .{ .name = "http_headers", .module = wasm_http_headers },
+            .{ .name = "context_budget", .module = wasm_context_budget },
+        },
+    });
+    const wasm_gemini = b.createModule(.{
+        .root_source_file = b.path("src/gemini.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+        .imports = &.{
+            .{ .name = "sse", .module = wasm_sse },
+            .{ .name = "model", .module = wasm_model },
+            .{ .name = "http_headers", .module = wasm_http_headers },
+            .{ .name = "context_budget", .module = wasm_context_budget },
+        },
+    });
+    const wasm_exe = b.addExecutable(.{
+        .name = "zpi-core",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wasm_core.zig"),
+            .target = wasm_target,
+            .optimize = wasm_optimize,
+            .strip = true,
+            .imports = &.{
+                .{ .name = "model", .module = wasm_model },
+                .{ .name = "sse", .module = wasm_sse },
+                .{ .name = "schema", .module = wasm_schema },
+                .{ .name = "context_budget", .module = wasm_context_budget },
+                .{ .name = "context_store", .module = wasm_context_store },
+                .{ .name = "observation_mask", .module = wasm_observation_mask },
+                .{ .name = "openai", .module = wasm_openai },
+                .{ .name = "openai_responses", .module = wasm_openai_responses },
+                .{ .name = "anthropic", .module = wasm_anthropic },
+                .{ .name = "gemini", .module = wasm_gemini },
+                .{ .name = "version", .module = version },
+            },
+        }),
+    });
+    wasm_exe.entry = .disabled;
+    wasm_exe.rdynamic = true;
+    const install_wasm = b.addInstallArtifact(wasm_exe, .{});
+    const wasm_step = b.step("wasm", "Build zpi-core.wasm (wasm32-freestanding sans-I/O core)");
+    wasm_step.dependOn(&install_wasm.step);
 
     // Compile/install target tests without executing them on the build host.
     test_binaries.dependOn(&b.addInstallArtifact(native_tests, .{}).step);

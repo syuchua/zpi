@@ -4,7 +4,7 @@ const std = @import("std");
 pub const model = @import("model");
 pub const security = @import("security");
 pub const schema = @import("schema");
-pub const observation_mask = @import("observation_mask.zig");
+pub const observation_mask = @import("observation_mask");
 
 pub const ToolContext = struct {
     allocator: std.mem.Allocator,

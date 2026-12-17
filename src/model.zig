@@ -2,6 +2,8 @@
 //! All slices and values are borrowed for the duration documented by the
 //! caller. Persisted conversations own/copy data separately from event sinks.
 const std = @import("std");
+const builtin = @import("builtin");
+const is_wasm = builtin.target.cpu.arch.isWasm();
 
 pub const Role = enum { system, user, assistant, tool_result };
 pub const StopReason = enum { stop, tool_use, length, error_response, aborted, deferred };
@@ -257,7 +259,7 @@ pub const ToolDefinition = struct {
     parameters: std.json.Value,
 };
 
-pub const CancelSocket = struct {
+pub const CancelSocket = if (is_wasm) struct {} else struct {
     mutex: std.Io.Mutex = .init,
     stream: ?std.Io.net.Stream = null,
     aborted: bool = false,
@@ -293,7 +295,7 @@ pub const Cancel = struct {
     context: *anyopaque,
     is_canceled: *const fn (*anyopaque) bool,
     wait_fn: *const fn (*anyopaque, std.Io) std.Io.Cancelable!void,
-    poll_fd: ?std.posix.fd_t = null,
+    poll_fd: if (is_wasm) void else ?std.posix.fd_t = if (is_wasm) {} else null,
     shutdown: ?*const std.atomic.Value(bool) = null,
 
     pub fn isShutdown(self: Cancel) bool {
@@ -310,7 +312,7 @@ pub const Cancel = struct {
 
 /// Async-signal-safe self-pipe interrupt source. `trigger()` may be called from a
 /// POSIX signal handler; `reset()` must run only when no `wait()` is active.
-pub const Interrupt = struct {
+pub const Interrupt = if (is_wasm) struct {} else struct {
     read_fd: std.posix.fd_t,
     write_fd: std.posix.fd_t,
     canceled: std.atomic.Value(bool) = .init(false),

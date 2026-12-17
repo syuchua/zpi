@@ -7,8 +7,17 @@
 //! The model can retrieve exact snippets on demand via `context_search` and
 //! `context_read`.
 const std = @import("std");
-const agent = @import("agent");
+const builtin = @import("builtin");
+const is_wasm = builtin.target.cpu.arch.isWasm();
+const agent = if (is_wasm) struct {} else @import("agent");
 const context_budget = @import("context_budget");
+
+const StoreIo = if (is_wasm) void else std.Io;
+const StoreMutex = if (is_wasm) struct {
+    pub const init: @This() = .{};
+    pub fn lockUncancelable(_: *@This(), _: void) void {}
+    pub fn unlock(_: *@This(), _: void) void {}
+} else std.Io.Mutex;
 
 pub const Mode = enum {
     off,
@@ -114,8 +123,8 @@ const Entry = struct {
 
 pub const ContextStore = struct {
     allocator: std.mem.Allocator,
-    io: std.Io,
-    mutex: std.Io.Mutex = .init,
+    io: StoreIo,
+    mutex: StoreMutex = .init,
     policy: Policy = .{},
     entries: std.ArrayList(Entry) = .empty,
     next_id: u64 = 1,
@@ -128,7 +137,7 @@ pub const ContextStore = struct {
     search_calls: u64 = 0,
     read_calls: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, policy: Policy) ContextStore {
+    pub fn init(allocator: std.mem.Allocator, io: StoreIo, policy: Policy) ContextStore {
         return .{
             .allocator = allocator,
             .io = io,
@@ -781,11 +790,16 @@ fn countOccurrencesIgnoreCaseAscii(haystack: []const u8, needle_lower: []const u
 // Built-in Agent Tools: `context_search` and `context_read`
 // ---------------------------------------------------------------------------
 
+pub const search_tool_schema_json =
+    \\{"type":"object","properties":{"query":{"type":"string","description":"Search query (keywords, error messages, symbols, or phrases)"},"id":{"type":"string","description":"Optional indexed entry ID (e.g. ctx_1). Omit to search all indexed tool outputs in this session."},"limit":{"type":"integer","minimum":1,"maximum":20,"description":"Maximum snippets to return (default 5)"},"contextLines":{"type":"integer","minimum":0,"maximum":10,"description":"Surrounding lines per match (default 2)"}},"required":["query"],"additionalProperties":false}
+;
+
+pub const read_tool_schema_json =
+    \\{"type":"object","properties":{"id":{"type":"string","description":"Indexed entry ID (e.g. ctx_1). Omit to list all indexed entries in this session."},"startLine":{"type":"integer","minimum":1,"description":"1-indexed starting line (default 1)"},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum lines to read (default 100)"}},"additionalProperties":false}
+;
+
 pub fn makeSearchTool(a: std.mem.Allocator, store: *ContextStore) !agent.Tool {
-    const schema_json =
-        \\{"type":"object","properties":{"query":{"type":"string","description":"Search query (keywords, error messages, symbols, or phrases)"},"id":{"type":"string","description":"Optional indexed entry ID (e.g. ctx_1). Omit to search all indexed tool outputs in this session."},"limit":{"type":"integer","minimum":1,"maximum":20,"description":"Maximum snippets to return (default 5)"},"contextLines":{"type":"integer","minimum":0,"maximum":10,"description":"Surrounding lines per match (default 2)"}},"required":["query"],"additionalProperties":false}
-    ;
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, schema_json, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, search_tool_schema_json, .{});
     try agent.schema.validateDefinition(a, parsed.value);
     return .{
         .definition = .{
@@ -802,10 +816,7 @@ pub fn makeSearchTool(a: std.mem.Allocator, store: *ContextStore) !agent.Tool {
 }
 
 pub fn makeReadTool(a: std.mem.Allocator, store: *ContextStore) !agent.Tool {
-    const schema_json =
-        \\{"type":"object","properties":{"id":{"type":"string","description":"Indexed entry ID (e.g. ctx_1). Omit to list all indexed entries in this session."},"startLine":{"type":"integer","minimum":1,"description":"1-indexed starting line (default 1)"},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum lines to read (default 100)"}},"additionalProperties":false}
-    ;
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, schema_json, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, read_tool_schema_json, .{});
     try agent.schema.validateDefinition(a, parsed.value);
     return .{
         .definition = .{

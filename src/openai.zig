@@ -1,10 +1,17 @@
 //! OpenAI-compatible Chat Completions adapter. JSON is encoded/decoded only
 //! at the network boundary. Native consumers receive borrowed typed events.
 const std = @import("std");
+const builtin = @import("builtin");
+const is_wasm = builtin.target.cpu.arch.isWasm();
 const model = @import("model");
 const sse = @import("sse");
 const http_headers = @import("http_headers");
-const http_transport = @import("http_transport");
+const http_transport = if (is_wasm) struct {
+    pub const default_request_timeout_ms: i64 = 120_000;
+    pub const ProxyPolicy = enum { system, none };
+    pub const ConnectionPool = struct {};
+    pub const ErrorBodyFlags = struct {};
+} else @import("http_transport");
 const context_budget = @import("context_budget");
 
 pub const ProxyPolicy = http_transport.ProxyPolicy;

@@ -1,0 +1,1460 @@
+//! Sans-I/O Zpi Core engine for WebAssembly (`wasm32-freestanding`) and
+//! embedded hosts (browsers, Chrome extensions, Cloudflare Workers / Durable Objects).
+//!
+//! Zero OS threads, zero POSIX syscalls, zero JSPI/Asyncify required:
+//! the host drives an explicit synchronous state machine (`step` -> `feedSse` ->
+//! `finishStream` -> `submitToolResult`) while all provider wire encoding, SSE
+//! streaming decoding, pure-Zig BM25 Context Mode indexing/search, observation
+//! masking, image sliding-window pruning, and token/cache accounting run inside
+//! the shared native Zpi core modules.
+const std = @import("std");
+const builtin = @import("builtin");
+const is_wasm = builtin.target.cpu.arch.isWasm();
+
+const model = @import("model");
+const sse = @import("sse");
+const schema = @import("schema");
+const context_budget = @import("context_budget");
+const context_store = @import("context_store");
+const observation_mask = @import("observation_mask");
+const openai = @import("openai");
+const openai_responses = @import("openai_responses");
+const anthropic = @import("anthropic");
+const gemini = @import("gemini");
+const version = @import("version");
+
+pub const ProviderKind = enum {
+    openai,
+    openai_responses,
+    anthropic,
+    gemini,
+
+    pub fn parse(name: []const u8) ?ProviderKind {
+        if (std.mem.eql(u8, name, "openai") or std.mem.eql(u8, name, "openai-chat")) return .openai;
+        if (std.mem.eql(u8, name, "openai-responses") or std.mem.eql(u8, name, "openai_responses")) return .openai_responses;
+        if (std.mem.eql(u8, name, "anthropic")) return .anthropic;
+        if (std.mem.eql(u8, name, "gemini") or std.mem.eql(u8, name, "google")) return .gemini;
+        return null;
+    }
+
+    pub fn wireName(self: ProviderKind) []const u8 {
+        return switch (self) {
+            .openai => "openai",
+            .openai_responses => "openai-responses",
+            .anthropic => "anthropic",
+            .gemini => "gemini",
+        };
+    }
+};
+
+pub const Phase = enum {
+    idle,
+    needs_request,
+    streaming,
+    needs_tool_results,
+    done,
+};
+
+const OwnedToolDef = struct {
+    name: []u8,
+    description: []u8,
+    parameters_parsed: std.json.Parsed(std.json.Value),
+    builtin_context: bool = false,
+
+    fn deinit(self: *OwnedToolDef, a: std.mem.Allocator) void {
+        a.free(self.name);
+        a.free(self.description);
+        self.parameters_parsed.deinit();
+    }
+
+    fn asModel(self: *const OwnedToolDef) model.ToolDefinition {
+        return .{
+            .name = self.name,
+            .description = self.description,
+            .parameters = self.parameters_parsed.value,
+        };
+    }
+};
+
+const OwnedToolCall = struct {
+    id: []u8,
+    name: []u8,
+    arguments_json: []u8,
+    arguments_parsed: std.json.Parsed(std.json.Value),
+    thought_signature: ?[]u8 = null,
+
+    fn deinit(self: *OwnedToolCall, a: std.mem.Allocator) void {
+        a.free(self.id);
+        a.free(self.name);
+        a.free(self.arguments_json);
+        self.arguments_parsed.deinit();
+        if (self.thought_signature) |sig| a.free(sig);
+    }
+
+    fn asModel(self: *const OwnedToolCall) model.ToolCall {
+        return .{
+            .id = self.id,
+            .name = self.name,
+            .arguments = self.arguments_parsed.value,
+            .thought_signature = self.thought_signature,
+        };
+    }
+};
+
+const OwnedThinking = struct {
+    text: []u8,
+    signature: ?[]u8 = null,
+    redacted_data: ?[]u8 = null,
+    item_id: ?[]u8 = null,
+    encrypted_content: ?[]u8 = null,
+
+    fn deinit(self: *OwnedThinking, a: std.mem.Allocator) void {
+        a.free(self.text);
+        if (self.signature) |v| a.free(v);
+        if (self.redacted_data) |v| a.free(v);
+        if (self.item_id) |v| a.free(v);
+        if (self.encrypted_content) |v| a.free(v);
+    }
+};
+
+const OwnedImage = struct {
+    bytes: []u8,
+    mime_type: []u8,
+
+    fn deinit(self: *OwnedImage, a: std.mem.Allocator) void {
+        a.free(self.bytes);
+        a.free(self.mime_type);
+    }
+};
+
+const OwnedMessage = struct {
+    role: model.Role,
+    texts: std.ArrayList([]u8) = .empty,
+    thinkings: std.ArrayList(OwnedThinking) = .empty,
+    images: std.ArrayList(OwnedImage) = .empty,
+    tool_calls: std.ArrayList(OwnedToolCall) = .empty,
+    tool_call_id: ?[]u8 = null,
+    tool_name: ?[]u8 = null,
+    is_error: bool = false,
+
+    fn deinit(self: *OwnedMessage, a: std.mem.Allocator) void {
+        for (self.texts.items) |t| a.free(t);
+        self.texts.deinit(a);
+        for (self.thinkings.items) |*th| th.deinit(a);
+        self.thinkings.deinit(a);
+        for (self.images.items) |*img| img.deinit(a);
+        self.images.deinit(a);
+        for (self.tool_calls.items) |*tc| tc.deinit(a);
+        self.tool_calls.deinit(a);
+        if (self.tool_call_id) |v| a.free(v);
+        if (self.tool_name) |v| a.free(v);
+    }
+
+    fn buildModelContent(self: *const OwnedMessage, a: std.mem.Allocator) ![]model.Content {
+        const total = self.texts.items.len + self.thinkings.items.len + self.images.items.len + self.tool_calls.items.len;
+        const parts = try a.alloc(model.Content, total);
+        var idx: usize = 0;
+        for (self.thinkings.items) |th| {
+            parts[idx] = .{ .thinking = .{
+                .text = th.text,
+                .signature = th.signature,
+                .redacted_data = th.redacted_data,
+                .item_id = th.item_id,
+                .encrypted_content = th.encrypted_content,
+            } };
+            idx += 1;
+        }
+        for (self.texts.items) |t| {
+            parts[idx] = .{ .text = t };
+            idx += 1;
+        }
+        for (self.images.items) |img| {
+            parts[idx] = .{ .image = .{ .bytes = img.bytes, .mime_type = img.mime_type } };
+            idx += 1;
+        }
+        for (self.tool_calls.items) |*tc| {
+            parts[idx] = .{ .tool_call = tc.asModel() };
+            idx += 1;
+        }
+        return parts;
+    }
+};
+
+const PendingHostCall = struct {
+    id: []u8,
+    name: []u8,
+    arguments_json: []u8,
+    fulfilled: bool = false,
+
+    fn deinit(self: *PendingHostCall, a: std.mem.Allocator) void {
+        a.free(self.id);
+        a.free(self.name);
+        a.free(self.arguments_json);
+    }
+};
+
+const ProviderDecoder = union(ProviderKind) {
+    openai: openai.Decoder,
+    openai_responses: openai_responses.Decoder,
+    anthropic: anthropic.Decoder,
+    gemini: gemini.Decoder,
+
+    fn deinit(self: *ProviderDecoder) void {
+        switch (self.*) {
+            inline else => |*d| d.deinit(),
+        }
+    }
+
+    fn sseSink(self: *ProviderDecoder) sse.Sink {
+        return switch (self.*) {
+            inline else => |*d| d.sseSink(),
+        };
+    }
+
+    fn isDone(self: *const ProviderDecoder) bool {
+        return switch (self.*) {
+            inline else => |*d| d.done,
+        };
+    }
+};
+
+const StreamState = struct {
+    allocator: std.mem.Allocator,
+    sse_decoder: sse.Decoder,
+    provider_decoder: ProviderDecoder,
+    text_buf: std.ArrayList(u8) = .empty,
+    thinking_buf: std.ArrayList(u8) = .empty,
+    thinking_blocks: std.ArrayList(OwnedThinking) = .empty,
+    tool_calls: std.ArrayList(OwnedToolCall) = .empty,
+    turn_usage: model.Usage = .{},
+    stop_reason: ?model.StopReason = null,
+    /// Per-feed JSON events array builder (reset each `feedSse` call).
+    events_json: std.ArrayList(u8) = .empty,
+    events_count: usize = 0,
+
+    fn init(allocator: std.mem.Allocator, kind: ProviderKind, supports_finish_reason: bool) !*StreamState {
+        const self = try allocator.create(StreamState);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .sse_decoder = sse.Decoder.init(allocator, 4 * 1024 * 1024),
+            .provider_decoder = undefined,
+        };
+        const sink: model.EventSink = .{ .context = self, .emit = onModelEvent };
+        self.provider_decoder = switch (kind) {
+            .openai => blk: {
+                var d = openai.Decoder.init(allocator, sink);
+                d.supports_finish_reason = supports_finish_reason;
+                break :blk .{ .openai = d };
+            },
+            .openai_responses => .{ .openai_responses = openai_responses.Decoder.init(allocator, sink) },
+            .anthropic => .{ .anthropic = anthropic.Decoder.init(allocator, sink) },
+            .gemini => .{ .gemini = gemini.Decoder.init(allocator, sink) },
+        };
+        return self;
+    }
+
+    fn deinit(self: *StreamState) void {
+        const a = self.allocator;
+        self.sse_decoder.deinit();
+        self.provider_decoder.deinit();
+        self.text_buf.deinit(a);
+        self.thinking_buf.deinit(a);
+        for (self.thinking_blocks.items) |*th| th.deinit(a);
+        self.thinking_blocks.deinit(a);
+        for (self.tool_calls.items) |*tc| tc.deinit(a);
+        self.tool_calls.deinit(a);
+        self.events_json.deinit(a);
+        a.destroy(self);
+    }
+
+    fn appendEventJson(self: *StreamState, event: model.Event) !void {
+        var out = std.Io.Writer.Allocating.init(self.allocator);
+        defer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+        try json.beginObject();
+        try json.objectField("type");
+        switch (event) {
+            .start => try json.write("start"),
+            .text_delta => |t| {
+                try json.write("text_delta");
+                try json.objectField("text");
+                try json.write(t);
+            },
+            .thinking_delta => |t| {
+                try json.write("thinking_delta");
+                try json.objectField("text");
+                try json.write(t);
+            },
+            .thinking_block => |tb| {
+                try json.write("thinking_block");
+                try json.objectField("text");
+                try json.write(tb.text);
+            },
+            .tool_call_start => |tc| {
+                try json.write("tool_call_start");
+                try json.objectField("index");
+                try json.write(tc.index);
+                try json.objectField("id");
+                try json.write(tc.id);
+                try json.objectField("name");
+                try json.write(tc.name);
+            },
+            .tool_call_delta => |tc| {
+                try json.write("tool_call_delta");
+                try json.objectField("index");
+                try json.write(tc.index);
+                try json.objectField("arguments_fragment");
+                try json.write(tc.arguments_fragment);
+            },
+            .tool_call_end => |tc| {
+                try json.write("tool_call_end");
+                try json.objectField("index");
+                try json.write(tc.index);
+                try json.objectField("id");
+                try json.write(tc.call.id);
+                try json.objectField("name");
+                try json.write(tc.call.name);
+                try json.objectField("arguments");
+                try json.write(tc.call.arguments);
+            },
+            .usage => |u| {
+                try json.write("usage");
+                try json.objectField("input_tokens");
+                try json.write(u.input_tokens);
+                try json.objectField("output_tokens");
+                try json.write(u.output_tokens);
+                try json.objectField("total_tokens");
+                try json.write(u.total_tokens);
+                try json.objectField("cache_read_tokens");
+                try json.write(u.cache_read_tokens);
+                try json.objectField("cache_write_tokens");
+                try json.write(u.cache_write_tokens);
+            },
+            .done => |reason| {
+                try json.write("done");
+                try json.objectField("stop_reason");
+                try json.write(@tagName(reason));
+            },
+        }
+        try json.endObject();
+
+        if (self.events_count > 0) try self.events_json.append(self.allocator, ',');
+        try self.events_json.appendSlice(self.allocator, out.written());
+        self.events_count += 1;
+    }
+
+    fn onModelEvent(context: *anyopaque, event: model.Event) anyerror!void {
+        const self: *StreamState = @ptrCast(@alignCast(context));
+        const a = self.allocator;
+        switch (event) {
+            .start => {},
+            .text_delta => |t| try self.text_buf.appendSlice(a, t),
+            .thinking_delta => |t| try self.thinking_buf.appendSlice(a, t),
+            .thinking_block => |tb| {
+                const owned: OwnedThinking = .{
+                    .text = try a.dupe(u8, tb.text),
+                    .signature = if (tb.signature) |s| try a.dupe(u8, s) else null,
+                    .redacted_data = if (tb.redacted_data) |s| try a.dupe(u8, s) else null,
+                    .item_id = if (tb.item_id) |s| try a.dupe(u8, s) else null,
+                    .encrypted_content = if (tb.encrypted_content) |s| try a.dupe(u8, s) else null,
+                };
+                try self.thinking_blocks.append(a, owned);
+            },
+            .tool_call_start, .tool_call_delta => {},
+            .tool_call_end => |tc| {
+                var args_out = std.Io.Writer.Allocating.init(a);
+                defer args_out.deinit();
+                var json: std.json.Stringify = .{ .writer = &args_out.writer };
+                try json.write(tc.call.arguments);
+                const args_json = try a.dupe(u8, args_out.written());
+                errdefer a.free(args_json);
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{ .parse_numbers = false });
+                errdefer parsed.deinit();
+                const id = try a.dupe(u8, tc.call.id);
+                errdefer a.free(id);
+                const name = try a.dupe(u8, tc.call.name);
+                errdefer a.free(name);
+                const sig = if (tc.call.thought_signature) |s| try a.dupe(u8, s) else null;
+                errdefer if (sig) |s| a.free(s);
+                try self.tool_calls.append(a, .{
+                    .id = id,
+                    .name = name,
+                    .arguments_json = args_json,
+                    .arguments_parsed = parsed,
+                    .thought_signature = sig,
+                });
+            },
+            .usage => |u| {
+                if (u.input_tokens > 0) self.turn_usage.input_tokens = u.input_tokens;
+                if (u.output_tokens > 0) self.turn_usage.output_tokens = u.output_tokens;
+                if (u.total_tokens > 0) self.turn_usage.total_tokens = u.total_tokens;
+                if (u.cache_read_tokens > 0) self.turn_usage.cache_read_tokens = u.cache_read_tokens;
+                if (u.cache_write_tokens > 0) self.turn_usage.cache_write_tokens = u.cache_write_tokens;
+            },
+            .done => |reason| self.stop_reason = reason,
+        }
+        try self.appendEventJson(event);
+    }
+};
+
+pub const CoreSession = struct {
+    allocator: std.mem.Allocator,
+    provider: ProviderKind,
+    endpoint: []u8,
+    model_id: []u8,
+    api_key: []u8,
+    max_tokens: u32 = 2048,
+    context_window: u32 = 128_000,
+    thinking_level: model.ThinkingLevel = .off,
+    browser_direct: bool = true,
+    openai_compat: openai.Compat = .{},
+
+    tools: std.ArrayList(OwnedToolDef) = .empty,
+    messages: std.ArrayList(OwnedMessage) = .empty,
+    pending_calls: std.ArrayList(PendingHostCall) = .empty,
+    store: context_store.ContextStore,
+    mask_policy: observation_mask.Policy = .{},
+
+    phase: Phase = .idle,
+    stream: ?*StreamState = null,
+    turns: u64 = 0,
+    total_usage: model.Usage = .{},
+    last_stop_reason: model.StopReason = .stop,
+    last_assistant_text: []u8 = &.{},
+    last_assistant_thinking: []u8 = &.{},
+    last_masked_count: usize = 0,
+    last_images_pruned: usize = 0,
+    last_mask_bytes_saved: usize = 0,
+
+    pub fn createFromJson(allocator: std.mem.Allocator, config_json: []const u8) !*CoreSession {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, config_json, .{ .parse_numbers = false });
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidConfig;
+        const obj = parsed.value.object;
+
+        const provider_str = getString(obj, "provider") orelse "openai";
+        const provider = ProviderKind.parse(provider_str) orelse return error.UnsupportedProvider;
+        const endpoint_str = getString(obj, "endpoint") orelse defaultEndpoint(provider);
+        const model_str = getString(obj, "model") orelse return error.MissingModel;
+        const api_key_str = getString(obj, "api_key") orelse "";
+
+        var ctx_policy: context_store.Policy = .{};
+        if (obj.get("context_mode")) |cm| switch (cm) {
+            .string => |s| if (context_store.Mode.parse(s)) |m| {
+                ctx_policy.mode = m;
+            },
+            .object => |cm_obj| {
+                if (getString(cm_obj, "mode")) |s| if (context_store.Mode.parse(s)) |m| {
+                    ctx_policy.mode = m;
+                };
+                if (getUsize(cm_obj, "threshold_bytes")) |v| ctx_policy.threshold_bytes = v;
+                if (getUsize(cm_obj, "on_threshold_bytes")) |v| ctx_policy.on_threshold_bytes = v;
+                if (getUsize(cm_obj, "preview_head_bytes")) |v| ctx_policy.preview_head_bytes = v;
+                if (getUsize(cm_obj, "preview_tail_bytes")) |v| ctx_policy.preview_tail_bytes = v;
+            },
+            else => {},
+        };
+
+        var mask_policy: observation_mask.Policy = .{};
+        if (getUsize(obj, "keep_recent_images")) |v| mask_policy.keep_recent_images = v;
+        if (getUsize(obj, "keep_recent_tool_results")) |v| mask_policy.keep_recent_tool_results = v;
+
+        const self = try allocator.create(CoreSession);
+        errdefer allocator.destroy(self);
+
+        const endpoint = try allocator.dupe(u8, endpoint_str);
+        errdefer allocator.free(endpoint);
+        const model_id = try allocator.dupe(u8, model_str);
+        errdefer allocator.free(model_id);
+        const api_key = try allocator.dupe(u8, api_key_str);
+        errdefer allocator.free(api_key);
+
+        var openai_compat: openai.Compat = .{};
+        if (obj.get("compat")) |cv| if (cv == .object) {
+            if (getBool(cv.object, "supports_usage_in_streaming")) |b| openai_compat.supports_usage_in_streaming = b;
+            if (getBool(cv.object, "supports_finish_reason")) |b| openai_compat.supports_finish_reason = b;
+            if (getBool(cv.object, "supports_store")) |b| openai_compat.supports_store = b;
+        };
+
+        const store_io = if (is_wasm) {} else std.Io.Threaded.global_single_threaded.io();
+
+        self.* = .{
+            .allocator = allocator,
+            .provider = provider,
+            .endpoint = endpoint,
+            .model_id = model_id,
+            .api_key = api_key,
+            .max_tokens = @intCast(getUsize(obj, "max_tokens") orelse 2048),
+            .context_window = @intCast(getUsize(obj, "context_window") orelse 128_000),
+            .thinking_level = parseThinkingLevel(getString(obj, "thinking_level") orelse "off"),
+            .browser_direct = getBool(obj, "browser_direct") orelse true,
+            .openai_compat = openai_compat,
+            .store = context_store.ContextStore.init(allocator, store_io, ctx_policy),
+            .mask_policy = mask_policy,
+        };
+        errdefer self.deinit();
+
+        if (getString(obj, "system_prompt")) |sys| {
+            if (sys.len > 0) {
+                var msg: OwnedMessage = .{ .role = .system };
+                errdefer msg.deinit(allocator);
+                try msg.texts.append(allocator, try allocator.dupe(u8, sys));
+                try self.messages.append(allocator, msg);
+            }
+        }
+
+        // Register built-in pure-Zig BM25 Context Mode tools whenever Context Mode is active.
+        if (ctx_policy.mode != .off) {
+            try self.registerTool(
+                "context_search",
+                "BM25 + substring search across large tool outputs indexed by Context Mode (ctx_N). Use this to find exact lines, errors, or symbols without reloading full output into context.",
+                context_store.search_tool_schema_json,
+                true,
+            );
+            try self.registerTool(
+                "context_read",
+                "Read a specific line range from a Context Mode indexed tool output (ctx_N), or omit id to list all indexed entries.",
+                context_store.read_tool_schema_json,
+                true,
+            );
+        }
+
+        // Register host-provided tools (browser DOM, fetch, page eval, etc.).
+        if (obj.get("tools")) |tv| if (tv == .array) {
+            for (tv.array.items) |item| {
+                if (item != .object) return error.InvalidToolDefinition;
+                const tname = getString(item.object, "name") orelse return error.InvalidToolDefinition;
+                if (std.mem.eql(u8, tname, "context_search") or std.mem.eql(u8, tname, "context_read")) continue;
+                const tdesc = getString(item.object, "description") orelse "";
+                const params_val = item.object.get("parameters") orelse std.json.Value{ .object = .empty };
+                var params_out = std.Io.Writer.Allocating.init(allocator);
+                defer params_out.deinit();
+                var json: std.json.Stringify = .{ .writer = &params_out.writer };
+                try json.write(params_val);
+                try self.registerTool(tname, tdesc, params_out.written(), false);
+            }
+        };
+
+        return self;
+    }
+
+    pub fn deinit(self: *CoreSession) void {
+        const a = self.allocator;
+        if (self.stream) |s| s.deinit();
+        a.free(self.endpoint);
+        a.free(self.model_id);
+        a.free(self.api_key);
+        for (self.tools.items) |*t| t.deinit(a);
+        self.tools.deinit(a);
+        for (self.messages.items) |*m| m.deinit(a);
+        self.messages.deinit(a);
+        for (self.pending_calls.items) |*c| c.deinit(a);
+        self.pending_calls.deinit(a);
+        self.store.deinit();
+        if (self.last_assistant_text.len > 0) a.free(self.last_assistant_text);
+        if (self.last_assistant_thinking.len > 0) a.free(self.last_assistant_thinking);
+        a.destroy(self);
+    }
+
+    fn registerTool(self: *CoreSession, name: []const u8, description: []const u8, params_json: []const u8, builtin_context: bool) !void {
+        const a = self.allocator;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, params_json, .{});
+        errdefer parsed.deinit();
+        try schema.validateDefinition(a, parsed.value);
+        const dup_name = try a.dupe(u8, name);
+        errdefer a.free(dup_name);
+        const dup_desc = try a.dupe(u8, description);
+        errdefer a.free(dup_desc);
+        try self.tools.append(a, .{
+            .name = dup_name,
+            .description = dup_desc,
+            .parameters_parsed = parsed,
+            .builtin_context = builtin_context,
+        });
+    }
+
+    pub fn pushUser(self: *CoreSession, input: []const u8) !void {
+        const a = self.allocator;
+        if (self.stream) |s| {
+            s.deinit();
+            self.stream = null;
+        }
+        self.clearPendingCalls();
+
+        var msg: OwnedMessage = .{ .role = .user };
+        errdefer msg.deinit(a);
+
+        // Accept either JSON `{"text":"...","images":[...]}` or raw UTF-8 text.
+        const trimmed = std.mem.trim(u8, input, " \t\r\n");
+        var parsed_ok = false;
+        if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
+            if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (getString(parsed.value.object, "text")) |t| {
+                        try msg.texts.append(a, try a.dupe(u8, t));
+                        parsed_ok = true;
+                    }
+                    if (parsed.value.object.get("images")) |iv| if (iv == .array) {
+                        for (iv.array.items) |img_val| {
+                            if (img_val != .object) continue;
+                            const mime = getString(img_val.object, "mime_type") orelse continue;
+                            const b64 = getString(img_val.object, "data") orelse continue;
+                            const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidImageBase64;
+                            const bytes = try a.alloc(u8, size);
+                            errdefer a.free(bytes);
+                            std.base64.standard.Decoder.decode(bytes, b64) catch return error.InvalidImageBase64;
+                            const img: model.Image = .{ .bytes = bytes, .mime_type = mime };
+                            try img.validate();
+                            const dup_mime = try a.dupe(u8, mime);
+                            errdefer a.free(dup_mime);
+                            try msg.images.append(a, .{ .bytes = bytes, .mime_type = dup_mime });
+                            parsed_ok = true;
+                        }
+                    };
+                }
+            } else |_| {}
+        }
+        if (!parsed_ok) {
+            try msg.texts.append(a, try a.dupe(u8, input));
+        }
+
+        try self.messages.append(a, msg);
+        self.phase = .needs_request;
+    }
+
+    /// Drives the sans-I/O state machine one step and returns caller-owned JSON.
+    pub fn stepAlloc(self: *CoreSession) ![]u8 {
+        const a = self.allocator;
+        return switch (self.phase) {
+            .idle => a.dupe(u8, "{\"action\":\"idle\"}"),
+            .streaming => a.dupe(u8, "{\"action\":\"streaming\"}"),
+            .needs_request => try self.buildHttpRequestActionAlloc(),
+            .needs_tool_results => try self.buildToolCallsActionAlloc(),
+            .done => try self.buildDoneActionAlloc(),
+        };
+    }
+
+    fn buildHttpRequestActionAlloc(self: *CoreSession) ![]u8 {
+        const a = self.allocator;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        const raw_msgs = try tmp.alloc(model.Message, self.messages.items.len);
+        for (self.messages.items, 0..) |*m, i| {
+            raw_msgs[i] = .{
+                .role = m.role,
+                .content = try m.buildModelContent(tmp),
+                .tool_call_id = m.tool_call_id,
+                .tool_name = m.tool_name,
+                .is_error = m.is_error,
+            };
+        }
+
+        const masked = try observation_mask.apply(tmp, raw_msgs, self.mask_policy);
+        self.last_masked_count = masked.masked_count;
+        self.last_images_pruned = masked.images_pruned;
+        self.last_mask_bytes_saved = masked.bytes_saved;
+
+        const tool_defs = try tmp.alloc(model.ToolDefinition, self.tools.items.len);
+        for (self.tools.items, 0..) |*t, i| tool_defs[i] = t.asModel();
+
+        const body = switch (self.provider) {
+            .openai => try openai.encodeRequest(tmp, .{
+                .endpoint = self.endpoint,
+                .model_id = self.model_id,
+                .api_key = self.api_key,
+                .max_tokens = self.max_tokens,
+                .context_window = self.context_window,
+                .thinking_level = self.thinking_level,
+                .compat = self.openai_compat,
+            }, masked.messages, tool_defs),
+            .openai_responses => try openai_responses.encodeRequest(tmp, .{
+                .endpoint = self.endpoint,
+                .model_id = self.model_id,
+                .api_key = self.api_key,
+                .max_tokens = self.max_tokens,
+                .context_window = self.context_window,
+                .thinking_level = self.thinking_level,
+            }, masked.messages, tool_defs),
+            .anthropic => try anthropic.encodeRequest(tmp, .{
+                .endpoint = self.endpoint,
+                .model_id = self.model_id,
+                .api_key = self.api_key,
+                .max_tokens = self.max_tokens,
+                .context_window = self.context_window,
+                .thinking_level = self.thinking_level,
+            }, masked.messages, tool_defs),
+            .gemini => try gemini.encodeRequest(tmp, .{
+                .endpoint = self.endpoint,
+                .model_id = self.model_id,
+                .api_key = self.api_key,
+                .max_tokens = self.max_tokens,
+                .context_window = self.context_window,
+                .thinking_level = self.thinking_level,
+            }, masked.messages, tool_defs),
+        };
+
+        if (self.stream) |old| old.deinit();
+        self.stream = try StreamState.init(a, self.provider, self.openai_compat.supports_finish_reason);
+        self.phase = .streaming;
+
+        var out = std.Io.Writer.Allocating.init(a);
+        defer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+        try json.beginObject();
+        try json.objectField("action");
+        try json.write("http_request");
+        try json.objectField("provider");
+        try json.write(self.provider.wireName());
+        try json.objectField("method");
+        try json.write("POST");
+        try json.objectField("url");
+        try json.write(self.endpoint);
+        try json.objectField("headers");
+        try json.beginObject();
+        try json.objectField("content-type");
+        try json.write("application/json");
+        try json.objectField("accept");
+        try json.write("text/event-stream");
+        switch (self.provider) {
+            .openai, .openai_responses => {
+                if (self.api_key.len > 0) {
+                    const auth = try tmp.print("Bearer {s}", .{self.api_key});
+                    try json.objectField("authorization");
+                    try json.write(auth);
+                }
+            },
+            .anthropic => {
+                if (self.api_key.len > 0) {
+                    try json.objectField("x-api-key");
+                    try json.write(self.api_key);
+                }
+                try json.objectField("anthropic-version");
+                try json.write("2023-06-01");
+                if (self.browser_direct) {
+                    try json.objectField("anthropic-dangerous-direct-browser-access");
+                    try json.write("true");
+                }
+            },
+            .gemini => {
+                if (self.api_key.len > 0) {
+                    try json.objectField("x-goog-api-key");
+                    try json.write(self.api_key);
+                }
+            },
+        }
+        try json.endObject();
+        try json.objectField("body");
+        try json.write(body);
+        try json.endObject();
+        return a.dupe(u8, out.written());
+    }
+
+    /// Feeds raw SSE response bytes into the active stream decoder and returns a JSON array of events.
+    pub fn feedSseAlloc(self: *CoreSession, chunk: []const u8) ![]u8 {
+        const a = self.allocator;
+        const stream = self.stream orelse return error.NoActiveStream;
+        stream.events_json.clearRetainingCapacity();
+        stream.events_count = 0;
+
+        try stream.sse_decoder.feed(chunk, stream.provider_decoder.sseSink());
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.append(a, '[');
+        try out.appendSlice(a, stream.events_json.items);
+        try out.append(a, ']');
+        return out.toOwnedSlice(a);
+    }
+
+    /// Finalizes the active SSE stream, commits the assistant turn to history,
+    /// auto-executes built-in pure-Zig BM25 Context Mode tools, and returns a status JSON.
+    pub fn finishStreamAlloc(self: *CoreSession) ![]u8 {
+        const a = self.allocator;
+        const stream = self.stream orelse return error.NoActiveStream;
+        defer {
+            stream.deinit();
+            self.stream = null;
+        }
+
+        try stream.sse_decoder.finish();
+        if (!stream.provider_decoder.isDone()) return error.IncompleteStream;
+
+        self.turns += 1;
+        self.total_usage.input_tokens += stream.turn_usage.input_tokens;
+        self.total_usage.output_tokens += stream.turn_usage.output_tokens;
+        self.total_usage.total_tokens += stream.turn_usage.total_tokens;
+        self.total_usage.cache_read_tokens += stream.turn_usage.cache_read_tokens;
+        self.total_usage.cache_write_tokens += stream.turn_usage.cache_write_tokens;
+        self.last_stop_reason = stream.stop_reason orelse .stop;
+
+        if (self.last_assistant_text.len > 0) a.free(self.last_assistant_text);
+        self.last_assistant_text = try a.dupe(u8, stream.text_buf.items);
+        if (self.last_assistant_thinking.len > 0) a.free(self.last_assistant_thinking);
+        self.last_assistant_thinking = try a.dupe(u8, stream.thinking_buf.items);
+
+        // Commit assistant message to history.
+        var msg: OwnedMessage = .{ .role = .assistant };
+        errdefer msg.deinit(a);
+        if (stream.thinking_blocks.items.len > 0) {
+            for (stream.thinking_blocks.items) |th| {
+                try msg.thinkings.append(a, .{
+                    .text = try a.dupe(u8, th.text),
+                    .signature = if (th.signature) |s| try a.dupe(u8, s) else null,
+                    .redacted_data = if (th.redacted_data) |s| try a.dupe(u8, s) else null,
+                    .item_id = if (th.item_id) |s| try a.dupe(u8, s) else null,
+                    .encrypted_content = if (th.encrypted_content) |s| try a.dupe(u8, s) else null,
+                });
+            }
+        } else if (stream.thinking_buf.items.len > 0) {
+            try msg.thinkings.append(a, .{ .text = try a.dupe(u8, stream.thinking_buf.items) });
+        }
+        if (stream.text_buf.items.len > 0) {
+            try msg.texts.append(a, try a.dupe(u8, stream.text_buf.items));
+        }
+
+        self.clearPendingCalls();
+        var auto_executed: usize = 0;
+        var deferred_results: std.ArrayList(OwnedMessage) = .empty;
+        defer {
+            for (deferred_results.items) |*m| m.deinit(a);
+            deferred_results.deinit(a);
+        }
+
+        for (stream.tool_calls.items) |*tc| {
+            // Move into assistant message.
+            const args_json = try a.dupe(u8, tc.arguments_json);
+            errdefer a.free(args_json);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{ .parse_numbers = false });
+            errdefer parsed.deinit();
+            try msg.tool_calls.append(a, .{
+                .id = try a.dupe(u8, tc.id),
+                .name = try a.dupe(u8, tc.name),
+                .arguments_json = args_json,
+                .arguments_parsed = parsed,
+                .thought_signature = if (tc.thought_signature) |s| try a.dupe(u8, s) else null,
+            });
+
+            // Built-in pure-Zig BM25 Context Mode tools run directly inside WASM!
+            if (std.mem.eql(u8, tc.name, "context_search") or std.mem.eql(u8, tc.name, "context_read")) {
+                var is_err = false;
+                const result_text = self.executeBuiltinContextTool(tc.name, tc.arguments_parsed.value) catch |err| blk: {
+                    is_err = true;
+                    break :blk try a.print("context tool error: {s}", .{@errorName(err)});
+                };
+                var tr: OwnedMessage = .{
+                    .role = .tool_result,
+                    .tool_call_id = try a.dupe(u8, tc.id),
+                    .tool_name = try a.dupe(u8, tc.name),
+                    .is_error = is_err,
+                };
+                errdefer tr.deinit(a);
+                try tr.texts.append(a, result_text);
+                try deferred_results.append(a, tr);
+                auto_executed += 1;
+            } else {
+                try self.pending_calls.append(a, .{
+                    .id = try a.dupe(u8, tc.id),
+                    .name = try a.dupe(u8, tc.name),
+                    .arguments_json = try a.dupe(u8, tc.arguments_json),
+                });
+            }
+        }
+
+        try self.messages.append(a, msg);
+        // Append auto-executed built-in context tool results right after assistant turn.
+        while (deferred_results.items.len > 0) {
+            const tr = deferred_results.orderedRemove(0);
+            try self.messages.append(a, tr);
+        }
+
+        if (self.pending_calls.items.len > 0) {
+            self.phase = .needs_tool_results;
+        } else if (auto_executed > 0) {
+            self.phase = .needs_request;
+        } else {
+            self.phase = .done;
+        }
+
+        var out = std.Io.Writer.Allocating.init(a);
+        defer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+        try json.beginObject();
+        try json.objectField("phase");
+        try json.write(@tagName(self.phase));
+        try json.objectField("stop_reason");
+        try json.write(@tagName(self.last_stop_reason));
+        try json.objectField("pending_host_calls");
+        try json.write(self.pending_calls.items.len);
+        try json.objectField("auto_executed_context_calls");
+        try json.write(auto_executed);
+        try json.endObject();
+        return a.dupe(u8, out.written());
+    }
+
+    fn executeBuiltinContextTool(self: *CoreSession, name: []const u8, args: std.json.Value) ![]u8 {
+        const a = self.allocator;
+        if (args != .object) return error.ExpectedObject;
+        if (std.mem.eql(u8, name, "context_search")) {
+            const q = getString(args.object, "query") orelse return error.MissingQuery;
+            const id = getString(args.object, "id");
+            const limit = getUsize(args.object, "limit") orelse 5;
+            const ctx_lines = getUsize(args.object, "contextLines") orelse 2;
+            return self.store.searchAlloc(a, q, id, limit, ctx_lines);
+        }
+        const id = getString(args.object, "id");
+        const start_line = getUsize(args.object, "startLine") orelse 1;
+        const limit = getUsize(args.object, "limit") orelse 100;
+        return self.store.readAlloc(a, id, start_line, limit);
+    }
+
+    fn buildToolCallsActionAlloc(self: *CoreSession) ![]u8 {
+        const a = self.allocator;
+        var out = std.Io.Writer.Allocating.init(a);
+        defer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+        try json.beginObject();
+        try json.objectField("action");
+        try json.write("tool_calls");
+        try json.objectField("calls");
+        try json.beginArray();
+        for (self.pending_calls.items) |c| {
+            if (c.fulfilled) continue;
+            try json.beginObject();
+            try json.objectField("id");
+            try json.write(c.id);
+            try json.objectField("name");
+            try json.write(c.name);
+            try json.objectField("arguments");
+            try json.beginWriteRaw();
+            try json.writer.writeAll(c.arguments_json);
+            json.endWriteRaw();
+            try json.endObject();
+        }
+        try json.endArray();
+        try json.endObject();
+        return a.dupe(u8, out.written());
+    }
+
+    fn buildDoneActionAlloc(self: *CoreSession) ![]u8 {
+        const a = self.allocator;
+        const stats_json = try self.statsAlloc();
+        defer a.free(stats_json);
+
+        var out = std.Io.Writer.Allocating.init(a);
+        defer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+        try json.beginObject();
+        try json.objectField("action");
+        try json.write("done");
+        try json.objectField("stop_reason");
+        try json.write(@tagName(self.last_stop_reason));
+        try json.objectField("text");
+        try json.write(self.last_assistant_text);
+        try json.objectField("thinking");
+        try json.write(self.last_assistant_thinking);
+        try json.objectField("stats");
+        try json.beginWriteRaw();
+        try json.writer.writeAll(stats_json);
+        json.endWriteRaw();
+        try json.endObject();
+        return a.dupe(u8, out.written());
+    }
+
+    /// Submits a host tool result JSON (`{"tool_call_id","tool_name","output","is_error","hint"}`).
+    /// Runs Zpi's pure-Zig BM25 Context Mode automatically on bulky outputs.
+    pub fn submitToolResultAlloc(self: *CoreSession, payload_json: []const u8) ![]u8 {
+        const a = self.allocator;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, payload_json, .{ .parse_numbers = false });
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidToolResult;
+        const obj = parsed.value.object;
+
+        const call_id = getString(obj, "tool_call_id") orelse return error.MissingToolCallId;
+        const tool_name = getString(obj, "tool_name") orelse "tool";
+        const output = getString(obj, "output") orelse "";
+        const hint = getString(obj, "hint") orelse "";
+        const is_error = getBool(obj, "is_error") orelse false;
+
+        // Run real pure-Zig BM25 Context Mode indexing.
+        const maybe_digest = try self.store.maybeIndexAlloc(a, tool_name, hint, output, is_error);
+        const indexed = maybe_digest != null;
+        const stored_text = maybe_digest orelse try a.dupe(u8, output);
+        errdefer a.free(stored_text);
+
+        var msg: OwnedMessage = .{
+            .role = .tool_result,
+            .tool_call_id = try a.dupe(u8, call_id),
+            .tool_name = try a.dupe(u8, tool_name),
+            .is_error = is_error,
+        };
+        errdefer msg.deinit(a);
+        try msg.texts.append(a, stored_text);
+
+        // Optional base64 image attachments from tool (e.g. browser screenshot).
+        if (obj.get("images")) |iv| if (iv == .array) {
+            for (iv.array.items) |img_val| {
+                if (img_val != .object) continue;
+                const mime = getString(img_val.object, "mime_type") orelse continue;
+                const b64 = getString(img_val.object, "data") orelse continue;
+                const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidImageBase64;
+                const bytes = try a.alloc(u8, size);
+                errdefer a.free(bytes);
+                std.base64.standard.Decoder.decode(bytes, b64) catch return error.InvalidImageBase64;
+                const img: model.Image = .{ .bytes = bytes, .mime_type = mime };
+                try img.validate();
+                const dup_mime = try a.dupe(u8, mime);
+                errdefer a.free(dup_mime);
+                try msg.images.append(a, .{ .bytes = bytes, .mime_type = dup_mime });
+            }
+        };
+
+        try self.messages.append(a, msg);
+
+        var remaining: usize = 0;
+        for (self.pending_calls.items) |*c| {
+            if (std.mem.eql(u8, c.id, call_id)) c.fulfilled = true;
+            if (!c.fulfilled) remaining += 1;
+        }
+        if (remaining == 0 and self.phase == .needs_tool_results) {
+            self.clearPendingCalls();
+            self.phase = .needs_request;
+        }
+
+        const bytes_saved = output.len -| stored_text.len;
+        var out = std.Io.Writer.Allocating.init(a);
+        defer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+        try json.beginObject();
+        try json.objectField("indexed");
+        try json.write(indexed);
+        try json.objectField("raw_bytes");
+        try json.write(output.len);
+        try json.objectField("stored_bytes");
+        try json.write(stored_text.len);
+        try json.objectField("bytes_saved");
+        try json.write(bytes_saved);
+        try json.objectField("remaining_calls");
+        try json.write(remaining);
+        try json.objectField("phase");
+        try json.write(@tagName(self.phase));
+        try json.endObject();
+        return a.dupe(u8, out.written());
+    }
+
+    pub fn searchContextAlloc(self: *CoreSession, query_json: []const u8) ![]u8 {
+        const a = self.allocator;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, query_json, .{ .parse_numbers = false });
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidQuery;
+        const q = getString(parsed.value.object, "query") orelse return error.MissingQuery;
+        const id = getString(parsed.value.object, "id");
+        const limit = getUsize(parsed.value.object, "limit") orelse 5;
+        const ctx_lines = getUsize(parsed.value.object, "contextLines") orelse 2;
+        return self.store.searchAlloc(a, q, id, limit, ctx_lines);
+    }
+
+    pub fn statsAlloc(self: *CoreSession) ![]u8 {
+        const a = self.allocator;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        const raw_msgs = try tmp.alloc(model.Message, self.messages.items.len);
+        for (self.messages.items, 0..) |*m, i| {
+            raw_msgs[i] = .{
+                .role = m.role,
+                .content = try m.buildModelContent(tmp),
+                .tool_call_id = m.tool_call_id,
+                .tool_name = m.tool_name,
+                .is_error = m.is_error,
+            };
+        }
+        const tool_defs = try tmp.alloc(model.ToolDefinition, self.tools.items.len);
+        for (self.tools.items, 0..) |*t, i| tool_defs[i] = t.asModel();
+        const est_tokens = try context_budget.estimateInputTokens(tmp, raw_msgs, tool_defs);
+        const cs = self.store.stats();
+
+        const denom = self.total_usage.input_tokens + self.total_usage.cache_read_tokens;
+        const hit_ratio: f64 = if (denom > 0)
+            @as(f64, @floatFromInt(self.total_usage.cache_read_tokens)) / @as(f64, @floatFromInt(denom))
+        else
+            0.0;
+
+        var out = std.Io.Writer.Allocating.init(a);
+        defer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+        try json.beginObject();
+        try json.objectField("version");
+        try json.write(version.VERSION);
+        try json.objectField("provider");
+        try json.write(self.provider.wireName());
+        try json.objectField("model");
+        try json.write(self.model_id);
+        try json.objectField("phase");
+        try json.write(@tagName(self.phase));
+        try json.objectField("turns");
+        try json.write(self.turns);
+        try json.objectField("messages");
+        try json.write(self.messages.items.len);
+        try json.objectField("estimated_context_tokens");
+        try json.write(est_tokens);
+        try json.objectField("usage");
+        try json.beginObject();
+        try json.objectField("input_tokens");
+        try json.write(self.total_usage.input_tokens);
+        try json.objectField("output_tokens");
+        try json.write(self.total_usage.output_tokens);
+        try json.objectField("total_tokens");
+        try json.write(self.total_usage.total_tokens);
+        try json.objectField("cache_read_tokens");
+        try json.write(self.total_usage.cache_read_tokens);
+        try json.objectField("cache_write_tokens");
+        try json.write(self.total_usage.cache_write_tokens);
+        try json.objectField("cache_hit_ratio");
+        try json.write(hit_ratio);
+        try json.endObject();
+        try json.objectField("context_mode");
+        try json.beginObject();
+        try json.objectField("mode");
+        try json.write(cs.mode.name());
+        try json.objectField("indexed_count");
+        try json.write(cs.indexed_count);
+        try json.objectField("active_entries");
+        try json.write(cs.active_entries);
+        try json.objectField("raw_bytes_total");
+        try json.write(cs.raw_bytes_total);
+        try json.objectField("digest_bytes_total");
+        try json.write(cs.digest_bytes_total);
+        try json.objectField("bytes_saved_total");
+        try json.write(cs.bytes_saved_total);
+        try json.objectField("tokens_saved_estimate");
+        try json.write(cs.tokens_saved_estimate);
+        try json.objectField("search_calls");
+        try json.write(cs.search_calls);
+        try json.objectField("read_calls");
+        try json.write(cs.read_calls);
+        try json.endObject();
+        try json.objectField("observation_mask");
+        try json.beginObject();
+        try json.objectField("last_masked_count");
+        try json.write(self.last_masked_count);
+        try json.objectField("last_images_pruned");
+        try json.write(self.last_images_pruned);
+        try json.objectField("last_bytes_saved");
+        try json.write(self.last_mask_bytes_saved);
+        try json.endObject();
+        try json.endObject();
+        return a.dupe(u8, out.written());
+    }
+
+    fn clearPendingCalls(self: *CoreSession) void {
+        for (self.pending_calls.items) |*c| c.deinit(self.allocator);
+        self.pending_calls.clearRetainingCapacity();
+    }
+};
+
+fn defaultEndpoint(kind: ProviderKind) []const u8 {
+    return switch (kind) {
+        .openai => "https://api.openai.com/v1/chat/completions",
+        .openai_responses => "https://api.openai.com/v1/responses",
+        .anthropic => "https://api.anthropic.com/v1/messages",
+        .gemini => "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    };
+}
+
+fn parseThinkingLevel(name: []const u8) model.ThinkingLevel {
+    if (std.mem.eql(u8, name, "minimal")) return .minimal;
+    if (std.mem.eql(u8, name, "low")) return .low;
+    if (std.mem.eql(u8, name, "medium")) return .medium;
+    if (std.mem.eql(u8, name, "high")) return .high;
+    if (std.mem.eql(u8, name, "xhigh")) return .xhigh;
+    if (std.mem.eql(u8, name, "max")) return .max;
+    return .off;
+}
+
+fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn getBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const v = obj.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+
+fn getUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
+    const v = obj.get(key) orelse return null;
+    const n: i64 = switch (v) {
+        .integer => |i| i,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return null,
+        else => return null,
+    };
+    if (n < 0) return null;
+    return @intCast(n);
+}
+
+// ---------------------------------------------------------------------------
+// C-ABI WASM Exports (compiled only for wasm32 targets)
+// ---------------------------------------------------------------------------
+
+const wasm_abi = if (is_wasm) struct {
+    const gpa = std.heap.wasm_allocator;
+    var last_result: []u8 = &.{};
+
+    fn setResult(bytes: []u8) void {
+        if (last_result.len > 0) gpa.free(last_result);
+        last_result = bytes;
+    }
+
+    fn setError(err: anyerror) i32 {
+        const msg = gpa.print("{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch {
+            if (last_result.len > 0) gpa.free(last_result);
+            last_result = &.{};
+            return -1;
+        };
+        setResult(msg);
+        return -1;
+    }
+
+    pub export fn zpi_alloc(len: usize) ?[*]u8 {
+        if (len == 0) return null;
+        const slice = gpa.alloc(u8, len) catch return null;
+        return slice.ptr;
+    }
+
+    pub export fn zpi_free(ptr: ?[*]u8, len: usize) void {
+        const p = ptr orelse return;
+        if (len == 0) return;
+        gpa.free(p[0..len]);
+    }
+
+    pub export fn zpi_result_ptr() [*]const u8 {
+        return last_result.ptr;
+    }
+
+    pub export fn zpi_result_len() usize {
+        return last_result.len;
+    }
+
+    pub export fn zpi_version() i32 {
+        const out = gpa.print("{{\"version\":\"{s}\",\"target\":\"wasm32-freestanding\"}}", .{version.VERSION}) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_create(cfg_ptr: [*]const u8, cfg_len: usize) usize {
+        const session = CoreSession.createFromJson(gpa, cfg_ptr[0..cfg_len]) catch |err| {
+            _ = setError(err);
+            return 0;
+        };
+        return @intFromPtr(session);
+    }
+
+    pub export fn zpi_session_destroy(handle: usize) void {
+        if (handle == 0) return;
+        const session: *CoreSession = @ptrFromInt(handle);
+        session.deinit();
+    }
+
+    pub export fn zpi_session_push_user(handle: usize, ptr: [*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        session.pushUser(ptr[0..len]) catch |err| return setError(err);
+        const ok = gpa.dupe(u8, "{\"ok\":true}") catch |err| return setError(err);
+        setResult(ok);
+        return 0;
+    }
+
+    pub export fn zpi_session_step(handle: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const out = session.stepAlloc() catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_feed_sse(handle: usize, ptr: [*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const out = session.feedSseAlloc(ptr[0..len]) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_finish_stream(handle: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const out = session.finishStreamAlloc() catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_submit_tool_result(handle: usize, ptr: [*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const out = session.submitToolResultAlloc(ptr[0..len]) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_stats(handle: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const out = session.statsAlloc() catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_search_context(handle: usize, ptr: [*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const out = session.searchContextAlloc(ptr[0..len]) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+} else struct {};
+
+comptime {
+    if (is_wasm) {
+        _ = &wasm_abi.zpi_alloc;
+        _ = &wasm_abi.zpi_free;
+        _ = &wasm_abi.zpi_result_ptr;
+        _ = &wasm_abi.zpi_result_len;
+        _ = &wasm_abi.zpi_version;
+        _ = &wasm_abi.zpi_session_create;
+        _ = &wasm_abi.zpi_session_destroy;
+        _ = &wasm_abi.zpi_session_push_user;
+        _ = &wasm_abi.zpi_session_step;
+        _ = &wasm_abi.zpi_session_feed_sse;
+        _ = &wasm_abi.zpi_session_finish_stream;
+        _ = &wasm_abi.zpi_session_submit_tool_result;
+        _ = &wasm_abi.zpi_session_stats;
+        _ = &wasm_abi.zpi_session_search_context;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Unit Tests (run under SafeAllocator in `zig build test`)
+// ---------------------------------------------------------------------------
+
+test "wasm_core sans-IO loop with OpenAI SSE, bulky BM25 Context Mode, and built-in context_search" {
+    const a = std.testing.allocator;
+    const cfg =
+        \\{
+        \\  "provider": "openai",
+        \\  "endpoint": "https://api.example.test/v1/chat/completions",
+        \\  "model": "gpt-4.1-mini",
+        \\  "api_key": "sk-test",
+        \\  "system_prompt": "You are a browser security auditor.",
+        \\  "context_mode": { "mode": "on", "threshold_bytes": 1024, "on_threshold_bytes": 1024 },
+        \\  "tools": [
+        \\    {
+        \\      "name": "dom_inspect",
+        \\      "description": "Inspect DOM & scripts on current page",
+        \\      "parameters": { "type": "object", "properties": { "selector": { "type": "string" } }, "required": ["selector"] }
+        \\    }
+        \\  ]
+        \\}
+    ;
+    var sess = try CoreSession.createFromJson(a, cfg);
+    defer sess.deinit();
+
+    try sess.pushUser("Inspect scripts on this page");
+
+    // Step 1: should emit http_request with encoded OpenAI body including context_search, context_read, dom_inspect.
+    const req1 = try sess.stepAlloc();
+    defer a.free(req1);
+    try std.testing.expect(std.mem.indexOf(u8, req1, "\"action\":\"http_request\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req1, "dom_inspect") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req1, "context_search") != null);
+
+    // Feed SSE response emitting a tool call to `dom_inspect`.
+    const sse1 =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"dom_inspect\",\"arguments\":\"{\\\"selector\\\":\\\"script\\\"}\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":25,\"total_tokens\":145,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\n" ++
+        "data: [DONE]\n\n";
+    const ev1 = try sess.feedSseAlloc(sse1);
+    defer a.free(ev1);
+    try std.testing.expect(std.mem.indexOf(u8, ev1, "\"type\":\"tool_call_end\"") != null);
+
+    const fin1 = try sess.finishStreamAlloc();
+    defer a.free(fin1);
+    try std.testing.expect(std.mem.indexOf(u8, fin1, "\"phase\":\"needs_tool_results\"") != null);
+
+    const action_tc = try sess.stepAlloc();
+    defer a.free(action_tc);
+    try std.testing.expect(std.mem.indexOf(u8, action_tc, "\"action\":\"tool_calls\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, action_tc, "\"id\":\"call_1\"") != null);
+
+    // Submit a bulky (>2 KB) tool output with a hidden token in the middle so BM25 Context Mode indexes it!
+    var big_out: std.ArrayList(u8) = .empty;
+    defer big_out.deinit(a);
+    for (0..45) |i| {
+        if (i == 22) {
+            try big_out.appendSlice(a, "line 22: window.__CYBER_ENDPOINT = '/api/v2/internal/debug_flags';\n");
+        } else {
+            const line = try a.print("line {d}: normal bundled javascript vendor chunk padding alpha beta gamma\n", .{i});
+            defer a.free(line);
+            try big_out.appendSlice(a, line);
+        }
+    }
+    var tr_buf = std.Io.Writer.Allocating.init(a);
+    defer tr_buf.deinit();
+    var tr_json: std.json.Stringify = .{ .writer = &tr_buf.writer };
+    try tr_json.beginObject();
+    try tr_json.objectField("tool_call_id");
+    try tr_json.write("call_1");
+    try tr_json.objectField("tool_name");
+    try tr_json.write("dom_inspect");
+    try tr_json.objectField("output");
+    try tr_json.write(big_out.items);
+    try tr_json.endObject();
+
+    const tr_res = try sess.submitToolResultAlloc(tr_buf.written());
+    defer a.free(tr_res);
+    try std.testing.expect(std.mem.indexOf(u8, tr_res, "\"indexed\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tr_res, "\"phase\":\"needs_request\"") != null);
+
+    // Step 2: request 2 sends compact ctx_1 digest instead of raw 3+ KB dump.
+    const req2 = try sess.stepAlloc();
+    defer a.free(req2);
+    try std.testing.expect(std.mem.indexOf(u8, req2, "ctx_1") != null);
+
+    // Model calls built-in `context_search` -> WASM executes it internally without needing host!
+    const sse2 =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_ctx\",\"type\":\"function\",\"function\":{\"name\":\"context_search\",\"arguments\":\"{\\\"query\\\":\\\"debug_flags\\\"}\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const ev2 = try sess.feedSseAlloc(sse2);
+    defer a.free(ev2);
+    const fin2 = try sess.finishStreamAlloc();
+    defer a.free(fin2);
+    try std.testing.expect(std.mem.indexOf(u8, fin2, "\"auto_executed_context_calls\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fin2, "\"phase\":\"needs_request\"") != null);
+
+    // Step 3: request 3 carries the BM25 search hit (`debug_flags`)!
+    const req3 = try sess.stepAlloc();
+    defer a.free(req3);
+    try std.testing.expect(std.mem.indexOf(u8, req3, "debug_flags") != null);
+
+    // Final assistant text response.
+    const sse3 =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Found /api/v2/internal/debug_flags via BM25.\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const ev3 = try sess.feedSseAlloc(sse3);
+    defer a.free(ev3);
+    const fin3 = try sess.finishStreamAlloc();
+    defer a.free(fin3);
+    try std.testing.expect(std.mem.indexOf(u8, fin3, "\"phase\":\"done\"") != null);
+
+    const done_act = try sess.stepAlloc();
+    defer a.free(done_act);
+    try std.testing.expect(std.mem.indexOf(u8, done_act, "\"action\":\"done\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done_act, "debug_flags") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done_act, "\"search_calls\":1") != null);
+}

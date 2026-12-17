@@ -1,0 +1,4 @@
+node_modules/
+.cloudflare/
+src/zpi-core.wasm
+src/zpi-wasm.js

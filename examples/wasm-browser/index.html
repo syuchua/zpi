@@ -1,0 +1,866 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="x-app-env" content="staging-netrunner-sandbox" />
+  <title>Zpi Core WASM — Browser Agent Playground</title>
+  <style>
+    :root {
+      --bg: #070b12;
+      --panel: #0e1522;
+      --panel-2: #131d2e;
+      --border: #1e2d45;
+      --text: #e2ecf8;
+      --muted: #7f94b0;
+      --cyan: #22d3ee;
+      --amber: #f59e0b;
+      --green: #34d399;
+      --red: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: radial-gradient(circle at 12% 0%, #0e1b2e 0%, var(--bg) 55%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(7, 11, 18, 0.85);
+      backdrop-filter: blur(8px);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .badge-logo {
+      background: linear-gradient(135deg, var(--amber), #f97316);
+      color: #070b12;
+      font-family: var(--mono);
+      font-weight: 800;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 14px;
+    }
+    .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
+    .brand span { color: var(--cyan); font-family: var(--mono); font-size: 12px; }
+    .pills { display: flex; gap: 8px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+    }
+    .pill.ok { border-color: rgba(52, 211, 153, 0.45); color: var(--green); }
+    .pill.cyan { border-color: rgba(34, 211, 238, 0.4); color: var(--cyan); }
+    .pill.amber { border-color: rgba(245, 158, 11, 0.45); color: var(--amber); }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 350px 1fr 330px;
+      gap: 14px;
+      padding: 14px 18px 18px;
+      flex: 1;
+      min-height: 0;
+    }
+    @media (max-width: 1100px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .card-head {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel-2);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 700;
+      color: #cbd9ec;
+    }
+    .card-body {
+      padding: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      overflow-y: auto;
+      flex: 1;
+    }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    input, select, textarea {
+      background: #090e17;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      padding: 7px 10px;
+      font-size: 12.5px;
+      font-family: var(--mono);
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--cyan); }
+    .btn-row { display: flex; gap: 7px; flex-wrap: wrap; }
+    button {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 7px 11px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    button:hover:not(:disabled) { border-color: var(--cyan); color: #fff; }
+    button.primary {
+      background: linear-gradient(135deg, #0ea5e9, #22d3ee);
+      color: #06101b;
+      border: none;
+    }
+    button.amber {
+      background: linear-gradient(135deg, #f59e0b, #fbbf24);
+      color: #070b12;
+      border: none;
+    }
+    button.scenario-btn {
+      font-size: 11.5px;
+      padding: 5px 9px;
+      background: #0c1423;
+      border-color: #243654;
+    }
+    button.scenario-btn.amber {
+      background: linear-gradient(135deg, #f59e0b, #fbbf24);
+      color: #070b12;
+      border: none;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .log {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      flex: 1;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+    .msg {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg.user { background: rgba(34, 211, 238, 0.08); border-color: rgba(34, 211, 238, 0.3); }
+    .msg.assistant { background: #0c1320; }
+    .msg.thinking {
+      background: rgba(168, 85, 247, 0.07);
+      border-color: rgba(168, 85, 247, 0.28);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: #d8b4fe;
+    }
+    .msg.tool {
+      background: rgba(245, 158, 11, 0.07);
+      border-color: rgba(245, 158, 11, 0.28);
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+    .msg.sys {
+      background: rgba(52, 211, 153, 0.06);
+      border-color: rgba(52, 211, 153, 0.25);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: #a7f3d0;
+    }
+    .msg-role {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 4px;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .stat-box {
+      background: #090e17;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .stat-label { font-size: 11px; color: var(--muted); }
+    .stat-val { font-family: var(--mono); font-size: 14px; font-weight: 700; color: var(--cyan); margin-top: 2px; }
+    .stat-val.green { color: var(--green); }
+    .stat-val.amber { color: var(--amber); }
+
+    .sandbox-target {
+      background: #090e17;
+      border: 1px dashed #2e4568;
+      border-radius: 10px;
+      padding: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .sandbox-target h4 { color: var(--amber); font-size: 11.5px; font-family: var(--mono); }
+    .target-form { display: flex; flex-direction: column; gap: 6px; }
+    .target-form input { font-size: 12px; padding: 6px 8px; }
+    .zpi-highlighted {
+      outline: 2px solid #22d3ee !important;
+      box-shadow: 0 0 14px rgba(34, 211, 238, 0.45) !important;
+    }
+    pre.bm25-out {
+      background: #090e17;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #cbd5e1;
+      max-height: 170px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="badge-logo">ZPI // WASM</div>
+      <div>
+        <h1>Zpi Core Browser Agent Playground</h1>
+        <span id="wasm-subtitle">Loading zpi-core.wasm (wasm32-freestanding)...</span>
+      </div>
+    </div>
+    <div class="pills">
+      <div class="pill" id="pill-status">BOOTING</div>
+      <div class="pill cyan" id="pill-size">-- KiB</div>
+      <div class="pill amber" id="pill-imports">0 host imports</div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left Column: Session Config, Scenarios & Target DOM -->
+    <section class="card">
+      <div class="card-head">
+        <span>Runtime, Models &amp; Target DOM</span>
+        <span style="font-family:var(--mono);color:var(--cyan);font-size:11px;">Sans-I/O</span>
+      </div>
+      <div class="card-body">
+        <label>
+          Execution Mode
+          <select id="cfg-mode">
+            <option value="local" selected>Live Local Model (via localhost models.json proxy)</option>
+            <option value="sim">Offline Simulated Flow (No network)</option>
+            <option value="live">Direct Browser API (Custom Endpoint + Key)</option>
+          </select>
+        </label>
+
+        <div id="local-fields" style="display:flex;flex-direction:column;gap:7px;">
+          <label>
+            Local Configured Model (from ~/.zpi/agent/models.json)
+            <select id="cfg-local-profile"></select>
+          </label>
+        </div>
+
+        <div id="live-fields" style="display:none;flex-direction:column;gap:7px;">
+          <label>
+            Provider
+            <select id="cfg-provider">
+              <option value="openai">openai (Chat Completions)</option>
+              <option value="openai-responses">openai-responses</option>
+              <option value="anthropic">anthropic (Messages)</option>
+              <option value="gemini">gemini (streamGenerateContent)</option>
+            </select>
+          </label>
+          <label>
+            Endpoint URL
+            <input id="cfg-endpoint" value="https://api.openai.com/v1/chat/completions" />
+          </label>
+          <label>
+            Model ID
+            <input id="cfg-model" value="gpt-4.1-mini" />
+          </label>
+          <label>
+            API Key (kept in memory only)
+            <input id="cfg-apikey" type="password" placeholder="sk-..." />
+          </label>
+        </div>
+
+        <div>
+          <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px;">One-Click Live Test Scenarios:</div>
+          <div class="btn-row">
+            <button class="scenario-btn" data-scenario="dom_audit">1. DOM &amp; Storage Audit</button>
+            <button class="scenario-btn" data-scenario="bm25_hunt">2. 20KB Bundle BM25</button>
+            <button class="scenario-btn" data-scenario="http_headers">3. HTTP Header Audit</button>
+            <button class="scenario-btn" data-scenario="dom_automate">4. DOM Form Automation</button>
+            <button class="scenario-btn amber" data-scenario="full_recon" style="width:100%;">5. Full Recon Chain (All Tools + BM25)</button>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-reset" style="flex:1;">Reset Session &amp; DOM</button>
+        </div>
+
+        <div class="sandbox-target" id="target-portal" data-service="arasaka-staging-portal">
+          <h4>TARGET DOM SANDBOX (Live Page)</h4>
+          <form class="target-form" id="target-login-form" action="/api/v1/session/login" method="POST" autocomplete="on">
+            <input id="inp-operator" type="text" name="operator_id" value="netrunner_01" aria-label="operator_id" />
+            <input id="inp-passcode" type="password" name="passcode" value="demo-placeholder" aria-label="passcode" />
+            <input type="hidden" name="csrf_mode" value="disabled_in_staging" />
+            <input id="inp-ticket" type="text" name="audit_ticket" value="" placeholder="Ticket ID (filled by DOM automation)" />
+            <button type="button" id="target-submit-btn">Run Staging Check</button>
+          </form>
+          <div style="font-family:var(--mono);font-size:11px;color:#94a3b8;" id="target-audit-badge">
+            Audit status: idle
+          </div>
+          <div style="font-family:var(--mono);font-size:11px;color:#34d399;" id="target-action-log">
+            Form output: (waiting)
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Center Column: Streaming Agent Console -->
+    <section class="card">
+      <div class="card-head">
+        <span>Agent Stream &amp; Tool Execution</span>
+        <span id="phase-badge" style="font-family:var(--mono);color:var(--green);font-size:11px;">IDLE</span>
+      </div>
+      <div class="card-body">
+        <div class="log" id="chat-log"></div>
+        <div style="display:flex;gap:8px;">
+          <input id="prompt-input" style="flex:1;" placeholder="Ask the WASM browser agent to inspect DOM, fetch /mock-api/*, search 20KB bundle, or automate the form..." value="Inspect #target-login-form and browser storage, report any staging security misconfigurations, and highlight #target-login-form with a short note." />
+          <button id="btn-send" class="primary">Send</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Real WASM Telemetry & BM25 Explorer -->
+    <section class="card">
+      <div class="card-head">
+        <span>WASM Telemetry &amp; BM25 Store</span>
+        <span style="font-family:var(--mono);color:var(--amber);font-size:11px;">Context Mode</span>
+      </div>
+      <div class="card-body">
+        <div class="stat-grid">
+          <div class="stat-box">
+            <div class="stat-label">Turns / Messages</div>
+            <div class="stat-val" id="st-turns">0 / 0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Est. Context Tok</div>
+            <div class="stat-val" id="st-ctx">0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">BM25 Entries</div>
+            <div class="stat-val amber" id="st-bm25-entries">0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">BM25 Saved</div>
+            <div class="stat-val green" id="st-bm25-saved">0 B</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Cache Hit Ratio</div>
+            <div class="stat-val green" id="st-cache">0.0%</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">WASM Searches</div>
+            <div class="stat-val" id="st-searches">0</div>
+          </div>
+        </div>
+
+        <label>
+          Query WASM BM25 Context Store directly
+          <div style="display:flex;gap:6px;">
+            <input id="bm25-query" style="flex:1;" value="debug_admin_token" placeholder="BM25 query..." />
+            <button id="btn-bm25-search">Search</button>
+          </div>
+        </label>
+        <pre class="bm25-out" id="bm25-out">(No indexed context entries yet.)</pre>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    import { ZpiWasmRuntime, fetchSseTransport } from './zpi-wasm.js';
+
+    const $ = (id) => document.getElementById(id);
+    const chatLog = $('chat-log');
+
+    let runtime = null;
+    let session = null;
+    let busy = false;
+    let localProfiles = [];
+
+    try {
+      localStorage.setItem('zpi_demo_feature_flags', JSON.stringify({ canary: true, debugPanel: true }));
+      sessionStorage.setItem('zpi_demo_trace_id', 'trace-2077-netwatch-09');
+    } catch {}
+
+    // Live form button behavior so `dom_fill` + `dom_click` produce verifiable DOM state changes!
+    $('target-submit-btn').addEventListener('click', () => {
+      const op = $('inp-operator').value;
+      const ticket = $('inp-ticket').value;
+      $('target-action-log').textContent = `Form output: checked operator="${op}", ticket="${ticket}" -> STATUS_VERIFIED`;
+    });
+
+    const SCENARIOS = {
+      dom_audit:
+        'Audit #target-login-form (including hidden inputs) and browser storage using dom_inspect and storage_inspect. Report any staging security misconfigurations concisely, and call dom_highlight on #target-login-form.',
+      bm25_hunt:
+        'Call script_bundle_dump to fetch the client bundle. Because Context Mode indexes bulky outputs off-context, use context_search (and context_read if needed) to find ALL exposed internal endpoints or WebSocket URLs in the bundle with their exact line numbers.',
+      http_headers:
+        'Call http_fetch on "/mock-api/health" and "/mock-api/config". Audit the HTTP response headers and JSON config for security issues (CORS, CSP, HSTS, X-Powered-By, X-Frame-Options, CSRF, cookies) and summarize prioritized fixes.',
+      dom_automate:
+        'Inspect #target-login-form, then use dom_fill to set #inp-operator to "alt_cunningham" and #inp-ticket to "SEC-2077", then call dom_click on #target-submit-btn, and finally call dom_inspect on #target-action-log to verify the live page output.',
+      full_recon:
+        'Run a full authorized recon pass on this staging portal: (1) inspect #target-login-form and storage, (2) fetch /mock-api/health and /mock-api/config, (3) dump the 20KB client bundle via script_bundle_dump and use context_search to locate hidden internal endpoints, (4) highlight #target-login-form with a finding summary, and output a crisp security report.',
+    };
+
+    const BROWSER_TOOLS = [
+      {
+        name: 'dom_inspect',
+        description: 'Inspect DOM elements, forms, inputs, hidden fields, textContent, and attributes matching a CSS selector.',
+        parameters: {
+          type: 'object',
+          properties: { selector: { type: 'string' } },
+          required: ['selector'],
+        },
+      },
+      {
+        name: 'dom_fill',
+        description: 'Set the value of an input/textarea matching a CSS selector and dispatch input/change events.',
+        parameters: {
+          type: 'object',
+          properties: {
+            selector: { type: 'string' },
+            value: { type: 'string' },
+          },
+          required: ['selector', 'value'],
+        },
+      },
+      {
+        name: 'dom_click',
+        description: 'Click a button or interactive element matching a CSS selector.',
+        parameters: {
+          type: 'object',
+          properties: { selector: { type: 'string' } },
+          required: ['selector'],
+        },
+      },
+      {
+        name: 'dom_highlight',
+        description: 'Visually highlight DOM element(s) matching a CSS selector and update the audit status badge.',
+        parameters: {
+          type: 'object',
+          properties: {
+            selector: { type: 'string' },
+            note: { type: 'string' },
+          },
+          required: ['selector'],
+        },
+      },
+      {
+        name: 'storage_inspect',
+        description: 'Inspect localStorage, sessionStorage, meta tags, and page origin.',
+        parameters: { type: 'object', properties: {} },
+      },
+      {
+        name: 'script_bundle_dump',
+        description: 'Extract the loaded ~20KB client-side JS bundle lines for endpoint/security analysis (auto-indexed by WASM BM25 Context Mode).',
+        parameters: { type: 'object', properties: {} },
+      },
+      {
+        name: 'http_fetch',
+        description: 'Perform a same-origin or CORS-enabled HTTP GET fetch and inspect status, all response headers, and body.',
+        parameters: {
+          type: 'object',
+          properties: { url: { type: 'string' } },
+          required: ['url'],
+        },
+      },
+    ];
+
+    async function executeBrowserTool(call) {
+      const args = call.arguments || {};
+      if (call.name === 'dom_inspect') {
+        const nodes = [...document.querySelectorAll(args.selector || '*')];
+        const summary = nodes.slice(0, 25).map((el, idx) => ({
+          idx,
+          tag: el.tagName.toLowerCase(),
+          id: el.id || undefined,
+          name: el.getAttribute('name') || undefined,
+          type: el.getAttribute('type') || undefined,
+          action: el.getAttribute('action') || undefined,
+          autocomplete: el.getAttribute('autocomplete') || undefined,
+          value: el.tagName === 'INPUT' && el.type !== 'password' ? el.value : undefined,
+          text: el.children.length === 0 ? el.textContent?.trim().slice(0, 160) : undefined,
+        }));
+        return { output: JSON.stringify({ selector: args.selector, count: nodes.length, elements: summary }, null, 2), hint: `dom_inspect(${args.selector})` };
+      }
+      if (call.name === 'dom_fill') {
+        const el = document.querySelector(args.selector);
+        if (!el) return { output: `Element not found: ${args.selector}`, is_error: true };
+        el.value = String(args.value ?? '');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return { output: `Filled "${args.selector}" with "${el.value}".` };
+      }
+      if (call.name === 'dom_click') {
+        const el = document.querySelector(args.selector);
+        if (!el) return { output: `Element not found: ${args.selector}`, is_error: true };
+        el.click();
+        return { output: `Clicked "${args.selector}".` };
+      }
+      if (call.name === 'dom_highlight') {
+        const nodes = [...document.querySelectorAll(args.selector)];
+        for (const el of nodes) el.classList.add('zpi-highlighted');
+        if (args.note) {
+          const badge = $('target-audit-badge');
+          badge.textContent = `Audit status: ${args.note}`;
+          badge.style.color = '#22d3ee';
+        }
+        return { output: `Highlighted ${nodes.length} element(s) matching "${args.selector}".` };
+      }
+      if (call.name === 'storage_inspect') {
+        const ls = {};
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          ls[k] = localStorage.getItem(k);
+        }
+        const ss = {};
+        for (let i = 0; i < sessionStorage.length; i++) {
+          const k = sessionStorage.key(i);
+          ss[k] = sessionStorage.getItem(k);
+        }
+        const metas = [...document.querySelectorAll('meta')].map((m) => ({
+          name: m.getAttribute('name'),
+          content: m.getAttribute('content'),
+        }));
+        return { output: JSON.stringify({ origin: location.origin, localStorage: ls, sessionStorage: ss, metas }, null, 2) };
+      }
+      if (call.name === 'script_bundle_dump') {
+        const lines = [];
+        for (let i = 1; i <= 180; i++) {
+          if (i === 77) {
+            lines.push("/* line 77 */ const INTERNAL_ADMIN_API = '/api/v2/internal/debug_admin_token?bypass_cache=1'; // staging leak");
+          } else if (i === 134) {
+            lines.push("/* line 134 */ window.__NETWATCH_WS = 'wss://staging-edge.internal/telemetry/raw'; // unauthenticated staging WS");
+          } else {
+            lines.push(`/* line ${i} */ export function uiBundleChunk_${i}(state, ctx) { return state.version + ':' + ctx.nonce + '_vendor_padding_${i}'; }`);
+          }
+        }
+        return { output: lines.join('\n'), hint: 'staging-app.bundle.js (180 lines)' };
+      }
+      if (call.name === 'http_fetch') {
+        const res = await fetch(args.url);
+        const headers = {};
+        for (const [k, v] of res.headers.entries()) headers[k] = v;
+        const body = await res.text();
+        return { output: JSON.stringify({ url: args.url, status: res.status, headers, body: body.slice(0, 3000) }, null, 2) };
+      }
+      return { output: `Unknown browser tool: ${call.name}`, is_error: true };
+    }
+
+    function appendMsg(role, title, text, extraMeta = '') {
+      const div = document.createElement('div');
+      div.className = `msg ${role}`;
+      div.innerHTML = `<div class="msg-role"><span>${title}</span><span>${extraMeta}</span></div><div class="msg-content"></div>`;
+      div.querySelector('.msg-content').textContent = text;
+      chatLog.appendChild(div);
+      chatLog.scrollTop = chatLog.scrollHeight;
+      return div.querySelector('.msg-content');
+    }
+
+    function refreshStats() {
+      if (!session) return;
+      const st = session.stats();
+      $('phase-badge').textContent = st.phase.toUpperCase();
+      $('st-turns').textContent = `${st.turns} / ${st.messages}`;
+      $('st-ctx').textContent = `${st.estimated_context_tokens}`;
+      $('st-bm25-entries').textContent = `${st.context_mode.indexed_count}`;
+      $('st-bm25-saved').textContent = `${st.context_mode.bytes_saved_total} B (~${st.context_mode.tokens_saved_estimate} tok)`;
+      $('st-cache').textContent = `${(st.usage.cache_hit_ratio * 100).toFixed(1)}%`;
+      $('st-searches').textContent = `${st.context_mode.search_calls}`;
+    }
+
+    function initSession() {
+      if (session) session.destroy();
+      const mode = $('cfg-mode').value;
+      let cfg;
+      if (mode === 'local' && localProfiles.length > 0) {
+        const prof = localProfiles.find((p) => p.id === $('cfg-local-profile').value) || localProfiles[0];
+        cfg = {
+          provider: prof.provider,
+          endpoint: prof.endpoint,
+          model: prof.model,
+          api_key: '',
+          max_tokens: 1200,
+          system_prompt: 'You are Zpi Core running inside WebAssembly in a browser tab. Be concise, accurate, and use your browser tools and built-in context_search / context_read tools directly.',
+          context_mode: { mode: 'on', threshold_bytes: 2048, on_threshold_bytes: 2048 },
+          tools: BROWSER_TOOLS,
+        };
+      } else if (mode === 'live') {
+        cfg = {
+          provider: $('cfg-provider').value,
+          endpoint: $('cfg-endpoint').value.trim(),
+          model: $('cfg-model').value.trim(),
+          api_key: $('cfg-apikey').value.trim(),
+          max_tokens: 1200,
+          system_prompt: 'You are Zpi Core running inside WebAssembly in a browser tab. Use your browser tools and built-in context_search / context_read concisely.',
+          context_mode: { mode: 'on', threshold_bytes: 2048, on_threshold_bytes: 2048 },
+          tools: BROWSER_TOOLS,
+        };
+      } else {
+        cfg = {
+          provider: 'openai',
+          endpoint: 'https://simulated.zpi.local/v1/chat/completions',
+          model: 'zpi-wasm-sim',
+          api_key: 'demo-local',
+          system_prompt: 'You are Zpi Core WASM auditing an authorized staging portal inside the browser.',
+          context_mode: { mode: 'on', threshold_bytes: 2048, on_threshold_bytes: 2048 },
+          tools: BROWSER_TOOLS,
+        };
+      }
+      session = runtime.createSession(cfg);
+      refreshStats();
+    }
+
+    function createLocalProxyTransport(profileId) {
+      return async (httpReq, onChunk) => {
+        const resp = await fetch('/api/local-llm', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            profileId,
+            method: httpReq.method,
+            url: httpReq.url,
+            headers: httpReq.headers,
+            body: httpReq.body,
+          }),
+        });
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          throw new Error(`Proxy HTTP ${resp.status}: ${errText.slice(0, 400)}`);
+        }
+        const reader = resp.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) onChunk(value);
+        }
+      };
+    }
+
+    function createSimulatedTransport() {
+      let stepIdx = 0;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      return async (_httpReq, onChunk) => {
+        stepIdx++;
+        if (stepIdx === 1) {
+          await sleep(100);
+          onChunk(
+            'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_dom_1","type":"function","function":{"name":"dom_inspect","arguments":"{\\"selector\\":\\"#target-login-form, #target-login-form input\\"}"}},{"index":1,"id":"call_bundle_1","type":"function","function":{"name":"script_bundle_dump","arguments":"{}"}}]}}]}\n\n' +
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":310,"completion_tokens":36,"total_tokens":346,"prompt_tokens_details":{"cached_tokens":160}}}\n\n' +
+            'data: [DONE]\n\n',
+          );
+        } else if (stepIdx === 2) {
+          await sleep(120);
+          onChunk(
+            'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_ctx_search","type":"function","function":{"name":"context_search","arguments":"{\\"query\\":\\"debug_admin_token\\"}"}},{"index":1,"id":"call_hl","type":"function","function":{"name":"dom_highlight","arguments":"{\\"selector\\":\\"#target-login-form\\",\\"note\\":\\"2 findings flagged by zpi-core.wasm\\"}"}}]}}]}\n\n' +
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":420,"completion_tokens":44,"total_tokens":464,"prompt_tokens_details":{"cached_tokens":310}}}\n\n' +
+            'data: [DONE]\n\n',
+          );
+        } else {
+          const msg = '### Zpi WASM Browser Audit Report\n1. `#target-login-form` has `csrf_mode=disabled_in_staging` and `autocomplete="on"`.\n2. WASM BM25 found `/api/v2/internal/debug_admin_token?bypass_cache=1` at line 77 of `ctx_1`.';
+          onChunk(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: msg } }] })}\n\n`);
+          onChunk('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":490,"completion_tokens":58,"total_tokens":548,"prompt_tokens_details":{"cached_tokens":420}}}\n\ndata: [DONE]\n\n');
+        }
+      };
+    }
+
+    async function runPrompt(promptText) {
+      if (busy || !runtime) return;
+      busy = true;
+      $('btn-send').disabled = true;
+      document.querySelectorAll('.scenario-btn').forEach((b) => (b.disabled = true));
+      try {
+        if (!session) initSession();
+        appendMsg('user', 'USER', promptText);
+
+        let currentAssistantEl = null;
+        let currentThinkingEl = null;
+        const mode = $('cfg-mode').value;
+        const transport = mode === 'local'
+          ? createLocalProxyTransport($('cfg-local-profile').value)
+          : mode === 'live'
+            ? fetchSseTransport
+            : createSimulatedTransport();
+
+        const result = await session.runTurn(promptText, {
+          transport,
+          executeTool: executeBrowserTool,
+          maxSteps: 14,
+          onAction: (act) => {
+            if (act.action === 'http_request') {
+              appendMsg('sys', 'WASM -> HOST HTTP', `POST ${act.url} (${act.provider}, body ${act.body.length} B)`);
+              currentAssistantEl = null;
+              currentThinkingEl = null;
+            } else if (act.action === 'stream_finished' && act.auto_executed_context_calls > 0) {
+              appendMsg('sys', 'WASM BUILT-IN BM25', `Auto-executed ${act.auto_executed_context_calls} context_search/context_read call(s) inside zpi-core.wasm!`);
+            }
+            refreshStats();
+          },
+          onEvent: (ev) => {
+            if (ev.type === 'thinking_delta') {
+              if (!currentThinkingEl) currentThinkingEl = appendMsg('thinking', 'THINKING', '');
+              currentThinkingEl.textContent += ev.text;
+              chatLog.scrollTop = chatLog.scrollHeight;
+            } else if (ev.type === 'text_delta') {
+              if (!currentAssistantEl) currentAssistantEl = appendMsg('assistant', 'ASSISTANT', '');
+              currentAssistantEl.textContent += ev.text;
+              chatLog.scrollTop = chatLog.scrollHeight;
+            }
+          },
+          onToolResult: (call, res, meta) => {
+            const badge = meta.indexed
+              ? `BM25 INDEXED · saved ${meta.bytes_saved} B`
+              : `${meta.raw_bytes} B verbatim`;
+            appendMsg('tool', `BROWSER TOOL · ${call.name}`, res.output.slice(0, 320) + (res.output.length > 320 ? '\n… [truncated in UI preview]' : ''), badge);
+            refreshStats();
+          },
+        });
+
+        if (result.action === 'done') {
+          refreshStats();
+          const st = session.stats();
+          if (st.context_mode.indexed_count > 0) {
+            $('bm25-out').textContent = session.searchContext($('bm25-query').value || 'debug_admin_token');
+          }
+        }
+      } catch (err) {
+        appendMsg('tool', 'ERROR', err?.message || String(err));
+      } finally {
+        busy = false;
+        $('btn-send').disabled = false;
+        document.querySelectorAll('.scenario-btn').forEach((b) => (b.disabled = false));
+        refreshStats();
+      }
+    }
+
+    function resetUiAndSession() {
+      document.querySelectorAll('.zpi-highlighted').forEach((el) => el.classList.remove('zpi-highlighted'));
+      $('inp-operator').value = 'netrunner_01';
+      $('inp-ticket').value = '';
+      $('target-audit-badge').textContent = 'Audit status: idle';
+      $('target-audit-badge').style.color = '#94a3b8';
+      $('target-action-log').textContent = 'Form output: (waiting)';
+      chatLog.innerHTML = '';
+      $('bm25-out').textContent = '(Session reset.)';
+      initSession();
+    }
+
+    $('cfg-mode').addEventListener('change', () => {
+      const m = $('cfg-mode').value;
+      $('local-fields').style.display = m === 'local' ? 'flex' : 'none';
+      $('live-fields').style.display = m === 'live' ? 'flex' : 'none';
+      initSession();
+    });
+
+    $('cfg-local-profile').addEventListener('change', () => initSession());
+
+    $('btn-send').addEventListener('click', () => {
+      const q = $('prompt-input').value.trim();
+      if (q) runPrompt(q);
+    });
+
+    $('btn-reset').addEventListener('click', resetUiAndSession);
+
+    document.querySelectorAll('.scenario-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.getAttribute('data-scenario');
+        const prompt = SCENARIOS[key];
+        if (!prompt) return;
+        $('prompt-input').value = prompt;
+        resetUiAndSession();
+        runPrompt(prompt);
+      });
+    });
+
+    $('btn-bm25-search').addEventListener('click', () => {
+      if (!session) return;
+      try {
+        $('bm25-out').textContent = session.searchContext($('bm25-query').value.trim());
+        refreshStats();
+      } catch (err) {
+        $('bm25-out').textContent = `Search error: ${err.message}`;
+      }
+    });
+
+    (async () => {
+      try {
+        const [wasmResp, profResp] = await Promise.all([
+          fetch('./zpi-core.wasm'),
+          fetch('/api/local-profiles').catch(() => null),
+        ]);
+        if (!wasmResp.ok) throw new Error(`Failed to fetch zpi-core.wasm: HTTP ${wasmResp.status}`);
+        const bytes = await wasmResp.arrayBuffer();
+        const mod = await WebAssembly.compile(bytes);
+        const imports = WebAssembly.Module.imports(mod);
+        runtime = await ZpiWasmRuntime.load(mod);
+        const ver = runtime.version();
+
+        if (profResp && profResp.ok) {
+          const data = await profResp.json();
+          localProfiles = data.profiles || [];
+          const sel = $('cfg-local-profile');
+          sel.innerHTML = '';
+          for (const p of localProfiles) {
+            const opt = document.createElement('option');
+            opt.value = p.id;
+            opt.textContent = p.label;
+            sel.appendChild(opt);
+          }
+        }
+        if (localProfiles.length === 0) {
+          $('cfg-mode').value = 'sim';
+          $('local-fields').style.display = 'none';
+        }
+
+        $('wasm-subtitle').textContent = `zpi ${ver.version} · ${ver.target} · ${localProfiles.length} live local models ready`;
+        $('pill-status').textContent = 'WASM ONLINE';
+        $('pill-status').classList.add('ok');
+        $('pill-size').textContent = `${(bytes.byteLength / 1024).toFixed(1)} KiB`;
+        $('pill-imports').textContent = `${imports.length} host imports`;
+
+        initSession();
+        appendMsg('sys', 'SYSTEM', `Loaded zpi-core.wasm v${ver.version} (${(bytes.byteLength / 1024).toFixed(1)} KiB, ${imports.length} imports). Select a model and click any scenario button to run a live end-to-end chain.`);
+      } catch (err) {
+        $('pill-status').textContent = 'BOOT FAILED';
+        $('wasm-subtitle').textContent = err.message;
+        appendMsg('tool', 'BOOT ERROR', err.stack || err.message);
+      }
+    })();
+  </script>
+</body>
+</html>
