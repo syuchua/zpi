@@ -200,6 +200,10 @@ Supported extension hooks cover `input` (transform/handle), `tool_call` (block/m
 - `Ctrl+X` — copy last assistant reply as raw Markdown
 - `@git:diff`, `@git:staged`, `@path` — inline git & `fd`-backed fuzzy file context expansion
 
+In fullscreen mode, drag over the transcript to copy on release. Hold the pointer at the top or bottom edge to scroll through retained history. Selecting complete Markdown lines restores the source, including fences and pipe tables. Selecting part of a line keeps the selected text and restores delimiters for complete inline spans when possible.
+
+For OpenAI Chat Completions stream failures, run `ZPI_TRACE_PROVIDER=1 zpi`. The trace writes the error name, SSE event number, processing stage, parser error (if any), and cumulative payload bytes to stderr. It omits request and response bodies and headers.
+
 In fullscreen mode, typing `/` opens a searchable command drawer. Enter accepts a partial command suggestion, and a second Enter runs it. `/security`, `/sandbox`, `/thinking`, `/plan`, `/context`, and `/theme` open searchable settings menus that highlight the current value. Full Access and sandbox removal require confirmation. Short status output clears automatically while command errors remain visible. The `/help` and `/hotkeys` dialogs support arrow-key scrolling and Page Up/Page Down navigation.
 
 ### Parallel Subagent Call Example

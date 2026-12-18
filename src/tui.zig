@@ -104,6 +104,7 @@ test {
     _ = mouse;
     _ = mouse_interaction;
     _ = components.text_selection;
+    _ = @import("tui/transcript_copy.zig");
 }
 
 const fullscreenChromeLayout = fullscreen_render.fullscreenChromeLayout;
@@ -2285,6 +2286,7 @@ fn readPromptLine(
             const now = std.Io.Timestamp.now(io, .awake).toMilliseconds();
             if (view.expireCopiedNotice(now)) dirty = true;
             if (view.expireTransientOutput(now)) dirty = true;
+            if (!queue.hasBuffered() and view.scrollSelection(now)) dirty = true;
         }
         if (!in_paste and ((dirty and !queue.hasBuffered()) or (dialog != null and !dialog_on_screen))) {
             cols = terminalColumns(output);
@@ -3513,11 +3515,10 @@ const LiveScreen = struct {
         }
         if (self.raw_table_header.items.len > 0) {
             const styled = try self.md.pushLine(self.allocator, self.th, self.raw_table_header.items, cols, false);
-            self.raw_table_header.clearRetainingCapacity();
+            defer self.raw_table_header.clearRetainingCapacity();
             if (styled) |text| {
                 defer self.allocator.free(text);
-                try view.appendText(text);
-                try view.flush();
+                try view.appendMarkdownLine(text, self.raw_table_header.items);
             }
         }
     }
@@ -3584,11 +3585,14 @@ const LiveScreen = struct {
                         }
                     }
 
+                    const captured = self.block_filter.isCapturing() or self.md.header_len != 0;
                     const styled = try self.block_filter.pushLine(&self.md, self.allocator, self.th, line_owned, cols, false);
                     if (styled) |text| {
                         defer self.allocator.free(text);
-                        try view.appendText(text);
-                        try view.flush();
+                        if (captured) {
+                            try view.appendText(text);
+                            try view.flush();
+                        } else try view.appendMarkdownLine(text, line_owned);
                     }
                 }
                 rest = rest[nl + 1 ..];
@@ -4311,7 +4315,9 @@ fn runTurnWithLiveEditor(
         const notice_expired = if (submit.conversation_view) |view| blk: {
             screen.mutex.lockUncancelable(io);
             defer screen.mutex.unlock(io);
-            break :blk view.expireCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds());
+            const clock_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+            if (!queue.hasBuffered() and view.scrollSelection(clock_ms)) dirty = true;
+            break :blk view.expireCopiedNotice(clock_ms);
         } else false;
         const update_pending = event_wake.isCanceled();
         const animation_deadline = (now / animation_interval_ms + 1) * animation_interval_ms;

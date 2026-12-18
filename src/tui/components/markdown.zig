@@ -1096,66 +1096,106 @@ fn appendInlineStyled(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.T
     try appendInlineWithBase(out, a, th, text, null);
 }
 
+const InlineSpan = struct {
+    start: usize,
+    end: usize,
+    next: usize,
+    style: theme.ColorSpec,
+    link: bool = false,
+};
+
+fn inlineAt(text: []const u8, i: usize) ?InlineSpan {
+    if (text[i] == '[') {
+        const mid = std.mem.indexOfPos(u8, text, i + 1, "](") orelse return null;
+        const close = std.mem.indexOfScalarPos(u8, text, mid + 2, ')') orelse return null;
+        if (mid == i + 1 or close == mid + 2) return null;
+        return .{ .start = i + 1, .end = mid, .next = close + 1, .style = theme.Theme.md_link, .link = true };
+    }
+    const marker: []const u8 = switch (text[i]) {
+        '`' => "`",
+        '~' => if (std.mem.startsWith(u8, text[i..], "~~")) "~~" else return null,
+        '*' => if (std.mem.startsWith(u8, text[i..], "**")) "**" else "*",
+        else => return null,
+    };
+    const start = i + marker.len;
+    const end = std.mem.indexOfPos(u8, text, start, marker) orelse return null;
+    if (end == start) return null;
+    if (marker.len == 1 and text[i] == '*' and (text[start] == ' ' or text[end - 1] == ' ')) return null;
+    const style = switch (text[i]) {
+        '`' => theme.Theme.md_code,
+        '~' => theme.Theme.md_strike,
+        else => if (marker.len == 2) theme.Theme.bold_only else theme.Theme.md_italic,
+    };
+    return .{ .start = start, .end = end, .next = end + marker.len, .style = style };
+}
+
 /// Render sanitized inline text and restore the surrounding style after each span.
 pub fn appendInlineWithBase(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, text: []const u8, base: ?theme.ColorSpec) !void {
     if (base) |style| try th.appendOpen(out, a, style);
     var i: usize = 0;
     while (i < text.len) {
-        if (text[i] == '`') {
-            if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |end| {
-                if (end > i + 1) {
-                    try paintInline(out, a, th, theme.Theme.md_code, text[i + 1 .. end], base);
-                    i = end + 1;
-                    continue;
-                }
+        if (inlineAt(text, i)) |span| {
+            try paintInline(out, a, th, span.style, text[span.start..span.end], base);
+            if (span.link) {
+                try out.append(a, ' ');
+                try paintInline(out, a, th, theme.Theme.muted, text[span.end + 1 .. span.next], base);
             }
+            i = span.next;
+        } else {
+            try out.append(a, text[i]);
+            i += 1;
         }
-        if (i + 1 < text.len and text[i] == '~' and text[i + 1] == '~') {
-            if (std.mem.indexOfPos(u8, text, i + 2, "~~")) |end| {
-                if (end > i + 2) {
-                    try paintInline(out, a, th, theme.Theme.md_strike, text[i + 2 .. end], base);
-                    i = end + 2;
-                    continue;
-                }
-            }
-        }
-        if (i + 1 < text.len and text[i] == '*' and text[i + 1] == '*') {
-            if (std.mem.indexOfPos(u8, text, i + 2, "**")) |end| {
-                if (end > i + 2) {
-                    try paintInline(out, a, th, theme.Theme.bold_only, text[i + 2 .. end], base);
-                    i = end + 2;
-                    continue;
-                }
-            }
-        }
-        if (text[i] == '*' and i + 1 < text.len and text[i + 1] != ' ' and text[i + 1] != '*') {
-            if (std.mem.indexOfScalarPos(u8, text, i + 1, '*')) |end| {
-                if (end > i + 1 and text[end - 1] != ' ') {
-                    try paintInline(out, a, th, theme.Theme.md_italic, text[i + 1 .. end], base);
-                    i = end + 1;
-                    continue;
-                }
-            }
-        }
-        if (text[i] == '[') {
-            if (std.mem.indexOfPos(u8, text, i + 1, "](")) |mid| {
-                if (mid > i + 1) {
-                    if (std.mem.indexOfScalarPos(u8, text, mid + 2, ')')) |close| {
-                        if (close > mid + 2) {
-                            try paintInline(out, a, th, theme.Theme.md_link, text[i + 1 .. mid], base);
-                            try out.append(a, ' ');
-                            try paintInline(out, a, th, theme.Theme.muted, text[mid + 1 .. close + 1], base);
-                            i = close + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        try out.append(a, text[i]);
-        i += 1;
     }
     if (base != null) try th.appendClose(out, a);
+}
+
+/// Map complete inline spans back to their delimiters. A cut through a
+/// span keeps the selected characters only, never the unselected suffix.
+pub fn selectedSource(raw: []const u8, plain: []const u8, from: usize, selected: []const u8) []const u8 {
+    var begin: usize = 0;
+    var col: usize = 0;
+    while (begin < plain.len and col < from) {
+        const n = std.unicode.utf8ByteSequenceLength(plain[begin]) catch return selected;
+        if (n > plain.len - begin) return selected;
+        const cp = std.unicode.utf8Decode(plain[begin..][0..n]) catch return selected;
+        col += if (cp == '\t') 4 else terminal.codepointWidth(cp);
+        if (col > from) break;
+        begin += n;
+    }
+    if (!std.mem.startsWith(u8, plain[begin..], selected)) return selected;
+    const finish = begin + selected.len;
+    var i: usize = 0;
+    var shown: usize = 0;
+    var first: ?usize = null;
+    const item = std.mem.trimStart(u8, raw, " \t");
+    const indent = raw.len - item.len;
+    if ((std.mem.startsWith(u8, item, "- ") or std.mem.startsWith(u8, item, "* ")) and
+        std.mem.startsWith(u8, plain, raw[0..indent]))
+    {
+        const task = item.len >= 6 and item[2] == '[' and item[4] == ']' and item[5] == ' ' and
+            (item[3] == ' ' or item[3] == 'x' or item[3] == 'X');
+        const bullet: []const u8 = if (!task) "• " else if (item[3] == ' ') "☐ " else "☑ ";
+        if (!std.mem.startsWith(u8, plain[indent..], bullet)) return selected;
+        shown = indent + bullet.len;
+        i = indent + (if (task) @as(usize, 6) else 2);
+        if (begin <= indent) first = begin;
+    }
+    while (i < raw.len and shown < finish) {
+        if (shown == begin) first = i;
+        if (inlineAt(raw, i)) |span| {
+            if (!std.mem.startsWith(u8, plain[shown..], raw[span.start..span.end])) return selected;
+            const len = if (span.link) span.next - span.start else span.end - span.start;
+            if (shown + len > finish) return selected;
+            shown += len;
+            i = span.next;
+        } else {
+            if (plain[shown] != raw[i]) return selected;
+            shown += 1;
+            i += 1;
+        }
+    }
+    if (shown != finish or first == null) return selected;
+    return raw[first.?..i];
 }
 
 fn paintInline(out: *std.ArrayList(u8), a: std.mem.Allocator, th: theme.Theme, spec: theme.ColorSpec, text: []const u8, base: ?theme.ColorSpec) !void {

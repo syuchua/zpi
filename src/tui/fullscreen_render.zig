@@ -114,11 +114,45 @@ fn limitWrappedRows(wrapped: []const u8, row_limit: ?usize) []const u8 {
     return wrapped;
 }
 
+/// Shared by painting and clipboard extraction. A diff includes its gutter
+/// in the formatted text, while a tool body gets a gutter when painted.
+pub const TranscriptLine = struct {
+    wrapped: []const u8,
+    prefix: usize = 0,
+    added_gutter: usize = 0,
+    selectable: bool = true,
+    kind: ?ConversationView.ToolRowKind = null,
+};
+
+pub fn formatTranscriptLine(arena: std.mem.Allocator, view: *const ConversationView, id: ?usize, text: []const u8, width: usize) !TranscriptLine {
+    const gutter: usize = if (width >= 3) 2 else 0;
+    if (id) |line| {
+        if (view.diffAt(line)) |diff| return .{
+            .wrapped = try diff_view.formatRow(arena, view.frame_theme, diff, width),
+            .prefix = gutter,
+            .selectable = diff.kind != .columns,
+            .kind = .text,
+        };
+        if (view.tableSourceAt(line)) |raw| return .{
+            .wrapped = try markdown.MarkdownStyler.renderTableAlloc(arena, view.frame_theme, raw, width),
+        };
+    }
+    const kind = if (id) |line| view.toolRowKind(line) else null;
+    const limit = if (id) |line| view.toolBodyRowLimit(line) else null;
+    return .{
+        .wrapped = limitWrappedRows(try wrapTranscriptLine(arena, text, width, limit), limit),
+        .prefix = if (limit != null) gutter else 0,
+        .added_gutter = if (limit != null) gutter else 0,
+        .selectable = kind != .hint,
+        .kind = kind,
+    };
+}
+
 fn transcriptLineHeight(a: std.mem.Allocator, view: *const ConversationView, id: ?usize, text: []const u8, width: usize, limit: ?usize) !usize {
     if (id) |line| {
         if (view.diffAt(line)) |diff| return diff.height(width);
         if (view.tableSourceAt(line)) |source| {
-            const rendered = try markdown.MarkdownStyler.renderTableAlloc(a, theme.Theme.init(.none), source, width);
+            const rendered = try markdown.MarkdownStyler.renderTableAlloc(a, view.frame_theme, source, width);
             defer a.free(rendered);
             return 1 + std.mem.countScalar(u8, rendered, '\n');
         }
@@ -128,9 +162,9 @@ fn transcriptLineHeight(a: std.mem.Allocator, view: *const ConversationView, id:
     return 1 + std.mem.countScalar(u8, limitWrappedRows(wrapped, limit), '\n');
 }
 
-fn layoutScrollbar(view: *ConversationView, width: usize, body_start: usize, body_rows: usize) !?ConversationView.Scrollbar {
+pub fn layoutScrollbar(view: *ConversationView, width: usize, body_start: usize, body_rows: usize) !?ConversationView.Scrollbar {
     view.scroll_rows.clearRetainingCapacity();
-    if (width == 0 or body_rows < 2) return null;
+    if (width == 0 or body_rows == 0) return null;
     var total: usize = 0;
     var visible_end: usize = 0;
     const page_end = view.pageEnd();
@@ -147,7 +181,8 @@ fn layoutScrollbar(view: *ConversationView, width: usize, body_start: usize, bod
         if (id < page_end) visible_end = total - if (id + 1 == page_end) @min(view.anchor_skip, height - 1) else 0;
     }
     if (view.pending.items.len > 0) total += try transcriptLineHeight(view.allocator, view, null, view.pending.items, width, null);
-    return ConversationView.Scrollbar.init(body_start + 1, width + 1, body_rows, total, if (view.isFollowing()) total else visible_end);
+    view.visual_end = if (view.isFollowing()) total else visible_end;
+    return ConversationView.Scrollbar.init(body_start + 1, width + 1, body_rows, total, view.visual_end);
 }
 
 fn paintScrollbarRow(a: std.mem.Allocator, th: theme.Theme, text: []const u8, bar: ConversationView.Scrollbar, offset: usize) ![]const u8 {
@@ -213,6 +248,7 @@ pub fn renderFullscreenConversation(
         view.clearMouseGesture();
     }
     if (view.copy_notice_until_ms != null) _ = view.expireCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds());
+    view.frame_theme = th;
     try view.layoutTools(width);
     const display = try editor.displayText(width);
     defer display.deinit(allocator);
@@ -289,50 +325,14 @@ pub fn renderFullscreenConversation(
             };
             pending = false;
             const text = if (line_id) |line| view.lineAt(line) orelse continue else view.pending.items;
-            const tool_kind = if (line_id) |line| view.toolRowKind(line) else null;
+            const formatted = try formatTranscriptLine(a, view, line_id, text, width);
             const skip = if (line_id != null and line_id.? + 1 == view.pageEnd()) view.anchor_skip else 0;
-            if (line_id) |line| if (view.diffAt(line)) |diff| {
-                const formatted = try diff_view.formatRow(a, th, diff, width);
-                var parts = std.mem.splitBackwardsScalar(u8, formatted, '\n');
-                var wrap_from_end = skipWrappedRows(&parts, formatted, skip);
-                while (body.items.len < body_rows) : (wrap_from_end += 1) {
-                    var part = parts.next() orelse break;
-                    if (search_query) |query| if (view.search_hit_row == line) {
-                        part = try search.highlightAlloc(a, th, part, query);
-                    };
-                    try body.append(a, .{
-                        .text = part,
-                        .hit = .{ .id = line, .wrap_from_end = wrap_from_end, .prefix = if (width >= 3) 2 else 0, .selectable = diff.kind != .columns },
-                        .kind = .text,
-                    });
-                }
-                continue;
-            };
-            if (line_id) |line| if (view.tableSourceAt(line)) |table_src| {
-                const formatted = try markdown.MarkdownStyler.renderTableAlloc(a, th, table_src, width);
-                var parts = std.mem.splitBackwardsScalar(u8, formatted, '\n');
-                var wrap_from_end = skipWrappedRows(&parts, formatted, skip);
-                while (body.items.len < body_rows) : (wrap_from_end += 1) {
-                    var part = parts.next() orelse break;
-                    if (search_query) |query| if (view.search_hit_row == line) {
-                        part = try search.highlightAlloc(a, th, part, query);
-                    };
-                    try body.append(a, .{
-                        .text = part,
-                        .hit = .{ .id = line, .wrap_from_end = wrap_from_end, .prefix = 0, .selectable = true },
-                        .kind = null,
-                    });
-                }
-                continue;
-            };
-            const row_limit = if (line_id) |line| view.toolBodyRowLimit(line) else null;
-            const wrapped = limitWrappedRows(try wrapTranscriptLine(a, text, width, row_limit), row_limit);
+            const wrapped = formatted.wrapped;
             var lines = std.mem.splitBackwardsScalar(u8, wrapped, '\n');
-            const tool_gutter = row_limit != null and width >= 3;
             var wrap_from_end = skipWrappedRows(&lines, wrapped, skip);
             while (body.items.len < body_rows) : (wrap_from_end += 1) {
                 const wrapped_line = lines.next() orelse break;
-                var rendered = if (tool_gutter) blk: {
+                var rendered = if (formatted.added_gutter != 0) blk: {
                     var tool_line: std.ArrayList(u8) = .empty;
                     try th.paint(&tool_line, a, theme.Theme.border, "│ ");
                     try tool_line.appendSlice(a, wrapped_line);
@@ -346,10 +346,10 @@ pub fn renderFullscreenConversation(
                     .hit = .{
                         .id = line_id,
                         .wrap_from_end = wrap_from_end,
-                        .prefix = if (tool_gutter) 2 else 0,
-                        .selectable = tool_kind != .hint,
+                        .prefix = formatted.prefix,
+                        .selectable = formatted.selectable,
                     },
-                    .kind = tool_kind,
+                    .kind = formatted.kind,
                 });
             }
         }
@@ -364,6 +364,7 @@ pub fn renderFullscreenConversation(
                 try appendFullscreenRow(&rows_out, a, line.text, width);
                 line.hit.width = terminal.visibleWidth(rows_out.items[row]);
             }
+            line.hit.visual = view.visual_end -| index;
             line.hit.fingerprint = std.hash.Wyhash.hash(0, rows_out.items[row]);
             if (dialog.len == 0) hit_rows[row] = line.hit;
         }
@@ -402,15 +403,15 @@ pub fn renderFullscreenConversation(
             }
         }
     }
-    if (view.mouse_gesture) |gesture| {
+    if (view.mouse_gesture) |*gesture| {
         if (size.row != view.frame_size.row or size.col != view.frame_size.col or
-            !text_selection.Gesture.sameRows(view.hit_rows.items, hit_rows))
+            (!gesture.scrolling and !text_selection.Gesture.sameRows(view.hit_rows.items, hit_rows)))
         {
             view.mouse_gesture = null;
-        } else if (gesture.range()) |selection| {
-            for (selection.first.row..selection.last.row + 1) |row| {
-                const hit = hit_rows[row - 1] orelse continue;
-                if (selection.columns(row, hit)) |cols| {
+        } else if (gesture.visualRange(hit_rows)) |selection| {
+            for (hit_rows, 1..) |maybe_hit, row| {
+                const hit = maybe_hit orelse continue;
+                if (selection.columns(hit.visual, hit)) |cols| {
                     rows_out.items[row - 1] = try text_selection.highlightAlloc(a, rows_out.items[row - 1], cols);
                 }
             }
@@ -496,6 +497,7 @@ pub fn renderFullscreenConversation(
     view.hit_rows.appendSliceAssumeCapacity(hit_rows);
     view.pending_frame = pending_frame;
     view.frame_size = size;
+    if (view.mouse_gesture) |*gesture| gesture.scrolling = false;
     view.scrollbar = scrollbar;
     view.dialog_frame = dialog_frame;
     view.tasks.paintFrame(tasks_frame, tasks.len);

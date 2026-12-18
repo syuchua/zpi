@@ -546,7 +546,11 @@ test "local HTTP streaming accepts OpenAI request and emits deltas" {
     defer server.deinit(std.testing.io);
     const endpoint = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/v1/chat/completions", .{server.socket.address.getPort()});
     defer std.testing.allocator.free(endpoint);
-    var fake = FakeServer{ .io = std.testing.io, .server = &server, .response = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" };
+    var fake = FakeServer{ .io = std.testing.io, .server = &server, .response = ": keepalive\r\n\r\ndata: {\"type\":\"ping\"}\r\n\r\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\",\"tool_calls\":null}}]}\r\n\r\n" ++
+        "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: {\"usage\":{\"total_tokens\":10},\"choices\":null}\n\ndata: [DONE]\n\n" };
     var task = try std.Io.concurrent(std.testing.io, FakeServer.run, .{&fake});
     defer _ = task.cancel(std.testing.io) catch {};
     var capture: Capture = .{};
@@ -556,7 +560,7 @@ test "local HTTP streaming accepts OpenAI request and emits deltas" {
     const messages = [_]model.Message{.{ .role = .user, .content = &content }};
     try client.run(std.testing.allocator, &messages, &.{}, capture.sink());
     try task.await(std.testing.io);
-    try std.testing.expectEqualStrings("hello", capture.text.items);
+    try std.testing.expectEqualStrings("hello你好", capture.text.items);
     try std.testing.expectEqual(model.StopReason.stop, capture.reason.?);
 }
 
@@ -683,12 +687,12 @@ test "stream decoder accepts reasoning field aliases and emits one durable think
     try std.testing.expectEqual(model.StopReason.stop, capture.reason.?);
 }
 
-test "stream decoder rejects non-string reasoning fields" {
+test "stream decoder rejects malformed nested reasoning" {
     var capture: Capture = .{};
     defer capture.deinit();
     var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
     defer decoder.deinit();
-    try std.testing.expectError(error.InvalidResponse, decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":{\"text\":\"nested\"}}}]}"));
+    try std.testing.expectError(error.InvalidResponse, decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":{\"text\":42}}}]}"));
 }
 
 test "OpenAI Chat Completions omits unsigned reasoning during replay" {
@@ -709,4 +713,103 @@ test "OpenAI Chat Completions omits unsigned reasoning during replay" {
     try std.testing.expectEqualStrings("answer", message.object.get("content").?.string);
     try std.testing.expect(message.object.get("reasoning") == null);
     try std.testing.expect(message.object.get("reasoning_content") == null);
+}
+
+test "chat gateway accepts nullable deltas, structured text and finish-only events" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try decoder.feed(" ");
+    try decoder.feed(
+        \\{"choices":[{"delta":{"reasoning":{"text":"plan"},"content":null,"tool_calls":null}}]}
+    );
+    try decoder.feed(
+        \\{"choices":[{"delta":{"content":[{"type":"text","text":"answer"}]}}]}
+    );
+    try decoder.feed(
+        \\{"choices":[{"delta":null,"finish_reason":"stop"}]}
+    );
+    try decoder.feed(
+        \\{"usage":{"total_tokens":7},"choices":null}
+    );
+    try decoder.feed(" [DONE] ");
+    try std.testing.expectEqualStrings("plan", capture.thinking.items);
+    try std.testing.expectEqualStrings("answer", capture.text.items);
+    try std.testing.expectEqual(model.StopReason.stop, capture.reason.?);
+}
+
+test "null placeholders in streamed tool fragments do not change tool identity" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try decoder.feed(first);
+    try decoder.feed(
+        \\{"choices":[{"delta":{"tool_calls":[{"index":0,"id":null,"type":null,"function":{"name":null,"arguments":"7}"}}]}}]}
+    );
+    try decoder.feed(
+        \\{"choices":[{"finish_reason":"tool_calls"}]}
+    );
+    try decoder.feed("[DONE]");
+    try std.testing.expectEqual(@as(i64, 7), capture.arg);
+    try std.testing.expectEqual(@as(usize, 1), capture.calls);
+}
+
+test "gateway compatibility keeps malformed choices and ambiguous tool calls invalid" {
+    const cases = [_]struct { frame: []const u8, stage: []const u8 }{
+        .{ .frame = "{\"choices\":", .stage = "json" },
+        .{ .frame = "{\"choices\":[{\"index\":1,\"delta\":{}}]}", .stage = "choices.index" },
+        .{ .frame = "{\"choices\":[{\"message\":{},\"finish_reason\":\"stop\"}]}", .stage = "choices.delta" },
+        .{ .frame = "{\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":false}]}}]}", .stage = "delta.content" },
+        .{ .frame = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":null}]}}]}", .stage = "tool_calls.index" },
+    };
+    for (cases) |case| {
+        var capture: Capture = .{};
+        defer capture.deinit();
+        var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+        defer decoder.deinit();
+        try std.testing.expectError(error.InvalidResponse, decoder.feed(case.frame));
+        try std.testing.expectEqualStrings(case.stage, decoder.stage);
+        try std.testing.expectError(error.DecoderFailed, decoder.feed("[DONE]"));
+        try std.testing.expectEqual(0, capture.calls);
+    }
+}
+
+test "finish-only frames cannot override a previous stop reason" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try decoder.feed("{\"choices\":[{\"finish_reason\":\"stop\"}]}");
+    try std.testing.expectError(error.DataAfterFinish, decoder.feed("{\"choices\":[{\"finish_reason\":\"tool_calls\"}]}"));
+}
+
+test "parallel tool deltas without indices use stable IDs even in reverse order" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try decoder.feed(
+        \\{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{\"n\":"}},{"id":"b","index":3,"function":{"name":"read","arguments":"{\"n\":"}}]}}]}
+    );
+    try decoder.feed(
+        \\{"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"read","arguments":"2}"}},{"id":"a","index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}
+    );
+    try decoder.feed("[DONE]");
+    try std.testing.expectEqual(2, capture.calls);
+    try std.testing.expectEqual(2, capture.arg);
+    try std.testing.expectEqualStrings("read", capture.tool_name[0..capture.tool_name_len]);
+}
+
+test "conflicting tool indices and IDs cannot coalesce calls" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try decoder.feed(first);
+    try std.testing.expectError(error.DuplicateToolCallId, decoder.feed(
+        \\{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_1","function":{"arguments":"7}"}}]}}]}
+    ));
+    try std.testing.expectEqual(0, capture.calls);
 }

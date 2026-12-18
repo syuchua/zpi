@@ -5,13 +5,14 @@ const terminal = @import("terminal.zig");
 pub const Point = struct { row: usize, col: usize }; // 1-based terminal cells
 pub const Row = struct {
     id: ?usize,
+    visual: usize = 0, // one-based wrapped row in the retained transcript
     wrap_from_end: usize = 0,
     prefix: usize = 0,
     width: usize = 0,
     selectable: bool = false,
     fingerprint: u64 = 0,
 };
-const Columns = struct { start: usize, end: usize }; // zero-based, half-open
+pub const Columns = struct { start: usize, end: usize }; // zero-based, half-open
 
 /// The press stays fixed even when the pointer crosses it.
 pub const Gesture = struct {
@@ -19,15 +20,26 @@ pub const Gesture = struct {
     focus: Point,
     selectable: bool,
     moved: bool = false,
+    anchor_visual: usize = 0,
+    next_scroll_ms: i64 = 0,
+    scrolling: bool = false,
+
+    /// Map the physical pointer into transcript coordinates. Clamp drags into
+    /// the header/footer to the nearest selectable edge of the body.
+    pub fn visualRange(self: Gesture, hits: []const ?Row) ?Range {
+        if (!self.selectable or self.anchor_visual == 0) return null;
+        var focus: ?Point = null;
+        for (hits, 1..) |maybe_hit, row| {
+            const hit = maybe_hit orelse continue;
+            focus = .{ .row = hit.visual, .col = if (self.focus.row < row) 1 else if (self.focus.row > row) hit.width + 1 else self.focus.col };
+            if (row >= self.focus.row) break;
+        }
+        return Range.init(.{ .row = self.anchor_visual, .col = self.anchor.col }, focus orelse return null);
+    }
 
     pub fn move(self: *Gesture, focus: Point) void {
         self.moved = self.moved or !std.meta.eql(self.anchor, focus);
         self.focus = focus;
-    }
-
-    pub fn range(self: Gesture) ?Range {
-        if (!self.selectable) return null;
-        return Range.init(self.anchor, self.focus);
     }
 
     pub fn sameRows(previous: []const ?Row, current: []const ?Row) bool {
@@ -64,30 +76,14 @@ pub const Range = struct {
         const end = if (row == self.last.row) @min(self.last.col, hit.width) else hit.width;
         return if (start < end) .{ .start = start, .end = end } else null;
     }
-
-    pub fn copyAlloc(self: Range, allocator: std.mem.Allocator, hits: []const ?Row, painted: []const []const u8) !?[]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(allocator);
-        var have_row = false;
-        const limit = @min(self.last.row, hits.len, painted.len);
-        if (self.first.row > limit) return null;
-        for (self.first.row..limit + 1) |row| {
-            const hit = hits[row - 1] orelse continue;
-            if (!hit.selectable) continue;
-            const selected = self.columns(row, hit);
-            if (have_row) try out.append(allocator, '\n');
-            have_row = true;
-            if (selected) |cols| {
-                var cells: Cells = .{ .text = painted[row - 1] };
-                while (cells.next()) |chunk| {
-                    if (!chunk.escape and chunk.intersects(cols)) try out.appendSlice(allocator, chunk.bytes);
-                }
-            }
-        }
-        if (std.mem.trim(u8, out.items, "\n").len == 0) return null;
-        return try out.toOwnedSlice(allocator);
-    }
 };
+
+pub fn appendCells(out: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8, cols: Columns) !void {
+    var cells: Cells = .{ .text = text };
+    while (cells.next()) |chunk| {
+        if (!chunk.escape and chunk.intersects(cols)) try out.appendSlice(allocator, chunk.bytes);
+    }
+}
 
 pub fn highlightAlloc(allocator: std.mem.Allocator, text: []const u8, selected: Columns) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -142,7 +138,7 @@ const Cells = struct {
         self.offset = @min(self.text.len, start + len);
         const bytes = self.text[start..self.offset];
         const cp = std.unicode.utf8Decode(bytes) catch 0xfffd;
-        const width = terminal.codepointWidth(cp);
+        const width: usize = if (cp == '\t') 4 else terminal.codepointWidth(cp);
         if (width > 0) self.glyph_start = self.col;
         self.col += width;
         return .{ .bytes = bytes, .start = self.glyph_start, .end = self.col };
@@ -158,9 +154,13 @@ test "reverse drag includes wide and combining characters without ANSI or tool g
         .{ .id = 3, .prefix = 2, .width = 5, .selectable = true },
     };
     const range = Range.init(.{ .row = 3, .col = 3 }, .{ .row = 1, .col = 7 }).?;
-    const copied = (try range.copyAlloc(allocator, &hits, &painted)).?;
-    defer allocator.free(copied);
-    try std.testing.expectEqualStrings("中\ne\xcc\x81", copied);
+    var copied: std.ArrayList(u8) = .empty;
+    defer copied.deinit(allocator);
+    for (hits, painted, 1..) |hit, text, row| {
+        const cols = range.columns(row, hit.?) orelse continue;
+        try appendCells(&copied, allocator, text, cols);
+    }
+    try std.testing.expectEqualStrings("中e\xcc\x81", copied.items);
     const styled = try highlightAlloc(allocator, painted[0], range.columns(1, hits[0].?).?);
     defer allocator.free(styled);
     try std.testing.expect(std.mem.indexOf(u8, styled, "\x1b[7m中") != null);
@@ -182,18 +182,20 @@ test "copy preserves content spaces while excluding panel fill" {
     const painted = [_][]const u8{"│ a b    "};
     const hits = [_]?Row{.{ .id = 1, .prefix = 2, .width = 5, .selectable = true }};
     const range = Range.init(.{ .row = 1, .col = 3 }, .{ .row = 1, .col = 9 }).?;
-    const copied = (try range.copyAlloc(allocator, &hits, &painted)).?;
-    defer allocator.free(copied);
-    try std.testing.expectEqualStrings("a b", copied);
+    var copied: std.ArrayList(u8) = .empty;
+    defer copied.deinit(allocator);
+    try appendCells(&copied, allocator, painted[0], range.columns(1, hits[0].?).?);
+    try std.testing.expectEqualStrings("a b", copied.items);
 }
 
 test "crossing and returning to the press keeps the original anchor" {
     const anchor: Point = .{ .row = 2, .col = 5 };
-    var gesture: Gesture = .{ .anchor = anchor, .focus = anchor, .selectable = true };
+    const hits = [_]?Row{ null, .{ .id = 1, .visual = 2 }, .{ .id = 2, .visual = 3 } };
+    var gesture: Gesture = .{ .anchor = anchor, .anchor_visual = 2, .focus = anchor, .selectable = true };
     gesture.move(.{ .row = 2, .col = 2 });
-    try std.testing.expectEqual(anchor, gesture.range().?.last);
+    try std.testing.expectEqual(anchor, gesture.visualRange(&hits).?.last);
     gesture.move(.{ .row = 3, .col = 2 });
-    try std.testing.expectEqual(anchor, gesture.range().?.first);
+    try std.testing.expectEqual(anchor, gesture.visualRange(&hits).?.first);
     gesture.move(anchor);
-    try std.testing.expect(gesture.range() == null and gesture.moved);
+    try std.testing.expect(gesture.visualRange(&hits) == null and gesture.moved);
 }

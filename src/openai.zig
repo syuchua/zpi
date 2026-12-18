@@ -138,7 +138,7 @@ pub const Client = struct {
         decoder.supports_finish_reason = self.config.compat.supports_finish_reason;
         defer decoder.deinit();
         const transport_started = model.Timing.start(self.timing, self.io);
-        try http_transport.postSseWithFlags(allocator, self.io, .{
+        http_transport.postSseWithFlags(allocator, self.io, .{
             .uri = uri,
             .authorization = if (auth_override) |value| value else if (self.config.api_key.len == 0) null else authorization,
             .extra_headers = extra_headers[0..extra_count],
@@ -148,7 +148,19 @@ pub const Client = struct {
             .pool = self.http_pool,
             .cancel_socket = cancel_socket,
             .timing = self.timing,
-        }, decoder.sseSink(), &decoder.done, &self.status, &self.retry_after_ms, &self.error_flags);
+        }, decoder.sseSink(), &decoder.done, &self.status, &self.retry_after_ms, &self.error_flags) catch |err| {
+            if (self.environ) |env| {
+                if (std.mem.eql(u8, env.get("ZPI_TRACE_PROVIDER") orelse "", "1")) {
+                    // Only log static labels and counts. SSE payloads can contain private data.
+                    var buf: [256]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&buf, "[openai] error={s} event={d} stage={s} detail={s} bytes={d}\n", .{
+                        @errorName(err), decoder.event_count, if (decoder.failed) decoder.stage else "transport", decoder.detail, decoder.total_bytes,
+                    }) catch "";
+                    std.Io.File.stderr().writeStreamingAll(self.io, msg) catch {};
+                }
+            }
+            return err;
+        };
         model.Timing.finish(self.timing, self.io, transport_started, "http_sse_transport");
     }
 };
@@ -346,7 +358,7 @@ fn writeAssistantBridge(json: *std.json.Stringify) !void {
 }
 
 const PendingCall = struct {
-    wire_index: usize,
+    wire_index: ?usize,
     id: std.ArrayList(u8) = .empty,
     name: std.ArrayList(u8) = .empty,
     arguments: std.ArrayList(u8) = .empty,
@@ -370,6 +382,9 @@ pub const Decoder = struct {
     finish_reason: ?model.StopReason = null,
     supports_finish_reason: bool = true,
     total_bytes: usize = 0,
+    event_count: usize = 0,
+    stage: []const u8 = "sse",
+    detail: []const u8 = "-",
 
     pub fn init(allocator: std.mem.Allocator, sink: model.EventSink) Decoder {
         return .{ .allocator = allocator, .sink = sink };
@@ -389,15 +404,20 @@ pub const Decoder = struct {
     fn emit(self: *Decoder, event: model.Event) !void {
         try self.sink.emit(self.sink.context, event);
     }
-    pub fn feed(self: *Decoder, data: []const u8) !void {
+    pub fn feed(self: *Decoder, raw: []const u8) !void {
         if (self.failed) return error.DecoderFailed;
         // A finished stream is terminal. Ignore trailing events that proxies or
         // gateways emit after the terminal event.
         if (self.done) return;
         errdefer self.failed = true;
-        if (self.total_bytes > 16 * 1024 * 1024 or data.len > 16 * 1024 * 1024 - self.total_bytes) return error.ResponseTooLarge;
-        self.total_bytes += data.len;
+        self.event_count += 1;
+        self.stage = "sse";
+        if (self.total_bytes > 16 * 1024 * 1024 or raw.len > 16 * 1024 * 1024 - self.total_bytes) return error.ResponseTooLarge;
+        self.total_bytes += raw.len;
+        const data = std.mem.trim(u8, raw, " \r\n\t");
+        if (data.len == 0) return;
         if (std.mem.eql(u8, data, "[DONE]")) {
+            self.stage = "done";
             const reason: model.StopReason = self.finish_reason orelse reason: {
                 if (self.supports_finish_reason) return error.MissingFinishReason;
                 // An explicit [DONE] still gates inference. EOF never reaches this path.
@@ -438,16 +458,28 @@ pub const Decoder = struct {
             self.done = true;
             return;
         }
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, data, .{}) catch return error.InvalidResponse;
+        self.stage = "json";
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, data, .{}) catch |err| {
+            self.detail = @errorName(err);
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidResponse;
+        };
         defer parsed.deinit();
         const root = parsed.value;
         if (root != .object) return error.InvalidResponse;
-        if (root.object.get("error") != null) return error.ProviderError;
+        if (field(root, "error") != null) return error.ProviderError;
+        self.stage = "choices";
+        if (field(root, "choices") == null and field(root, "usage") == null) {
+            if (field(root, "type")) |kind| {
+                if (kind == .string and std.mem.eql(u8, kind.string, "ping")) return;
+            }
+            return error.InvalidResponse;
+        }
         if (!self.started) {
             try self.emit(.start);
             self.started = true;
         }
-        if (root.object.get("usage")) |usage| {
+        self.stage = "usage";
+        if (field(root, "usage")) |usage| {
             if (usage == .object) {
                 const cached = if (usage.object.get("prompt_tokens_details")) |details|
                     (if (details == .object) try tokenCount(details, "cached_tokens") else 0)
@@ -461,23 +493,32 @@ pub const Decoder = struct {
                 } });
             }
         }
-        const choices = root.object.get("choices") orelse {
-            if (root.object.get("usage") != null) return;
-            return error.InvalidResponse;
-        };
+        self.stage = "choices";
+        const choices = field(root, "choices") orelse return; // usage-only trailer
         if (choices != .array or choices.array.items.len > 1) return error.InvalidResponse;
         for (choices.array.items) |choice| {
             if (choice != .object) return error.InvalidResponse;
-            const index = choice.object.get("index") orelse return error.InvalidResponse;
-            if (index != .integer or index.integer != 0) return error.InvalidResponse;
-            const delta = choice.object.get("delta") orelse return error.InvalidResponse;
+            self.stage = "choices.index";
+            // Some single-choice gateways omit index, especially on the last chunk.
+            if (field(choice, "index")) |index| {
+                if (index != .integer or index.integer != 0) return error.InvalidResponse;
+            }
+            self.stage = "choices.finish_reason";
+            const finish = field(choice, "finish_reason");
+            if (finish != null and finish.? != .string) return error.InvalidResponse;
+            self.stage = "choices.delta";
+            const delta = field(choice, "delta") orelse {
+                // Finish-only frames may omit delta or explicitly set it to null.
+                // Do not treat a non-streaming message as an empty completion.
+                if (finish == null or field(choice, "message") != null) return error.InvalidResponse;
+                try self.setFinish(finish.?.string);
+                continue;
+            };
             if (delta != .object) return error.InvalidResponse;
             if (self.finish_reason != null) {
                 // Usage trailers may arrive after the terminal choice. Never
                 // let those accounting-only chunks mutate conversational state.
-                if (choice.object.get("finish_reason")) |finish| {
-                    if (finish != .null and (finish != .string or parseFinish(finish.string) != self.finish_reason.?)) return error.DataAfterFinish;
-                }
+                if (finish) |reason| try self.setFinish(reason.string);
                 for ([_][]const u8{ "content", "reasoning_content", "reasoning", "reasoning_text", "tool_calls" }) |key| {
                     if (delta.object.get(key)) |v| {
                         if (v != .null) return error.DataAfterFinish;
@@ -485,55 +526,93 @@ pub const Decoder = struct {
                 }
                 continue;
             }
-            if (delta.object.get("content")) |content| {
-                if (content == .string) try self.emit(.{ .text_delta = content.string }) else if (content != .null) return error.InvalidResponse;
-            }
+            self.stage = "delta.content";
+            if (field(delta, "content")) |content| switch (content) {
+                .string => try self.emit(.{ .text_delta = content.string }),
+                .array => |parts| for (parts.items) |part| {
+                    if (part != .object) return error.InvalidResponse;
+                    const kind = field(part, "type") orelse return error.InvalidResponse;
+                    const text = field(part, "text") orelse return error.InvalidResponse;
+                    if (kind != .string or !std.mem.eql(u8, kind.string, "text") or text != .string) return error.InvalidResponse;
+                    try self.emit(.{ .text_delta = text.string });
+                },
+                else => return error.InvalidResponse,
+            };
+            self.stage = "delta.reasoning";
             if (try reasoningDelta(delta)) |thinking| {
                 // Chat Completions has no replayable signature for plain text
                 // reasoning. Keep the full block so it survives session resume.
                 try self.thinking.appendSlice(self.allocator, thinking);
                 try self.emit(.{ .thinking_delta = thinking });
             }
-            if (delta.object.get("tool_calls")) |calls| {
+            self.stage = "delta.tool_calls";
+            if (field(delta, "tool_calls")) |calls| {
                 if (calls != .array) return error.InvalidResponse;
                 for (calls.array.items) |fragment| try self.appendCall(fragment);
             }
-            if (choice.object.get("finish_reason")) |finish| {
-                if (finish == .null) continue;
-                if (finish != .string) return error.InvalidResponse;
-                self.finish_reason = parseFinish(finish.string);
-            }
+            if (finish) |reason| try self.setFinish(reason.string);
         }
     }
+
+    fn setFinish(self: *Decoder, reason: []const u8) !void {
+        const parsed = parseFinish(reason);
+        if (self.finish_reason) |previous| if (parsed != previous) return error.DataAfterFinish;
+        self.finish_reason = parsed;
+    }
+
+    // Some gateways repeat a stable call ID instead of a numeric index.
+    // Never infer a slot from array position or the most recent call.
+    fn callSlot(self: *Decoder, index: ?usize, id: []const u8) !usize {
+        if (index == null and id.len == 0) return error.InvalidResponse;
+        var match: ?usize = null;
+        for (self.calls.items, 0..) |existing, slot| {
+            const by_index = index != null and existing.wire_index == index;
+            const by_id = id.len != 0 and std.mem.eql(u8, id, existing.id.items);
+            if (!by_index and !by_id) continue;
+            if (match != null or (index != null and existing.wire_index != null and !by_index))
+                return error.DuplicateToolCallId;
+            match = slot;
+        }
+        if (match) |slot| {
+            if (index != null) self.calls.items[slot].wire_index = index;
+            return slot;
+        }
+        if (self.calls.items.len >= 64) return error.InvalidToolIndex;
+        try self.calls.append(self.allocator, .{ .wire_index = index });
+        return self.calls.items.len - 1;
+    }
+
     fn appendCall(self: *Decoder, value: std.json.Value) !void {
+        self.stage = "tool_calls.index";
         if (value != .object) return error.InvalidResponse;
-        const index_value = value.object.get("index") orelse return error.InvalidResponse;
-        if (index_value != .integer or index_value.integer < 0 or index_value.integer >= 64) return error.InvalidToolIndex;
-        const wire_index: usize = @intCast(index_value.integer);
-        const slot_index: usize = blk: {
-            for (self.calls.items, 0..) |existing, idx| {
-                if (existing.wire_index == wire_index) break :blk idx;
-            }
-            if (self.calls.items.len >= 64) return error.InvalidToolIndex;
-            const next_idx = self.calls.items.len;
-            try self.calls.append(self.allocator, .{ .wire_index = wire_index });
-            break :blk next_idx;
-        };
+        const index: ?usize = if (field(value, "index")) |v| blk: {
+            if (v != .integer or v.integer < 0 or v.integer >= 64) return error.InvalidToolIndex;
+            break :blk @intCast(v.integer);
+        } else null;
+        self.stage = "tool_calls.id";
+        const id = if (field(value, "id")) |v| (if (v == .string) v.string else return error.InvalidResponse) else "";
+        self.stage = "tool_calls.index";
+        const slot_index = try self.callSlot(index, id);
         const call = &self.calls.items[slot_index];
-        if (value.object.get("type")) |kind| {
+        self.stage = "tool_calls.type";
+        if (field(value, "type")) |kind| {
             if (kind != .string or !std.mem.eql(u8, kind.string, "function")) return error.UnsupportedToolType;
         }
-        if (value.object.get("id")) |id| {
-            if (id != .string) return error.InvalidResponse;
-            try appendBounded(self.allocator, &call.id, id.string);
+        self.stage = "tool_calls.id";
+        if (id.len != 0 and !std.mem.eql(u8, id, call.id.items)) {
+            if (call.started) return error.InvalidResponse;
+            try appendBounded(self.allocator, &call.id, id);
         }
-        if (value.object.get("function")) |function| {
+        self.stage = "tool_calls.function";
+        if (field(value, "function")) |function| {
             if (function != .object) return error.InvalidResponse;
-            if (function.object.get("name")) |name| {
+            self.stage = "tool_calls.name";
+            if (field(function, "name")) |name| {
                 if (name != .string) return error.InvalidResponse;
-                try appendBounded(self.allocator, &call.name, name.string);
+                if (!std.mem.eql(u8, name.string, call.name.items)) try appendBounded(self.allocator, &call.name, name.string);
             }
-            if (function.object.get("arguments")) |arguments| {
+            self.stage = "tool_calls.arguments";
+            if (field(function, "arguments")) |arguments| {
                 if (arguments != .string) return error.InvalidResponse;
                 try appendBounded(self.allocator, &call.arguments, arguments.string);
             }
@@ -549,6 +628,12 @@ pub const Decoder = struct {
     }
 };
 
+// Nullable optional fields are common in serialized SDK stream chunks.
+fn field(obj: std.json.Value, key: []const u8) ?std.json.Value {
+    const value = obj.object.get(key) orelse return null;
+    return if (value == .null) null else value;
+}
+
 fn reasoningDelta(delta: std.json.Value) !?[]const u8 {
     // OpenAI-compatible servers disagree on the field name (`reasoning_content`
     // from DeepSeek/llama.cpp, `reasoning` from OpenRouter-style gateways and
@@ -556,8 +641,8 @@ fn reasoningDelta(delta: std.json.Value) !?[]const u8 {
     // non-empty field so a server that mirrors the same text in several fields
     // never renders it twice.
     for ([_][]const u8{ "reasoning_content", "reasoning", "reasoning_text" }) |key| {
-        const value = delta.object.get(key) orelse continue;
-        if (value == .null) continue;
+        const raw = field(delta, key) orelse continue;
+        const value = if (raw == .object) field(raw, "text") orelse return error.InvalidResponse else raw;
         if (value != .string) return error.InvalidResponse;
         if (value.string.len > 0) return value.string;
     }

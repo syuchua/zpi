@@ -54,6 +54,8 @@ pub const ConversationView = struct {
     anchor_skip: usize = 0,
     first_id: usize = 0,
     body_height: usize = 1,
+    visual_end: usize = 0,
+    frame_theme: theme.Theme = theme.Theme.init(.none),
     tool_layout_width: usize = 0,
     tool_layout_end: usize = 0,
     max_lines_cap: usize = default_max_lines,
@@ -61,7 +63,7 @@ pub const ConversationView = struct {
     pub const compact_tool_rows = 2;
     pub const default_max_lines: usize = 32_768;
     const max_tool_lines = 512;
-    const FoldRow = enum { always, output_title, body, hint, expanded_limit, diff_row, diff_columns, diff_hint, thinking_body, thinking_hint, table_block };
+    const FoldRow = enum { always, output_title, body, hint, expanded_limit, diff_row, diff_columns, diff_hint, thinking_body, thinking_hint, markdown, table_block };
 
     pub const PinnedUser = struct {
         text: []u8,
@@ -80,6 +82,7 @@ pub const ConversationView = struct {
         thumb: usize, // Zero-based offset into the track.
         thumb_height: usize,
         total: usize,
+        page_end: usize,
 
         pub fn init(row: usize, col: usize, height: usize, total: usize, page_end: usize) ?Scrollbar {
             if (height < 2 or total <= height) return null;
@@ -91,6 +94,7 @@ pub const ConversationView = struct {
                 .thumb = scale(@min(page_end -| height, total - height), total - height, height - thumb_height),
                 .thumb_height = thumb_height,
                 .total = total,
+                .page_end = page_end,
             };
         }
 
@@ -119,7 +123,7 @@ pub const ConversationView = struct {
         diff_right: ?[]u8 = null,
         diff_kind: diff_view.Kind = .text,
         diff_emphasize: bool = false,
-        table_source: ?[]u8 = null,
+        markdown_source: ?[]u8 = null,
         row_measure: ?RowMeasure = null,
 
         fn diffRow(self: Line) diff_view.Row {
@@ -130,7 +134,7 @@ pub const ConversationView = struct {
             allocator.free(self.text);
             if (self.tool_id) |id| allocator.free(id);
             if (self.diff_right) |right| allocator.free(right);
-            if (self.table_source) |src| allocator.free(src);
+            if (self.markdown_source) |src| allocator.free(src);
         }
     };
 
@@ -194,18 +198,62 @@ pub const ConversationView = struct {
             return true;
         }
         const target_end = bar.height + Scrollbar.scale(thumb, travel, bar.total - bar.height);
+        self.seekVisualEnd(target_end);
+        return true;
+    }
+
+    /// Lower bound on the cumulative wrapped row count. Returns len for pending text.
+    pub fn scrollIndex(self: *const ConversationView, target_end: usize) usize {
         var low: usize = 0;
         var high = self.scroll_rows.items.len;
         while (low < high) {
             const mid = low + (high - low) / 2;
             if (self.scroll_rows.items[mid].end < target_end) low = mid + 1 else high = mid;
         }
+        return low;
+    }
+
+    fn seekVisualEnd(self: *ConversationView, target_end: usize) void {
+        const low = self.scrollIndex(target_end);
         if (low < self.scroll_rows.items.len) {
             const target = self.scroll_rows.items[low];
             self.anchor = target.id + 1;
             self.anchor_skip = target.end - target_end;
             self.user_nav_row = null;
         }
+    }
+
+    /// Called on the normal idle/animation tick, even if the mouse stops moving.
+    pub fn scrollSelection(self: *ConversationView, now: i64) bool {
+        const bar = self.scrollbar orelse return false;
+        const drag = if (self.mouse_gesture) |*gesture| gesture else return false;
+        if (!drag.moved or !drag.selectable or drag.scrolling or now < drag.next_scroll_ms) return false;
+        const bottom = bar.row + bar.height - 1;
+        const row = drag.focus.row;
+        // Selecting a few columns on the first or last row is not a scroll.
+        const horizontal = row == drag.anchor.row and row > 0 and row <= self.hit_rows.items.len and
+            (if (self.hit_rows.items[row - 1]) |hit| hit.visual == drag.anchor_visual else false);
+        if (horizontal or (row > bar.row and row < bottom)) {
+            drag.next_scroll_ms = 0;
+            return false;
+        }
+        if (drag.next_scroll_ms == 0) {
+            drag.next_scroll_ms = now + 150;
+            return false;
+        }
+        const down = row >= bottom;
+        const distance = if (down) row - bottom else bar.row - row;
+        const step = @min(4, 1 + distance);
+        const target = if (down) @min(bar.total, bar.page_end + step) else @max(bar.height, bar.page_end -| step);
+        if (target == bar.page_end or (!down and bar.page_end <= bar.height)) return false;
+        if (target == bar.total or self.scroll_rows.items.len == 0 or target > self.scroll_rows.items[self.scroll_rows.items.len - 1].end) {
+            if (self.isFollowing()) return false;
+            self.anchor = null;
+            self.anchor_skip = 0;
+            self.user_nav_row = null;
+        } else self.seekVisualEnd(target);
+        drag.next_scroll_ms = now + 75;
+        drag.scrolling = true;
         return true;
     }
 
@@ -447,15 +495,35 @@ pub const ConversationView = struct {
         try self.appendLine("", id, .diff_hint);
     }
 
+    /// Retain source only when styling changed the line. Folded/plugin output
+    /// may represent multiple inputs, so never infer its source from one line.
+    pub fn appendMarkdownLine(self: *ConversationView, styled: []const u8, raw: []const u8) !void {
+        if (self.pending.items.len > 0) try self.flush();
+        if (styled.len > max_line_bytes - 3 or raw.len > max_line_bytes) {
+            try self.appendText(styled);
+            return self.flush();
+        }
+        const source = if (std.mem.eql(u8, raw, styled)) null else try terminal.safeUtf8Alloc(self.allocator, std.mem.trimEnd(u8, raw, "\r"));
+        errdefer if (source) |owned| self.allocator.free(owned);
+        try self.appendLine(styled, null, .markdown);
+        self.lines.items[(self.first + self.lines.items.len - 1) % self.max_lines_cap].markdown_source = source;
+    }
+
+    pub fn markdownAt(self: *const ConversationView, id: usize) ?[]const u8 {
+        if (id < self.first_id or id >= self.end()) return null;
+        const line = self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap];
+        return line.markdown_source orelse if (line.fold == .markdown) line.text else null;
+    }
+
     /// Store a raw Markdown pipe table block as a single logical row so terminal
     /// resize dynamically re-renders its columns at the new viewport width.
     pub fn appendMarkdownTable(self: *ConversationView, raw_source: []const u8) !void {
         if (self.pending.items.len > 0) try self.flush();
-        const owned = try self.allocator.dupe(u8, raw_source);
+        const owned = try terminal.safeUtf8Alloc(self.allocator, raw_source);
         errdefer self.allocator.free(owned);
         try self.appendLine("", null, .table_block);
         const line = &self.lines.items[(self.first + self.lines.items.len - 1) % self.max_lines_cap];
-        line.table_source = owned;
+        line.markdown_source = owned;
     }
 
     /// Recompute previews on resize. New results are appended as whole blocks.
@@ -469,7 +537,7 @@ pub const ConversationView = struct {
         for (start..self.end()) |id| {
             const line = &self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap];
             switch (line.fold) {
-                .always, .output_title, .thinking_body, .thinking_hint, .table_block => {},
+                .always, .output_title, .thinking_body, .thinking_hint, .markdown, .table_block => {},
                 .body => {
                     if (!in_body) {
                         remaining = line.preview_budget;
@@ -549,6 +617,7 @@ pub const ConversationView = struct {
         errdefer if (id) |value| self.allocator.free(value);
         const line: Line = .{ .text = owned, .tool_id = id, .fold = fold };
         if (self.lines.items.len == self.max_lines_cap) {
+            self.clearMouseGesture();
             self.lines.items[self.first].deinit(self.allocator);
             self.lines.items[self.first] = line;
             self.first = (self.first + 1) % self.max_lines_cap;
@@ -819,7 +888,7 @@ pub const ConversationView = struct {
     pub fn lineAt(self: *const ConversationView, id: usize) ?[]const u8 {
         const line = self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap];
         return switch (line.fold) {
-            .always, .output_title, .table_block => line.text,
+            .always, .output_title, .markdown, .table_block => line.text,
             .body => if (line.compact_rows > 0 or self.expanded(line)) line.text else null,
             .expanded_limit => if (self.expanded(line)) line.text else null,
             .thinking_body => if (self.thinking_expanded orelse self.tools_expanded) line.text else null,
@@ -834,7 +903,7 @@ pub const ConversationView = struct {
     pub fn tableSourceAt(self: *const ConversationView, id: usize) ?[]const u8 {
         const line = self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap];
         if (line.fold != .table_block) return null;
-        return line.table_source;
+        return line.markdown_source;
     }
 
     /// Null for non-body rows. Expanded bodies have no per-line display limit.
@@ -1190,4 +1259,37 @@ test "updateToolHeader replaces opening header line without touching closing sta
     try std.testing.expectEqualStrings("● Read foo.zig [OK]", view.lineAt(0).?);
     try std.testing.expectEqualStrings("╰─ ✓ 2 lines", view.lineAt(view.end() - 1).?);
     try std.testing.expect(!try view.updateToolHeader("missing_call", "nope"));
+}
+
+test "edge drag waits, scrolls both ways and never scrolls a horizontal selection" {
+    const a = std.testing.allocator;
+    var view = ConversationView.init(a);
+    defer view.deinit();
+    for (0..12) |id| {
+        try view.appendText("row\n");
+        try view.scroll_rows.append(a, .{ .id = id, .end = id + 1 });
+    }
+    view.anchor = 8;
+    try view.hit_rows.appendSlice(a, &.{ null, .{ .id = 3, .visual = 4 } });
+    view.scrollbar = ConversationView.Scrollbar.init(2, 80, 5, 12, 8);
+    view.mouse_gesture = .{
+        .anchor = .{ .row = 2, .col = 1 },
+        .anchor_visual = 4,
+        .focus = .{ .row = 2, .col = 3 },
+        .selectable = true,
+        .moved = true,
+    };
+    try std.testing.expect(!view.scrollSelection(1000));
+    try std.testing.expect(!view.scrollSelection(1500));
+    view.mouse_gesture.?.move(.{ .row = 6, .col = 3 });
+    try std.testing.expect(!view.scrollSelection(1600));
+    try std.testing.expect(view.scrollSelection(1750));
+    try std.testing.expectEqual(9, view.anchor.?);
+    view.mouse_gesture.?.scrolling = false;
+    view.scrollbar.?.page_end = 9;
+    view.mouse_gesture.?.move(.{ .row = 1, .col = 3 });
+    try std.testing.expect(!view.scrollSelection(1760));
+    try std.testing.expect(view.scrollSelection(1850));
+    try std.testing.expectEqual(7, view.anchor.?);
+    try std.testing.expectEqual(4, view.mouse_gesture.?.anchor_visual);
 }

@@ -4832,6 +4832,33 @@ def check_fullscreen_viewport(root, environment, server):
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 58, 0, 0))
         frame, pos = frame_with(b'(click to collapse)', pos)
 
+        if sys.platform in ('darwin', 'linux'):
+            # One motion into the footer must keep scrolling even when the
+            # terminal emits no more events. Release copies off-screen rows.
+            md_session = root / 'fullscreen-markdown.jsonl'
+            md_lines = [f'**section-{n:02d}**' for n in range(65)]
+            md_session.write_text('\n'.join(json.dumps(record) for record in [
+                {'type': 'session', 'cwd': str(root)},
+                {'type': 'message', 'id': '1', 'parent_id': None, 'message': {
+                    'role': 'assistant', 'content': [{'text': '\n'.join(md_lines)}],
+                }},
+            ]) + '\n')
+            os.write(master, b'/resume ' + os.fsencode(md_session) + b'\r')
+            frame, pos = frame_with(b'section-64', pos)
+            os.write(master, b'\x1b[5~')
+            frame, pos = frame_with(b'Jump to latest', pos)
+            row, number = next((row, int(match[1])) for row, line in enumerate(frame.split(b'\n'), 1)
+                               if (match := re.search(rb'section-(\d+)', line)))
+            assert number < 32, frame
+            clipboard_capture.unlink(missing_ok=True)
+            os.write(master, mouse_report(0, 1, row) + mouse_report(32, 20, 40))
+            frame, pos = frame_with(b'section-64', pos)
+            assert f'section-{number:02d}'.encode() not in frame and not clipboard_capture.exists(), frame
+            last = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'section-64' in line)
+            os.write(master, mouse_report(0, 10, last, final='m'))
+            frame, pos = frame_with(b'Copied', pos)
+            assert clipboard_capture.read_bytes() == '\n'.join(md_lines[number:]).encode(), clipboard_capture.read_bytes()
+
         # A resize invalidates the retained rows, so the next paint is a full
         # repaint of the new geometry; its height is checked on that frame.
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 5, 70, 0, 0))

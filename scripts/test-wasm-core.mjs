@@ -89,9 +89,9 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
         const bm25Msg = parsedBody.messages.find((m) => m.tool_call_id === 'call_bm25');
         assert.ok(bm25Msg.content.includes('/api/internal/netrunner_token'), 'Expected WASM BM25 search hit in request 3');
         const sse3 =
-          'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Found hidden endpoint "}}]}\n\n' +
+          'data: {"choices":[{"delta":{"role":"assistant","content":"Found hidden endpoint ","tool_calls":null}}]}\n\n' +
           'data: {"choices":[{"index":0,"delta":{"content":"`/api/internal/netrunner_token` via WASM BM25."}}]}\n\n' +
-          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":260,"completion_tokens":18,"total_tokens":278,"prompt_tokens_details":{"cached_tokens":180}}}\n\n' +
+          'data: {"choices":[{"delta":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":260,"completion_tokens":18,"total_tokens":278,"prompt_tokens_details":{"cached_tokens":180}}}\n\n' +
           'data: [DONE]\n\n';
         onChunk(sse3);
       } else {

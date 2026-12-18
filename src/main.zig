@@ -116,6 +116,7 @@ const help =
     \\  --enable-project-context   Load AGENTS.md/CLAUDE.md as inert data
     \\  --no-context-files         Disable project context loading
     \\  --verbose                  Static build details and hints for every error (stderr)
+    \\  ZPI_TRACE_PROVIDER=1       Trace OpenAI Chat Completions stream failures to stderr
     \\  ZPI_TRACE_PERF=1           Trace resume, history render, and shutdown phase timings to stderr
     \\  -h, --help             Show help
     \\  -v, --version          Show version
@@ -2735,8 +2736,7 @@ const CliAdapter = struct {
                                                 }
                                                 if (try block_filter.pushLine(&md, self.allocator, self.tui_theme, tbl_hdr.items, wrap_cols, wrap_prose)) |styled| {
                                                     defer self.allocator.free(styled);
-                                                    try output.text(styled, true);
-                                                    try output.text("\n", true);
+                                                    try view.appendMarkdownLine(styled, tbl_hdr.items);
                                                 }
                                                 tbl_hdr.clearRetainingCapacity();
                                             } else if (tui.components.markdown.MarkdownStyler.isPipeTableCandidate(line)) {
@@ -2745,10 +2745,15 @@ const CliAdapter = struct {
                                             }
                                         }
                                     }
+                                    const captured = block_filter.isCapturing() or md.header_len != 0;
                                     if (try block_filter.pushLine(&md, self.allocator, self.tui_theme, line, wrap_cols, wrap_prose)) |styled| {
                                         defer self.allocator.free(styled);
-                                        try output.text(styled, true);
-                                        try output.text("\n", true);
+                                        if (self.fullscreen_view != null and !captured) {
+                                            try self.fullscreen_view.?.appendMarkdownLine(styled, line);
+                                        } else {
+                                            try output.text(styled, true);
+                                            try output.text("\n", true);
+                                        }
                                     }
                                 }
                                 if (self.fullscreen_view) |view| {
@@ -2757,8 +2762,7 @@ const CliAdapter = struct {
                                     } else if (tbl_hdr.items.len > 0) {
                                         if (try block_filter.pushLine(&md, self.allocator, self.tui_theme, tbl_hdr.items, wrap_cols, wrap_prose)) |styled| {
                                             defer self.allocator.free(styled);
-                                            try output.text(styled, true);
-                                            try output.text("\n", true);
+                                            try view.appendMarkdownLine(styled, tbl_hdr.items);
                                         }
                                     }
                                 }

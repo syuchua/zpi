@@ -72,7 +72,7 @@ pub fn handleTranscriptMouse(
             const hit = view.hit_rows.items[event.row - 1] orelse return .other;
             const on_text = hit.selectable and event.col > hit.prefix and event.col <= hit.width;
             if (!on_text and view.toolAtRow(event.row) == null) return .other;
-            view.mouse_gesture = .{ .anchor = point, .focus = point, .selectable = on_text };
+            view.mouse_gesture = .{ .anchor = point, .anchor_visual = hit.visual, .focus = point, .selectable = on_text };
         },
         .left_motion => {
             if (view.mouse_gesture) |*gesture| {
@@ -85,8 +85,8 @@ pub fn handleTranscriptMouse(
             gesture.move(point);
             if (!gesture.moved) {
                 if (view.toolAtRow(event.row)) |id| try view.toggleToolExpanded(id);
-            } else if (gesture.range()) |selection| {
-                if (try selection.copyAlloc(allocator, view.hit_rows.items, painter.rows.items)) |text| return .{ .copy = text };
+            } else if (gesture.visualRange(view.hit_rows.items)) |selection| {
+                if (try @import("transcript_copy.zig").copyAlloc(allocator, view, selection)) |text| return .{ .copy = text };
             }
         },
         .wheel_up, .wheel_down => return .other,
