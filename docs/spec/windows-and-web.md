@@ -1,0 +1,116 @@
+# Native Windows and browser hosts
+
+Assessment for Zpi 0.5.6, 2026-12-18. Windows support is in development. This document records the initial baseline and proposed acceptance criteria. The shipping CLI targets remain macOS and Linux.
+
+## Decision
+
+Build a native `zpi.exe` for Windows 11 x64. Prioritize Windows Terminal and the VS Code integrated terminal with PowerShell **7** (`pwsh.exe`). Git Bash from Git for Windows is the second shell. Test Mintty separately because its pipes and console detection differ from ConPTY. ARM64 can follow the x64 preview. Exclude Windows PowerShell 5.1 (`powershell.exe`) and CMD as agent shells. WSL, Node.js and a WASM runtime are unnecessary for the native CLI. Existing optional Node-based extensions retain their own runtime requirements.
+
+Keep the native agent and the browser host separate at the I/O boundary. Both can reuse Zig codecs, SSE framing, context search, masking and compaction. The native CLI still drives the agent through `harness.zig` and `agent.zig`. The browser runs the explicit `CoreSession` state machine in `wasm_core.zig`. Its snapshots and the native session JSONL log have different schemas and semantics. Do not start a third agent loop for Windows or promise seamless session interchange.
+
+## Initial cross-compilation results
+
+Zig 0.17.0 on macOS arm64, working tree based on `1429e39`. Both commands first stopped at POSIX `openat` in the session import and fork paths. Disabling the frontend still compiles session handling.
+
+```sh
+zig build -Dtarget=x86_64-windows-gnu -Ddebug
+zig build -Dtarget=x86_64-windows-gnu -Ddebug -Dtui=none
+```
+
+Isolated compile-only probes in a temporary build graph gave the following results. A PE executable confirms compilation and linking only. No Windows process was run.
+
+| Probe | Initial result |
+| --- | --- |
+| Native CoreSession test, HTTP transport tests, OpenAI provider smoke executable | Produced x64 PE executables |
+| Security and sandbox tests | Linked. The current OS confinement backends support macOS and Linux only |
+| Model, agent, provider cancellation | POSIX self-pipe, nonblocking flags and signal handling |
+| Session, import, audit, harness | File open flags, owner and mode checks, persistence |
+| Tools, background tasks, MCP, plugins, clipboard | Process groups, pipe waiting, PID versus handle assumptions |
+| TUI | Terminal attributes, size ioctl and input polling |
+
+## Implementation status after extraction
+
+The [platform module](../../src/platform/root.zig) now owns interrupt and console handlers, timed terminal reads, process groups and pipes, shell argv construction, file permissions and connected-peer queries. The TUI keeps its byte queue and text layout. The model keeps the cancellation contract. Provider and web-fetch code still make policy decisions. The WASM build has no platform imports.
+
+Both the native TUI and headless CLI now cross-compile to x64 Windows console executables. The Linux x64 CLI and probes also cross-compile. Windows runtime behavior is **unverified**. The build remains unsuitable for release.
+
+| Area | Available in the Windows build | Remaining gate |
+| --- | --- | --- |
+| Console | Manual-reset wake event, Ctrl+C/Break handler, handle waits, input mode, echo and size | VT output and UTF-8 setup, non-key input records, redirected handles, restoration and terminal tests |
+| Shell and workers | PowerShell 7 and Git Bash argv builders, Unicode encoding tests | Executable discovery, version verification, settings, Job Objects and pipe I/O. Shell selection and managed launches currently return errors. Native library plugins are disabled |
+| Storage | File handle abstraction, private-file policy boundary | Owner/DACL verification and creation. Private file creation fails explicitly, so session persistence and audit are blocked. Test reparse points and path normalization |
+| Network | Provider HTTP and codec probes compile | Verify TLS at runtime. Requests that require connected-peer validation are blocked pending a verified query for Zig 0.17 AFD handles |
+
+Reproduce the checks from the repository root with Zig 0.17.0. Use separate prefixes to avoid overwriting a host installation.
+
+```sh
+zig build test-platform -Ddebug
+zig build platform-check -Dtarget=x86_64-linux-gnu -Ddebug
+zig build platform-check -Dtarget=x86_64-windows-gnu -Ddebug
+zig build -Dtarget=x86_64-windows-gnu -Ddebug --prefix zig-out/windows
+zig build -Dtarget=x86_64-windows-gnu -Ddebug -Dtui=none --prefix zig-out/windows-headless
+zig build wasm web
+node scripts/test-wasm-core.mjs
+node scripts/test-zpi-web.mjs
+```
+
+The CI cross-build step checks the CLI and six test executables (platform, model, CoreSession, HTTP, OpenAI and TUI) without executing Windows code. On a Windows runner, start with `zig build test-platform -Ddebug`, `zpi.exe --version` and `zpi.exe --help`. Add runtime gates for each milestone below before distributing binaries.
+
+## Platform contracts
+
+Keep OS handles and policy decisions separate. Use Zig standard I/O where it supplies equivalent semantics. Put OS-specific behavior behind compile-time selected modules in `src/platform/`. Keep the freestanding WASM build independent of native I/O and libc.
+
+| Boundary | POSIX baseline | Windows work and invariants |
+| --- | --- | --- |
+| Interrupt and shutdown | Signal-safe self-pipe, SIGINT, optional TERM and PIPE handling | Manual-reset event and console control handling. Cancellation wins over wake or input. Avoid blocking a worker indefinitely on shutdown |
+| Terminal | Raw mode, hidden input, resize and timed reads | VT input/output, Unicode, size changes, restore modes, distinguish redirected handles. Check paste, CJK, mouse drag, resize and Ctrl+C in real terminals |
+| Process | Process groups, timed pipe drain, TERM then KILL | Job Object per process tree, attach before resume. Test timeout, detach, orphan cleanup and concurrent output without pipe deadlocks. Job Objects alone do not provide filesystem isolation |
+| Files and paths | Nonblocking no-follow open, regular-file checks, private owner and mode, locks, atomic publish | Check handle identity, reparse points, ACLs and sharing. Test drive roots, UNC paths, separator and case rules, junctions, Unicode, CRLF and long paths. Never replace owner verification with an unconditional success |
+| Environment and clipboard | HOME, TMPDIR, PATH, desktop helpers | USERPROFILE, TEMP/TMP, semicolon search paths and executable extensions. Use Unicode clipboard data under the existing clipboard policy |
+| Sandbox and grants | Seatbelt, Landlock or bubblewrap, audit and command scopes | Declare capabilities honestly. Reject required isolation when unavailable. Show unconfined operation explicitly. Review command grants per shell and keep grants separate across dialects |
+
+### Shell contract
+
+The launcher and the shell that executes tools are independent. Proposed settings are `"shell": "auto"` and an invocation override `--shell pwsh|git-bash`. On Windows, auto should prefer a verified PowerShell 7 executable and then Git for Windows Bash. Reject an unavailable explicit choice. Avoid resolving WSL's bash launcher as Git Bash. Never invoke legacy Windows PowerShell as a fallback. Preserve the existing POSIX default.
+
+Use a common command builder for foreground commands, background jobs and hooks. Keep explicit argv tools such as Git and MCP out of the shell. Keep the `bash` tool identifier compatible with existing histories and hook matchers. Tell the model which dialect is active and display that shell on tool cards. Interactive shells require a distinct launch path. For PowerShell 7, test `-NoLogo -NoProfile -NonInteractive -EncodedCommand` with UTF-16LE Base64. Authorize the original command before encoding. Validate resulting command-line length, stdin payload delivery, text output and exit semantics for both cmdlets and native programs. Avoid recording encoded commands as a substitute for redaction.
+
+## Browser hosts
+
+[Zpi Web](../../packages/zpi-web/) has two entry points. Both use plain HTML, CSS and JavaScript. The native CLI and the freestanding core keep their existing build and runtime dependencies.
+
+| Capability | Browser chat | Local workspace |
+| --- | --- | --- |
+| Entry | `zig build web` produces a static page and Chromium MV3 extension | `node packages/zpi-web/bridge.mjs --workspace DIR` serves the workspace UI |
+| Runtime | [Zpi Core](../../packages/zpi-core/) in a dedicated worker | Node 24.2+ built-ins and the [RPC SDK](../../packages/zpi-rpc-sdk/) driving one native `zpi --mode rpc` process |
+| Provider | OpenAI-compatible Chat Completions with CORS and SSE | Native provider, credentials, model selection and thinking levels |
+| Session | Last successful WASM snapshot in worker memory | Host JSONL history, new session and workspace-scoped resume |
+| Tools | No host tools or browser page access | Native tool events and approval responses, plus a separate human-operated file panel and Git diff viewer |
+| Windows | Runs in the browser | Requires a working native host on macOS or Linux. WSL loopback forwarding needs separate verification |
+
+The extension can open a loopback workspace URL in a new tab. Pairing and all workspace requests stay on the bridge origin. The extension has no blanket host permissions. Sessions and provider credentials do not migrate between modes.
+
+### RPC boundary
+
+The bridge binds to a random port on `127.0.0.1`. A random pairing code is printed at startup. The client holds it in memory and supplies it as a bearer token. API requests require matching Host and Origin headers, JSON POST and a valid token. Serve only bundled UI assets. Do not proxy arbitrary RPC frames, shell commands, session paths or workspace files as web content.
+
+The [JSONL protocol](zpi-rpc-v1.md) stays on stdio. The bridge negotiates approval, turn events and error codes before serving a page. A prompt streams newline-delimited events over a single HTTP response until `agent_settled`. Separate requests handle approvals and cancellation. A disconnected response triggers RPC abort, waking and denying pending approvals. A new turn cannot start until settlement. The bridge limits request size, turn output, duration and buffered output. Render all model, tool, file and patch text as untrusted text.
+
+Native tools use secure mode, workspace-write sandboxing, strict environment isolation, child networking disabled and a private audit log. The bridge grants RPC control at launch. Existing user grants may still authorize individual capabilities. The browser file panel is a separate editor for a trusted local checkout. Reads are scoped to visible relative paths. Manual writes require the launcher’s `--edit` flag and reject stale versions. These writes are independent of agent approval rules. Never expose this service as a multi-user or public endpoint.
+
+### Verification
+
+Run `zig build` and `node scripts/test-zpi-web-bridge.mjs` with Git installed. The fixture launches the real CLI in a temporary repository, verifies authentication and scoped file operations, and exercises allowed, denied, stopped and disconnected turns against a local model fixture. Verify the two browser modes separately. A browser-only test does not establish native Windows support.
+
+## Rollout and release gates
+
+| Stage | Acceptance criteria |
+| --- | --- |
+| Platform boundary | Build native platform probes for Windows, keep existing macOS/Linux and zero-import WASM tests green |
+| Headless | Native help, doctor, print, JSON, RPC, cancellation, provider TLS, create/resume and concurrent session locking |
+| PowerShell 7 | Read/edit/write, quoted paths, native exit codes, timeout, hooks and entire child-tree cleanup |
+| Interactive preview | Windows Terminal and VS Code, input restoration after errors, UTF-8 streaming, menus, clipboard and mouse selection |
+| Compatibility | Git Bash, Mintty, MCP and plugin host subprocesses, background jobs |
+| Distribution | Windows runner, archive and checksums, installation, update and uninstall in a clean user profile |
+
+Keep Windows release artifacts gated on Windows runtime tests. Cross-compilation alone cannot establish terminal behavior, ACL enforcement or process cleanup.

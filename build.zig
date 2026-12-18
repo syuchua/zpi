@@ -916,6 +916,13 @@ pub fn build(b: *std.Build) void {
     const wasm_step = b.step("wasm", "Build zpi-core.wasm (wasm32-freestanding sans-I/O core)");
     wasm_step.dependOn(&install_wasm.step);
 
+    const web = b.step("web", "Build a standalone web page and unpacked Chromium extension");
+    inline for (.{ "index.html", "style.css", "app.mjs", "chat.mjs", "worker.mjs", "manifest.json", "background.js" }) |asset| {
+        web.dependOn(&b.addInstallFile(b.path("packages/zpi-web/" ++ asset), "zpi-web/" ++ asset).step);
+    }
+    web.dependOn(&b.addInstallFile(b.path("packages/zpi-core/index.mjs"), "zpi-web/core.mjs").step);
+    web.dependOn(&b.addInstallFile(wasm_exe.getEmittedBin(), "zpi-web/zpi-core.wasm").step);
+
     // Compile/install target tests without executing them on the build host.
     test_binaries.dependOn(&b.addInstallArtifact(native_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(native_value_tests, .{}).step);

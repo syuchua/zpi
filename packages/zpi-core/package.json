@@ -1,6 +1,6 @@
 {
   "name": "@zpi/core",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "description": "Zero-dependency (~110 KiB gzip) freestanding Zig/WASM sans-I/O coding & web agent kernel with 4-provider streaming codecs, pure-Zig BM25 Context Mode, observation masking, auto-compaction, and session state snapshots.",
   "type": "module",
   "main": "./index.mjs",

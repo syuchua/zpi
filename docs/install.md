@@ -6,6 +6,8 @@ For release tags, CI first completes the four-platform native test matrix, then 
 
 Install `rg` and `fd` (or `fdfind`) separately if you use the corresponding search tools. To run existing pi TypeScript extensions, provide Node and your own pi SDK (**1.5.2** or **1.6.0**) installation. The default installation includes the Zpi extension host scripts and native ABI headers. [TypeScript extension setup](spec/typescript-extension-host.md)
 
+For a browser UI, follow the [Zpi Web setup guide](zpi-web.md). The optional Node bridge and browser extension are distributed in the source tree. An installed CLI can run the workspace agent without rebuilding it.
+
 ## Install with the release script
 
 The release installer detects macOS or Linux and x64 or ARM64, selects the matching glibc or musl archive on Linux, verifies its SHA-256 checksum, and installs the validated tree under `~/.local/opt/zpi`. It switches `~/.local/bin/zpi` atomically and keeps previous version directories available for rollback. It refuses to replace a regular file at that link.

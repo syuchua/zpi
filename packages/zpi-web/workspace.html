@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zpi · Workspace</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="workspace.css">
+  <script type="module" src="workspace.mjs"></script>
+</head>
+<body>
+  <header>
+    <strong><span aria-hidden="true">▰</span> zpi <small id="project">Workspace</small></strong>
+    <div class="actions" id="controls" hidden>
+      <button id="files">Files</button>
+      <button id="history">Sessions</button>
+      <button id="new">＋ New chat</button>
+    </div>
+  </header>
+  <form id="pair">
+    <small>LOCAL RPC</small>
+    <h1>Connect this workspace</h1>
+    <p>Paste the pairing code printed by the Zpi Web bridge in your terminal. This tab can use the agent and browse your workspace.</p>
+    <label>Pairing code<input id="code" type="password" autocomplete="off" required autofocus></label>
+    <button>Connect →</button>
+    <p id="pairError" role="alert"></p>
+  </form>
+  <div id="desk" hidden>
+    <main>
+      <div id="toolbar">
+        <button id="model"></button>
+        <select id="thinking" aria-label="Thinking level"></select>
+        <small id="policy"></small>
+      </div>
+      <section id="messages" aria-label="Conversation" role="log"></section>
+      <footer>
+        <div id="approvals"></div>
+        <div id="status" role="status"></div>
+        <form id="compose">
+          <textarea id="prompt" rows="3" aria-label="Message" placeholder="Ask about your workspace…" required></textarea>
+          <div class="actions">
+            <small>Shift + Enter for a new line</small>
+            <button id="send">Send ↑</button>
+            <button type="button" id="stop" hidden>Stop ■</button>
+          </div>
+        </form>
+      </footer>
+    </main>
+    <aside id="panel">
+      <nav>
+        <button id="browse">Files</button><button id="changes">Changes</button>
+        <button id="refresh" aria-label="Refresh">↻</button>
+        <button id="closePanel" aria-label="Close panel">×</button>
+      </nav>
+      <div id="panelActions">
+        <button id="back" aria-label="Back">←</button>
+        <code id="path"></code>
+        <button id="add" hidden>＋ File</button>
+        <button id="reference" hidden>Reference</button>
+        <button id="save" hidden>Save</button>
+      </div>
+      <div id="notice" role="status"></div>
+      <div id="entries"></div>
+      <textarea id="editor" hidden aria-label="File text" spellcheck="false" wrap="off"></textarea>
+      <pre id="diff" hidden></pre>
+    </aside>
+  </div>
+  <dialog id="picker">
+    <div class="actions"><strong id="title"></strong><button id="closePicker">Close</button></div>
+    <input id="filter" placeholder="Filter…" aria-label="Filter">
+    <div id="options"></div>
+  </dialog>
+</body>
+</html>

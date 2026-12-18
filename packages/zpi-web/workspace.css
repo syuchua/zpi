@@ -1,0 +1,66 @@
+[hidden] { display: none !important }
+body { width: min(100% - 48px, 1580px) }
+button:disabled { cursor: default; opacity: .55 }
+button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent) }
+button, select { white-space: nowrap }
+header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#pair, dialog {
+  background: var(--card); color: inherit; border-radius: 18px; border: 1px solid var(--line);
+  padding: 26px; width: min(100%, 470px); box-shadow: 0 20px 80px #1022190d;
+}
+#pair { margin: 14vh auto 0 }
+#pair label { display: block; margin: 20px 0 }
+#pair button { width: 100%; background: var(--accent); color: var(--card) }
+#desk { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(340px, 1fr); min-height: 0; flex: 1; gap: 24px }
+#desk.single { grid-template-columns: minmax(0, 860px); justify-content: center }
+#toolbar, nav, #panelActions { display: flex; align-items: center; gap: 8px; min-width: 0 }
+#toolbar { flex-wrap: wrap; padding: 8px 0 14px }
+#model, #path { max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap }
+#policy { margin-left: auto }
+select { color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 7px; font: inherit; font-size: 14px }
+details { margin: 8px 0; padding: 10px 14px }
+details pre, #approvals pre { font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext }
+#approvals { max-height: 32dvh; overflow: auto }
+#approvals section { background: var(--card); padding: 16px; border: 1px solid var(--accent); border-radius: 14px; margin-bottom: 8px }
+#approvals button { margin: 4px }
+#approvals button:first-of-type { color: light-dark(#903128, #ffbbb5) }
+aside {
+  display: flex; flex-direction: column; background: var(--card); margin-bottom: 18px;
+  border: 1px solid var(--line); border-radius: 16px; min-height: 0; overflow: hidden;
+}
+nav, #panelActions { padding: 10px 14px; border-bottom: 1px solid var(--line) }
+#panelActions { background: var(--bg) }
+#panelActions button { padding: 5px 8px; font-size: 13px }
+#refresh { margin-left: auto }
+#path { flex: 1; font-size: 13px }
+#notice { color: var(--muted); font-size: 13px; padding: 8px 16px }
+#notice:empty { display: none }
+#entries, #options { overflow: auto; padding: 6px }
+#entries button, #options button {
+  display: block; width: 100%; white-space: normal; text-align: left;
+  border: 0; overflow-wrap: anywhere; font-weight: 450; unicode-bidi: plaintext;
+}
+#entries button:hover, #options button:hover { background: var(--bg); color: var(--accent) }
+#entries code { display: inline-block; width: 32px; color: var(--accent) }
+#editor, #diff { flex: 1; min-height: 0; max-height: none; padding: 14px; margin: 0; font: 13px/1.65 ui-monospace, monospace; overflow: auto; tab-size: 4; resize: none }
+#editor:focus { outline: 1px solid var(--accent); outline-offset: -2px }
+#diff span { display: block; min-width: 100%; width: max-content; min-height: 1.65em }
+#diff span[data-line]::before {
+  content: attr(data-line); display: inline-block; width: 5ch; margin-right: 1.5ch;
+  color: var(--muted); font-size: 12px; text-align: right; user-select: none;
+}
+.added { background: light-dark(#dff5e5, #163628); color: light-dark(#13522d, #b0efc6) }
+.removed { background: light-dark(#ffe6e2, #472626); color: light-dark(#8e2121, #ffc5c2) }
+.hunk { color: light-dark(#265381, #bad7fc); background: light-dark(#eef6ff, #203145) }
+dialog::backdrop { background: #10221955 }
+#filter { margin: 14px 0 }
+#options { max-height: 55dvh }
+@media (max-width: 780px) {
+  body { width: calc(100% - 20px) }
+  #desk { grid-template-columns: minmax(0, 1fr) }
+  aside { position: fixed; inset: 8px; margin: 0; box-shadow: 0 0 0 10px #10221955 }
+  #controls { gap: 4px }
+  header button, #model, select { font-size: 12px; padding: 7px }
+  #policy { margin: 0 }
+  #pair { margin-top: 4vh }
+}

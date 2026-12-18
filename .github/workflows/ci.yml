@@ -142,6 +142,7 @@ jobs:
           node --check scripts/test-pi-session-parity.mjs
           node --check scripts/test-rpc-client.mjs
           node --check scripts/test-wasm-core.mjs
+          for script in packages/zpi-web/*.mjs packages/zpi-web/host/*.mjs packages/zpi-web/*.js scripts/test-zpi-web*.mjs; do node --check "$script"; done
           node --check packages/zpi-core/index.mjs
           node --check examples/wasm-browser/serve.mjs
           node --check examples/wasm-cf-worker/src/index.js
@@ -172,8 +173,10 @@ jobs:
           zig build test -Ddebug --summary all
           # Measure the same stripped executable format shipped in release archives.
           zig build install native-fixtures -Dstrip --summary all
-          zig build wasm --summary all
+          zig build wasm web --summary all
           node scripts/test-wasm-core.mjs
+          node scripts/test-zpi-web.mjs
+          node scripts/test-zpi-web-bridge.mjs
           rm -rf .zig-cache/tmp/*
 
       - name: Cross-compile Windows CLI and platform probes

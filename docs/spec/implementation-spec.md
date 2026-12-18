@@ -70,7 +70,7 @@ If a concrete blocker is encountered, isolate and investigate it, record attempt
 
 ## Decision record
 
-- Product scope is a terminal coding agent; macOS and Linux are targets, Windows is deferred.
+- Product scope is a terminal coding agent; macOS and Linux are targets, the [Windows and browser host assessment](windows-and-web.md) tracks the next platform targets.
 - Existing pi TypeScript extension support was implemented as an explicitly selected compatibility host using the real user-installed pi SDK. See the extension host document for the tested subset and limitations. Do not conflate this with the native ABI.
 - Native plugin support is a distinct experimental target using a language-neutral C ABI; C and Zig fixtures have execution evidence. Rust interoperability, stability and performance benefits are not established until fixtures and benchmarks exist.
 - Native calls use typed values; JSON remains at JSON-facing boundaries. Separate future IPC framing from native memory layouts. Shared memory is conditional on workload measurements.

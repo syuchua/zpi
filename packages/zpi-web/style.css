@@ -1,0 +1,63 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f7f8f6, #141819);
+  --card: light-dark(white, #1d2324);
+  --ink: light-dark(#172622, #eff7f4);
+  --muted: light-dark(#52665f, #a3b6af);
+  --line: light-dark(#d8e0da, #36423e);
+  --accent: light-dark(#08634d, #81e5bc);
+  font: 16px/1.55 system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+}
+* { box-sizing: border-box }
+body { margin: auto; width: min(100% - 32px, 800px); height: 100dvh; display: flex; flex-direction: column }
+header, .actions { display: flex; align-items: center; justify-content: space-between; gap: 10px }
+header { padding: 18px 0 }
+header strong { font: bold 24px monospace; letter-spacing: -.05em }
+header span, article strong, #intro small { color: var(--accent) }
+header small { font: 14px system-ui }
+main { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; flex: 1; min-height: 0 }
+details, form { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 14px 18px }
+details { max-height: 48dvh; overflow: auto }
+summary, button { font-weight: 600; cursor: pointer; font-size: 14px; overflow-wrap: anywhere }
+summary span { margin-left: 8px; font-weight: 400; color: var(--muted) }
+fieldset { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 12px; border: 0; margin: 16px 0 0; padding: 0; min-width: 0 }
+label { min-width: 0; font-size: 13px }
+input, textarea { width: 100%; font: inherit; background: transparent; color: inherit; border: 0 }
+input, button { border-radius: 9px; padding: 8px 12px; border: 1px solid var(--line) }
+input { margin-top: 4px }
+input:disabled { color: var(--muted) }
+button { color: var(--ink); background: var(--card) }
+button:hover { border-color: var(--accent) }
+p, small, #status { color: var(--muted); font-size: 13px }
+p { margin: 8px 0 0 }
+#messages { overflow: auto; padding: 12px 4px; overflow-wrap: anywhere }
+#intro { text-align: center; margin: 8vh auto; max-width: 400px }
+#intro small { font: bold 12px monospace; letter-spacing: .14em }
+h1 { font-size: clamp(22px, 5vw, 32px); letter-spacing: -.04em; margin: 8px 0 }
+article { padding: 16px 0 }
+article + article { border-top: 1px solid var(--line) }
+article strong { font-size: 14px }
+article div { white-space: pre-wrap; margin-top: 8px }
+article button { float: right; font-size: 12px; padding: 4px 8px }
+footer { padding-bottom: 18px }
+#status { padding: 4px }
+textarea { resize: vertical; max-height: 25dvh; outline: 0 }
+form:focus-within { border-color: var(--accent) }
+#send { color: var(--card); background: var(--accent); padding-inline: 18px }
+@media (max-width: 600px) {
+  fieldset { grid-template-columns: 1fr 1fr }
+  label:first-child { grid-column: 1 / -1 }
+  header { padding: 10px 0 }
+  #intro { margin: 2vh auto }
+}
+
+#bridge { width: min(96%, 470px); padding: 0; border: 0; border-radius: 16px; color: inherit }
+#bridge::backdrop { background: #10221955 }
+#bridge pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); padding: 12px; border-radius: 8px }
+#bridge .actions { margin-top: 16px }
+@media (max-width: 450px) {
+  header button { padding: 6px; font-size: 12px }
+  header strong { font-size: 19px }
+}

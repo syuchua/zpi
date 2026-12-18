@@ -50,8 +50,20 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.5.6 — Freestanding WASM Core (<code>zpi-core.wasm</code>)</h2>
+          <h2>v0.5.7 — Zpi Web &amp; Markdown Copy</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li>Use <a href="https://github.com/syuchua/zpi/blob/v0.5.7/docs/zpi-web.md">Zpi Web</a> for standalone WASM chat or a local workspace with native approvals, sessions, file editing and Git diffs.</li>
+          <li>Drag to scroll through the fullscreen transcript and copy complete Markdown lines as source.</li>
+          <li>Handle more OpenAI-compatible stream formats. Set <code>ZPI_TRACE_PROVIDER=1</code> to diagnose stream failures.</li>
+          <li>Cross-compile the experimental Windows x64 CLI in CI. Release binaries remain available for macOS and Linux.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.5.6 — Freestanding WASM Core (<code>zpi-core.wasm</code>)</h2>
         </div>
         <ul>
           <li>Decoupled Zpi's core provider codecs (OpenAI Chat/Responses, Anthropic, Gemini), SSE decoder, pure-Zig BM25 Context Mode, observation masking, context compaction, and schema validator from POSIX/OS APIs.</li>
