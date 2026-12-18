@@ -216,7 +216,7 @@ const i18nZh = {
   "nav.changelog": "更新日志",
   "nav.quickstart": "快速上手",
   "nav.cta": "立即安装",
-  "hero.pill": "v0.5.0 · 纯 Zig 0.17.0 · Context Mode · Code Mode · OS 沙盒 · 零 Node.js 插件",
+  "hero.pill": "纯 Zig 0.17.0 · Context Mode · Code Mode · OS 沙盒 · 零 Node.js 插件",
   "hero.title": "为原生速度而生的终端编程代理。",
   "hero.sub": "单一独立 Zig 可执行文件。~2.8 ms 启动、~2.1 MiB 峰值内存，内置纯 Zig Context Mode (BM25)、OS 沙盒 Code Mode、缓存与成本观测，以及零 Node.js 官方 LSP / Memory / Render 插件。",
   "kpi.1.lbl": "CLI --help 启动 (p50)",

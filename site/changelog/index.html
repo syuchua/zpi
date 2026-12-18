@@ -54,7 +54,7 @@
           <span class="release-badge">Latest</span>
         </div>
         <ul>
-          <li>Use <a href="https://github.com/syuchua/zpi/blob/v0.5.7/docs/zpi-web.md">Zpi Web</a> for standalone WASM chat or a local workspace with native approvals, sessions, file editing and Git diffs.</li>
+          <li>Added standalone <code>kind: "app"</code> plugin support and <code>zpi web</code> dispatch; install the optional pure-Zig <a href="https://github.com/syuchua/zpi/blob/v0.5.7/docs/zpi-web.md">Zpi Web plugin</a> (~555 KB, zero Node.js) with <code>zpi plugin install syuchua/zpi-plugins/plugins/web</code> for Markdown + Thinking chat, live tool approvals, Plan/Compact/stats, image paste, file editing, Git diffs, and WASM extension export.</li>
           <li>Drag to scroll through the fullscreen transcript and copy complete Markdown lines as source.</li>
           <li>Handle more OpenAI-compatible stream formats. Set <code>ZPI_TRACE_PROVIDER=1</code> to diagnose stream failures.</li>
           <li>Cross-compile the experimental Windows x64 CLI in CI. Release binaries remain available for macOS and Linux.</li>

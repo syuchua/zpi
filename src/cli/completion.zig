@@ -22,7 +22,7 @@ const bash_script =
     \\  cmd="${COMP_WORDS[1]}"
     \\
     \\  if [[ $COMP_CWORD -eq 1 ]]; then
-    \\    COMPREPLY=( $(compgen -W "doctor auth models mcp plugin sessions completion update -p --print --mode --provider --model --thinking --cwd --session --continue --branch --tools --exclude-tools --plugin --native-plugin --security --sandbox --help --version" -- "$cur") )
+    \\    COMPREPLY=( $(compgen -W "doctor auth models mcp plugin web sessions completion update -p --print --mode --provider --model --thinking --cwd --session --continue --branch --tools --exclude-tools --plugin --native-plugin --security --sandbox --help --version" -- "$cur") )
     \\    return 0
     \\  fi
     \\
@@ -44,8 +44,11 @@ const bash_script =
     \\      ;;
     \\    plugin)
     \\      if [[ $COMP_CWORD -eq 2 ]]; then
-    \\        COMPREPLY=( $(compgen -W "list add install update remove init --help" -- "$cur") )
+    \\        COMPREPLY=( $(compgen -W "list add install update remove run init --help" -- "$cur") )
     \\      fi
+    \\      ;;
+    \\    web)
+    \\      COMPREPLY=( $(compgen -W "--workspace --edit --binary --provider --model --endpoint --export-extension --help" -- "$cur") )
     \\      ;;
     \\    update)
     \\      COMPREPLY=( $(compgen -W "--check --version --plugins --only-plugins --help" -- "$cur") )
@@ -86,7 +89,8 @@ const zsh_script =
     \\    'auth:Manage OAuth and API credentials'
     \\    'models:Browse, sync, or set default models'
     \\    'mcp:Manage stdio/HTTP/SSE MCP servers'
-    \\    'plugin:Manage local Zpi JS/TS plugins'
+    \\    'plugin:Manage Zpi plugins (worker & standalone apps)'
+    \\    'web:Launch optional zpi-web browser UI plugin'
     \\    'sessions:List or export saved sessions'
     \\    'completion:Generate shell completion scripts'
     \\    'update:Update zpi binary and/or managed plugins'
@@ -117,7 +121,8 @@ const zsh_script =
     \\    auth) compadd status login logout set remove ;;
     \\    models) compadd list sync set-default ;;
     \\    mcp) compadd list add login remove ;;
-    \\    plugin) compadd list add install update remove init ;;
+    \\    plugin) compadd list add install update remove run init ;;
+    \\    web) compadd --workspace --edit --binary --provider --model --endpoint --export-extension --help ;;
     \\    sessions) compadd list export ;;
     \\    completion) compadd bash zsh fish ;;
     \\    update) compadd --check --version --plugins --only-plugins --help ;;
@@ -134,13 +139,14 @@ const fish_script =
     \\complete -c zpi -f -n "__fish_use_subcommand" -a "auth" -d "Manage OAuth and API credentials"
     \\complete -c zpi -f -n "__fish_use_subcommand" -a "models" -d "Browse, sync, or set default models"
     \\complete -c zpi -f -n "__fish_use_subcommand" -a "mcp" -d "Manage stdio/HTTP/SSE MCP servers"
-    \\complete -c zpi -f -n "__fish_use_subcommand" -a "plugin" -d "Manage local Zpi JS/TS plugins"
+    \\complete -c zpi -f -n "__fish_use_subcommand" -a "plugin" -d "Manage Zpi plugins (worker & standalone apps)"
+    \\complete -c zpi -f -n "__fish_use_subcommand" -a "web" -d "Launch optional zpi-web browser UI plugin"
     \\complete -c zpi -f -n "__fish_use_subcommand" -a "sessions" -d "List or export saved sessions"
     \\complete -c zpi -f -n "__fish_use_subcommand" -a "completion" -d "Generate shell completion scripts"
     \\complete -c zpi -f -n "__fish_seen_subcommand_from auth" -a "status login logout set remove"
     \\complete -c zpi -f -n "__fish_seen_subcommand_from models" -a "list sync set-default"
     \\complete -c zpi -f -n "__fish_seen_subcommand_from mcp" -a "list add login remove"
-    \\complete -c zpi -f -n "__fish_seen_subcommand_from plugin" -a "list add install remove init"
+    \\complete -c zpi -f -n "__fish_seen_subcommand_from plugin" -a "list add install update remove run init"
     \\complete -c zpi -f -n "__fish_seen_subcommand_from sessions" -a "list export"
     \\complete -c zpi -f -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
     \\complete -c zpi -s p -l print -d "Print final response and exit"

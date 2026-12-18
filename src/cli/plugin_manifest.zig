@@ -9,6 +9,11 @@ pub const Runtime = enum {
     executable,
 };
 
+pub const Kind = enum {
+    worker,
+    app,
+};
+
 pub const DownloadSpec = struct {
     url: []const u8,
     sha256: []const u8,
@@ -19,6 +24,7 @@ pub const InstallPrep = struct {
     version: []const u8,
     directory: []const u8,
     manifest_path: []const u8,
+    kind: Kind = .worker,
     runtime: Runtime,
     rel_entry: []const u8,
     download: ?DownloadSpec = null,
@@ -30,6 +36,7 @@ pub const Manifest = struct {
     directory: []const u8,
     entry: []const u8,
     manifest_path: []const u8 = "",
+    kind: Kind = .worker,
     runtime: Runtime = .node,
 
     /// Returns the canonical absolute path to persist in user settings.json:
@@ -176,6 +183,7 @@ fn parseManifestFile(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[
         apiMajor: u32,
         id: []const u8,
         version: []const u8,
+        kind: ?[]const u8 = null,
         runtime: ?[]const u8 = null,
         entry: ?[]const u8 = null,
         entries: ?std.json.Value = null,
@@ -188,6 +196,12 @@ fn parseManifestFile(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[
     if (raw.manifestVersion != 1 or raw.apiMajor != 1) return error.UnsupportedPluginVersion;
     if (!validName(raw.id) or raw.version.len > 64) return error.InvalidPluginManifest;
     _ = std.SemanticVersion.parse(raw.version) catch return error.InvalidPluginManifest;
+
+    const kind: Kind = if (raw.kind) |k| blk: {
+        if (std.mem.eql(u8, k, "worker")) break :blk .worker;
+        if (std.mem.eql(u8, k, "app")) break :blk .app;
+        return error.InvalidPluginManifest;
+    } else .worker;
 
     const runtime: Runtime = if (raw.runtime) |rt| blk: {
         if (std.mem.eql(u8, rt, "node")) break :blk .node;
@@ -259,6 +273,7 @@ fn parseManifestFile(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[
         .version = raw.version,
         .directory = directory,
         .manifest_path = canonical,
+        .kind = kind,
         .runtime = runtime,
         .rel_entry = selected_entry,
         .download = download,
@@ -290,6 +305,7 @@ pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]
         .directory = prep.directory,
         .entry = entry,
         .manifest_path = prep.manifest_path,
+        .kind = prep.kind,
         .runtime = prep.runtime,
     };
 }
@@ -395,4 +411,19 @@ test "executable worker manifests resolve platform entries and require execute b
     );
     try tmp.dir.writeFile(io, .{ .sub_path = "other.json", .data = unsupported });
     try std.testing.expectError(error.PluginPlatformUnsupported, load(a, io, cwd, "./other.json"));
+
+    // Optional `kind: "app"` is accepted for standalone frontend/CLI plugins; invalid kind is rejected.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "app.json",
+        .data = "{\"manifestVersion\":1,\"apiMajor\":1,\"id\":\"web\",\"version\":\"0.1.0\",\"kind\":\"app\",\"runtime\":\"executable\",\"entry\":\"./bin/worker\"}",
+    });
+    const app_loaded = try load(a, io, cwd, "./app.json");
+    try std.testing.expectEqual(Kind.app, app_loaded.kind);
+    try std.testing.expectEqual(Runtime.executable, app_loaded.runtime);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad-kind.json",
+        .data = "{\"manifestVersion\":1,\"apiMajor\":1,\"id\":\"web\",\"version\":\"0.1.0\",\"kind\":\"daemon\",\"runtime\":\"executable\",\"entry\":\"./bin/worker\"}",
+    });
+    try std.testing.expectError(error.InvalidPluginManifest, load(a, io, cwd, "./bad-kind.json"));
 }

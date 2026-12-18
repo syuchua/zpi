@@ -90,15 +90,14 @@ zig build -Doptimize=Debug     # Debug build
 zig build -Dtui=none           # Headless binary for -p, --mode json, --mode rpc, --mode acp
 ```
 
-### Optional browser UI
+### Optional browser UI (`zpi-web` plugin)
 
-[Zpi Web](docs/zpi-web.md) supports standalone WASM chat and a local workspace with native tool approvals, session history, a file editor and Git diffs. After building the CLI, start the workspace with Node 24.2+ and Git.
+[Zpi Web](docs/zpi-web.md) is an optional **pure-Zig app plugin** (`~555 KB`, zero Node.js required) with safe Markdown rendering, collapsible Thinking blocks, live tool cards & native approvals, Plan Mode / Compact / token telemetry, image attachments, session history, scoped file editing, Git diffs, and a standalone WASM Chromium extension exporter:
 
 ```sh
-node packages/zpi-web/bridge.mjs --workspace /path/to/project
+zpi plugin install syuchua/zpi-plugins/plugins/web
+zpi web --workspace /path/to/project --open    # add --edit for manual file saves
 ```
-
-Open the printed local URL and enter the terminal pairing code. Add `--edit` to enable manual saves. Run `zig build web` to build the independent browser chat and Chromium extension.
 
 ---
 
@@ -162,6 +161,7 @@ Official prebuilt pure-Zig plugins live in **[`syuchua/zpi-plugins`](https://git
 | **`zpi-memory`** | 475–601 KB | Dual-scope (`project` + `global`) atomic `0600` store with bilingual EN + CJK BM25 recall and silent session context injection | `zpi plugin install syuchua/zpi-plugins/plugins/memory` |
 | **`zpi-render`** | 457–567 KB | Lazy-loaded `render_block` renderer for 2D Unicode LaTeX math (`$$...$$`, ```` ```latex ````), Mermaid diagrams (`flowchart`, `sequenceDiagram`, `stateDiagram`, `pie`), and 30+ language syntax cards | `zpi plugin install syuchua/zpi-plugins/plugins/render` |
 | **`zpi-browser`** | 475–595 KB | Pure-Zig Chrome DevTools Protocol (CDP) worker (`open`, `snapshot` with `[eN]` refs, `act`, multimodal `screenshot`, `logs`, `eval`) — zero Node.js/Playwright | `zpi plugin install syuchua/zpi-plugins/plugins/browser` |
+| **`zpi-web`** | 555–678 KB | Pure-Zig standalone browser workspace (`kind: "app"`, `zpi web`): safe Markdown, Thinking, live tool approvals, Plan/Compact/stats, image paste, file editor, Git diffs & WASM extension export | `zpi plugin install syuchua/zpi-plugins/plugins/web` |
 
 Scaffold your own native Zig worker plugin in one command:
 

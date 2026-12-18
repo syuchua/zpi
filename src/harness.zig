@@ -400,7 +400,12 @@ pub const Harness = struct {
         const a = self.arena.allocator();
         if (options.plugin_paths.len > 0 and (options.extensions.len > 0 or options.native_plugins.len > 0)) return error.PluginModeConflict;
         if (options.plugin_paths.len > 0 and options.unattended) return error.PluginUnsupportedMode;
-        const manifests = try plugin_manifest.loadAllWithHome(a, io, options.host_cwd, environ.get("HOME"), options.plugin_paths);
+        const all_manifests = try plugin_manifest.loadAllWithHome(a, io, options.host_cwd, environ.get("HOME"), options.plugin_paths);
+        var worker_manifests: std.ArrayList(plugin_manifest.Manifest) = .empty;
+        for (all_manifests) |m| {
+            if (m.kind == .worker) try worker_manifests.append(a, m);
+        }
+        const manifests = worker_manifests.items;
         if (options.unattended and options.security_mode != .secure) return error.UnattendedRequiresSecureMode;
         if (options.security_mode == .secure and options.audit_log == null) return error.SecureModeRequiresAuditLog;
         if (options.unattended and options.security_policy_file == null) return error.UnattendedRequiresSecurityPolicy;

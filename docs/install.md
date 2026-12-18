@@ -6,7 +6,7 @@ For release tags, CI first completes the four-platform native test matrix, then 
 
 Install `rg` and `fd` (or `fdfind`) separately if you use the corresponding search tools. To run existing pi TypeScript extensions, provide Node and your own pi SDK (**1.5.2** or **1.6.0**) installation. The default installation includes the Zpi extension host scripts and native ABI headers. [TypeScript extension setup](spec/typescript-extension-host.md)
 
-For a browser UI, follow the [Zpi Web setup guide](zpi-web.md). The optional Node bridge and browser extension are distributed in the source tree. An installed CLI can run the workspace agent without rebuilding it.
+For a browser UI, install the optional pure-Zig [Zpi Web plugin](zpi-web.md) (`zpi plugin install syuchua/zpi-plugins/plugins/web`) and launch it with `zpi web --workspace /path/to/project --open` (zero Node.js required).
 
 ## Install with the release script
 

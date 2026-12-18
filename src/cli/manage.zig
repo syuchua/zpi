@@ -750,6 +750,15 @@ pub fn runPlugin(
     args: []const [:0]const u8,
     writer: *std.Io.Writer,
 ) !void {
+    if (args.len > 0 and std.mem.eql(u8, args[0], "run")) {
+        if (args.len < 2 or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
+            try writer.writeAll(plugin_help);
+            return;
+        }
+        const plugin_id = args[1];
+        if (plugin_id.len == 0 or plugin_id[0] == '-') return error.InvalidPluginArguments;
+        return runAppPlugin(io, a, launch_cwd, env, plugin_id, args[2..], writer);
+    }
     if (hasHelpFlag(args)) {
         try writer.writeAll(plugin_help);
         return;
@@ -768,8 +777,9 @@ pub fn runPlugin(
         for (list_val.?.array.items) |item| {
             if (item != .string) continue;
             if (plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), item.string)) |m| {
+                const kind_suffix = if (m.kind == .app) "  kind=app" else "";
                 const rt_suffix = if (m.runtime == .executable) "  runtime=executable" else "";
-                try writer.print("  {s}  v{s}  ({s})  entry={s}{s}\n", .{ m.id, m.version, m.canonicalStoragePath(), std.fs.path.basename(m.entry), rt_suffix });
+                try writer.print("  {s}  v{s}  ({s})  entry={s}{s}{s}\n", .{ m.id, m.version, m.canonicalStoragePath(), std.fs.path.basename(m.entry), kind_suffix, rt_suffix });
             } else |err| {
                 try writer.print("  <invalid: {s}>  {s}\n", .{ @errorName(err), item.string });
             }
@@ -883,6 +893,13 @@ pub fn runPlugin(
             installed.stored_path,
             path,
         });
+        if (installed.kind == .app) {
+            if (std.mem.eql(u8, installed.id, "web")) {
+                try writer.writeAll("Launch with: zpi web --workspace .\n");
+            } else {
+                try writer.print("Launch with: zpi plugin run {s}\n", .{installed.id});
+            }
+        }
         return;
     }
     if (std.mem.eql(u8, args[0], "update")) {
@@ -1623,6 +1640,118 @@ const mcp_help =
     \\
 ;
 
+pub fn resolveAppPlugin(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    plugin_id: []const u8,
+) !?plugin_manifest.Manifest {
+    const dir = (try mcp_config.resolveAgentDir(a, launch_cwd, env)) orelse return error.MissingHome;
+    const path = try std.fs.path.join(a, &.{ dir, "settings.json" });
+    const root = try readJsonObjectOrEmpty(a, io, path);
+    if (root.get("plugins")) |list_val| {
+        if (list_val == .array) {
+            for (list_val.array.items) |item| {
+                if (item != .string) continue;
+                const m = plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), item.string) catch continue;
+                if (std.mem.eql(u8, m.id, plugin_id)) return m;
+            }
+        }
+    }
+    const managed = try std.fs.path.join(a, &.{ dir, "plugins", plugin_id });
+    if (plugin_manifest.loadWithHome(a, io, launch_cwd, env.get("HOME"), managed)) |m| {
+        if (std.mem.eql(u8, m.id, plugin_id)) return m;
+    } else |_| {}
+    return null;
+}
+
+pub fn buildAppPluginArgv(
+    a: std.mem.Allocator,
+    manifest: plugin_manifest.Manifest,
+    self_exe: ?[]const u8,
+    pass_args: []const [:0]const u8,
+) ![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    switch (manifest.runtime) {
+        .executable => try argv.append(a, manifest.entry),
+        .node => {
+            try argv.append(a, "node");
+            try argv.append(a, manifest.entry);
+        },
+    }
+    if (std.mem.eql(u8, manifest.id, "web")) {
+        var has_binary = false;
+        var has_help = false;
+        for (pass_args) |arg| {
+            if (std.mem.eql(u8, arg, "--binary") or std.mem.startsWith(u8, arg, "--binary=")) has_binary = true;
+            if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) has_help = true;
+        }
+        if (!has_binary and !has_help) {
+            if (self_exe) |exe| {
+                try argv.append(a, "--binary");
+                try argv.append(a, exe);
+            }
+        }
+    }
+    for (pass_args) |arg| try argv.append(a, arg);
+    return argv.items;
+}
+
+pub fn runAppPlugin(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    plugin_id: []const u8,
+    pass_args: []const [:0]const u8,
+    writer: *std.Io.Writer,
+) !void {
+    const manifest = (try resolveAppPlugin(io, a, launch_cwd, env, plugin_id)) orelse {
+        if (std.mem.eql(u8, plugin_id, "web")) {
+            if (hasHelpFlag(pass_args)) {
+                try writer.writeAll(web_help);
+                return;
+            }
+            return error.WebPluginNotInstalled;
+        }
+        return error.PluginNotFound;
+    };
+    if (manifest.kind != .app) return error.PluginNotApp;
+    const self_exe = std.process.executablePathAlloc(io, a) catch null;
+    const argv = try buildAppPluginArgv(a, manifest, self_exe, pass_args);
+    try writer.flush();
+    if (@import("builtin").os.tag != .windows) {
+        return std.process.replace(io, .{
+            .argv = argv,
+            .environ_map = env,
+        });
+    }
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = env,
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| if (code != 0) std.process.exit(code),
+        else => std.process.exit(1),
+    }
+}
+
+pub fn runWeb(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    args: []const [:0]const u8,
+    writer: *std.Io.Writer,
+) !void {
+    return runAppPlugin(io, a, launch_cwd, env, "web", args, writer);
+}
+
 const plugin_help =
     \\Usage:
     \\  zpi plugin list
@@ -1630,16 +1759,29 @@ const plugin_help =
     \\  zpi plugin install <github-url-or-local> [--subdir PATH] [--ref REF]
     \\  zpi plugin update [id]
     \\  zpi plugin remove <id-or-path> [--purge]
+    \\  zpi plugin run <id> [args...]
     \\  zpi plugin init <dir> [--id NAME] [--ts | --zig]
     \\
     \\Examples:
     \\  zpi plugin install syuchua/zpi-plugins/plugins/memory
+    \\  zpi plugin install syuchua/zpi-plugins/plugins/web
     \\  zpi plugin install https://github.com/syuchua/zpi-plugins/tree/main/plugins/lsp
     \\  zpi plugin update
     \\  zpi plugin init ./my-zig-plugin --zig
     \\
     \\Plugins are installed under ~/.zpi/agent/plugins/<id>, stored in ~/.zpi/agent/settings.json ("plugins"),
-    \\and run in isolated worker processes (Node.js for .mjs/.mts, or directly for `runtime: "executable"`).
+    \\and run as isolated worker processes (default) or standalone app plugins (`kind: "app"`, e.g. `zpi web`).
+    \\
+;
+
+const web_help =
+    \\Usage:
+    \\  zpi web [--workspace DIR] [--edit] [--provider ID] [--model ID] [--endpoint URL]
+    \\  zpi web --export-extension DIR [--wasm PATH]
+    \\
+    \\The Zpi Web UI is an optional pure-Zig plugin (zero Node.js required).
+    \\Install it with:
+    \\  zpi plugin install syuchua/zpi-plugins/plugins/web
     \\
 ;
 
@@ -1958,6 +2100,46 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     out.clearRetainingCapacity();
     try runPlugin(std.testing.io, a, ".", &env, &.{"list"}, &out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "No plugins configured") != null);
+
+    // 9b. `zpi web` when not installed returns WebPluginNotInstalled (or prints help with --help),
+    // and `kind: "app"` manifests resolve + build argv with `--binary <self_exe>`.
+    out.clearRetainingCapacity();
+    try runWeb(std.testing.io, a, ".", &env, &.{"--help"}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi plugin install syuchua/zpi-plugins/plugins/web") != null);
+    try std.testing.expectError(error.WebPluginNotInstalled, runWeb(std.testing.io, a, ".", &env, &.{}, &out.writer));
+
+    const web_plugin_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "app-web" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, web_plugin_dir);
+    const fake_bin = try std.fs.path.join(a, &.{ web_plugin_dir, "zpi-web" });
+    {
+        const f = try std.Io.Dir.cwd().createFile(std.testing.io, fake_bin, .{
+            .permissions = @import("platform").filesystem.installedPermissions(true),
+        });
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io, "#!/bin/sh\nexit 0\n");
+    }
+    const web_manifest_path = try std.fs.path.join(a, &.{ web_plugin_dir, "zpi-plugin.json" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = web_manifest_path,
+        .data = "{\"manifestVersion\":1,\"apiMajor\":1,\"id\":\"web\",\"version\":\"0.1.0\",\"kind\":\"app\",\"runtime\":\"executable\",\"entry\":\"./zpi-web\"}",
+    });
+    const web_plugin_dir_z = try a.dupeSentinel(u8, web_plugin_dir, 0);
+    out.clearRetainingCapacity();
+    try runPlugin(std.testing.io, a, ".", &env, &.{ "add", web_plugin_dir_z }, &out.writer);
+    out.clearRetainingCapacity();
+    try runPlugin(std.testing.io, a, ".", &env, &.{"list"}, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "kind=app") != null);
+
+    const resolved_web = (try resolveAppPlugin(std.testing.io, a, ".", &env, "web")).?;
+    try std.testing.expectEqual(plugin_manifest.Kind.app, resolved_web.kind);
+    const web_argv = try buildAppPluginArgv(a, resolved_web, "/usr/local/bin/zpi", &.{ "--workspace", "/repo", "--edit" });
+    try std.testing.expectEqual(@as(usize, 6), web_argv.len);
+    try std.testing.expectEqualStrings("--binary", web_argv[1]);
+    try std.testing.expectEqualStrings("/usr/local/bin/zpi", web_argv[2]);
+    try std.testing.expectEqualStrings("--workspace", web_argv[3]);
+    try std.testing.expectEqualStrings("--edit", web_argv[5]);
+    out.clearRetainingCapacity();
+    try runPlugin(std.testing.io, a, ".", &env, &.{ "remove", "web" }, &out.writer);
 
     // 10. saveSandboxExtraPath / removeSandboxExtraPath round-trip in settings.json.
     const saved_r = try saveSandboxExtraPath(a, std.testing.io, ".", &env, false, "/Users/demo/docs");

@@ -18,6 +18,7 @@ pub const ParsedSource = union(enum) {
 pub const InstallResult = struct {
     id: []const u8,
     version: []const u8,
+    kind: plugin_manifest.Kind = .worker,
     stored_path: []const u8,
     installed_dir: []const u8,
 };
@@ -284,6 +285,7 @@ pub fn install(
     return .{
         .id = verified.id,
         .version = verified.version,
+        .kind = verified.kind,
         .stored_path = verified.canonicalStoragePath(),
         .installed_dir = verified.directory,
     };

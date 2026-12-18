@@ -49,9 +49,8 @@ zig build platform-check -Dtarget=x86_64-linux-gnu -Ddebug
 zig build platform-check -Dtarget=x86_64-windows-gnu -Ddebug
 zig build -Dtarget=x86_64-windows-gnu -Ddebug --prefix zig-out/windows
 zig build -Dtarget=x86_64-windows-gnu -Ddebug -Dtui=none --prefix zig-out/windows-headless
-zig build wasm web
+zig build wasm
 node scripts/test-wasm-core.mjs
-node scripts/test-zpi-web.mjs
 ```
 
 The CI cross-build step checks the CLI and six test executables (platform, model, CoreSession, HTTP, OpenAI and TUI) without executing Windows code. On a Windows runner, start with `zig build test-platform -Ddebug`, `zpi.exe --version` and `zpi.exe --help`. Add runtime gates for each milestone below before distributing binaries.
@@ -77,15 +76,15 @@ Use a common command builder for foreground commands, background jobs and hooks.
 
 ## Browser hosts
 
-[Zpi Web](../../packages/zpi-web/) has two entry points. Both use plain HTML, CSS and JavaScript. The native CLI and the freestanding core keep their existing build and runtime dependencies.
+[Zpi Web](https://github.com/syuchua/zpi-plugins/tree/main/plugins/web) is shipped as an optional pure-Zig `kind: "app"` plugin (`zpi plugin install syuchua/zpi-plugins/plugins/web`) with zero Node.js runtime requirements. The native CLI and freestanding `zpi-core.wasm` remain in this repository.
 
 | Capability | Browser chat | Local workspace |
 | --- | --- | --- |
-| Entry | `zig build web` produces a static page and Chromium MV3 extension | `node packages/zpi-web/bridge.mjs --workspace DIR` serves the workspace UI |
-| Runtime | [Zpi Core](../../packages/zpi-core/) in a dedicated worker | Node 24.2+ built-ins and the [RPC SDK](../../packages/zpi-rpc-sdk/) driving one native `zpi --mode rpc` process |
+| Entry | `zpi web --export-extension DIR --wasm zpi-core.wasm` exports a static page and Chromium MV3 extension | `zpi web --workspace DIR [--edit] [--open]` serves the embedded workspace UI |
+| Runtime | [Zpi Core](../../packages/zpi-core/) in a dedicated worker | Pure-Zig loopback HTTP/1.1 server driving one native `zpi --mode rpc` process |
 | Provider | OpenAI-compatible Chat Completions with CORS and SSE | Native provider, credentials, model selection and thinking levels |
-| Session | Last successful WASM snapshot in worker memory | Host JSONL history, new session and workspace-scoped resume |
-| Tools | No host tools or browser page access | Native tool events and approval responses, plus a separate human-operated file panel and Git diff viewer |
+| Session | Last successful WASM snapshot in worker memory | Host JSONL history, new session, compact and workspace-scoped resume |
+| Tools | No host tools or browser page access | Native tool events, thinking stream, image attachments, Plan Mode and approval responses, plus a separate human-operated file panel and Git diff viewer |
 | Windows | Runs in the browser | Requires a working native host on macOS or Linux. WSL loopback forwarding needs separate verification |
 
 The extension can open a loopback workspace URL in a new tab. Pairing and all workspace requests stay on the bridge origin. The extension has no blanket host permissions. Sessions and provider credentials do not migrate between modes.
@@ -100,7 +99,7 @@ Native tools use secure mode, workspace-write sandboxing, strict environment iso
 
 ### Verification
 
-Run `zig build` and `node scripts/test-zpi-web-bridge.mjs` with Git installed. The fixture launches the real CLI in a temporary repository, verifies authentication and scoped file operations, and exercises allowed, denied, stopped and disconnected turns against a local model fixture. Verify the two browser modes separately. A browser-only test does not establish native Windows support.
+Run `zig build test` and `node test/test-zpi-web.mjs` in [`syuchua/zpi-plugins`](https://github.com/syuchua/zpi-plugins) with Git and a built `zpi` binary. The fixture launches the pure-Zig `zpi-web` binary against the real CLI in a temporary repository, verifies authentication, Plan/Compact/Stats endpoints, scoped file operations, extension export, and exercises allowed, denied, stopped and disconnected turns against a local model fixture. Verify the two browser modes separately. A browser-only test does not establish native Windows support.
 
 ## Rollout and release gates
 
