@@ -49,7 +49,7 @@ pub const InputAction = enum { stay_open, dismiss };
 /// Consume one dialog key, including the escape sequence that follows arrows
 /// and page keys. The caller owns redraw and dialog lifetime.
 pub fn handleInput(
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     queue: *InputQueue,
     cancel: ?agent.model.Cancel,
     key: u8,

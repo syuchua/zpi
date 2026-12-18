@@ -118,24 +118,13 @@ pub const Store = struct {
         if (std.fs.path.dirname(path)) |parent| {
             std.Io.Dir.cwd().createDirPath(io, parent) catch return;
         }
-        var rand: [8]u8 = undefined;
-        io.random(&rand);
-        const tmp_path = std.fmt.allocPrint(a, "{s}.{x}.tmp", .{ path, &rand }) catch return;
-        const fd = std.posix.openat(
-            std.Io.Dir.cwd().handle,
-            tmp_path,
-            .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true },
-            0o600,
-        ) catch return;
-        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-        var ok = false;
-        defer {
-            file.close(io);
-            if (!ok) std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-        }
-        file.writeStreamingAll(io, payload) catch return;
-        std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io) catch return;
-        ok = true;
+        var atomic = std.Io.Dir.cwd().createFileAtomic(io, path, .{
+            .permissions = @import("platform").filesystem.privatePermissions() catch return,
+            .replace = true,
+        }) catch return;
+        defer atomic.deinit(io);
+        atomic.file.writePositionalAll(io, payload, 0) catch return;
+        atomic.replace(io) catch return;
         self.dirty = false;
     }
 };

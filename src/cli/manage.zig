@@ -10,7 +10,7 @@
 //! - Writes `auth.json`, `models.json`, `models-cache.json`, `settings.json`, and `mcp.json`
 //!   atomically with `0600` owner-only permissions.
 const std = @import("std");
-const termios = @import("termios");
+const terminal = @import("platform").terminal;
 const sandbox = @import("sandbox");
 const config = @import("config");
 const catalog = @import("catalog");
@@ -1185,7 +1185,7 @@ fn runFirstRunOnboardingImpl(
     try writer.writeAll("  q) Cancel\n\nSelection [1-6/q]: ");
     try writer.flush();
 
-    const sel_raw = (try readOnboardingLine(a, io, input_file, false)) orelse return false;
+    const sel_raw = (try readOnboardingLine(a, io, input_file)) orelse return false;
     const sel = std.mem.trim(u8, sel_raw, " \t\r\n");
     if (sel.len == 0 or std.ascii.eqlIgnoreCase(sel, "q") or std.ascii.eqlIgnoreCase(sel, "quit")) return false;
 
@@ -1201,7 +1201,7 @@ fn runFirstRunOnboardingImpl(
     if (chosen.supports_oauth and !chosen.oauth_only) {
         try writer.print("Use [1] API key or [2] OAuth login for {s}? [1]: ", .{chosen.provider});
         try writer.flush();
-        const mode_raw = (try readOnboardingLine(a, io, input_file, false)) orelse return false;
+        const mode_raw = (try readOnboardingLine(a, io, input_file)) orelse return false;
         const mode = std.mem.trim(u8, mode_raw, " \t\r\n");
         if (std.mem.eql(u8, mode, "2") or std.ascii.eqlIgnoreCase(mode, "oauth")) use_oauth = true;
     }
@@ -1212,22 +1212,12 @@ fn runFirstRunOnboardingImpl(
     } else {
         // Disable terminal echo BEFORE printing the prompt so fast paste /
         // automated PTY input cannot echo the secret before tcsetattr runs.
-        var saved_termios: ?std.posix.termios = null;
-        if (input_file.isTty(io) catch false) {
-            if (termios.get(input_file.handle)) |orig| {
-                var no_echo = orig;
-                no_echo.lflag.ECHO = false;
-                termios.setNow(input_file.handle, no_echo) catch {};
-                saved_termios = orig;
-            } else |_| {}
-        }
-        defer if (saved_termios) |orig| {
-            termios.setNow(input_file.handle, orig) catch {};
-        };
+        const saved = if (try input_file.isTty(io)) try terminal.hideEcho(input_file.handle) else null;
+        defer if (saved) |mode| terminal.restore(input_file.handle, mode) catch {};
 
         try writer.print("Paste {s} API key (input hidden): ", .{chosen.provider});
         try writer.flush();
-        const secret_raw = (try readOnboardingLine(a, io, input_file, false)) orelse return false;
+        const secret_raw = (try readOnboardingLine(a, io, input_file)) orelse return false;
         try writer.writeByte('\n');
         const secret = std.mem.trim(u8, secret_raw, " \t\r\n");
         if (secret.len == 0) return false;
@@ -1257,20 +1247,7 @@ fn runFirstRunOnboardingImpl(
     return true;
 }
 
-fn readOnboardingLine(a: std.mem.Allocator, io: std.Io, file: std.Io.File, hide_echo: bool) !?[]u8 {
-    var saved_termios: ?std.posix.termios = null;
-    if (hide_echo and (file.isTty(io) catch false)) {
-        if (termios.get(file.handle)) |orig| {
-            var no_echo = orig;
-            no_echo.lflag.ECHO = false;
-            termios.setNow(file.handle, no_echo) catch {};
-            saved_termios = orig;
-        } else |_| {}
-    }
-    defer if (saved_termios) |orig| {
-        termios.setNow(file.handle, orig) catch {};
-    };
-
+fn readOnboardingLine(a: std.mem.Allocator, io: std.Io, file: std.Io.File) !?[]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var byte: [1]u8 = undefined;

@@ -1,5 +1,6 @@
 //! First-party plugin transport. The caller serializes requests and owns policy.
 const std = @import("std");
+const child_process = @import("platform").process;
 const agent = @import("agent");
 const sandbox = @import("sandbox");
 const security = @import("security");
@@ -64,13 +65,13 @@ pub const LazyConfig = struct {
 /// Fast PATH probe for `node` without spawning a subprocess.
 pub fn nodeAvailable(io: std.Io, env: *const std.process.Environ.Map) bool {
     const path_env = env.get("PATH") orelse return false;
-    var parts = std.mem.splitScalar(u8, path_env, ':');
+    var parts = std.mem.splitScalar(u8, path_env, std.fs.path.delimiter);
     var buf: [4096]u8 = undefined;
     while (parts.next()) |dir_entry| {
         if (dir_entry.len == 0) continue;
-        const candidate = std.fmt.bufPrint(&buf, "{s}/node", .{dir_entry}) catch continue;
+        const candidate = std.fmt.bufPrint(&buf, "{s}/node" ++ @import("builtin").target.exeFileExt(), .{dir_entry}) catch continue;
         const st = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch continue;
-        if (st.kind == .file and (st.permissions.toMode() & 0o111) != 0) return true;
+        if (@import("platform").filesystem.executableCandidate(candidate, st)) return true;
     }
     return false;
 }
@@ -129,7 +130,6 @@ pub const Worker = struct {
                 break :blk try sandbox.spawn(a, io, config, .{
                     .argv = &.{ node, host_script, "--worker", manifest.id },
                     .cwd = cwd,
-                    .pgid = 0,
                     .stdin = .pipe,
                     .stdout = .pipe,
                     // Discard raw diagnostics, without a pipe that could block the child.
@@ -139,11 +139,10 @@ pub const Worker = struct {
             },
             .executable => blk: {
                 const st = std.Io.Dir.cwd().statFile(io, manifest.entry, .{}) catch return error.InvalidPluginEntry;
-                if (st.kind != .file or (st.permissions.toMode() & 0o111) == 0) return error.InvalidPluginEntry;
+                if (!@import("platform").filesystem.executableCandidate(manifest.entry, st)) return error.InvalidPluginEntry;
                 break :blk try sandbox.spawn(a, io, config, .{
                     .argv = &.{ manifest.entry, "--worker", manifest.id },
                     .cwd = cwd,
-                    .pgid = 0,
                     .stdin = .pipe,
                     .stdout = .pipe,
                     .stderr = .ignore,
@@ -160,8 +159,7 @@ pub const Worker = struct {
         };
         errdefer self.deinit();
         for ([_]std.Io.File{ self.child.?.stdin.?, self.child.?.stdout.? }) |file| {
-            const flags: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
-            if (std.c.fcntl(file.handle, std.posix.F.SETFL, flags) < 0) return error.PluginProtocolFault;
+            child_process.nonblocking(file.handle) catch return error.PluginProtocolFault;
         }
         try self.handshake(manifest.id, cancel);
         return self;
@@ -433,8 +431,7 @@ pub const Worker = struct {
     fn checkIdle(self: *Worker) !void {
         if (self.pending.items.len != 0) return error.PluginProtocolFault;
         const child = self.child orelse return error.PluginUnavailable;
-        var fds = [_]std.posix.pollfd{.{ .fd = child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&fds, 0) != 0) return error.PluginProtocolFault;
+        if (try child_process.readable(child.stdout.?, 0)) return error.PluginProtocolFault;
     }
 
     fn drain(self: *Worker, id: u64, reason: []const u8, budget: *ProgressBudget) bool {
@@ -482,13 +479,12 @@ pub const Worker = struct {
         return std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
     }
 
-    fn awaitFd(self: *Worker, fd: std.posix.fd_t, events: i16, deadline: i64, cancel: ?agent.model.Cancel) !void {
+    fn awaitFd(self: *Worker, fd: std.Io.File.Handle, direction: child_process.Direction, deadline: i64, cancel: ?agent.model.Cancel) !void {
         while (true) {
             if (isCanceled(cancel)) return error.Canceled;
             const left = deadline - self.now();
             if (left <= 0) return error.PluginTimeout;
-            var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-            if (try std.posix.poll(&fds, @intCast(@min(left, 20))) != 0) return;
+            if (try child_process.waitPipe(fd, direction, @intCast(@min(left, 20)))) return;
         }
     }
 
@@ -496,16 +492,10 @@ pub const Worker = struct {
         const fd = (self.child orelse return error.PluginUnavailable).stdin.?.handle;
         var offset: usize = 0;
         while (offset < bytes.len) {
-            try self.awaitFd(fd, std.posix.POLL.OUT, deadline, cancel);
-            const n = std.c.write(fd, bytes[offset..].ptr, bytes.len - offset);
-            switch (std.posix.errno(n)) {
-                .SUCCESS => {
-                    if (n == 0) return error.PluginProtocolFault;
-                    offset += @intCast(n);
-                },
-                .AGAIN, .INTR => {},
-                else => return error.PluginProtocolFault,
-            }
+            try self.awaitFd(fd, .write, deadline, cancel);
+            const n = (child_process.writePipe(fd, bytes[offset..]) catch return error.PluginProtocolFault) orelse continue;
+            if (n == 0) return error.PluginProtocolFault;
+            offset += n;
         }
     }
 
@@ -523,17 +513,12 @@ pub const Worker = struct {
                 return parsed;
             }
             if (self.pending.items.len >= max_frame) return error.PluginProtocolFault;
-            try self.awaitFd(fd, std.posix.POLL.IN, deadline, cancel);
+            try self.awaitFd(fd, .read, deadline, cancel);
             var buf: [8192]u8 = undefined;
-            const n = std.c.read(fd, &buf, @min(buf.len, max_frame - self.pending.items.len));
-            switch (std.posix.errno(n)) {
-                .SUCCESS => {
-                    if (n == 0) return error.PluginProtocolFault;
-                    try self.pending.appendSlice(self.a, buf[0..@intCast(n)]);
-                },
-                .AGAIN, .INTR => {},
-                else => return error.PluginProtocolFault,
-            }
+            const slice = buf[0..@min(buf.len, max_frame - self.pending.items.len)];
+            const n = (child_process.readPipe(fd, slice) catch return error.PluginProtocolFault) orelse continue;
+            if (n == 0) return error.PluginProtocolFault;
+            try self.pending.appendSlice(self.a, slice[0..n]);
         }
     }
 
@@ -562,21 +547,10 @@ pub const Worker = struct {
         if (child.stdout) |file| file.close(self.io);
         child.stdin = null;
         child.stdout = null;
-        std.posix.kill(-pid, .KILL) catch {};
-        std.posix.kill(pid, .KILL) catch {};
-        const deadline = self.now() + 5000;
-        while (self.now() < deadline) {
-            const result = std.c.waitpid(pid, null, std.posix.W.NOHANG);
-            if (result == pid) {
-                child.id = null;
-                self.stopped_cleanly = true;
-                self.pending.clearRetainingCapacity();
-                return;
-            }
-            if (result < 0 and std.posix.errno(result) != .INTR) return error.PluginCleanupFailed;
-            self.io.sleep(.fromMilliseconds(10), .awake) catch {};
-        }
-        return error.PluginCleanupFailed;
+        child_process.killAndReap(self.io, pid, 5000) catch return error.PluginCleanupFailed;
+        child.id = null;
+        self.stopped_cleanly = true;
+        self.pending.clearRetainingCapacity();
     }
 };
 

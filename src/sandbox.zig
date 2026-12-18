@@ -10,6 +10,7 @@
 //! backend support fails closed (`error.SandboxUnavailable`).
 const builtin = @import("builtin");
 const std = @import("std");
+const child_process = @import("platform").process;
 
 pub const Mode = enum {
     off,
@@ -667,7 +668,6 @@ fn discoverExecutableRuntimeRoot(
 pub const SpawnRequest = struct {
     argv: []const []const u8,
     cwd: []const u8,
-    pgid: ?std.posix.pid_t = 0,
     stdin: std.process.SpawnOptions.StdIo = .ignore,
     stdout: std.process.SpawnOptions.StdIo = .pipe,
     stderr: std.process.SpawnOptions.StdIo = .ignore,
@@ -850,11 +850,10 @@ fn prepareCommand(
 pub fn spawn(gpa: std.mem.Allocator, io: std.Io, config: Config, req: SpawnRequest) !std.process.Child {
     var prepared = try prepareCommand(gpa, io, config, req.argv, req.cwd, req.extra_read_paths, req.extra_write_paths);
     defer prepared.deinit();
-    return std.process.spawn(io, .{
+    return child_process.spawnGroup(io, .{
         .argv = prepared.argv,
         .cwd = .{ .path = prepared.cwd },
         .environ_map = if (prepared.env) |*m| m else null,
-        .pgid = req.pgid,
         .stdin = req.stdin,
         .stdout = req.stdout,
         .stderr = req.stderr,

@@ -1,6 +1,7 @@
 //! Experimental client for the user-selected, version-pinned Node pi SDK host.
 //! This protocol is a Zpi JSONL boundary, not a pi protocol or security sandbox.
 const std = @import("std");
+const child_process = @import("platform").process;
 const model = @import("model");
 const sandbox_mod = @import("sandbox");
 
@@ -50,7 +51,6 @@ pub const Host = struct {
         const child = try sandbox_mod.spawn(a, io, config.sandbox, .{
             .argv = &.{ config.node_exe, config.host_script, config.sdk_directory },
             .cwd = config.cwd,
-            .pgid = 0,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .ignore,
@@ -63,7 +63,7 @@ pub const Host = struct {
         self.pending.deinit(self.allocator);
     }
     fn terminate(self: *Host) void {
-        if (self.child.id) |pid| std.posix.kill(-pid, .KILL) catch {};
+        if (self.child.id) |pid| child_process.stopGroup(pid, .kill);
         self.child.kill(self.io);
         self.closed = true;
     }

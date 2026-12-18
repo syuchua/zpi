@@ -445,15 +445,17 @@ fn resolveSearchExecutable(
     else
         "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
     for (candidates) |name| {
-        var it = std.mem.splitScalar(u8, path_env, ':');
+        const basename = try a.print("{s}{s}", .{ name, @import("builtin").target.exeFileExt() });
+        defer a.free(basename);
+        var it = std.mem.splitScalar(u8, path_env, std.fs.path.delimiter);
         while (it.next()) |dir| {
             if (dir.len == 0) continue;
-            const full = try std.fs.path.join(a, &.{ dir, name });
+            const full = try std.fs.path.join(a, &.{ dir, basename });
             const st = std.Io.Dir.cwd().statFile(io, full, .{}) catch {
                 a.free(full);
                 continue;
             };
-            if (st.kind == .file and (st.permissions.toMode() & 0o111) != 0) {
+            if (@import("platform").filesystem.executableCandidate(full, st)) {
                 return full;
             }
             a.free(full);

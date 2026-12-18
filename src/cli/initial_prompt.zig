@@ -20,9 +20,7 @@ pub fn buildImages(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]c
         defer if (std.mem.startsWith(u8, input, "~/")) a.free(expanded);
         const path = try std.fs.path.resolveAlloc(a, &.{ cwd, expanded });
         defer a.free(path);
-        const dir = std.Io.Dir.cwd();
-        const handle = try std.posix.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true }, 0);
-        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
+        const file = try @import("platform").filesystem.openInput(io, .cwd(), path);
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind != .file) return error.ImageNotRegularFile;

@@ -1,8 +1,13 @@
-//! Terminal capability helpers, raw-mode termios management, UTF-8/CJK/ANSI
-//! display width calculation, clipping, and escape/bracketed-paste input queue.
+//! UTF-8/CJK layout, clipping and buffered input. Native waits and modes
+//! belong to the platform terminal backend.
 const std = @import("std");
 const agent = @import("agent");
-const termios = @import("termios");
+const native = @import("platform").terminal;
+
+pub const Size = native.Size;
+pub const terminalSize = native.size;
+pub const enterRawMode = native.enterRawMode;
+pub const restore = native.restore;
 
 pub const InputQueue = struct {
     buf: [4096]u8 = undefined,
@@ -14,217 +19,59 @@ pub const InputQueue = struct {
         return self.start < self.end;
     }
 
-    pub fn readByteTimeout(self: *InputQueue, fd: std.posix.fd_t, cancel: ?agent.model.Cancel, timeout_ms: i32) !?u8 {
-        if (cancel) |token| {
-            if (token.isCanceled()) return error.Canceled;
-        }
-        if (self.start < self.end) {
-            const b = self.buf[self.start];
-            self.start += 1;
-            return b;
-        }
-        if (self.eof) return null;
-        var pollfds: [2]std.posix.pollfd = undefined;
-        var nfds: usize = 1;
-        pollfds[0] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-        if (cancel) |token| {
-            if (token.poll_fd) |cancel_fd| {
-                pollfds[1] = .{ .fd = cancel_fd, .events = std.posix.POLL.IN, .revents = 0 };
-                nfds = 2;
-            }
-        }
-        while (true) {
-            const ready = std.posix.poll(pollfds[0..nfds], timeout_ms) catch |err| switch (err) {
-                else => return err,
-            };
-            if (cancel) |token| {
-                if (token.isCanceled() or (nfds == 2 and (pollfds[1].revents & std.posix.POLL.IN) != 0)) {
-                    return error.Canceled;
-                }
-            }
-            if (ready == 0) return null;
-            if ((pollfds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                const n = std.posix.read(fd, &self.buf) catch |err| switch (err) {
-                    error.WouldBlock => {
-                        pollfds[0].revents = 0;
-                        if (nfds == 2) pollfds[1].revents = 0;
-                        continue;
-                    },
-                    else => return err,
-                };
-                if (n == 0) {
-                    self.eof = true;
-                    return null;
-                }
-                self.start = 1;
-                self.end = n;
-                return self.buf[0];
-            }
-            pollfds[0].revents = 0;
-            if (nfds == 2) pollfds[1].revents = 0;
-        }
+    pub fn readByteTimeout(self: *InputQueue, fd: std.Io.File.Handle, cancel: ?agent.model.Cancel, timeout_ms: i32) !?u8 {
+        return self.readByteWithCancelAndWake(fd, cancel, null, timeout_ms);
     }
 
-    pub fn readByte(self: *InputQueue, fd: std.posix.fd_t, cancel: ?agent.model.Cancel) !?u8 {
+    pub fn readByte(self: *InputQueue, fd: std.Io.File.Handle, cancel: ?agent.model.Cancel) !?u8 {
         return self.readByteTimeout(fd, cancel, -1);
+    }
+
+    pub fn readByteWithWake(self: *InputQueue, fd: std.Io.File.Handle, wake: agent.model.Cancel, timeout_ms: i32) !?u8 {
+        // After EOF the active turn can still wake us. Avoid spinning on a closed input.
+        if (self.eof and !self.hasBuffered() and !wake.isCanceled()) {
+            if (wake.poll_fd) |handle| _ = try native.wait(.{ .wake = handle }, timeout_ms);
+            return null;
+        }
+        return self.readByteWithCancelAndWake(fd, null, wake, timeout_ms);
     }
 
     pub fn readByteWithCancelAndWake(
         self: *InputQueue,
-        fd: std.posix.fd_t,
+        fd: std.Io.File.Handle,
         cancel: ?agent.model.Cancel,
         wake: ?agent.model.Cancel,
         timeout_ms: i32,
     ) !?u8 {
         if (cancel) |token| if (token.isCanceled()) return error.Canceled;
-        if (wake) |w| if (w.isCanceled()) return null;
-        if (self.start < self.end) {
-            const b = self.buf[self.start];
-            self.start += 1;
-            return b;
+        if (wake) |token| if (token.isCanceled()) return null;
+        if (self.hasBuffered()) {
+            defer self.start += 1;
+            return self.buf[self.start];
         }
         if (self.eof) return null;
 
-        var pollfds: [3]std.posix.pollfd = undefined;
-        var nfds: usize = 1;
-        pollfds[0] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-        var cancel_idx: ?usize = null;
-        if (cancel) |token| {
-            if (token.poll_fd) |cancel_fd| {
-                cancel_idx = nfds;
-                pollfds[nfds] = .{ .fd = cancel_fd, .events = std.posix.POLL.IN, .revents = 0 };
-                nfds += 1;
-            }
-        }
-        var wake_idx: ?usize = null;
-        if (wake) |w| {
-            if (w.poll_fd) |wake_fd| {
-                wake_idx = nfds;
-                pollfds[nfds] = .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 };
-                nfds += 1;
-            }
-        }
         while (true) {
-            const ready = std.posix.poll(pollfds[0..nfds], timeout_ms) catch |err| switch (err) {
-                else => return err,
-            };
-            if (cancel) |token| {
-                if (token.isCanceled() or (cancel_idx != null and (pollfds[cancel_idx.?].revents & std.posix.POLL.IN) != 0)) {
-                    return error.Canceled;
-                }
-            }
-            if (wake) |w| {
-                if (w.isCanceled() or (wake_idx != null and (pollfds[wake_idx.?].revents & std.posix.POLL.IN) != 0)) {
-                    return null;
-                }
-            }
-            if (ready == 0) return null;
-            if ((pollfds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                const n = std.posix.read(fd, &self.buf) catch |err| switch (err) {
-                    error.WouldBlock => {
-                        for (pollfds[0..nfds]) |*pfd| pfd.revents = 0;
-                        continue;
-                    },
-                    else => return err,
-                };
-                if (n == 0) {
-                    self.eof = true;
-                    return null;
-                }
-                self.start = 1;
-                self.end = n;
-                return self.buf[0];
-            }
-            for (pollfds[0..nfds]) |*pfd| pfd.revents = 0;
-        }
-    }
-
-    pub fn readByteWithWake(self: *InputQueue, fd: std.posix.fd_t, wake: agent.model.Cancel, timeout_ms: i32) !?u8 {
-        if (wake.isCanceled()) return null;
-        if (self.start < self.end) {
-            const b = self.buf[self.start];
-            self.start += 1;
-            return b;
-        }
-        if (self.eof) {
-            if (wake.poll_fd) |wake_fd| {
-                var fds = [_]std.posix.pollfd{.{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                _ = std.posix.poll(&fds, timeout_ms) catch {};
-            }
-            return null;
-        }
-        var pollfds: [2]std.posix.pollfd = undefined;
-        var nfds: usize = 1;
-        pollfds[0] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-        if (wake.poll_fd) |wake_fd| {
-            pollfds[1] = .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 };
-            nfds = 2;
-        }
-        while (true) {
-            const ready = std.posix.poll(pollfds[0..nfds], timeout_ms) catch |err| switch (err) {
-                else => return err,
-            };
-            if (wake.isCanceled() or (nfds == 2 and (pollfds[1].revents & std.posix.POLL.IN) != 0)) {
+            const ready = try native.wait(.{
+                .input = fd,
+                .cancel = if (cancel) |token| token.poll_fd else null,
+                .wake = if (wake) |token| token.poll_fd else null,
+            }, timeout_ms);
+            if (cancel) |token| if (token.isCanceled()) return error.Canceled;
+            if (ready == .cancel) return error.Canceled;
+            if (wake) |token| if (token.isCanceled()) return null;
+            if (ready != .input) return null;
+            const n = try native.read(fd, &self.buf) orelse continue;
+            if (n == 0) {
+                self.eof = true;
                 return null;
             }
-            if (ready == 0) return null;
-            if ((pollfds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                const n = std.posix.read(fd, &self.buf) catch |err| switch (err) {
-                    error.WouldBlock => {
-                        pollfds[0].revents = 0;
-                        if (nfds == 2) pollfds[1].revents = 0;
-                        continue;
-                    },
-                    else => return err,
-                };
-                if (n == 0) {
-                    self.eof = true;
-                    return null;
-                }
-                self.start = 1;
-                self.end = n;
-                return self.buf[0];
-            }
-            pollfds[0].revents = 0;
-            if (nfds == 2) pollfds[1].revents = 0;
+            self.start = 1;
+            self.end = n;
+            return self.buf[0];
         }
     }
 };
-
-pub const setTermiosNow = termios.setNow;
-
-fn getTermios(fd: std.posix.fd_t) !std.posix.termios {
-    return termios.get(fd);
-}
-
-pub fn enterRawMode(fd: std.posix.fd_t) !std.posix.termios {
-    const original = try getTermios(fd);
-    var raw = original;
-    raw.lflag.ICANON = false;
-    raw.lflag.ECHO = false;
-    raw.lflag.IEXTEN = false;
-    raw.iflag.ICRNL = false;
-    raw.iflag.IXON = false;
-    raw.cc[@backingInt(std.posix.V.MIN)] = 1;
-    raw.cc[@backingInt(std.posix.V.TIME)] = 0;
-    try setTermiosNow(fd, raw);
-    return original;
-}
-
-pub fn terminalSize(file: std.Io.File) std.posix.winsize {
-    const fallback: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
-    var ws: std.posix.winsize = undefined;
-    // Pass the writable pointer directly to libc's variadic ioctl.
-    while (true) switch (std.c.errno(std.c.ioctl(file.handle, @bitCast(@as(u32, std.posix.T.IOCGWINSZ)), &ws))) {
-        .SUCCESS => {
-            if (ws.col == 0) ws.col = fallback.col;
-            if (ws.row == 0) ws.row = fallback.row;
-            return ws;
-        },
-        .INTR => continue,
-        else => return fallback,
-    };
-}
 
 pub fn terminalColumns(file: std.Io.File) usize {
     return terminalSize(file).col;

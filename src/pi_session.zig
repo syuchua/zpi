@@ -1,5 +1,6 @@
 //! Bounded read-only conversion of a pi v3 active branch to a text transcript.
 const std = @import("std");
+const files = @import("platform").filesystem;
 const model = @import("model");
 const session = @import("session");
 const Value = std.json.Value;
@@ -27,8 +28,7 @@ pub fn convert(allocator: Allocator, io: std.Io, source: []const u8, destination
     const metadata = try dir.statFile(io, source, .{ .follow_symlinks = false });
     if (metadata.kind != .file) return error.PiSessionNotRegularFile;
     // A FIFO substituted between stat and open must not block the importer.
-    const handle = try std.posix.openat(dir.handle, source, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0);
-    const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
+    const file = try files.openNoFollow(io, dir, source, .read);
     defer file.close(io);
     const before = try file.stat(io);
     if (before.kind != .file or before.inode != metadata.inode or before.ctime.nanoseconds != metadata.ctime.nanoseconds)

@@ -15,6 +15,7 @@
 //!   `Source.skill`, passes through policy authorization, audit logging, and
 //!   executes via `sandbox_mod.spawn` with process-group timeout/cancel cleanup.
 const std = @import("std");
+const child_process = @import("platform").process;
 const agent = @import("agent");
 const model = @import("model");
 const sandbox_mod = @import("sandbox");
@@ -75,14 +76,13 @@ pub const Entry = struct {
         var child = try sandbox_mod.spawn(ctx.allocator, ctx.io, self.sandbox, .{
             .argv = argv,
             .cwd = run_cwd,
-            .pgid = 0,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .pipe,
             .extra_read_paths = &.{self.skill_dir},
         });
         errdefer {
-            if (child.id) |pid| std.posix.kill(-pid, .KILL) catch {};
+            if (child.id) |pid| child_process.stopGroup(pid, .kill);
             child.kill(ctx.io);
         }
 
@@ -169,7 +169,7 @@ pub const Entry = struct {
         const out = switch (try select.await()) {
             .done => |res| try res,
             .timer => |t| {
-                if (child.id) |pid| std.posix.kill(-pid, .KILL) catch {};
+                if (child.id) |pid| child_process.stopGroup(pid, .kill);
                 child.kill(ctx.io);
                 try t;
                 return .{
@@ -178,7 +178,7 @@ pub const Entry = struct {
                 };
             },
             .cancel => |c| {
-                if (child.id) |pid| std.posix.kill(-pid, .KILL) catch {};
+                if (child.id) |pid| child_process.stopGroup(pid, .kill);
                 child.kill(ctx.io);
                 try c;
                 return error.Canceled;

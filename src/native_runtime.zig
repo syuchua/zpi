@@ -71,6 +71,7 @@ pub const Module = struct {
     /// HostTable is callback-borrowed; plugins must copy any retained fields.
     pub fn open(path: []const u8) !Module {
         if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPluginPath;
+        if (comptime @import("builtin").os.tag == .windows) return error.NativePluginUnsupported;
         var library = try std.DynLib.open(path);
         errdefer library.close();
         const descriptor = library.lookup(Descriptor, "zpi_plugin_descriptor_v1") orelse return error.PluginMissingSymbol;
@@ -90,7 +91,7 @@ pub const Module = struct {
         if (self.closed) return;
         if (self.live_operations != 0 or self.live_outputs != 0) return error.PluginBusy;
         if (self.table.shutdown.?(self.instance) != 0) return error.PluginShutdownRejected;
-        self.library.close();
+        if (comptime @import("builtin").os.tag != .windows) self.library.close();
         self.instance = null;
         self.closed = true;
     }

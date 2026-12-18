@@ -737,21 +737,8 @@ pub fn validateUrlSsrf(io: std.Io, uri: std.Uri, allow_loopback: bool) !void {
 }
 
 pub fn verifyConnectedPeerSsrf(stream: std.Io.net.Stream, allow_loopback: bool) !void {
-    var storage: std.posix.sockaddr.storage = undefined;
-    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
-    std.posix.getpeername(stream.socket.handle, @ptrCast(&storage), &len) catch return error.SsrfBlocked;
-    switch (storage.family) {
-        std.posix.AF.INET => {
-            const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&storage));
-            const bytes: *const [4]u8 = @ptrCast(&in.addr);
-            if (!isAllowedIp4(bytes.*, allow_loopback)) return error.SsrfBlocked;
-        },
-        std.posix.AF.INET6 => {
-            const in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&storage));
-            if (!isAllowedIp6(in6.addr, allow_loopback)) return error.SsrfBlocked;
-        },
-        else => return error.SsrfBlocked,
-    }
+    const peer = @import("platform").network.connectedPeer(stream) catch return error.SsrfBlocked;
+    if (!isAllowedIp(peer, allow_loopback)) return error.SsrfBlocked;
 }
 
 fn trimBrackets(host: []const u8) []const u8 {

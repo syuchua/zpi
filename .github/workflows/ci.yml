@@ -176,6 +176,10 @@ jobs:
           node scripts/test-wasm-core.mjs
           rm -rf .zig-cache/tmp/*
 
+      - name: Cross-compile Windows CLI and platform probes
+        if: matrix.platform == 'linux-x64'
+        run: zig build platform-check -Dtarget=x86_64-windows-gnu -Ddebug --summary all
+
       - name: Run offline CLI, SDK and context-budget fixtures
         run: |
           if [ "$RUNNER_OS" = macOS ]; then extension=dylib; else extension=so; fi

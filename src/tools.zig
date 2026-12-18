@@ -1,6 +1,7 @@
 //! MVP tools use the process user's OS permissions. cwd is a default path,
 //! not a sandbox. Calls are serialized by the agent; no hidden approval UI.
 const std = @import("std");
+const child_process = @import("platform").process;
 const agent = @import("agent");
 const replacements = @import("replacements");
 const search = @import("search");
@@ -709,7 +710,7 @@ const BashAccumulator = struct {
             errdefer self.allocator.free(path);
             const file = std.Io.Dir.cwd().createFile(self.io, path, .{
                 .exclusive = true,
-                .permissions = .fromMode(0o600),
+                .permissions = try @import("platform").filesystem.privatePermissions(),
             }) catch |err| switch (err) {
                 error.PathAlreadyExists => {
                     self.allocator.free(path);
@@ -788,24 +789,16 @@ fn shellDrain(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8
     defer stream_buf.deinit(ctx.allocator);
     var emitted_bytes: usize = 0;
     const can_detach = rt != null and rt.?.bg_manager != null;
-    var poll_fds = [_]std.posix.pollfd{.{
-        .fd = stdout.handle,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
     while (true) {
         if (can_detach) {
             if (rt.?.detach_requested.swap(false, .acq_rel)) {
                 detached.* = true;
                 break;
             }
-            poll_fds[0].revents = 0;
-            const ready = std.posix.poll(&poll_fds, 50) catch 0;
-            if (ready == 0) {
+            if (!try child_process.readable(stdout, 50)) {
                 if (ctx.cancel) |c| if (c.isCanceled()) return error.Canceled;
                 continue;
             }
-            if ((poll_fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) == 0) continue;
         }
         var read_buf: [8192]u8 = undefined;
         const n = stdout.readStreaming(ctx.io, &.{&read_buf}) catch |err| switch (err) {
@@ -941,10 +934,12 @@ fn truncateTailText(a: std.mem.Allocator, acc: *const BashAccumulator) !struct {
 }
 
 fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, sb: sandbox_mod.Config, command: []const u8, timeout_seconds: usize) anyerror!agent.ToolResult {
+    const shell = try @import("platform").shell.Shell.native();
+    const invocation = try shell.command(ctx.allocator, command, "zpi-bash");
+    defer invocation.deinit(ctx.allocator);
     var child = try sandbox_mod.spawn(ctx.allocator, ctx.io, sb, .{
-        .argv = &.{ "/bin/sh", "-c", "exec /bin/sh -c \"$1\" 2>&1", "zpi-bash", command },
+        .argv = invocation.argv(),
         .cwd = ctx.cwd,
-        .pgid = 0,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -963,7 +958,7 @@ fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, 
     defer if (!completed) {
         // The direct child has not yet been reaped, so its PID and process-group
         // ID cannot be reused. Kill descendants before reaping it.
-        std.posix.kill(-pid, .KILL) catch {};
+        child_process.stopGroup(pid, .kill);
         child.kill(ctx.io);
     };
     // Drain before waiting so a child blocked on a full pipe can make progress.

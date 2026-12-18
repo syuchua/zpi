@@ -20,7 +20,7 @@ pub const auth_provider_choices = [_]struct { id: []const u8, summary: []const u
 
 pub fn selectTree(
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     submit: anytype,
@@ -88,7 +88,7 @@ pub fn selectTree(
 pub fn selectAuthProvider(
     allocator: std.mem.Allocator,
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     cancel: ?agent.model.Cancel,
@@ -132,7 +132,7 @@ pub fn selectAuthProvider(
 pub fn selectModel(
     allocator: std.mem.Allocator,
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     cancel: ?agent.model.Cancel,
@@ -184,7 +184,7 @@ pub fn selectModel(
 pub fn selectSession(
     allocator: std.mem.Allocator,
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     cancel: ?agent.model.Cancel,

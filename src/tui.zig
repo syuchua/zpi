@@ -628,9 +628,9 @@ fn renderChangelogBlock(
     return lines;
 }
 
-fn runLocalCommand(io: std.Io, input_fd: std.posix.fd_t, queue: *InputQueue, submit: Submit, allocator: std.mem.Allocator, plugin_name: ?[]const u8, command: []const u8) !agent.ToolResult {
+fn runLocalCommand(io: std.Io, input_fd: std.Io.File.Handle, queue: *InputQueue, submit: Submit, allocator: std.mem.Allocator, plugin_name: ?[]const u8, command: []const u8) !agent.ToolResult {
     const original = try enterRawMode(input_fd);
-    defer terminal.setTermiosNow(input_fd, original) catch {};
+    defer terminal.restore(input_fd, original) catch {};
     var done = try agent.model.Interrupt.init();
     defer done.deinit(io);
     const Worker = struct {
@@ -940,6 +940,9 @@ pub fn run(io: std.Io, options: Submit) !void {
             const tty_check = detectInteractiveTtyShell(command);
             const is_secure = if (submit.status_info) |gi| gi(submit.context).secure_mode else false;
             if (tty_check.interactive and !is_secure) {
+                const shell = try @import("platform").shell.Shell.native();
+                const invocation = try shell.command(submit.allocator, tty_check.exec_cmd, null);
+                defer invocation.deinit(submit.allocator);
                 var shell_prompt: std.ArrayList(u8) = .empty;
                 defer shell_prompt.deinit(submit.allocator);
                 try shell_prompt.appendSlice(submit.allocator, if (excluded) "!! " else "! ");
@@ -963,7 +966,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 var exit_code: ?u32 = null;
                 var spawn_failed = false;
                 if (std.process.spawn(io, .{
-                    .argv = &.{ "/bin/sh", "-c", tty_check.exec_cmd },
+                    .argv = invocation.argv(),
                     .cwd = if (submit.cwd) |c| .{ .path = c } else .inherit,
                     .stdin = .inherit,
                     .stdout = .inherit,
@@ -1000,7 +1003,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                     output.writeStreamingAll(io, pause_msg) catch {};
                     var line_byte: [1]u8 = undefined;
                     while (true) {
-                        const n = std.posix.read(input.handle, &line_byte) catch break;
+                        const n = input.readStreaming(io, &.{&line_byte}) catch break;
                         if (n == 0 or line_byte[0] == '\n' or line_byte[0] == '\r') break;
                     }
                     try output.writeStreamingAll(io, "\x1b[?1049h");
@@ -1862,7 +1865,7 @@ pub fn run(io: std.Io, options: Submit) !void {
 
 fn selectTree(
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     submit: Submit,
@@ -1910,7 +1913,7 @@ fn handleSearchKey(
     state: *components.search.SearchState,
     view: *ConversationView,
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     submit: Submit,
@@ -2218,7 +2221,7 @@ fn collectBgNotifications(
 fn readPromptLine(
     allocator: std.mem.Allocator,
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     history: *const History,
@@ -2237,7 +2240,7 @@ fn readPromptLine(
         if (token.isCanceled()) return error.Canceled;
     }
     const orig_term = try enterRawMode(input_fd);
-    defer terminal.setTermiosNow(input_fd, orig_term) catch {};
+    defer terminal.restore(input_fd, orig_term) catch {};
 
     defer output.writeStreamingAll(io, if (submit.fullscreen) mouse.disable ++ "\x1b[?2004l" else "\x1b[?2004l") catch {};
     try output.writeStreamingAll(io, if (submit.fullscreen) "\x1b[?2004h" ++ mouse.enable else "\x1b[?2004h");
@@ -3010,7 +3013,7 @@ test "clicking a fullscreen prompt positions the caret in the painted row" {
     var editor = EditorState{ .allocator = a };
     defer editor.deinit();
     try editor.insertSlice("abc界\nnext");
-    const size: std.posix.winsize = .{ .row = 24, .col = 7, .xpixel = 0, .ypixel = 0 };
+    const size: terminal.Size = .{ .row = 24, .col = 7 };
     const prompt_layout = @import("tui/prompt_layout.zig");
     var layout = try prompt_layout.build(a, editor.buf.items, editor.cursor, size.col - 1);
     defer layout.deinit(a);
@@ -4198,7 +4201,7 @@ fn runBusyCommand(submit: Submit, screen: *LiveScreen, text: []const u8) !bool {
 
 fn runTurnWithLiveEditor(
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     history: *History,
@@ -4216,7 +4219,7 @@ fn runTurnWithLiveEditor(
     painter: ?*renderer.FullscreenRenderer,
 ) !void {
     const orig_term = try enterRawMode(input_fd);
-    defer terminal.setTermiosNow(input_fd, orig_term) catch {};
+    defer terminal.restore(input_fd, orig_term) catch {};
 
     if (painter) |p| p.invalidate();
     defer output.writeStreamingAll(io, if (submit.fullscreen) mouse.disable ++ "\x1b[?2004l" else "\x1b[?2004l") catch {};

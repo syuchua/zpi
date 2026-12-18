@@ -1,6 +1,7 @@
 //! Persistent user approval rules (`<agent-dir>/approval-rules.json`, mode 0600)
 //! extracted from `harness.zig` to keep security rule I/O isolated and unit-testable.
 const std = @import("std");
+const files = @import("platform").filesystem;
 const zpi = @import("zpi");
 
 pub fn userApprovalRulesPath(a: std.mem.Allocator, host_cwd: []const u8, env: *const std.process.Environ.Map) !?[]u8 {
@@ -18,8 +19,7 @@ pub fn userApprovalRulesPath(a: std.mem.Allocator, host_cwd: []const u8, env: *c
 pub fn loadUserApprovalRules(a: std.mem.Allocator, io: std.Io, host_cwd: []const u8, env: *const std.process.Environ.Map) ![]zpi.security.Grant {
     const path = (try userApprovalRulesPath(a, host_cwd, env)) orelse return &.{};
     defer a.free(path);
-    const fd = std.posix.openat(std.Io.Dir.cwd().handle, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch return &.{};
-    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    const file = files.openNoFollow(io, std.Io.Dir.cwd(), path, .read) catch return &.{};
     defer file.close(io);
     const stat = file.stat(io) catch return &.{};
     if (!zpi.audit.isPrivateFile(file, stat) or stat.size > zpi.security.max_policy_bytes) return &.{};
@@ -64,9 +64,9 @@ pub fn saveUserApprovalRule(
     if (!dup and existing.items.len < 256) try existing.append(gpa, new_grant);
     const json_bytes = try zpi.security.serializePolicy(gpa, existing.items);
     defer gpa.free(json_bytes);
-    const fd = try std.posix.openat(std.Io.Dir.cwd().handle, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
-    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-    defer file.close(io);
-    file.setPermissions(io, .fromMode(0o600)) catch {};
-    try file.writeStreamingAll(io, json_bytes);
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .permissions = try files.privatePermissions(), .replace = true });
+    defer atomic.deinit(io);
+    try atomic.file.writePositionalAll(io, json_bytes, 0);
+    try atomic.file.sync(io);
+    try atomic.replace(io);
 }

@@ -32,6 +32,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const platform = b.addModule("platform", .{
+        .root_source_file = b.path("src/platform/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const model = b.addModule("model", .{
         .root_source_file = b.path("src/model.zig"),
         .target = target,
@@ -185,13 +191,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "sse", .module = sse }, .{ .name = "model", .module = model }, .{ .name = "http_headers", .module = http_headers }, .{ .name = "http_transport", .module = http_transport }, .{ .name = "context_budget", .module = context_budget } },
     });
-    const termios = b.createModule(.{ .root_source_file = b.path("src/termios.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    const termios_tests = b.addTest(.{ .name = "termios-tests", .root_module = termios });
+    const platform_tests = b.addTest(.{ .name = "platform-tests", .root_module = platform });
     const tui = b.addModule("tui", .{
         .root_source_file = b.path("src/tui.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "termios", .module = termios } },
+        .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "platform", .module = platform } },
     });
     const clipboard = b.createModule(.{
         .root_source_file = b.path("src/clipboard.zig"),
@@ -323,7 +328,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "termios", .module = termios },
+            .{ .name = "platform", .module = platform },
             .{ .name = "sandbox", .module = sandbox },
             .{ .name = "config", .module = config },
             .{ .name = "catalog", .module = catalog },
@@ -374,6 +379,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "session", .module = session } },
     });
+    for ([_]*std.Build.Module{ model, sandbox, session, pi_session, audit, harness, tools, bg_tasks, plugin_manifest, mcp, mcp_config, web_fetch, search, clipboard, code_mode, extensions, skill_tools, plugins }) |mod|
+        mod.addImport("platform", platform);
     const acp = b.createModule(.{
         .root_source_file = b.path("src/acp.zig"),
         .target = target,
@@ -397,7 +404,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "doctor", .module = doctor },
             .{ .name = "mcp_config", .module = mcp_config },
             .{ .name = "manage", .module = manage },
-            .{ .name = "termios", .module = termios },
+            .{ .name = "platform", .module = platform },
             .{ .name = "context_files", .module = context_files },
             .{ .name = "error_hint", .module = error_hint },
             .{ .name = "acp", .module = acp },
@@ -411,7 +418,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "doctor", .module = doctor },
             .{ .name = "mcp_config", .module = mcp_config },
             .{ .name = "manage", .module = manage },
-            .{ .name = "termios", .module = termios },
+            .{ .name = "platform", .module = platform },
             .{ .name = "context_files", .module = context_files },
             .{ .name = "error_hint", .module = error_hint },
             .{ .name = "acp", .module = acp },
@@ -751,7 +758,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(oauth_tests).step);
     test_step.dependOn(&b.addRunArtifact(skill_tools_tests).step);
     test_step.dependOn(&b.addRunArtifact(manage_tests).step);
-    test_step.dependOn(&b.addRunArtifact(termios_tests).step);
+    test_step.dependOn(&b.addRunArtifact(platform_tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "schema-tests", .root_module = schema_mod })).step);
     test_step.dependOn(&b.addRunArtifact(agent_tests).step);
     test_step.dependOn(&b.addRunArtifact(tool_tests).step);
@@ -793,6 +800,15 @@ pub fn build(b: *std.Build) void {
     });
     const wasm_core_tests = b.addTest(.{ .name = "wasm-core-tests", .root_module = wasm_core_native });
     test_step.dependOn(&b.addRunArtifact(wasm_core_tests).step);
+
+    // Cross-compile the CLI and probes without requiring a target emulator.
+    const platform_check = b.step("platform-check", "Compile the CLI and platform probes without running them");
+    platform_check.dependOn(&exe.step);
+    const platform_test = b.step("test-platform", "Run native platform and core probes");
+    for ([_]*std.Build.Step.Compile{ platform_tests, model_tests, wasm_core_tests, http_transport_tests, openai_tests, tui_tests }) |probe| {
+        platform_check.dependOn(&probe.step);
+        platform_test.dependOn(&b.addRunArtifact(probe).step);
+    }
 
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
     const wasm_optimize = b.option(std.builtin.Optimize, "wasm-optimize", "Optimize mode for zpi-core.wasm (default: small)") orelse .small;
@@ -944,7 +960,7 @@ pub fn build(b: *std.Build) void {
     test_binaries.dependOn(&b.addInstallArtifact(oauth_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(skill_tools_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(manage_tests, .{}).step);
-    test_binaries.dependOn(&b.addInstallArtifact(termios_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(platform_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(agent_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(tool_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(session_tests, .{}).step);

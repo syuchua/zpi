@@ -1,6 +1,7 @@
 //! Read-only discovery for --continue. The selected session is opened normally
 //! after discovery; a corrupt or locked newest file must fail closed.
 const std = @import("std");
+const files = @import("platform").filesystem;
 const max_entries = 10000;
 const header_limit = 64 * 1024;
 
@@ -87,16 +88,10 @@ pub fn newest(a: std.mem.Allocator, io: std.Io, directory: []const u8, cwd: []co
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
         // An entry may change between iteration and open. Opening a FIFO in
         // nonblocking mode lets the handle check below reject it promptly.
-        const handle = std.posix.openat(dir.handle, entry.name, .{
-            .ACCMODE = .RDONLY,
-            .CLOEXEC = true,
-            .NOFOLLOW = true,
-            .NONBLOCK = true,
-        }, 0) catch |err| switch (err) {
+        const file = files.openNoFollow(io, dir, entry.name, .read) catch |err| switch (err) {
             error.FileNotFound, error.SymLinkLoop => continue,
             else => return err,
         };
-        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind != .file) continue;
@@ -169,16 +164,10 @@ pub fn list(a: std.mem.Allocator, io: std.Io, directory: []const u8, cwd: []cons
         count += 1;
         if (count > max_entries) return error.TooManySessionFiles;
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
-        const handle = std.posix.openat(dir.handle, entry.name, .{
-            .ACCMODE = .RDONLY,
-            .CLOEXEC = true,
-            .NOFOLLOW = true,
-            .NONBLOCK = true,
-        }, 0) catch |err| switch (err) {
+        const file = files.openNoFollow(io, dir, entry.name, .read) catch |err| switch (err) {
             error.FileNotFound, error.SymLinkLoop => continue,
             else => return err,
         };
-        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind != .file) continue;

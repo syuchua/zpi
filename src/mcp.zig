@@ -2,6 +2,7 @@
 //! and Legacy HTTP+SSE (2024-11-05) transports.
 //! One in-flight request at a time; bounded framing; SSRF validation on remote URLs.
 const std = @import("std");
+const child_process = @import("platform").process;
 const model = @import("model");
 const sse = @import("sse");
 const http_headers = @import("http_headers");
@@ -377,7 +378,6 @@ pub const Client = struct {
         const child = try sandbox_mod.spawn(a, io, config.sandbox, .{
             .argv = config.argv,
             .cwd = config.cwd,
-            .pgid = 0,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .ignore,
@@ -474,7 +474,7 @@ pub const Client = struct {
     fn terminate(self: *Client) void {
         switch (self.transport) {
             .stdio => {
-                if (self.child.id) |pid| std.posix.kill(-pid, .KILL) catch {};
+                if (self.child.id) |pid| child_process.stopGroup(pid, .kill);
                 self.child.kill(self.io);
             },
             .http => {

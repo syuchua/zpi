@@ -33,7 +33,7 @@ pub const ConversationView = struct {
     jump_latest_row: usize = 0,
     pinned_hit_row: ?usize = null,
     pinned_header_rows: usize = 0,
-    frame_size: std.posix.winsize = std.mem.zeroes(std.posix.winsize),
+    frame_size: terminal.Size = std.mem.zeroes(terminal.Size),
     first: usize = 0,
     pinned_users: std.Deque(PinnedUser) = .empty,
     // Absolute row of every user message in the ring, oldest first.
@@ -282,7 +282,7 @@ pub const ConversationView = struct {
         self.mouse_gesture = null;
         self.copy_notice_until_ms = null;
         self.notice_len = 0;
-        self.frame_size = std.mem.zeroes(std.posix.winsize);
+        self.frame_size = std.mem.zeroes(terminal.Size);
         self.popup_rows = 0;
         self.jump_latest_row = 0;
         self.pinned_hit_row = null;

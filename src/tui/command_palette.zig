@@ -16,7 +16,7 @@ pub const MenuItem = struct {
 pub fn selectMenu(
     allocator: std.mem.Allocator,
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     cancel: ?agent.model.Cancel,
@@ -31,7 +31,7 @@ pub fn selectMenu(
 pub fn selectMenuActive(
     allocator: std.mem.Allocator,
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     cancel: ?agent.model.Cancel,
@@ -197,7 +197,7 @@ pub const SecurityAction = union(enum) {
 pub fn chooseSecurityAction(
     allocator: std.mem.Allocator,
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     cancel: ?agent.model.Cancel,
@@ -223,7 +223,7 @@ pub fn chooseSecurityAction(
 pub fn chooseSandboxAction(
     allocator: std.mem.Allocator,
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *InputQueue,
     cancel: ?agent.model.Cancel,

@@ -133,15 +133,15 @@ const help =
 var active_interrupt: ?*zpi.model.Interrupt = null;
 var shutdown_requested = std.atomic.Value(bool).init(false);
 
-fn handleSigint(_: std.posix.SIG) callconv(.c) void {
+fn handleSigint() void {
     if (@atomicLoad(?*zpi.model.Interrupt, &active_interrupt, .acquire)) |interrupt| {
         interrupt.trigger();
     }
 }
 
-fn handleSigterm(_: std.posix.SIG) callconv(.c) void {
+fn handleSigterm() void {
     shutdown_requested.store(true, .release);
-    handleSigint(.INT);
+    handleSigint();
 }
 
 pub fn main(init: std.process.Init) void {
@@ -208,7 +208,8 @@ fn runManageSubcommand(init: std.process.Init, a: std.mem.Allocator, sub: args_m
 const doctor_help = sessions_cli.doctor_help;
 
 fn verbose_probe(init: std.process.Init) bool {
-    var it = init.minimal.args.iterate();
+    var it = init.minimal.args.iterateAllocator(init.gpa) catch return false;
+    defer it.deinit();
     while (it.next()) |arg| if (std.mem.eql(u8, arg, "--verbose")) return true;
     return false;
 }
@@ -403,44 +404,27 @@ fn run(init: std.process.Init) !void {
     const effective_plugin_paths = merged_plugins.items;
 
     var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp or effective_plugin_paths.len > 0 or options.extensions.items.len > 0) try zpi.model.Interrupt.init() else null;
-    var old_sigint: ?std.posix.Sigaction = null;
-    var old_sigterm: ?std.posix.Sigaction = null;
-    var old_sigpipe: ?std.posix.Sigaction = null;
+    const Handlers = @import("platform").signals.Handlers(handleSigint, handleSigterm);
+    const handle_shutdown = effective_plugin_paths.len > 0;
+    var handlers: ?Handlers = null;
     defer {
-        if (old_sigpipe) |*old| std.posix.sigaction(.PIPE, old, null);
-        if (old_sigterm) |*old| std.posix.sigaction(.TERM, old, null);
-        if (old_sigint) |*old| {
-            std.posix.sigaction(.INT, old, null);
+        if (handlers) |*saved| saved.restore();
+        if (interrupt) |*int| {
             @atomicStore(?*zpi.model.Interrupt, &active_interrupt, null, .release);
+            int.deinit(init.io);
         }
-        if (interrupt) |*int| int.deinit(init.io);
     }
     if (interrupt) |*int| {
+        if (handle_shutdown) shutdown_requested.store(false, .release);
         @atomicStore(?*zpi.model.Interrupt, &active_interrupt, int, .release);
-        var old: std.posix.Sigaction = undefined;
-        const act: std.posix.Sigaction = .{
-            .handler = .{ .handler = handleSigint },
-            .mask = std.posix.sigemptyset(),
-            .flags = std.posix.SA.RESTART,
-        };
-        std.posix.sigaction(.INT, &act, &old);
-        old_sigint = old;
-        if (effective_plugin_paths.len > 0 or options.extensions.items.len > 0) {
-            if (effective_plugin_paths.len > 0) {
-                shutdown_requested.store(false, .release);
-                var old_term: std.posix.Sigaction = undefined;
-                std.posix.sigaction(.TERM, &.{ .handler = .{ .handler = handleSigterm }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART }, &old_term);
-                old_sigterm = old_term;
-            }
-            // A worker or extension host can exit between poll and write. Handle EPIPE in the transport.
-            var old_pipe: std.posix.Sigaction = undefined;
-            std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, &old_pipe);
-            old_sigpipe = old_pipe;
-        }
+        handlers = try Handlers.install(.{
+            .shutdown = handle_shutdown,
+            .ignore_broken_pipe = handle_shutdown or options.extensions.items.len > 0,
+        });
     }
     const cancel_token: ?zpi.model.Cancel = if (interrupt) |*int| blk: {
         var token = int.cancel();
-        if (old_sigterm != null) token.shutdown = &shutdown_requested;
+        if (handle_shutdown) token.shutdown = &shutdown_requested;
         break :blk token;
     } else null;
 
@@ -1258,7 +1242,7 @@ const CliAdapter = struct {
         const clipboard = try h.authorizeWithoutPrompt(.{ .capability = .clipboard_read, .source = .system }, process.event_id);
         if (!clipboard.result.allowed()) return error.CapabilityDenied;
         const image = @import("clipboard_image").paste(self.io, self.allocator, h.environ, h.settings.image_paste_max_bytes) catch |err| {
-            const outcome: zpi.security.Outcome = switch (err) {
+            const outcome: zpi.security.Outcome = switch (@as(anyerror, err)) {
                 error.ClipboardImageTimeout => .unknown,
                 error.Canceled => .cancelled,
                 else => .failed,

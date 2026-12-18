@@ -1,6 +1,7 @@
 //! Shell hook execution, session Markdown export, full history summary, and
 //! git diff helpers extracted from `harness.zig`.
 const std = @import("std");
+const child_process = @import("platform").process;
 const zpi = @import("zpi");
 
 pub const HookExecResult = struct {
@@ -28,10 +29,12 @@ pub fn runSandboxedShell(
     stdin_payload: []const u8,
     max_output_bytes: usize,
 ) !HookExecResult {
+    const shell = try @import("platform").shell.Shell.native();
+    const invocation = try shell.command(allocator, command, "zpi-hook");
+    defer invocation.deinit(allocator);
     var child = try zpi.sandbox.spawn(allocator, io, sandbox, .{
-        .argv = &.{ "/bin/sh", "-c", "exec /bin/sh -c \"$1\" 2>&1", "zpi-hook", command },
+        .argv = invocation.argv(),
         .cwd = cwd,
-        .pgid = 0,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -39,7 +42,7 @@ pub fn runSandboxedShell(
     const pid = child.id orelse return error.ChildAlreadyTerminated;
     var completed = false;
     defer if (!completed) {
-        std.posix.kill(-pid, .KILL) catch {};
+        child_process.stopGroup(pid, .kill);
         child.kill(io);
     };
     if (child.stdin) |stdin_file| {

@@ -1,5 +1,6 @@
 //! Fullscreen mouse interaction with the prompt, transcript, and task drawer.
 const std = @import("std");
+const terminal = @import("terminal.zig");
 const conversation_view = @import("components/conversation_view.zig");
 const text_selection = @import("text_selection.zig");
 const ConversationView = conversation_view.ConversationView;
@@ -9,12 +10,12 @@ const mouse = @import("mouse.zig");
 
 pub const TranscriptMouse = union(enum) { other, handled, copy: []u8 };
 
-pub fn mouseMatchesFrame(view: *const ConversationView, current: std.posix.winsize, event: mouse.Event) bool {
+pub fn mouseMatchesFrame(view: *const ConversationView, current: terminal.Size, event: mouse.Event) bool {
     return current.row == view.frame_size.row and current.col == view.frame_size.col and
         event.row <= current.row and event.col <= current.col;
 }
 
-pub fn placePromptCursor(editor: *EditorState, view: *ConversationView, size: std.posix.winsize, event: mouse.Event) !bool {
+pub fn placePromptCursor(editor: *EditorState, view: *ConversationView, size: terminal.Size, event: mouse.Event) !bool {
     if (event.kind != .left or !mouseMatchesFrame(view, size, event)) return false;
     const row = view.prompt_frame.rowAt(event.row) orelse return false;
     const width = @as(usize, size.col) -| 1;
@@ -29,7 +30,7 @@ pub fn placePromptCursor(editor: *EditorState, view: *ConversationView, size: st
     return true;
 }
 
-pub fn handleDrawerMouse(view: *ConversationView, painter: *const FullscreenRenderer, size: std.posix.winsize, event: mouse.Event) bool {
+pub fn handleDrawerMouse(view: *ConversationView, painter: *const FullscreenRenderer, size: terminal.Size, event: mouse.Event) bool {
     if (painter.needsFullPaint() or !mouseMatchesFrame(view, size, event)) {
         view.tasks.drag_bottom = null;
         return false;
@@ -44,7 +45,7 @@ pub fn handleDrawerMouse(view: *ConversationView, painter: *const FullscreenRend
 pub fn handleTranscriptMouse(
     view: *ConversationView,
     painter: *FullscreenRenderer,
-    size: std.posix.winsize,
+    size: terminal.Size,
     event: mouse.Event,
     allocator: std.mem.Allocator,
 ) !TranscriptMouse {
@@ -122,9 +123,9 @@ pub fn navigateWithMouse(view: *ConversationView, event: mouse.Event) bool {
 test "mouse hit testing rejects stale terminal frames and out-of-bounds events" {
     var view = ConversationView.init(std.testing.allocator);
     defer view.deinit();
-    view.frame_size = .{ .row = 30, .col = 90, .xpixel = 0, .ypixel = 0 };
+    view.frame_size = .{ .row = 30, .col = 90 };
     const inside: mouse.Event = .{ .kind = .left, .row = 30, .col = 90 };
     try std.testing.expect(mouseMatchesFrame(&view, view.frame_size, inside));
     try std.testing.expect(!mouseMatchesFrame(&view, view.frame_size, .{ .kind = .left, .row = 31, .col = 90 }));
-    try std.testing.expect(!mouseMatchesFrame(&view, .{ .row = 30, .col = 89, .xpixel = 0, .ypixel = 0 }, inside));
+    try std.testing.expect(!mouseMatchesFrame(&view, .{ .row = 30, .col = 89 }, inside));
 }

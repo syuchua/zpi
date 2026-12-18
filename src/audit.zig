@@ -1,21 +1,9 @@
 //! Redacted, explicitly configured JSONL audit sink.
 const std = @import("std");
-const builtin = @import("builtin");
+const files = @import("platform").filesystem;
 const security = @import("security");
 
-pub fn isPrivateFile(file: std.Io.File, stat: std.Io.File.Stat) bool {
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return false;
-    if (comptime builtin.os.tag == .linux) {
-        var metadata: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(file.handle, "", std.os.linux.AT.EMPTY_PATH, .{ .UID = true }, &metadata);
-        return rc == 0 and metadata.mask.UID and metadata.uid == std.os.linux.geteuid();
-    }
-    if (comptime builtin.os.tag == .macos or builtin.os.tag.isBSD()) {
-        var metadata: std.c.Stat = undefined;
-        return std.c.fstat(file.handle, &metadata) == 0 and metadata.uid == std.c.geteuid();
-    }
-    return false;
-}
+pub const isPrivateFile = files.isPrivateFile;
 
 pub fn formatTimestamp(a: std.mem.Allocator, unix_seconds: u64) ![]u8 {
     if (unix_seconds > 253_402_300_799) return error.InvalidAuditTime;
@@ -80,14 +68,7 @@ pub const Sink = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) !Sink {
         if (path == null) return .{ .allocator = allocator, .io = io };
         if (path.?.len == 0 or !std.unicode.utf8ValidateSlice(path.?) or std.mem.indexOfScalar(u8, path.?, 0) != null) return error.InvalidAuditPath;
-        const handle = try std.posix.openat(std.Io.Dir.cwd().handle, path.?, .{
-            .ACCMODE = .RDWR,
-            .CREAT = true,
-            .CLOEXEC = true,
-            .NOFOLLOW = true,
-            .NONBLOCK = true,
-        }, 0o600);
-        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
+        const file = try files.openNoFollow(io, .cwd(), path.?, .audit);
         errdefer file.close(io);
         const stat = try file.stat(io);
         if (!isPrivateFile(file, stat)) return error.InvalidAuditFile;

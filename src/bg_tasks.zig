@@ -1,8 +1,8 @@
 //! Native background task manager and tools (`bg_run`, `bg_status`, `bg_logs`, `bg_kill`).
 //! Persists logs and metadata under `<cwd>/.pi/tasks/<run-dir>/`, manages child process
 //! groups cleanly, and delivers completion notifications via a registered wake interrupt.
-const builtin = @import("builtin");
 const std = @import("std");
+const child_process = @import("platform").process;
 const agent = @import("agent");
 const model = @import("model");
 const sandbox_mod = @import("sandbox");
@@ -48,7 +48,8 @@ pub const Task = struct {
     output_path: []u8,
     meta_path: []u8,
     status: Status = .running,
-    pid: std.posix.pid_t = 0,
+    pid: u32,
+    group: child_process.Id,
     exit_code: ?i32 = null,
     signal: ?u32 = null,
     started_ms: i64,
@@ -121,9 +122,7 @@ pub const Manager = struct {
         for (self.tasks.items) |task| {
             if (task.status == .running) {
                 task.kill_requested.store(true, .release);
-                if (task.pid > 0) {
-                    std.posix.kill(-task.pid, .KILL) catch {};
-                }
+                child_process.stopGroup(task.group, .kill);
             }
             if (task.thread) |th| {
                 handles.append(alloc, th) catch {};
@@ -188,7 +187,7 @@ pub const Manager = struct {
         if (self.run_dir) |d| return d;
         var rand_bytes: [4]u8 = undefined;
         self.io.random(&rand_bytes);
-        const pid: u32 = @intCast(if (builtin.os.tag == .linux) std.os.linux.getpid() else std.c.getpid());
+        const pid: u32 = child_process.currentPid();
         const dir = try std.fmt.allocPrint(self.allocator, "{s}/.pi/tasks/zpi-{d}-{x}", .{
             std.mem.trimEnd(u8, self.cwd, "/"),
             pid,
@@ -232,7 +231,7 @@ pub const Manager = struct {
 
         const out_file = try std.Io.Dir.cwd().createFile(self.io, output_path, .{
             .exclusive = true,
-            .permissions = .fromMode(0o600),
+            .permissions = try @import("platform").filesystem.privatePermissions(),
         });
         errdefer {
             out_file.close(self.io);
@@ -246,10 +245,12 @@ pub const Manager = struct {
         const owned_desc = if (description) |d| try self.allocator.dupe(u8, d) else null;
         errdefer if (owned_desc) |d| self.allocator.free(d);
 
+        const shell = try @import("platform").shell.Shell.native();
+        const invocation = try shell.command(self.allocator, command, "zpi-bg");
+        defer invocation.deinit(self.allocator);
         var child = try sandbox_mod.spawn(self.allocator, self.io, self.sandbox, .{
-            .argv = &.{ "/bin/sh", "-c", "exec /bin/sh -c \"$1\" 2>&1", "zpi-bg", command },
+            .argv = invocation.argv(),
             .cwd = effective_cwd,
-            .pgid = 0,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
@@ -261,7 +262,7 @@ pub const Manager = struct {
 
         const task = try self.allocator.create(Task);
         errdefer {
-            std.posix.kill(-pid, .KILL) catch {};
+            child_process.stopGroup(pid, .kill);
             child.kill(self.io);
             self.allocator.destroy(task);
         }
@@ -273,7 +274,8 @@ pub const Manager = struct {
             .description = owned_desc,
             .output_path = output_path,
             .meta_path = meta_path,
-            .pid = pid,
+            .pid = child_process.pid(pid),
+            .group = pid,
             .started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds(),
             .notify_on_completion = notify_on_completion,
             .trigger_on_completion = trigger_on_completion,
@@ -321,7 +323,7 @@ pub const Manager = struct {
 
         const out_file = try std.Io.Dir.cwd().createFile(self.io, output_path, .{
             .exclusive = true,
-            .permissions = .fromMode(0o600),
+            .permissions = try @import("platform").filesystem.privatePermissions(),
         });
         errdefer {
             out_file.close(self.io);
@@ -348,7 +350,8 @@ pub const Manager = struct {
             .description = null,
             .output_path = output_path,
             .meta_path = meta_path,
-            .pid = pid,
+            .pid = child_process.pid(pid),
+            .group = pid,
             .started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds(),
             .output_bytes = take,
             .truncated = take < initial_output.len,
@@ -470,9 +473,7 @@ pub const Manager = struct {
         const task = try self.findTaskLocked(task_id);
         if (task.status != .running) return error.TaskAlreadyFinished;
         task.kill_requested.store(true, .release);
-        if (task.pid > 0) {
-            std.posix.kill(-task.pid, .TERM) catch {};
-        }
+        child_process.stopGroup(task.group, .terminate);
         return task.id;
     }
 
@@ -483,9 +484,7 @@ pub const Manager = struct {
         for (self.tasks.items) |task| {
             if (task.status != .running) continue;
             task.kill_requested.store(true, .release);
-            if (task.pid > 0) {
-                std.posix.kill(-task.pid, .TERM) catch {};
-            }
+            child_process.stopGroup(task.group, .terminate);
             killed += 1;
         }
         return killed;
@@ -551,34 +550,31 @@ fn monitorTask(task: *Task) void {
     var file_offset: u64 = @intCast(task.output_bytes);
 
     if (stdout) |out_pipe| {
-        var poll_fds = [_]std.posix.pollfd{.{
-            .fd = out_pipe.handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
         var buf: [4096]u8 = undefined;
         while (true) {
             const now_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
             if (mgr.shutting_down.load(.acquire) or task.kill_requested.load(.acquire)) {
                 if (term_sent_ms == null) {
-                    if (task.pid > 0) std.posix.kill(-task.pid, .TERM) catch {};
+                    child_process.stopGroup(task.group, .terminate);
                     term_sent_ms = now_ms;
                 } else if (now_ms - term_sent_ms.? >= 250) {
-                    if (task.pid > 0) std.posix.kill(-task.pid, .KILL) catch {};
+                    child_process.stopGroup(task.group, .kill);
                 }
             } else if (now_ms >= deadline_ms) {
                 task.timed_out.store(true, .release);
                 if (term_sent_ms == null) {
-                    if (task.pid > 0) std.posix.kill(-task.pid, .TERM) catch {};
+                    child_process.stopGroup(task.group, .terminate);
                     term_sent_ms = now_ms;
                 } else if (now_ms - term_sent_ms.? >= 250) {
-                    if (task.pid > 0) std.posix.kill(-task.pid, .KILL) catch {};
+                    child_process.stopGroup(task.group, .kill);
                 }
             }
 
-            poll_fds[0].revents = 0;
-            const ready = std.posix.poll(&poll_fds, 50) catch 0;
-            if (ready > 0 and (poll_fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+            const readable = child_process.readable(out_pipe, 50) catch {
+                child_process.stopGroup(task.group, .kill);
+                break;
+            };
+            if (readable) {
                 const n = out_pipe.readStreaming(io, &.{&buf}) catch |err| switch (err) {
                     error.EndOfStream => break,
                     else => break,
@@ -600,7 +596,7 @@ fn monitorTask(task: *Task) void {
                     mgr.mutex.unlock(io);
                 }
             } else if (term_sent_ms != null and now_ms - term_sent_ms.? >= 400) {
-                if (task.pid > 0) std.posix.kill(-task.pid, .KILL) catch {};
+                child_process.stopGroup(task.group, .kill);
             }
         }
     }
@@ -718,7 +714,7 @@ fn writeMetaFile(a: std.mem.Allocator, io: std.Io, task: *const Task) !void {
     }, .{ .whitespace = .indent_2 });
     defer a.free(encoded);
 
-    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, task.meta_path, .{ .permissions = .fromMode(0o600), .replace = true });
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, task.meta_path, .{ .permissions = try @import("platform").filesystem.privatePermissions(), .replace = true });
     defer atomic.deinit(io);
     try atomic.file.writePositionalAll(io, encoded, 0);
     try atomic.file.writePositionalAll(io, "\n", encoded.len);

@@ -13,6 +13,7 @@
 //!   2. an injected runner (a fake that records the payload),
 //!   3. platform discovery from the process environment.
 const std = @import("std");
+const child_process = @import("platform").process;
 
 /// No helper produced by discovery may receive more than this many bytes. The
 /// bound keeps a runaway Markdown copy from pinning a helper forever.
@@ -163,9 +164,8 @@ pub fn spawnCopy(context: ?*anyopaque, io: std.Io, command: Command, bytes: []co
     try validatePayload(bytes);
     if (command.argv.len == 0 or command.program().len == 0) return Error.Unavailable;
 
-    var child = std.process.spawn(io, .{
+    var child = child_process.spawnGroup(io, .{
         .argv = command.argv,
-        .pgid = 0,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -216,7 +216,7 @@ pub fn spawnCopy(context: ?*anyopaque, io: std.Io, command: Command, bytes: []co
 pub const spawnRunner: Runner = .{ .copyFn = spawnCopy };
 
 fn killChild(io: std.Io, child: *std.process.Child) void {
-    if (child.id) |pid| std.posix.kill(-pid, .KILL) catch {};
+    if (child.id) |pid| child_process.stopGroup(pid, .kill);
     child.kill(io);
 }
 

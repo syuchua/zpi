@@ -7,6 +7,7 @@
 //! over a per-run random-nonce stdio RPC channel that works cleanly even under
 //! `sandbox.network = off` (Seatbelt / Landlock+seccomp / bwrap).
 const std = @import("std");
+const child_process = @import("platform").process;
 const agent = @import("agent");
 const sandbox_mod = @import("sandbox");
 
@@ -145,7 +146,7 @@ fn makeTempScriptDir(allocator: std.mem.Allocator, io: std.Io, temp_dir: []const
         io.random(&rand_bytes);
         const dir_path = try std.fmt.allocPrint(allocator, "{s}/zpi-code-{x}", .{ base, rand_bytes });
         errdefer allocator.free(dir_path);
-        std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700)) catch |err| switch (err) {
+        std.Io.Dir.cwd().createDir(io, dir_path, try @import("platform").filesystem.privateDirPermissions()) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 allocator.free(dir_path);
                 continue;
@@ -324,7 +325,6 @@ fn runSandboxedScript(bridge: *Bridge, ctx: agent.ToolContext, lang: Language, c
     var child = try sandbox_mod.spawn(a, io, sb, .{
         .argv = argv_buf[0..argv_len],
         .cwd = ctx.cwd,
-        .pgid = 0,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -333,7 +333,7 @@ fn runSandboxedScript(bridge: *Bridge, ctx: agent.ToolContext, lang: Language, c
     const pid = child.id orelse return error.ChildAlreadyTerminated;
     var completed = false;
     defer if (!completed) {
-        std.posix.kill(-pid, .KILL) catch {};
+        child_process.stopGroup(pid, .kill);
         child.kill(io);
     };
 

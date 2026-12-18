@@ -246,7 +246,7 @@ pub fn install(
     if (prep.runtime == .executable) {
         const staged_entry = try std.fs.path.join(a, &.{ stage_dir, prep.rel_entry });
         const exists_already = if (std.Io.Dir.cwd().statFile(io, staged_entry, .{})) |st|
-            st.kind == .file and (st.permissions.toMode() & 0o111) != 0
+            @import("platform").filesystem.executableCandidate(staged_entry, st)
         else |_|
             false;
         if (!exists_already) {
@@ -426,13 +426,9 @@ fn downloadVerifiedExecutable(
     };
     if (bytes.len == 0 or bytes.len > max_copy_bytes) return error.PluginInstallFailed;
     if (!verifySha256(bytes, expected_sha256)) return error.PluginChecksumMismatch;
-    const fd = try std.posix.openat(
-        std.Io.Dir.cwd().handle,
-        dest_path,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
-        0o755,
-    );
-    const out_file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    const out_file = try std.Io.Dir.cwd().createFile(io, dest_path, .{
+        .permissions = @import("platform").filesystem.installedPermissions(true),
+    });
     defer out_file.close(io);
     try out_file.writeStreamingAll(io, bytes);
 }
@@ -461,14 +457,10 @@ fn copyTreeBounded(a: std.mem.Allocator, io: std.Io, src_path: []const u8, dst_p
                 const data = try std.Io.Dir.cwd().readFileAlloc(io, child_src, a, .limited(max_copy_bytes + 1));
                 stats.bytes += data.len;
                 if (stats.bytes > max_copy_bytes) return error.PluginInstallFailed;
-                const mode: std.posix.mode_t = if ((src_stat.permissions.toMode() & 0o111) != 0) 0o755 else 0o644;
-                const fd = try std.posix.openat(
-                    std.Io.Dir.cwd().handle,
-                    child_dst,
-                    .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
-                    mode,
-                );
-                const out_file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+                const files = @import("platform").filesystem;
+                const out_file = try std.Io.Dir.cwd().createFile(io, child_dst, .{
+                    .permissions = files.installedPermissions(files.executableCandidate(child_src, src_stat)),
+                });
                 defer out_file.close(io);
                 try out_file.writeStreamingAll(io, data);
             },

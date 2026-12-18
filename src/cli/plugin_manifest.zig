@@ -1,4 +1,5 @@
 const std = @import("std");
+const files = @import("platform").filesystem;
 
 pub const max_plugins = 8;
 const max_bytes = 32 * 1024;
@@ -161,8 +162,7 @@ fn parseManifestFile(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[
     const candidate = if (stat.kind == .directory) try std.fs.path.join(a, &.{ path, "zpi-plugin.json" }) else path;
     const canonical = try dir.realPathFileAlloc(io, candidate, a);
     const directory = std.fs.path.dirname(canonical) orelse return error.InvalidPluginManifest;
-    const fd = try std.posix.openat(dir.handle, canonical, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true, .NOFOLLOW = true }, 0);
-    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    const file = try files.openNoFollow(io, dir, canonical, .read);
     defer file.close(io);
     const metadata = try file.stat(io);
     if (metadata.kind != .file) return error.InvalidPluginManifest;
@@ -271,7 +271,7 @@ pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]
     const entry_path = try std.fs.path.join(a, &.{ prep.directory, prep.rel_entry });
     const entry = try dir.realPathFileAlloc(io, entry_path, a);
     if (!validPath(entry) or !std.mem.startsWith(u8, entry, prep.directory) or entry.len <= prep.directory.len or
-        (prep.directory.len > 1 and entry[prep.directory.len] != '/')) return error.InvalidPluginEntry;
+        (prep.directory.len > 1 and !std.fs.path.isSep(entry[prep.directory.len]))) return error.InvalidPluginEntry;
     const entry_stat = try dir.statFile(io, entry, .{});
     if (entry_stat.kind != .file) return error.InvalidPluginEntry;
     switch (prep.runtime) {
@@ -281,7 +281,7 @@ pub fn loadWithHome(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]
             }
         },
         .executable => {
-            if ((entry_stat.permissions.toMode() & 0o111) == 0) return error.InvalidPluginEntry;
+            if (!files.executableCandidate(entry, entry_stat)) return error.InvalidPluginEntry;
         },
     }
     return .{

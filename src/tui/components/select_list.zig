@@ -201,7 +201,7 @@ pub const FilteredList = struct {
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
-    input_fd: std.posix.fd_t,
+    input_fd: std.Io.File.Handle,
     output: std.Io.File,
     queue: *terminal.InputQueue,
     cancel: ?agent.model.Cancel,
@@ -215,7 +215,7 @@ pub fn run(
     }
 
     const original = try terminal.enterRawMode(input_fd);
-    defer terminal.setTermiosNow(input_fd, original) catch {};
+    defer terminal.restore(input_fd, original) catch {};
     var renderer = renderer_mod.MainScreenRenderer.init(allocator, th.mode != .none);
     defer renderer.deinit();
     try output.writeStreamingAll(io, "\x1b[?2004h");
@@ -226,7 +226,7 @@ pub fn run(
     defer list.deinit();
     try list.rebuild(source, true);
 
-    var previous_size: ?std.posix.winsize = null;
+    var previous_size: ?terminal.Size = null;
     var previous_drawer_rows: usize = 0;
     var dirty = true;
     var in_paste = false;
@@ -513,7 +513,7 @@ fn renderDrawerAtCursor(
     source: Source,
     list: *const FilteredList,
     range: struct { usize, usize },
-    size: std.posix.winsize,
+    size: terminal.Size,
     visible: usize,
     show_filter_bar: bool,
     options: Options,
@@ -658,7 +658,7 @@ pub fn renderLinesAlloc(
     source: Source,
     list: *const FilteredList,
     range: struct { usize, usize },
-    size: std.posix.winsize,
+    size: terminal.Size,
     confirm_summary: bool,
     show_filter_bar: bool,
     options: Options,
@@ -762,7 +762,7 @@ pub fn renderFrame(
     source: Source,
     list: *const FilteredList,
     range: struct { usize, usize },
-    size: std.posix.winsize,
+    size: terminal.Size,
     previous_rows: usize,
     confirm_summary: bool,
     show_filter_bar: bool,
@@ -819,7 +819,7 @@ test "fuzzyMatch ranks prefix and boundary matches and FilteredList filters and 
         source,
         &fl,
         .{ 0, 1 },
-        .{ .row = 6, .col = 28, .xpixel = 0, .ypixel = 0 },
+        .{ .row = 6, .col = 28 },
         0,
         false,
         true,
@@ -855,7 +855,7 @@ test "a menu may start at its first item without marking it as the current value
     try list.rebuild(source, true);
     try std.testing.expectEqual(@as(?usize, 0), list.currentItemIndex());
 
-    const lines = try renderLinesAlloc(a, source, &list, .{ 0, 2 }, .{ .row = 6, .col = 40, .xpixel = 0, .ypixel = 0 }, false, false, .{ .title = "Authentication" }, theme.Theme.init(.none));
+    const lines = try renderLinesAlloc(a, source, &list, .{ 0, 2 }, .{ .row = 6, .col = 40 }, false, false, .{ .title = "Authentication" }, theme.Theme.init(.none));
     defer {
         for (lines) |line| a.free(line);
         a.free(lines);

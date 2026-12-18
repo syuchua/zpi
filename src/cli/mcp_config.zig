@@ -482,7 +482,7 @@ pub fn writeJsonPrivateAtomic(allocator: std.mem.Allocator, io: std.Io, path: []
     defer allocator.free(with_nl);
 
     var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
-        .permissions = .fromMode(0o600),
+        .permissions = try @import("platform").filesystem.privatePermissions(),
         .replace = true,
     });
     defer atomic.deinit(io);

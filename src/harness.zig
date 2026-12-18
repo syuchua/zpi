@@ -435,8 +435,7 @@ pub const Harness = struct {
         const file_grants = if (options.security_policy_file) |path| blk: {
             if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null or !std.unicode.utf8ValidateSlice(path)) return error.InvalidSecurityPolicy;
             const absolute = try std.fs.path.resolveAlloc(a, &.{ options.host_cwd, path });
-            const fd = try std.posix.openat(std.Io.Dir.cwd().handle, absolute, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0);
-            const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+            const file = try @import("platform").filesystem.openNoFollow(io, .cwd(), absolute, .read);
             defer file.close(io);
             const stat = try file.stat(io);
             if (!zpi.audit.isPrivateFile(file, stat)) return error.InsecureSecurityPolicyPermissions;
@@ -445,7 +444,7 @@ pub const Harness = struct {
             defer a.free(bytes);
             if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.SecurityPolicyChanged;
             const after = try file.stat(io);
-            if (!zpi.audit.isPrivateFile(file, after) or after.size != stat.size or after.nlink != stat.nlink or after.permissions.toMode() != stat.permissions.toMode() or after.mtime.nanoseconds != stat.mtime.nanoseconds or after.ctime.nanoseconds != stat.ctime.nanoseconds) return error.SecurityPolicyChanged;
+            if (!zpi.audit.isPrivateFile(file, after) or after.size != stat.size or after.nlink != stat.nlink or after.permissions != stat.permissions or after.mtime.nanoseconds != stat.mtime.nanoseconds or after.ctime.nanoseconds != stat.ctime.nanoseconds) return error.SecurityPolicyChanged;
             break :blk try zpi.security.parsePolicy(a, bytes);
         } else try a.alloc(zpi.security.Grant, 0);
         const user_approval_grants = if (options.security_mode == .secure and !options.unattended)

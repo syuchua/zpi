@@ -5,7 +5,7 @@ const std = @import("std");
 const model = @import("model");
 const agent = @import("agent");
 const compaction = @import("compaction");
-const builtin = @import("builtin");
+const files = @import("platform").filesystem;
 
 pub const max_session_bytes = 128 * 1024 * 1024;
 pub const max_record_bytes = 8 * 1024 * 1024;
@@ -73,7 +73,7 @@ fn messageVersion(message: model.Message) !u32 {
 
 /// Publish a linear transcript under a new path after all records are written.
 pub fn writeTranscript(allocator: std.mem.Allocator, io: std.Io, path: []const u8, cwd: []const u8, messages: []const model.Message) !void {
-    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .permissions = .fromMode(0o600) });
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .permissions = try files.privatePermissions() });
     defer atomic.deinit(io);
     var offset: u64 = 0;
     try writeRecordAt(allocator, io, atomic.file, &offset, .{ .type = .session, .cwd = cwd });
@@ -156,7 +156,7 @@ pub const Store = struct {
             .exclusive = true,
             .lock = .exclusive,
             .lock_nonblocking = true,
-            .permissions = .fromMode(0o600),
+            .permissions = try files.privatePermissions(),
         });
         // Bind the sidecar identity before any record write refreshes it.
         self.file_inode = @intCast((try self.file.?.stat(self.io)).inode);
@@ -184,13 +184,7 @@ pub const Store = struct {
         if (std.mem.eql(u8, source_path, destination_path)) return error.SameSessionPath;
         var source = memory(allocator, io);
         defer source.deinit();
-        const handle = try std.posix.openat(std.Io.Dir.cwd().handle, source_path, .{
-            .ACCMODE = .RDONLY,
-            .CLOEXEC = true,
-            .NOFOLLOW = true,
-            .NONBLOCK = true,
-        }, 0);
-        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = true } };
+        const file = try files.openNoFollow(io, .cwd(), source_path, .read);
         defer file.close(io);
         const metadata = try file.stat(io);
         if (metadata.kind != .file) return error.SessionNotRegularFile;
@@ -203,7 +197,7 @@ pub const Store = struct {
         try source.parse(bytes);
         try source.loadSessionConfigSidecar();
 
-        var target = try std.Io.Dir.cwd().createFileAtomic(io, destination_path, .{ .permissions = .fromMode(0o600) });
+        var target = try std.Io.Dir.cwd().createFileAtomic(io, destination_path, .{ .permissions = try files.privatePermissions() });
         defer target.deinit(io);
         var offset = source.write_offset;
         try target.file.writePositionalAll(io, bytes[0..@intCast(offset)], 0);
@@ -218,13 +212,7 @@ pub const Store = struct {
         errdefer store.deinit();
         // Do not follow a session symlink or block while opening a FIFO swapped
         // into the selected path. Check the type before locking or reading.
-        const handle = try std.posix.openat(std.Io.Dir.cwd().handle, path, .{
-            .ACCMODE = .RDWR,
-            .CLOEXEC = true,
-            .NOFOLLOW = true,
-            .NONBLOCK = true,
-        }, 0);
-        store.file = .{ .handle = handle, .flags = .{ .nonblocking = true } };
+        store.file = try files.openNoFollow(io, .cwd(), path, .read_write);
         const file = store.file.?;
         const metadata = try file.stat(io);
         if (metadata.kind != .file) return error.SessionNotRegularFile;
@@ -264,19 +252,13 @@ pub const Store = struct {
     fn loadSessionConfigSidecar(self: *Store) !void {
         const path = try self.sessionConfigPath(self.allocator) orelse return;
         defer self.allocator.free(path);
-        const fd = std.posix.openat(std.Io.Dir.cwd().handle, path, .{
-            .ACCMODE = .RDONLY,
-            .CLOEXEC = true,
-            .NOFOLLOW = true,
-            .NONBLOCK = true,
-        }, 0) catch |err| switch (err) {
+        const file = files.openNoFollow(self.io, .cwd(), path, .read) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return error.InvalidSessionConfig,
         };
-        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
         defer file.close(self.io);
         const stat = file.stat(self.io) catch return error.InvalidSessionConfig;
-        if (!privateConfigFile(file, stat) or stat.size > 4096) return error.InvalidSessionConfig;
+        if (!files.isPrivateFile(file, stat) or stat.size > 4096) return error.InvalidSessionConfig;
         const bytes = try self.allocator.alloc(u8, @intCast(stat.size));
         defer self.allocator.free(bytes);
         if ((file.readPositionalAll(self.io, bytes, 0) catch return error.InvalidSessionConfig) != bytes.len) return error.InvalidSessionConfig;
@@ -287,20 +269,6 @@ pub const Store = struct {
         if (self.file_inode == 0) return;
         if (!std.mem.eql(u8, parsed.value.session_path, session_path) or parsed.value.session_inode != self.file_inode) return;
         try self.updateSessionConfig(parsed.value.config, false);
-    }
-
-    fn privateConfigFile(file: std.Io.File, stat: std.Io.File.Stat) bool {
-        if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return false;
-        if (comptime builtin.os.tag == .linux) {
-            var metadata: std.os.linux.Statx = undefined;
-            const rc = std.os.linux.statx(file.handle, "", std.os.linux.AT.EMPTY_PATH, .{ .UID = true }, &metadata);
-            return rc == 0 and metadata.mask.UID and metadata.uid == std.os.linux.geteuid();
-        }
-        if (comptime builtin.os.tag == .macos or builtin.os.tag.isBSD()) {
-            var metadata: std.c.Stat = undefined;
-            return std.c.fstat(file.handle, &metadata) == 0 and metadata.uid == std.c.geteuid();
-        }
-        return false;
     }
 
     fn clearSessionConfig(self: *Store) void {
@@ -347,7 +315,7 @@ pub const Store = struct {
     fn writeSessionConfigSidecar(self: *Store, config: SessionConfig) !void {
         const path = try self.sessionConfigPath(self.allocator) orelse return;
         defer self.allocator.free(path);
-        var atomic = try std.Io.Dir.cwd().createFileAtomic(self.io, path, .{ .permissions = .fromMode(0o600), .replace = true });
+        var atomic = try std.Io.Dir.cwd().createFileAtomic(self.io, path, .{ .permissions = try files.privatePermissions(), .replace = true });
         defer atomic.deinit(self.io);
         const session_path = self.file_path orelse return;
         const encoded = try std.json.Stringify.valueAlloc(self.allocator, SessionConfigFile{ .version = 1, .session_path = session_path, .session_inode = self.file_inode, .config = config }, .{});
