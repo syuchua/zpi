@@ -11,6 +11,7 @@ export default defineConfig({
         docs: resolve(__dirname, "docs/index.html"),
         benchmarks: resolve(__dirname, "benchmarks/index.html"),
         changelog: resolve(__dirname, "changelog/index.html"),
+        playground: resolve(__dirname, "playground/index.html"),
       },
     },
   },

@@ -21,6 +21,7 @@
 
 <p>
   <a href="https://zpi.yuchu.me">Website</a> ·
+  <a href="https://zpi.yuchu.me/playground/">WASM Playground</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#official-zig-plugins">Official Plugins</a> ·
@@ -90,9 +91,10 @@ zig build -Doptimize=Debug     # Debug build
 zig build -Dtui=none           # Headless binary for -p, --mode json, --mode rpc, --mode acp
 ```
 
-### Optional browser UI (`zpi-web` plugin)
+### Optional browser UI (`zpi-web` plugin) &amp; Live WASM Playground
 
-[Zpi Web](docs/zpi-web.md) is an optional **pure-Zig app plugin** (`~555 KB`, zero Node.js required) with safe Markdown rendering, collapsible Thinking blocks, live tool cards & native approvals, Plan Mode / Compact / token telemetry, image attachments, session history, scoped file editing, Git diffs, and a standalone WASM Chromium extension exporter:
+- **Live in your browser (zero install)**: Try the 309 KiB (~110 KiB gzip, 0 host imports) freestanding Zig WASM kernel at **[zpi.yuchu.me/playground](https://zpi.yuchu.me/playground/)** — includes 1-click BM25 Context Mode, live DOM agent, state snapshot/compaction, Anthropic wire/cache demos, and BYOK mode.
+- **Local workspace (`zpi-web`)**: [Zpi Web](docs/zpi-web.md) is an optional **pure-Zig app plugin** (`~555 KB`, zero Node.js required) with safe Markdown rendering, collapsible Thinking blocks, live tool cards &amp; native approvals, Plan Mode / Compact / token telemetry, image attachments, session history, scoped file editing, Git diffs, and a standalone WASM Chromium extension exporter:
 
 ```sh
 zpi plugin install syuchua/zpi-plugins/plugins/web

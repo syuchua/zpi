@@ -5,11 +5,12 @@
   "type": "module",
   "scripts": {
     "sync:install": "cp ../install.sh public/install.sh",
-    "predev": "npm run sync:install",
+    "sync:wasm": "test -f ../zig-out/bin/zpi-core.wasm && cp ../zig-out/bin/zpi-core.wasm public/wasm/zpi-core.wasm || true",
+    "predev": "npm run sync:install && npm run sync:wasm",
     "dev": "cf dev",
-    "prebuild": "npm run sync:install",
+    "prebuild": "npm run sync:install && npm run sync:wasm",
     "build": "cf build",
-    "predeploy": "npm run sync:install",
+    "predeploy": "npm run sync:install && npm run sync:wasm",
     "deploy": "cf deploy"
   },
   "devDependencies": {

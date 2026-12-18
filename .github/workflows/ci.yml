@@ -366,10 +366,57 @@ jobs:
           archive="zpi-${RELEASE_TAG#v}-$RELEASE_PLATFORM.tar.gz"
           gh release upload "$RELEASE_TAG" "$archive" "$archive.sha256" --clobber
 
+  release-wasm:
+    name: Build & upload zpi-core.wasm
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.refresh_release != '')
+    needs: [release-init]
+    concurrency:
+      group: release-${{ inputs.refresh_release || github.ref_name }}-wasm
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Zig
+        run: |
+          archive="$RUNNER_TEMP/zig-x86_64-linux-0.17.0.tar.xz"
+          if ! curl -fsSL --connect-timeout 15 --max-time 180 "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" -o "$archive"; then
+            rm -f "$archive"
+            curl -fsSL --connect-timeout 15 --max-time 180 "https://pkg.hexops.org/zig/zig-x86_64-linux-0.17.0.tar.xz" -o "$archive"
+          fi
+          printf '%s  %s\n' "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026" "$archive" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/zig"
+          tar -xf "$archive" --strip-components=1 -C "$RUNNER_TEMP/zig"
+          printf '%s\n' "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.1'
+
+      - name: Build, verify, and upload zpi-core.wasm
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.refresh_release || github.ref_name }}
+        run: |
+          zig build wasm --summary all
+          node scripts/test-wasm-core.mjs
+          mkdir -p "$RUNNER_TEMP/zpi-wasm"
+          cp zig-out/bin/zpi-core.wasm "$RUNNER_TEMP/zpi-wasm/zpi-core.wasm"
+          cd "$RUNNER_TEMP/zpi-wasm"
+          shasum -a 256 zpi-core.wasm > zpi-core.wasm.sha256
+          shasum -a 256 -c zpi-core.wasm.sha256
+          gh release upload "$RELEASE_TAG" zpi-core.wasm zpi-core.wasm.sha256 --clobber
+
   release-packages:
     name: Publish GHCR & Homebrew packages
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.refresh_release != '')
-    needs: [release-build]
+    needs: [release-build, release-wasm]
     permissions:
       contents: read
       packages: write

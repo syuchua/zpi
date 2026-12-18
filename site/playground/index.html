@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WASM Playground — Zpi 110 KB Freestanding Zig Agent Kernel</title>
+  <meta name="description" content="Try Zpi's 309 KiB (~110 KiB gzip) wasm32-freestanding Zig coding agent kernel live in your browser. Zero host imports, in-WASM BM25 Context Mode, DOM tools, snapshots, and 4 provider codecs." />
+  <link rel="canonical" href="https://zpi.yuchu.me/playground/" />
+  <meta property="og:site_name" content="Zpi" />
+  <meta property="og:title" content="Zpi WASM Playground — 110 KB Pure-Zig Agent Kernel in Your Browser" />
+  <meta property="og:description" content="Run Zpi's zero-import Zig 0.17 WebAssembly agent kernel right in your browser: BM25 Context Mode, live DOM tools, state snapshots, compaction, and BYOK streaming." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://zpi.yuchu.me/playground/" />
+  <meta property="og:image" content="https://zpi.yuchu.me/og-card.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="theme-color" content="#09090b" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/src/styles.css" />
+  <link rel="stylesheet" href="/src/playground.css" />
+</head>
+<body>
+  <div class="ambient"></div>
+
+  <header>
+    <div class="container nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-logo" src="/favicon.svg" alt="Zpi" width="30" height="30" />
+        <span>zpi</span>
+      </a>
+      <nav class="nav-links">
+        <a href="/playground/" class="active" data-i18n="nav.playground">Playground</a>
+        <a href="/docs/" data-i18n="nav.docs">Docs</a>
+        <a href="/benchmarks/" data-i18n="nav.bench">Benchmarks</a>
+        <a href="/changelog/" data-i18n="nav.changelog">Changelog</a>
+        <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="btn-ghost" id="langToggle" type="button">中文</button>
+        <a class="btn-primary" href="/#install" data-i18n="nav.cta">Install</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container pg-main">
+    <section class="pg-hero">
+      <div class="pg-hero-top">
+        <div>
+          <div class="section-kicker" data-i18n="pg.kicker">LIVE IN YOUR BROWSER · WASM32-FREESTANDING</div>
+          <h1 data-i18n="pg.title"><code>zpi-core.wasm</code> Interactive Playground</h1>
+          <p class="pg-sub" data-i18n="pg.sub">
+            The real 309 KiB (~110 KiB gzip) Zig 0.17 sans-I/O agent kernel running natively inside your browser tab — zero server proxy, zero host imports. Run instant zero-key WASM demos or connect your own CORS model endpoint.
+          </p>
+        </div>
+        <div class="pg-mode-switch" role="tablist" aria-label="Playground Mode">
+          <button type="button" class="pg-mode-btn active" id="modeDemoBtn" data-i18n="pg.modeDemo">⚡ Instant WASM Demos</button>
+          <button type="button" class="pg-mode-btn" id="modeLiveBtn" data-i18n="pg.modeLive">🔌 Connect Your Model</button>
+        </div>
+      </div>
+
+      <!-- Live Kernel Telemetry Strip -->
+      <div class="pg-telemetry" aria-label="Live WASM Kernel Telemetry">
+        <div class="pg-stat">
+          <span class="pg-stat-lbl" data-i18n="stat.kernel">WASM Kernel</span>
+          <strong class="pg-stat-val" id="statKernel">Loading…</strong>
+        </div>
+        <div class="pg-stat">
+          <span class="pg-stat-lbl" data-i18n="stat.boot">Instantiate</span>
+          <strong class="pg-stat-val accent-emerald" id="statBoot">—</strong>
+        </div>
+        <div class="pg-stat">
+          <span class="pg-stat-lbl" data-i18n="stat.imports">Host Imports</span>
+          <strong class="pg-stat-val accent-emerald" id="statImports">—</strong>
+        </div>
+        <div class="pg-stat">
+          <span class="pg-stat-lbl" data-i18n="stat.saved">BM25 Saved</span>
+          <strong class="pg-stat-val accent-amber" id="statSaved">0 B</strong>
+        </div>
+        <div class="pg-stat">
+          <span class="pg-stat-lbl" data-i18n="stat.entries">Indexed ctx_N</span>
+          <strong class="pg-stat-val accent-sky" id="statEntries">0</strong>
+        </div>
+        <div class="pg-stat">
+          <span class="pg-stat-lbl" data-i18n="stat.cache">Prompt Cache</span>
+          <strong class="pg-stat-val" id="statCache">—</strong>
+        </div>
+      </div>
+    </section>
+
+    <!-- Instant Demos Bar -->
+    <section class="pg-demos-bar" id="demosBar">
+      <div class="pg-demos-head">
+        <span class="pg-demos-label" data-i18n="pg.demoPrompt">1-Click Real WASM Scenarios (no API key required):</span>
+        <button type="button" class="pg-mini-btn" id="resetSessionBtn" data-i18n="pg.reset">↺ Reset WASM Session</button>
+      </div>
+      <div class="pg-demo-grid">
+        <button type="button" class="pg-demo-card" data-demo="bm25">
+          <div class="pg-demo-title"><span class="dot dot-amber"></span><span data-i18n="demo.bm25.title">BM25 Context Mode</span></div>
+          <p data-i18n="demo.bm25.desc">Index a 24 KB noisy log into ctx_1 (~94% saved), then query inside WASM with context_search &amp; context_read.</p>
+        </button>
+        <button type="button" class="pg-demo-card" data-demo="dom">
+          <div class="pg-demo-title"><span class="dot dot-emerald"></span><span data-i18n="demo.dom.title">Live DOM Browser Agent</span></div>
+          <p data-i18n="demo.dom.desc">Watch the WASM agent read, highlight, fill, and submit the live Sandbox App on the right in real time.</p>
+        </button>
+        <button type="button" class="pg-demo-card" data-demo="snapshot">
+          <div class="pg-demo-title"><span class="dot dot-sky"></span><span data-i18n="demo.snap.title">Snapshot + Compaction</span></div>
+          <p data-i18n="demo.snap.desc">Export full state via exportState(), destroy &amp; restore in a fresh WASM instance, and run compact().</p>
+        </button>
+        <button type="button" class="pg-demo-card" data-demo="anthropic">
+          <div class="pg-demo-title"><span class="dot dot-violet"></span><span data-i18n="demo.anth.title">Anthropic Wire + Cache</span></div>
+          <p data-i18n="demo.anth.desc">Switch codec to Anthropic Messages, stream thinking_delta + prompt cache hit (96%), inspect wire JSON.</p>
+        </button>
+      </div>
+    </section>
+
+    <!-- BYOK Live Config Bar (hidden by default) -->
+    <section class="pg-byok-bar" id="byokBar" hidden>
+      <div class="pg-byok-grid">
+        <label>
+          <span data-i18n="byok.provider">Wire Protocol</span>
+          <select id="byokProvider">
+            <option value="openai">OpenAI Chat Completions</option>
+            <option value="openai-responses">OpenAI Responses API</option>
+            <option value="anthropic">Anthropic Messages</option>
+            <option value="gemini">Google Gemini SSE</option>
+          </select>
+        </label>
+        <label class="span-2">
+          <span data-i18n="byok.endpoint">CORS Endpoint URL</span>
+          <input id="byokEndpoint" type="url" placeholder="http://127.0.0.1:11434/v1/chat/completions" spellcheck="false" autocomplete="off" />
+        </label>
+        <label>
+          <span data-i18n="byok.model">Model ID</span>
+          <input id="byokModel" type="text" placeholder="qwen2.5-coder:7b" spellcheck="false" autocomplete="off" />
+        </label>
+        <label>
+          <span data-i18n="byok.key">API Key (memory only)</span>
+          <input id="byokKey" type="password" placeholder="Optional Bearer / x-api-key" autocomplete="off" />
+        </label>
+      </div>
+      <div class="pg-byok-foot">
+        <small data-i18n="byok.privacy">🔒 Direct browser → provider fetch (<code>credentials: 'omit'</code>, <code>redirect: 'error'</code>). Keys stay strictly in RAM and never touch zpi.yuchu.me.</small>
+        <button type="button" class="pg-mini-btn" id="byokApplyBtn" data-i18n="byok.apply">Apply &amp; New Session</button>
+      </div>
+    </section>
+
+    <!-- Main 2-Column Workspace -->
+    <section class="pg-grid">
+      <!-- Left: WASM Agent Stream -->
+      <div class="pg-card pg-chat-card">
+        <div class="pg-card-head">
+          <div class="pg-card-title">
+            <span class="status-dot" id="runDot"></span>
+            <span data-i18n="chat.title">WASM Agent Loop</span>
+            <code class="pg-badge" id="activeCodecBadge">openai · context_mode=auto</code>
+          </div>
+          <div class="pg-card-actions">
+            <button type="button" class="pg-mini-btn" id="compactBtn" data-i18n="chat.compact">Compact</button>
+            <button type="button" class="pg-mini-btn" id="clearChatBtn" data-i18n="chat.clear">Clear</button>
+          </div>
+        </div>
+
+        <div class="pg-feed" id="chatFeed" role="log" aria-live="polite"></div>
+
+        <form class="pg-composer" id="composerForm">
+          <textarea id="promptInput" rows="2" placeholder="Pick a 1-click WASM demo above, or switch to Connect Your Model to prompt a live LLM…"></textarea>
+          <div class="pg-composer-foot">
+            <span class="pg-status-text" id="statusText">Ready</span>
+            <div class="pg-composer-btns">
+              <button type="button" class="pg-btn-stop" id="stopBtn" hidden>Stop ■</button>
+              <button type="submit" class="btn-primary pg-btn-send" id="sendBtn" data-i18n="chat.send">Run ↑</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <!-- Right: 3-Tab Inspector -->
+      <aside class="pg-card pg-inspector">
+        <div class="pg-tabs" role="tablist">
+          <button type="button" class="pg-tab active" data-tab="sandbox" data-i18n="tab.sandbox">Sandbox DOM</button>
+          <button type="button" class="pg-tab" data-tab="bm25" data-i18n="tab.bm25">BM25 Search</button>
+          <button type="button" class="pg-tab" data-tab="wire" data-i18n="tab.wire">Wire &amp; State</button>
+        </div>
+
+        <!-- Tab 1: Live Interactive Sandbox DOM -->
+        <div class="pg-tab-panel" id="panel-sandbox">
+          <div class="sb-banner">
+            <span class="sb-tag">DOM SANDBOX TARGET</span>
+            <span class="sb-desc" data-i18n="sb.desc">Live page elements controlled by WASM tool calls (<code>dom_read</code> / <code>dom_fill</code> / <code>dom_click</code> / <code>dom_highlight</code>).</span>
+          </div>
+          <div class="sb-app" id="sandboxApp">
+            <div class="sb-app-head">
+              <strong>Release Gate · zpi-edge</strong>
+              <span class="sb-pill" id="sbStatus">PENDING</span>
+            </div>
+            <div class="sb-field">
+              <label for="sbVersion">Target Version</label>
+              <input id="sbVersion" type="text" value="v0.5.6" />
+            </div>
+            <div class="sb-field">
+              <label for="sbChannel">Rollout Channel</label>
+              <select id="sbChannel">
+                <option value="staging">staging</option>
+                <option value="canary">canary (10%)</option>
+                <option value="production">production</option>
+              </select>
+            </div>
+            <div class="sb-field">
+              <label for="sbNotes">Release Notes</label>
+              <input id="sbNotes" type="text" value="" placeholder="Waiting for agent summary…" />
+            </div>
+            <div class="sb-checks">
+              <label class="sb-check"><input type="checkbox" id="sbCheckTests" /><span>16 E2E suites verified</span></label>
+              <label class="sb-check"><input type="checkbox" id="sbCheckWasm" /><span>zpi-core.wasm 0 host imports</span></label>
+            </div>
+            <div class="sb-actions">
+              <button type="button" class="sb-btn" id="sbApproveBtn">Approve Release</button>
+              <button type="button" class="sb-btn ghost" id="sbResetBtn">Reset Widget</button>
+            </div>
+            <div class="sb-log" id="sbLog">Idle — run the "Live DOM Browser Agent" demo to watch zpi-core.wasm drive this widget.</div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Live In-WASM BM25 Context Search -->
+        <div class="pg-tab-panel" id="panel-bm25" hidden>
+          <div class="sb-banner">
+            <span class="sb-tag">PURE-ZIG IN-WASM BM25</span>
+            <span class="sb-desc" data-i18n="bm25.desc">Calls <code>zpi_session_search_context()</code> directly inside WebAssembly on all indexed <code>ctx_N</code> entries.</span>
+          </div>
+          <div class="bm25-search-row">
+            <input id="bm25Query" type="search" placeholder="Search indexed logs (e.g. SafeAllocator, leaked, 内存)…" />
+            <button type="button" class="pg-mini-btn" id="bm25RunBtn">Search</button>
+          </div>
+          <div class="bm25-meta" id="bm25Meta">Run the "BM25 Context Mode" demo first to index a 24 KB log into WASM memory.</div>
+          <pre class="pg-code-box" id="bm25Out">(no indexed entries yet)</pre>
+        </div>
+
+        <!-- Tab 3: Wire Request & State Snapshot -->
+        <div class="pg-tab-panel" id="panel-wire" hidden>
+          <div class="wire-actions">
+            <button type="button" class="pg-mini-btn" id="exportSnapBtn">Export State JSON</button>
+            <button type="button" class="pg-mini-btn" id="restoreSnapBtn">Destroy &amp; Restore</button>
+            <button type="button" class="pg-mini-btn" id="copySnapBtn">Copy JSON</button>
+          </div>
+          <div class="wire-section-lbl">Last <code>step()</code> Encoded Provider Request</div>
+          <pre class="pg-code-box small" id="wireOut">(run any scenario to inspect the provider HTTP request encoded by zpi-core.wasm)</pre>
+          <div class="wire-section-lbl">Session State Snapshot (<code>zpi_session_export_state</code>)</div>
+          <pre class="pg-code-box" id="snapOut">(click "Export State JSON" or run the Snapshot demo)</pre>
+        </div>
+      </aside>
+    </section>
+
+    <!-- Code Snippet Footer -->
+    <section class="pg-embed-note">
+      <div class="pg-embed-head">
+        <strong data-i18n="embed.title">Embed the exact same 110 KB gzip Zig kernel in your own app</strong>
+        <a href="https://github.com/syuchua/zpi/tree/main/packages/zpi-core" target="_blank" rel="noopener">packages/zpi-core ↗</a>
+      </div>
+      <pre class="pg-snippet"><code>import { ZpiWasmRuntime } from '@zpi/core';
+
+const runtime = await ZpiWasmRuntime.load(await fetch('/wasm/zpi-core.wasm'));
+const session = runtime.createSession({
+  provider: 'anthropic',          // 'openai' | 'openai-responses' | 'anthropic' | 'gemini'
+  model: 'claude-sonnet-4-5',
+  context_mode: 'auto',           // Pure-Zig BM25 off-context indexing inside WASM
+  compaction: true,               // Auto &amp; manual context compaction
+  tools: [/* JSON Schema tools */],
+});
+const snapshot = session.exportState(); // Persist to localStorage / Cloudflare Durable Objects</code></pre>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Zpi · Pure Zig 0.17.0 · MIT License</span>
+      <div class="footer-links">
+        <a href="/">Home</a>
+        <a href="/docs/">Docs</a>
+        <a href="/benchmarks/">Benchmarks</a>
+        <a href="/changelog/">Changelog</a>
+        <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://linux.do" target="_blank" rel="noopener">LINUX DO</a>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="/src/playground.js"></script>
+</body>
+</html>

@@ -209,6 +209,7 @@ document.querySelectorAll(".metric-tab").forEach((btn) => {
 
 // Full EN / ZH dictionary
 const i18nZh = {
+  "nav.playground": "在线体验",
   "nav.docs": "文档",
   "nav.bench": "性能基准",
   "nav.feat": "核心架构",
@@ -216,6 +217,7 @@ const i18nZh = {
   "nav.changelog": "更新日志",
   "nav.quickstart": "快速上手",
   "nav.cta": "立即安装",
+  "hero.playground": "在线试玩 110 KB WASM 演练场 →",
   "hero.pill": "纯 Zig 0.17.0 · Context Mode · Code Mode · OS 沙盒 · 零 Node.js 插件",
   "hero.title": "为原生速度而生的终端编程代理。",
   "hero.sub": "单一独立 Zig 可执行文件。~2.8 ms 启动、~2.1 MiB 峰值内存，内置纯 Zig Context Mode (BM25)、OS 沙盒 Code Mode、缓存与成本观测，以及零 Node.js 官方 LSP / Memory / Render 插件。",

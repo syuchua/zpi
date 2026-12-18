@@ -5,3 +5,4 @@ dist/
 .wrangler/
 .vite/
 public/install.sh
+public/wasm/zpi-core.wasm
