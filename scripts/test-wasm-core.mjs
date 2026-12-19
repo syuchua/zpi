@@ -9,7 +9,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ZpiWasmRuntime } from '../packages/zpi-core/index.mjs';
+import { ZpiWasmRuntime, ZpiMcpClient } from '../packages/zpi-core/index.mjs';
+import { spawn } from 'node:child_process';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.resolve(__dirname, '../zig-out/bin/zpi-core.wasm');
@@ -302,6 +303,110 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
   assert.equal(done.stats.usage.total_tokens, 18);
   session.destroy();
   console.log('[ok] Gemini SSE encoding/decoding passed');
+}
+
+// 6. Sans-I/O MCP Client (JSON + SSE decoding, dynamic registerTools, and live `zpi mcp serve --http`).
+{
+  const enc = rt.encodeMcpRequest({ method: 'initialize', id: 1, client_name: 'v8-test' });
+  assert.equal(enc.method, 'POST');
+  assert.equal(enc.headers['MCP-Protocol-Version'], '2025-11-25');
+  assert.ok(enc.body.includes('v8-test'));
+
+  const sseDecoded = rt.decodeMcpResponse({
+    content_type: 'text/event-stream',
+    expected_id: 5,
+    kind: 'tools_call',
+    body:
+      'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n' +
+      'event: message\ndata: {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"mcp sse ok"}],"isError":false}}\n\n',
+  });
+  assert.equal(sseDecoded.ok, true);
+  assert.equal(sseDecoded.output, 'mcp sse ok');
+  assert.equal(sseDecoded.is_error, false);
+
+  const zpiBin = path.resolve(__dirname, '../zig-out/bin/zpi');
+  if (fs.existsSync(zpiBin)) {
+    const child = spawn(
+      zpiBin,
+      ['mcp', 'serve', '--http', '--port', '0', '--read-only', '--allow-playground', '--workspace', path.resolve(__dirname, '..')],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    try {
+      let banner = '';
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timed out waiting for zpi mcp serve banner: ${banner}`)), 8000);
+        child.stdout.on('data', (chunk) => {
+          banner += chunk.toString('utf8');
+          if (banner.includes('Endpoint') && banner.includes('Bearer token') && banner.includes('CORS')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        child.on('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`zpi mcp serve exited early (${code}): ${banner}`));
+        });
+      });
+      const urlMatch = banner.match(/Endpoint\s+(http:\/\/[^\s]+)/);
+      const tokMatch = banner.match(/Bearer token\s+([^\s]+)/);
+      assert.ok(urlMatch && tokMatch, `Unexpected banner:\n${banner}`);
+
+      const mcp = new ZpiMcpClient(rt, {
+        url: urlMatch[1],
+        token: tokMatch[1],
+        namespace: 'local',
+        headers: { Origin: 'https://zpi.yuchu.me' },
+      });
+      const info = await mcp.connect();
+      assert.equal(info.serverInfo?.name, 'zpi');
+      assert.ok(info.sessionId.length > 0);
+      assert.ok(info.tools.some((t) => t.name === 'read'));
+      assert.ok(!info.tools.some((t) => t.name === 'bash'));
+
+      // Attach MCP tools to a live WASM session & run a model turn calling mcp__local__read.
+      const sess = rt.createSession({
+        provider: 'openai',
+        model: 'gpt-4.1-mini',
+        context_mode: { mode: 'on', threshold_bytes: 512, on_threshold_bytes: 512 },
+      });
+      const binding = mcp.attachToSession(sess, { namespace: 'local' });
+      assert.ok(binding.isMcpTool('mcp__local__read'));
+
+      let turnStep = 0;
+      const done = await sess.runTurn('Read build.zig.zon via local MCP', {
+        transport: async (httpReq, onChunk) => {
+          turnStep++;
+          const body = JSON.parse(httpReq.body);
+          if (turnStep === 1) {
+            const names = body.tools.map((t) => t.function.name);
+            assert.ok(names.includes('mcp__local__read'), 'Expected dynamically registered MCP tool in provider payload');
+            onChunk(
+              'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c_mcp","type":"function","function":{"name":"mcp__local__read","arguments":"{\\"path\\":\\"build.zig.zon\\"}"}}]}}]}\n\n' +
+              'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n' +
+              'data: [DONE]\n\n',
+            );
+          } else {
+            const toolMsg = body.messages.find((m) => m.tool_call_id === 'c_mcp');
+            assert.ok(toolMsg.content.includes('zpi'), 'Expected real workspace file content from local zpi mcp serve');
+            onChunk(
+              'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Read build.zig.zon via zpi-core.wasm MCP client!"}}]}\n\n' +
+              'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+              'data: [DONE]\n\n',
+            );
+          }
+        },
+        executeTool: (call) => binding.executeTool(call),
+      });
+      assert.equal(done.text, 'Read build.zig.zon via zpi-core.wasm MCP client!');
+      await mcp.close();
+      sess.destroy();
+      console.log('[ok] Live zpi-core.wasm ZpiMcpClient <-> zpi mcp serve (--http) end-to-end passed');
+    } finally {
+      child.kill('SIGTERM');
+    }
+  } else {
+    console.log('[ok] Sans-I/O MCP client codec passed (skipping live binary test: zig-out/bin/zpi not built)');
+  }
 }
 
 console.log('\nAll zpi-core.wasm V8 end-to-end checks passed!');

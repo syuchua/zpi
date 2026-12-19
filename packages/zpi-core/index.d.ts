@@ -314,6 +314,62 @@ export interface ZpiCompactOptions {
 
 export type ZpiWasmSource = WebAssembly.Module | Response | BufferSource;
 
+export interface ZpiMcpEncodeRequestInput {
+  method: string;
+  id?: number | string;
+  params?: Record<string, unknown>;
+  session_id?: string;
+  protocol_version?: string;
+  client_name?: string;
+  client_version?: string;
+  cursor?: string;
+  notification?: boolean;
+}
+
+export interface ZpiMcpEncodedRequest {
+  method: 'POST';
+  headers: Record<string, string>;
+  body: string;
+  is_notification: boolean;
+}
+
+export interface ZpiMcpDecodeResponseInput {
+  content_type?: string;
+  body: string;
+  expected_id?: number | string;
+  kind?: 'raw' | 'initialize' | 'tools_list' | 'tools_call';
+}
+
+export interface ZpiRegisteredToolMapping {
+  exposed_name: string;
+  original_name: string;
+}
+
+export interface ZpiRegisterToolsResult {
+  registered: ZpiRegisteredToolMapping[];
+  total_tools: number;
+}
+
+export interface ZpiMcpClientOptions {
+  url: string;
+  token?: string;
+  headers?: Record<string, string>;
+  namespace?: string;
+  clientName?: string;
+  clientVersion?: string;
+  protocolVersion?: string;
+  fetchImpl?: typeof fetch;
+  onTraffic?: (event: Record<string, unknown>) => void;
+}
+
+export interface ZpiMcpConnectResult {
+  protocolVersion: string;
+  serverInfo: { name?: string; version?: string } | null;
+  sessionId: string;
+  instructions: string;
+  tools: ZpiToolDefinition[];
+}
+
 export declare class ZpiWasmRuntime {
   readonly instance: WebAssembly.Instance;
   readonly exports: WebAssembly.Exports;
@@ -323,6 +379,8 @@ export declare class ZpiWasmRuntime {
 
   version(): ZpiVersionInfo;
   createSession(config: ZpiSessionConfig | string): ZpiWasmSession;
+  encodeMcpRequest(request: ZpiMcpEncodeRequestInput | string): ZpiMcpEncodedRequest;
+  decodeMcpResponse(response: ZpiMcpDecodeResponseInput | string): Record<string, unknown>;
 }
 
 export declare class ZpiWasmSession {
@@ -343,7 +401,46 @@ export declare class ZpiWasmSession {
   compact(options: ZpiCompactOptions): Promise<ZpiCompactionResult>;
   exportState(): ZpiSessionState;
   importState(state: ZpiSessionState | string): ZpiImportStateResult;
+  registerTools(
+    tools: ZpiToolDefinition[],
+    options?: { namespace?: string; replaceNamespace?: boolean },
+  ): ZpiRegisterToolsResult;
+  unregisterTools(namespace: string): ZpiRegisterToolsResult;
   runTurn(userInput: string | ZpiUserPayload, options: ZpiRunTurnOptions): Promise<ZpiDoneAction | ZpiIdleAction>;
+}
+
+export declare class ZpiMcpClient {
+  readonly rt: ZpiWasmRuntime;
+  url: string;
+  token: string;
+  namespace: string;
+  sessionId: string;
+  serverInfo: { name?: string; version?: string } | null;
+  instructions: string;
+  tools: ZpiToolDefinition[];
+
+  constructor(runtime: ZpiWasmRuntime, options: ZpiMcpClientOptions);
+  connect(options?: { signal?: AbortSignal }): Promise<ZpiMcpConnectResult>;
+  listTools(options?: { signal?: AbortSignal }): Promise<ZpiToolDefinition[]>;
+  callTool(
+    name: string,
+    args?: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ): Promise<{ output: string; is_error: boolean; images?: ZpiImageAttachment[]; hint?: string; raw_result?: unknown }>;
+  attachToSession(
+    session: ZpiWasmSession,
+    options?: { namespace?: string },
+  ): {
+    registered: ZpiRegisteredToolMapping[];
+    totalTools: number;
+    isMcpTool: (toolName: string) => boolean;
+    executeTool: (
+      call: ZpiToolCall,
+      fallback?: ZpiToolExecutor,
+    ) => Promise<string | { output: string; is_error?: boolean; hint?: string; images?: ZpiImageAttachment[] }>;
+  };
+  detachFromSession(session: ZpiWasmSession): ZpiRegisterToolsResult | null;
+  close(): Promise<void>;
 }
 
 export declare function fetchSseTransport(

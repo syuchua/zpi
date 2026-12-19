@@ -13,6 +13,7 @@ const output_schema_mod = @import("cli/output_schema.zig");
 const initial_prompt = @import("cli/initial_prompt.zig");
 const rpc = @import("rpc.zig");
 const acp = @import("acp");
+const mcp_server = @import("mcp_server");
 const pi_session = @import("pi_session");
 const doctor = @import("doctor");
 const mcp_config = @import("mcp_config");
@@ -32,7 +33,7 @@ const help =
     \\       zpi doctor [--strict]         Offline configuration and runtime checks
     \\       zpi auth status|login|logout|set|remove  Manage OAuth & API credentials (0600)
     \\       zpi models list|sync|set-default         Browse/sync model catalog or set default
-    \\       zpi mcp list|add|login|remove            Manage stdio/HTTP/SSE MCP servers
+    \\       zpi mcp list|add|login|remove|serve      Manage or serve stdio/HTTP MCP servers
     \\       zpi plugin list|add|install|update|remove|run|init  Manage Zpi plugins (Node & executable)
     \\       zpi web [options]                        Launch optional zpi-web browser workspace plugin
     \\       zpi sessions list|export                 List workspace sessions or export to Markdown
@@ -198,7 +199,10 @@ fn runManageSubcommand(init: std.process.Init, a: std.mem.Allocator, sub: args_m
         .init => try manage.runInit(init.io, a, host_cwd, init.environ_map, std.Io.File.stdin(), sub_args, &stdout.interface),
         .auth => try manage.runAuth(init.io, a, host_cwd, init.environ_map, sub_args, null, &stdout.interface),
         .models => try manage.runModels(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
-        .mcp => try manage.runMcp(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
+        .mcp => if (sub_args.len > 0 and std.mem.eql(u8, sub_args[0], "serve"))
+            try mcp_server.run(init.io, init.gpa, host_cwd, init.environ_map, sub_args[1..], &stdout.interface)
+        else
+            try manage.runMcp(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
         .plugin => try manage.runPlugin(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
         .web => try manage.runWeb(init.io, a, host_cwd, init.environ_map, sub_args, &stdout.interface),
         .sessions => try sessions_cli.run(init, a, host_cwd, sub_args, &stdout.interface),

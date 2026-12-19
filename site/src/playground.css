@@ -154,11 +154,11 @@
 
 .pg-demo-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
 }
 
-@media (max-width: 980px) {
+@media (max-width: 1120px) {
   .pg-demo-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -223,6 +223,7 @@
 .dot-emerald { background: var(--emerald); }
 .dot-sky { background: var(--sky); }
 .dot-violet { background: var(--violet); }
+.dot-rose { background: #fb7185; }
 
 /* BYOK Config */
 .pg-byok-grid {
@@ -850,6 +851,123 @@
 .pg-code-box.small {
   flex: 0 0 auto;
   max-height: 170px;
+}
+
+/* MCP Client Inspector Panel */
+.mcp-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+}
+
+.mcp-row > .sb-field {
+  flex: 1;
+}
+
+.mcp-ns-field {
+  max-width: 110px;
+}
+
+.mcp-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.mcp-status {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 6px 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.mcp-status.connected {
+  border-color: rgba(52, 211, 153, 0.35);
+  color: var(--emerald);
+  background: rgba(52, 211, 153, 0.08);
+}
+
+.mcp-status.err {
+  border-color: rgba(251, 113, 133, 0.35);
+  color: #fda4af;
+  background: rgba(251, 113, 133, 0.08);
+}
+
+.mcp-tools-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-tool-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.mcp-chip {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: rgba(251, 113, 133, 0.12);
+  border: 1px solid rgba(251, 113, 133, 0.3);
+  color: #fda4af;
+  cursor: pointer;
+}
+
+.mcp-chip:hover {
+  background: rgba(251, 113, 133, 0.22);
+}
+
+.mcp-call-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcp-call-form select,
+.mcp-call-form textarea {
+  background: var(--bg-code);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 6px 9px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  outline: none;
+  width: 100%;
+}
+
+.mcp-call-form select {
+  flex: 1;
+}
+
+.mcp-call-form textarea {
+  resize: vertical;
+  min-height: 54px;
+}
+
+.mcp-call-form select:focus,
+.mcp-call-form textarea:focus {
+  border-color: var(--amber);
+}
+
+.pg-tool-tag.mcp {
+  background: rgba(251, 113, 133, 0.15);
+  color: #fda4af;
+  border-color: rgba(251, 113, 133, 0.35);
 }
 
 /* Embed Snippet Footer */

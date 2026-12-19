@@ -51,7 +51,7 @@
           <div class="section-kicker" data-i18n="pg.kicker">LIVE IN YOUR BROWSER · WASM32-FREESTANDING</div>
           <h1 data-i18n="pg.title"><code>zpi-core.wasm</code> Interactive Playground</h1>
           <p class="pg-sub" data-i18n="pg.sub">
-            The real 309 KiB (~110 KiB gzip) Zig 0.17 sans-I/O agent kernel running natively inside your browser tab — zero server proxy, zero host imports. Run instant zero-key WASM demos or connect your own CORS model endpoint.
+            The real ~350 KiB (~120 KiB gzip) Zig 0.17 sans-I/O agent kernel running natively inside your browser tab — zero server proxy, zero host imports. Run instant zero-key WASM demos, connect your own CORS model endpoint, or attach a local <code>zpi mcp serve</code> / <code>zpi web --mcp</code> server via the built-in WASM MCP Client.
           </p>
         </div>
         <div class="pg-mode-switch" role="tablist" aria-label="Playground Mode">
@@ -111,6 +111,10 @@
         <button type="button" class="pg-demo-card" data-demo="anthropic">
           <div class="pg-demo-title"><span class="dot dot-violet"></span><span data-i18n="demo.anth.title">Anthropic Wire + Cache</span></div>
           <p data-i18n="demo.anth.desc">Switch codec to Anthropic Messages, stream thinking_delta + prompt cache hit (96%), inspect wire JSON.</p>
+        </button>
+        <button type="button" class="pg-demo-card" data-demo="mcp">
+          <div class="pg-demo-title"><span class="dot dot-rose"></span><span data-i18n="demo.mcp.title">MCP Client + SSE</span></div>
+          <p data-i18n="demo.mcp.desc">Run Streamable HTTP MCP handshake, decode SSE tool results in WASM, and dynamically register MCP tools.</p>
         </button>
       </div>
     </section>
@@ -176,10 +180,11 @@
         </form>
       </div>
 
-      <!-- Right: 3-Tab Inspector -->
+      <!-- Right: 4-Tab Inspector -->
       <aside class="pg-card pg-inspector">
         <div class="pg-tabs" role="tablist">
           <button type="button" class="pg-tab active" data-tab="sandbox" data-i18n="tab.sandbox">Sandbox DOM</button>
+          <button type="button" class="pg-tab" data-tab="mcp" data-i18n="tab.mcp">MCP Client</button>
           <button type="button" class="pg-tab" data-tab="bm25" data-i18n="tab.bm25">BM25 Search</button>
           <button type="button" class="pg-tab" data-tab="wire" data-i18n="tab.wire">Wire &amp; State</button>
         </div>
@@ -223,7 +228,59 @@
           </div>
         </div>
 
-        <!-- Tab 2: Live In-WASM BM25 Context Search -->
+        <!-- Tab 2: Live WASM MCP Client -->
+        <div class="pg-tab-panel" id="panel-mcp" hidden>
+          <div class="sb-banner">
+            <span class="sb-tag">WASM SANS-I/O MCP CLIENT</span>
+            <span class="sb-desc" data-i18n="mcp.desc">Connect directly to your local <code>zpi mcp serve --http --allow-playground</code> or <code>zpi web --mcp --allow-playground</code> server. JSON-RPC &amp; SSE decoding run inside <code>zpi-core.wasm</code>.</span>
+          </div>
+
+          <div class="mcp-form">
+            <div class="sb-field">
+              <label for="mcpUrl" data-i18n="mcp.url">MCP Server URL (Streamable HTTP)</label>
+              <input id="mcpUrl" type="url" value="http://127.0.0.1:3927/mcp" placeholder="http://127.0.0.1:3927/mcp" spellcheck="false" autocomplete="off" />
+            </div>
+            <div class="mcp-row">
+              <div class="sb-field">
+                <label for="mcpToken" data-i18n="mcp.token">Bearer Token (memory only)</label>
+                <input id="mcpToken" type="password" placeholder="Paste terminal token" autocomplete="off" />
+              </div>
+              <div class="sb-field mcp-ns-field">
+                <label for="mcpNamespace" data-i18n="mcp.ns">Namespace</label>
+                <input id="mcpNamespace" type="text" value="local" placeholder="local" spellcheck="false" />
+              </div>
+            </div>
+            <div class="mcp-actions">
+              <button type="button" class="sb-btn" id="mcpConnectBtn" data-i18n="mcp.connect">Connect MCP</button>
+              <button type="button" class="sb-btn ghost" id="mcpDisconnectBtn" hidden data-i18n="mcp.disconnect">Disconnect</button>
+              <button type="button" class="pg-mini-btn" id="mcpDemoBtn" data-i18n="mcp.demoBtn">▶ Built-in MCP Demo</button>
+            </div>
+            <div class="mcp-status" id="mcpStatus">Disconnected · Run locally: <code>zpi mcp serve --http --allow-playground</code></div>
+          </div>
+
+          <div class="mcp-tools-box" id="mcpToolsBox" hidden>
+            <div class="wire-section-lbl" id="mcpToolsHead">Discovered Tools (mounted into WASM session)</div>
+            <div class="mcp-tool-chips" id="mcpToolChips"></div>
+            <div class="mcp-call-form">
+              <div class="mcp-row">
+                <select id="mcpToolSelect" aria-label="Select MCP tool"></select>
+                <button type="button" class="pg-mini-btn" id="mcpCallBtn" data-i18n="mcp.call">Call Tool</button>
+              </div>
+              <textarea id="mcpToolArgs" rows="3" spellcheck="false" placeholder='{"path": "README.md"}'>{}</textarea>
+            </div>
+          </div>
+
+          <div class="wire-section-lbl" data-i18n="mcp.output">MCP Call Output &amp; Traffic</div>
+          <pre class="pg-code-box" id="mcpOut">Start a local Zpi MCP server in your terminal:
+  zpi mcp serve --http --allow-playground
+  # or via zpi-web:
+  zpi web --mcp --allow-playground
+
+Then paste the printed Endpoint + Bearer token above and click "Connect MCP".
+Connected tools are automatically registered on zpi-core.wasm for live model turns!</pre>
+        </div>
+
+        <!-- Tab 3: Live In-WASM BM25 Context Search -->
         <div class="pg-tab-panel" id="panel-bm25" hidden>
           <div class="sb-banner">
             <span class="sb-tag">PURE-ZIG IN-WASM BM25</span>
@@ -255,10 +312,10 @@
     <!-- Code Snippet Footer -->
     <section class="pg-embed-note">
       <div class="pg-embed-head">
-        <strong data-i18n="embed.title">Embed the exact same 110 KB gzip Zig kernel in your own app</strong>
+        <strong data-i18n="embed.title">Embed the exact same ~120 KB gzip Zig kernel in your own app</strong>
         <a href="https://github.com/syuchua/zpi/tree/main/packages/zpi-core" target="_blank" rel="noopener">packages/zpi-core ↗</a>
       </div>
-      <pre class="pg-snippet"><code>import { ZpiWasmRuntime } from '@zpi/core';
+      <pre class="pg-snippet"><code>import { ZpiWasmRuntime, ZpiMcpClient } from '@zpi/core';
 
 const runtime = await ZpiWasmRuntime.load(await fetch('/wasm/zpi-core.wasm'));
 const session = runtime.createSession({
@@ -266,9 +323,12 @@ const session = runtime.createSession({
   model: 'claude-sonnet-4-5',
   context_mode: 'auto',           // Pure-Zig BM25 off-context indexing inside WASM
   compaction: true,               // Auto &amp; manual context compaction
-  tools: [/* JSON Schema tools */],
 });
-const snapshot = session.exportState(); // Persist to localStorage / Cloudflare Durable Objects</code></pre>
+
+// Mount local `zpi mcp serve --http --allow-playground` tools directly into WASM:
+const mcp = new ZpiMcpClient(runtime, { url: 'http://127.0.0.1:3927/mcp', token });
+await mcp.connect();
+const binding = mcp.attachToSession(session, { namespace: 'local' });</code></pre>
     </section>
   </main>
 

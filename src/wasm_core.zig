@@ -73,11 +73,13 @@ const OwnedToolDef = struct {
     description: []u8,
     parameters_parsed: std.json.Parsed(std.json.Value),
     builtin_context: bool = false,
+    namespace: ?[]u8 = null,
 
     fn deinit(self: *OwnedToolDef, a: std.mem.Allocator) void {
         a.free(self.name);
         a.free(self.description);
         self.parameters_parsed.deinit();
+        if (self.namespace) |ns| a.free(ns);
     }
 
     fn asModel(self: *const OwnedToolDef) model.ToolDefinition {
@@ -587,6 +589,17 @@ pub const CoreSession = struct {
     }
 
     fn registerTool(self: *CoreSession, name: []const u8, description: []const u8, params_json: []const u8, builtin_context: bool) !void {
+        try self.registerToolWithNamespace(name, description, params_json, builtin_context, null);
+    }
+
+    fn registerToolWithNamespace(
+        self: *CoreSession,
+        name: []const u8,
+        description: []const u8,
+        params_json: []const u8,
+        builtin_context: bool,
+        namespace: ?[]const u8,
+    ) !void {
         const a = self.allocator;
         const parsed = try std.json.parseFromSlice(std.json.Value, a, params_json, .{});
         errdefer parsed.deinit();
@@ -595,12 +608,111 @@ pub const CoreSession = struct {
         errdefer a.free(dup_name);
         const dup_desc = try a.dupe(u8, description);
         errdefer a.free(dup_desc);
+        const dup_ns: ?[]u8 = if (namespace) |ns| try a.dupe(u8, ns) else null;
+        errdefer if (dup_ns) |ns| a.free(ns);
+
+        // Replace existing non-builtin tool with the same exposed name.
+        for (self.tools.items, 0..) |*existing, idx| {
+            if (std.mem.eql(u8, existing.name, dup_name)) {
+                if (existing.builtin_context) {
+                    return error.ReservedToolName;
+                }
+                existing.deinit(a);
+                self.tools.items[idx] = .{
+                    .name = dup_name,
+                    .description = dup_desc,
+                    .parameters_parsed = parsed,
+                    .builtin_context = builtin_context,
+                    .namespace = dup_ns,
+                };
+                return;
+            }
+        }
+
         try self.tools.append(a, .{
             .name = dup_name,
             .description = dup_desc,
             .parameters_parsed = parsed,
             .builtin_context = builtin_context,
+            .namespace = dup_ns,
         });
+    }
+
+    /// Dynamically register (or replace) host / MCP tools on a live session.
+    /// Input JSON:
+    /// `{ "namespace": "local", "replace_namespace": true, "tools": [{ "name": "...", "description": "...", "inputSchema"|"parameters": {...} }] }`
+    pub fn registerToolsAlloc(self: *CoreSession, input_json: []const u8) ![]u8 {
+        const a = self.allocator;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, input_json, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidToolDefinition;
+        const obj = parsed.value.object;
+
+        const ns_raw = getString(obj, "namespace");
+        const ns_clean: ?[]u8 = if (ns_raw) |ns| blk: {
+            if (ns.len == 0) break :blk null;
+            break :blk try sanitizeToolIdentAlloc(a, ns, 24);
+        } else null;
+        defer if (ns_clean) |ns| a.free(ns);
+
+        const replace_ns = getBool(obj, "replace_namespace") orelse (ns_clean != null);
+        if (replace_ns) {
+            if (ns_clean) |ns| {
+                var idx: usize = 0;
+                while (idx < self.tools.items.len) {
+                    const t = &self.tools.items[idx];
+                    if (!t.builtin_context and t.namespace != null and std.mem.eql(u8, t.namespace.?, ns)) {
+                        var removed = self.tools.orderedRemove(idx);
+                        removed.deinit(a);
+                        continue;
+                    }
+                    idx += 1;
+                }
+            }
+        }
+
+        var out = std.Io.Writer.Allocating.init(a);
+        errdefer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("registered");
+        try jw.beginArray();
+
+        if (obj.get("tools")) |tv| {
+            if (tv != .array) return error.InvalidToolDefinition;
+            for (tv.array.items) |item| {
+                if (item != .object) return error.InvalidToolDefinition;
+                const orig_name = getString(item.object, "name") orelse return error.InvalidToolDefinition;
+                if (orig_name.len == 0) return error.InvalidToolDefinition;
+                const desc = getString(item.object, "description") orelse "";
+                const params_val = item.object.get("parameters") orelse item.object.get("inputSchema") orelse std.json.Value{ .object = .empty };
+
+                var params_out = std.Io.Writer.Allocating.init(a);
+                defer params_out.deinit();
+                var pjson: std.json.Stringify = .{ .writer = &params_out.writer };
+                try pjson.write(params_val);
+
+                const exposed = try buildExposedToolNameAlloc(a, ns_clean, orig_name);
+                defer a.free(exposed);
+                if (std.mem.eql(u8, exposed, "context_search") or std.mem.eql(u8, exposed, "context_read")) {
+                    continue;
+                }
+
+                try self.registerToolWithNamespace(exposed, desc, params_out.written(), false, ns_clean);
+                try jw.beginObject();
+                try jw.objectField("exposed_name");
+                try jw.write(exposed);
+                try jw.objectField("original_name");
+                try jw.write(orig_name);
+                try jw.endObject();
+            }
+        }
+
+        try jw.endArray();
+        try jw.objectField("total_tools");
+        try jw.write(self.tools.items.len);
+        try jw.endObject();
+        return out.toOwnedSlice();
     }
 
     pub fn pushUser(self: *CoreSession, input: []const u8) !void {
@@ -1801,6 +1913,411 @@ fn getUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
     return @intCast(n);
 }
 
+fn sanitizeToolIdentAlloc(a: std.mem.Allocator, raw: []const u8, max_len: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (raw) |ch| {
+        if (out.items.len >= max_len) break;
+        if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-') {
+            try out.append(a, ch);
+        } else {
+            try out.append(a, '_');
+        }
+    }
+    if (out.items.len == 0) try out.append(a, 'x');
+    return out.toOwnedSlice(a);
+}
+
+fn buildExposedToolNameAlloc(a: std.mem.Allocator, namespace: ?[]const u8, raw_name: []const u8) ![]u8 {
+    if (namespace) |ns| {
+        const clean_tool = try sanitizeToolIdentAlloc(a, raw_name, 48);
+        defer a.free(clean_tool);
+        const full = try std.fmt.allocPrint(a, "mcp__{s}__{s}", .{ ns, clean_tool });
+        if (full.len <= 64) return full;
+        const truncated = try a.dupe(u8, full[0..64]);
+        a.free(full);
+        return truncated;
+    }
+    return sanitizeToolIdentAlloc(a, raw_name, 64);
+}
+
+// ---------------------------------------------------------------------------
+// Sans-I/O MCP Streamable HTTP Client Codec (JSON-RPC 2.0 + SSE)
+// ---------------------------------------------------------------------------
+
+const mcp_default_protocol_version = "2025-11-25";
+
+/// Encodes an MCP JSON-RPC 2.0 request / notification into a Streamable HTTP
+/// request envelope (`{ method: "POST", headers, body, is_notification }`).
+pub fn mcpEncodeRequestAlloc(a: std.mem.Allocator, input_json: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, input_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidMcpRequest;
+    const obj = parsed.value.object;
+
+    const method = getString(obj, "method") orelse return error.MissingMcpMethod;
+    if (method.len == 0) return error.MissingMcpMethod;
+
+    const proto_ver = getString(obj, "protocol_version") orelse mcp_default_protocol_version;
+    const session_id = getString(obj, "session_id");
+    const is_notif = std.mem.startsWith(u8, method, "notifications/") or (getBool(obj, "notification") orelse false);
+
+    // Build inner JSON-RPC 2.0 body.
+    var rpc_buf = std.Io.Writer.Allocating.init(a);
+    defer rpc_buf.deinit();
+    var rjw: std.json.Stringify = .{ .writer = &rpc_buf.writer };
+    try rjw.beginObject();
+    try rjw.objectField("jsonrpc");
+    try rjw.write("2.0");
+    if (!is_notif) {
+        try rjw.objectField("id");
+        if (obj.get("id")) |id_v| {
+            try rjw.write(id_v);
+        } else {
+            try rjw.write(@as(i64, 1));
+        }
+    }
+    try rjw.objectField("method");
+    try rjw.write(method);
+    if (obj.get("params")) |params_v| {
+        try rjw.objectField("params");
+        try rjw.write(params_v);
+    } else if (std.mem.eql(u8, method, "initialize")) {
+        const client_name = getString(obj, "client_name") orelse "zpi-wasm";
+        const client_ver = getString(obj, "client_version") orelse version.VERSION;
+        try rjw.objectField("params");
+        try rjw.beginObject();
+        try rjw.objectField("protocolVersion");
+        try rjw.write(proto_ver);
+        try rjw.objectField("capabilities");
+        try rjw.beginObject();
+        try rjw.endObject();
+        try rjw.objectField("clientInfo");
+        try rjw.beginObject();
+        try rjw.objectField("name");
+        try rjw.write(client_name);
+        try rjw.objectField("version");
+        try rjw.write(client_ver);
+        try rjw.endObject();
+        try rjw.endObject();
+    } else if (std.mem.eql(u8, method, "tools/list")) {
+        try rjw.objectField("params");
+        try rjw.beginObject();
+        if (getString(obj, "cursor")) |c| {
+            try rjw.objectField("cursor");
+            try rjw.write(c);
+        }
+        try rjw.endObject();
+    }
+    try rjw.endObject();
+
+    // Wrap into Streamable HTTP envelope.
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.beginObject();
+    try jw.objectField("method");
+    try jw.write("POST");
+    try jw.objectField("headers");
+    try jw.beginObject();
+    try jw.objectField("Content-Type");
+    try jw.write("application/json");
+    try jw.objectField("Accept");
+    try jw.write("application/json, text/event-stream");
+    try jw.objectField("MCP-Protocol-Version");
+    try jw.write(proto_ver);
+    if (session_id) |sid| {
+        if (sid.len > 0) {
+            try jw.objectField("Mcp-Session-Id");
+            try jw.write(sid);
+        }
+    }
+    try jw.endObject();
+    try jw.objectField("body");
+    try jw.write(rpc_buf.written());
+    try jw.objectField("is_notification");
+    try jw.write(is_notif);
+    try jw.endObject();
+    return out.toOwnedSlice();
+}
+
+const McpSseCollector = struct {
+    allocator: std.mem.Allocator,
+    frames: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *McpSseCollector) void {
+        for (self.frames.items) |f| self.allocator.free(f);
+        self.frames.deinit(self.allocator);
+    }
+
+    fn emit(ctx: *anyopaque, ev: sse.Event) anyerror!void {
+        const self: *McpSseCollector = @ptrCast(@alignCast(ctx));
+        const trimmed = std.mem.trim(u8, ev.data, " \t\r\n");
+        if (trimmed.len == 0) return;
+        try self.frames.append(self.allocator, try self.allocator.dupe(u8, trimmed));
+    }
+};
+
+fn jsonValueEql(a_val: std.json.Value, b_val: std.json.Value) bool {
+    return switch (a_val) {
+        .integer => |ai| switch (b_val) {
+            .integer => |bi| ai == bi,
+            else => false,
+        },
+        .string => |as| switch (b_val) {
+            .string => |bs| std.mem.eql(u8, as, bs),
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Decodes a Streamable HTTP MCP response (`application/json` or `text/event-stream`)
+/// into normalized JSON for `initialize`, `tools_list`, `tools_call`, or `raw`.
+pub fn mcpDecodeResponseAlloc(a: std.mem.Allocator, input_json: []const u8) ![]u8 {
+    const parsed_in = try std.json.parseFromSlice(std.json.Value, a, input_json, .{});
+    defer parsed_in.deinit();
+    if (parsed_in.value != .object) return error.InvalidMcpResponse;
+    const in_obj = parsed_in.value.object;
+
+    const content_type = getString(in_obj, "content_type") orelse "application/json";
+    const raw_body = getString(in_obj, "body") orelse "";
+    const kind = getString(in_obj, "kind") orelse "raw";
+    const expected_id = in_obj.get("expected_id");
+
+    // Extract candidate JSON-RPC payload (either direct JSON or SSE event frames).
+    var chosen_json: ?[]u8 = null;
+    defer if (chosen_json) |buf| a.free(buf);
+
+    if (containsAsciiIgnoreCase(content_type, "text/event-stream")) {
+        var collector: McpSseCollector = .{ .allocator = a };
+        defer collector.deinit();
+        var dec = sse.Decoder.init(a, 4 * 1024 * 1024);
+        defer dec.deinit();
+        const sink: sse.Sink = .{ .context = &collector, .emit = McpSseCollector.emit };
+        try dec.feed(raw_body, sink);
+        // Ensure final event is flushed if stream ended without trailing blank line.
+        if (!std.mem.endsWith(u8, raw_body, "\n\n") and !std.mem.endsWith(u8, raw_body, "\r\n\r\n")) {
+            try dec.feed("\n\n", sink);
+        }
+        try dec.finish();
+
+        // Prefer frame matching expected_id; fallback to last JSON-RPC response frame (with result or error).
+        for (collector.frames.items) |frame| {
+            const fp = std.json.parseFromSlice(std.json.Value, a, frame, .{}) catch continue;
+            defer fp.deinit();
+            if (fp.value != .object) continue;
+            const fo = fp.value.object;
+            if (fo.get("result") == null and fo.get("error") == null) continue;
+            if (expected_id) |eid| {
+                if (fo.get("id")) |fid| {
+                    if (jsonValueEql(eid, fid)) {
+                        if (chosen_json) |old| a.free(old);
+                        chosen_json = try a.dupe(u8, frame);
+                        break;
+                    }
+                }
+            }
+            if (chosen_json) |old| a.free(old);
+            chosen_json = try a.dupe(u8, frame);
+        }
+        if (chosen_json == null) return error.EmptyMcpStream;
+    } else {
+        const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
+        if (trimmed.len == 0) {
+            return a.dupe(u8, "{\"ok\":true,\"empty\":true}");
+        }
+        chosen_json = try a.dupe(u8, trimmed);
+    }
+
+    const rpc_parsed = try std.json.parseFromSlice(std.json.Value, a, chosen_json.?, .{});
+    defer rpc_parsed.deinit();
+    if (rpc_parsed.value != .object) return error.InvalidMcpResponse;
+    const rpc_obj = rpc_parsed.value.object;
+
+    if (rpc_obj.get("error")) |err_val| {
+        var out = std.Io.Writer.Allocating.init(a);
+        errdefer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("ok");
+        try jw.write(false);
+        try jw.objectField("error");
+        try jw.write(err_val);
+        try jw.endObject();
+        return out.toOwnedSlice();
+    }
+
+    const res_val = rpc_obj.get("result") orelse return error.MissingMcpResult;
+
+    if (std.mem.eql(u8, kind, "initialize")) {
+        var out = std.Io.Writer.Allocating.init(a);
+        errdefer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("ok");
+        try jw.write(true);
+        if (res_val == .object) {
+            const ro = res_val.object;
+            try jw.objectField("protocol_version");
+            try jw.write(getString(ro, "protocolVersion") orelse mcp_default_protocol_version);
+            if (ro.get("serverInfo")) |si| {
+                try jw.objectField("server_info");
+                try jw.write(si);
+            }
+            if (ro.get("capabilities")) |caps| {
+                try jw.objectField("capabilities");
+                try jw.write(caps);
+            }
+            if (getString(ro, "instructions")) |instr| {
+                try jw.objectField("instructions");
+                try jw.write(instr);
+            }
+        }
+        try jw.endObject();
+        return out.toOwnedSlice();
+    }
+
+    if (std.mem.eql(u8, kind, "tools_list")) {
+        var out = std.Io.Writer.Allocating.init(a);
+        errdefer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("ok");
+        try jw.write(true);
+        try jw.objectField("tools");
+        try jw.beginArray();
+        if (res_val == .object) {
+            if (res_val.object.get("tools")) |tv| if (tv == .array) {
+                for (tv.array.items) |item| {
+                    if (item != .object) continue;
+                    const tname = getString(item.object, "name") orelse continue;
+                    const tdesc = getString(item.object, "description") orelse "";
+                    const tschema = item.object.get("inputSchema") orelse item.object.get("parameters") orelse std.json.Value{ .object = .empty };
+                    try jw.beginObject();
+                    try jw.objectField("name");
+                    try jw.write(tname);
+                    try jw.objectField("description");
+                    try jw.write(tdesc);
+                    try jw.objectField("parameters");
+                    try jw.write(tschema);
+                    try jw.endObject();
+                }
+            };
+        }
+        try jw.endArray();
+        if (res_val == .object) {
+            if (getString(res_val.object, "nextCursor")) |nc| {
+                try jw.objectField("next_cursor");
+                try jw.write(nc);
+            }
+        }
+        try jw.endObject();
+        return out.toOwnedSlice();
+    }
+
+    if (std.mem.eql(u8, kind, "tools_call")) {
+        var text_out: std.ArrayList(u8) = .empty;
+        defer text_out.deinit(a);
+
+        const ImgRef = struct { mime_type: []const u8, data: []const u8 };
+        var images: std.ArrayList(ImgRef) = .empty;
+        defer images.deinit(a);
+
+        var is_err = false;
+        if (res_val == .object) {
+            const ro = res_val.object;
+            is_err = getBool(ro, "isError") orelse false;
+            if (ro.get("content")) |cv| if (cv == .array) {
+                for (cv.array.items) |item| {
+                    if (item != .object) continue;
+                    const ctype = getString(item.object, "type") orelse "";
+                    if (std.mem.eql(u8, ctype, "text")) {
+                        if (getString(item.object, "text")) |t| {
+                            if (text_out.items.len > 0) try text_out.append(a, '\n');
+                            try text_out.appendSlice(a, t);
+                        }
+                    } else if (std.mem.eql(u8, ctype, "image")) {
+                        const mime = getString(item.object, "mimeType") orelse "image/png";
+                        if (getString(item.object, "data")) |d| {
+                            try images.append(a, .{ .mime_type = mime, .data = d });
+                        }
+                    } else if (std.mem.eql(u8, ctype, "resource")) {
+                        if (item.object.get("resource")) |rv| if (rv == .object) {
+                            if (getString(rv.object, "text")) |rt| {
+                                if (text_out.items.len > 0) try text_out.append(a, '\n');
+                                try text_out.appendSlice(a, rt);
+                            }
+                        };
+                    }
+                }
+            };
+            if (text_out.items.len == 0) {
+                if (ro.get("structuredContent")) |sc| {
+                    var sc_buf = std.Io.Writer.Allocating.init(a);
+                    defer sc_buf.deinit();
+                    var sjw: std.json.Stringify = .{ .writer = &sc_buf.writer };
+                    try sjw.write(sc);
+                    try text_out.appendSlice(a, sc_buf.written());
+                }
+            }
+        }
+
+        var out = std.Io.Writer.Allocating.init(a);
+        errdefer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("ok");
+        try jw.write(true);
+        try jw.objectField("output");
+        try jw.write(text_out.items);
+        try jw.objectField("is_error");
+        try jw.write(is_err);
+        if (images.items.len > 0) {
+            try jw.objectField("images");
+            try jw.beginArray();
+            for (images.items) |img| {
+                try jw.beginObject();
+                try jw.objectField("mime_type");
+                try jw.write(img.mime_type);
+                try jw.objectField("data");
+                try jw.write(img.data);
+                try jw.endObject();
+            }
+            try jw.endArray();
+        }
+        try jw.objectField("raw_result");
+        try jw.write(res_val);
+        try jw.endObject();
+        return out.toOwnedSlice();
+    }
+
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.beginObject();
+    try jw.objectField("ok");
+    try jw.write(true);
+    if (rpc_obj.get("id")) |id_v| {
+        try jw.objectField("id");
+        try jw.write(id_v);
+    }
+    try jw.objectField("result");
+    try jw.write(res_val);
+    try jw.endObject();
+    return out.toOwnedSlice();
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // C-ABI WASM Exports (compiled only for wasm32 targets)
 // ---------------------------------------------------------------------------
@@ -1945,6 +2462,26 @@ const wasm_abi = if (is_wasm) struct {
         setResult(out);
         return 0;
     }
+
+    pub export fn zpi_session_register_tools(handle: usize, ptr: [*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const out = session.registerToolsAlloc(ptr[0..len]) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_mcp_encode_request(ptr: [*]const u8, len: usize) i32 {
+        const out = mcpEncodeRequestAlloc(gpa, ptr[0..len]) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_mcp_decode_response(ptr: [*]const u8, len: usize) i32 {
+        const out = mcpDecodeResponseAlloc(gpa, ptr[0..len]) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
 } else struct {};
 
 comptime {
@@ -1966,6 +2503,9 @@ comptime {
         _ = &wasm_abi.zpi_session_compact;
         _ = &wasm_abi.zpi_session_export_state;
         _ = &wasm_abi.zpi_session_import_state;
+        _ = &wasm_abi.zpi_session_register_tools;
+        _ = &wasm_abi.zpi_mcp_encode_request;
+        _ = &wasm_abi.zpi_mcp_decode_response;
     }
 }
 
@@ -2127,4 +2667,46 @@ test "wasm_core sans-IO loop with OpenAI SSE, bulky BM25 Context Mode, and built
     defer a.free(cfin);
     try std.testing.expect(std.mem.indexOf(u8, cfin, "\"compacted\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfin, "\"compactions\":1") != null);
+}
+
+test "wasm_core sans-IO MCP client codec and dynamic tool registration" {
+    const a = std.testing.allocator;
+
+    // 1. Encode initialize request
+    const init_env = try mcpEncodeRequestAlloc(a, "{\"method\":\"initialize\",\"id\":1,\"client_name\":\"zpi-playground\"}");
+    defer a.free(init_env);
+    try std.testing.expect(std.mem.indexOf(u8, init_env, "\"MCP-Protocol-Version\":\"2025-11-25\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, init_env, "zpi-playground") != null);
+
+    // 2. Encode notification (no id)
+    const notif_env = try mcpEncodeRequestAlloc(a, "{\"method\":\"notifications/initialized\",\"session_id\":\"sid_42\"}");
+    defer a.free(notif_env);
+    try std.testing.expect(std.mem.indexOf(u8, notif_env, "\"is_notification\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notif_env, "\"Mcp-Session-Id\":\"sid_42\"") != null);
+
+    // 3. Decode Streamable HTTP SSE tools/call response with text + image content
+    const sse_resp_in =
+        \\{"content_type":"text/event-stream","expected_id":9,"kind":"tools_call","body":"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"read ok\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0=\"}],\"isError\":false}}\n\n"}
+    ;
+    const dec_call = try mcpDecodeResponseAlloc(a, sse_resp_in);
+    defer a.free(dec_call);
+    try std.testing.expect(std.mem.indexOf(u8, dec_call, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dec_call, "\"output\":\"read ok\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dec_call, "\"mime_type\":\"image/png\"") != null);
+
+    // 4. Dynamic registerTools on a live CoreSession (namespaced + replaceable)
+    const cfg = "{\"provider\":\"openai\",\"model\":\"gpt-4.1-mini\",\"context_mode\":\"auto\"}";
+    var sess = try CoreSession.createFromJson(a, cfg);
+    defer sess.deinit();
+
+    const reg1 = try sess.registerToolsAlloc(
+        \\{"namespace":"local","tools":[{"name":"read","description":"Read file","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}
+    );
+    defer a.free(reg1);
+    try std.testing.expect(std.mem.indexOf(u8, reg1, "\"exposed_name\":\"mcp__local__read\"") != null);
+
+    // Replace namespace with empty list removes previously registered MCP tools
+    const reg2 = try sess.registerToolsAlloc("{\"namespace\":\"local\",\"replace_namespace\":true,\"tools\":[]}");
+    defer a.free(reg2);
+    try std.testing.expect(std.mem.indexOf(u8, reg2, "\"total_tools\":2") != null); // only context_search + context_read remain
 }

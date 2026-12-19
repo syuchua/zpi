@@ -1,4 +1,4 @@
-import { ZpiWasmRuntime } from '../../packages/zpi-core/index.mjs';
+import { ZpiWasmRuntime, ZpiMcpClient } from '../../packages/zpi-core/index.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -13,7 +13,7 @@ const i18nZh = {
   'nav.cta': '安装',
   'pg.kicker': '浏览器原生运行 · WASM32-FREESTANDING',
   'pg.title': 'zpi-core.wasm 在线演练场',
-  'pg.sub': '真正的 309 KiB（~110 KiB gzip）纯 Zig 0.17 sans-I/O Agent 内核直接运行在你的浏览器标签页里——零服务端代理、0 host imports。一键体验内置离线 WASM 演示，或接入你自己的 CORS 模型接口。',
+  'pg.sub': '真正的 ~350 KiB（~120 KiB gzip）纯 Zig 0.17 sans-I/O Agent 内核直接运行在你的浏览器标签页里——零服务端代理、0 host imports。一键体验内置离线 WASM 演示、接入自有 CORS 模型，或通过内置 WASM MCP Client 直连本机 zpi mcp serve / zpi web --mcp。',
   'pg.modeDemo': '⚡ 一键 WASM 实测',
   'pg.modeLive': '🔌 接入自有模型',
   'stat.kernel': 'WASM 内核',
@@ -31,7 +31,9 @@ const i18nZh = {
   'demo.snap.title': '状态快照 + 上下文压缩',
   'demo.snap.desc': '调用 exportState() 导出完整状态、销毁并重建新 WASM 会话导入恢复，再执行 compact() 压缩。',
   'demo.anth.title': 'Anthropic 协议 + 缓存',
-  'demo.anth.desc': '同一份 309 KB WASM 切换 Anthropic Messages 协议，流式解析 thinking_delta 与 96% 缓存命中。',
+  'demo.anth.desc': '同一份 350 KB WASM 切换 Anthropic Messages 协议，流式解析 thinking_delta 与 96% 缓存命中。',
+  'demo.mcp.title': 'MCP Client + SSE',
+  'demo.mcp.desc': '在 WASM 内完成 Streamable HTTP MCP 握手、解析 SSE 工具响应并动态挂载 MCP 工具。',
   'byok.provider': '协议格式',
   'byok.endpoint': '支持 CORS 的接口 URL',
   'byok.model': '模型 ID',
@@ -43,11 +45,21 @@ const i18nZh = {
   'chat.clear': '清屏',
   'chat.send': '运行 ↑',
   'tab.sandbox': 'DOM 沙盒目标',
+  'tab.mcp': 'MCP 客户端',
   'tab.bm25': 'BM25 检索',
   'tab.wire': '协议与快照',
   'sb.desc': '可供 WASM 工具调用实时操控的页面沙盒控件（dom_read / dom_fill / dom_click / dom_highlight）。',
+  'mcp.desc': '直接连接本机 zpi mcp serve --http --allow-playground 或 zpi web --mcp --allow-playground；JSON-RPC 与 SSE 解码全部在 zpi-core.wasm 内完成。',
+  'mcp.url': 'MCP 服务地址（Streamable HTTP）',
+  'mcp.token': 'Bearer Token（仅存内存）',
+  'mcp.ns': '命名空间',
+  'mcp.connect': '连接 MCP',
+  'mcp.disconnect': '断开连接',
+  'mcp.demoBtn': '▶ 内置 MCP 演示',
+  'mcp.call': '调用工具',
+  'mcp.output': 'MCP 调用输出与报文',
   'bm25.desc': '直接调用 WebAssembly 内部的 zpi_session_search_context() 对所有已索引 ctx_N 执行纯 Zig BM25 检索。',
-  'embed.title': '在你的项目里嵌入同一份 110 KB gzip Zig Agent 内核',
+  'embed.title': '在你的项目里嵌入同一份 ~120 KB gzip Zig Agent 内核',
 };
 
 const i18nEn = {};
@@ -363,6 +375,8 @@ let mode = 'demo'; // 'demo' | 'live'
 let running = false;
 let activeAbort = null;
 let lastSnapshot = null;
+let mcpClient = null;
+let mcpBinding = null;
 
 function fmtBytes(b) {
   if (!b) return '0 B';
@@ -397,7 +411,13 @@ function createDefaultSession(overrides = {}) {
     tools: SANDBOX_TOOL_DEFS,
   };
   session = runtime.createSession(cfg);
-  $('activeCodecBadge').textContent = `${cfg.provider} · context_mode=${cfg.context_mode}`;
+  if (mcpClient && mcpClient.tools.length > 0) {
+    mcpBinding = mcpClient.attachToSession(session, { namespace: mcpClient.namespace });
+  } else {
+    mcpBinding = null;
+  }
+  const mcpSuffix = mcpBinding ? ` · +${mcpBinding.registered.length} MCP` : '';
+  $('activeCodecBadge').textContent = `${cfg.provider} · context_mode=${cfg.context_mode}${mcpSuffix}`;
   refreshStats();
   return session;
 }
@@ -499,7 +519,7 @@ function addMsg(role, text = '', cls = '') {
   };
 }
 
-function addToolCard(name, args, { inWasm = false } = {}) {
+function addToolCard(name, args, { inWasm = false, isMcp = false } = {}) {
   clearWelcome();
   const d = document.createElement('details');
   d.className = 'pg-tool' + (inWasm ? ' wasm' : '');
@@ -508,13 +528,18 @@ function addToolCard(name, args, { inWasm = false } = {}) {
   dot.className = 'pg-tool-dot';
   const nm = document.createElement('span');
   nm.className = 'pg-tool-name';
-  const summaryArg = args?.query || args?.id || args?.build_id || args?.entry_id || '';
+  const summaryArg = args?.query || args?.path || args?.id || args?.build_id || args?.entry_id || '';
   nm.textContent = summaryArg ? `${name} · ${summaryArg}` : name;
   s.append(dot, nm);
   if (inWasm) {
     const tag = document.createElement('span');
     tag.className = 'pg-tool-tag';
     tag.textContent = 'IN-WASM';
+    s.append(tag);
+  } else if (isMcp) {
+    const tag = document.createElement('span');
+    tag.className = 'pg-tool-tag mcp';
+    tag.textContent = 'MCP';
     s.append(tag);
   }
   const meta = document.createElement('span');
@@ -554,7 +579,7 @@ function setBusy(v, label = 'Ready') {
 
 function switchTab(name) {
   document.querySelectorAll('.pg-tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
-  ['sandbox', 'bm25', 'wire'].forEach((k) => { $(`panel-${k}`).hidden = k !== name; });
+  ['sandbox', 'mcp', 'bm25', 'wire'].forEach((k) => { $(`panel-${k}`).hidden = k !== name; });
 }
 
 document.querySelectorAll('.pg-tab').forEach((t) => {
@@ -841,6 +866,144 @@ async function runDemo(kind) {
       });
       reply?.finish();
       refreshStats();
+    } else if (kind === 'mcp') {
+      switchTab('mcp');
+      createDefaultSession({ provider: 'openai', model: 'wasm-mcp-demo', context_mode: 'on' });
+
+      // Virtual in-browser Streamable HTTP MCP server returning real JSON + SSE responses,
+      // driven 100% through zpi-core.wasm's `zpi_mcp_encode_request` / `zpi_mcp_decode_response`
+      // and `zpi_session_register_tools`.
+      const virtualMcpFetch = async (_url, init) => {
+        const rpc = JSON.parse(init.body || '{}');
+        if (rpc.method === 'notifications/initialized') {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === 'initialize') {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              protocolVersion: '2025-11-25',
+              capabilities: { tools: { listChanged: false } },
+              serverInfo: { name: 'zpi-local-demo', version: '0.5.7' },
+              instructions: 'Simulated local `zpi mcp serve --http` endpoint (SSE enabled).',
+            },
+          }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'sid_wasm_demo_01' },
+          });
+        }
+        if (rpc.method === 'tools/list') {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              tools: [
+                {
+                  name: 'read',
+                  description: 'Read a file from the local workspace via zpi mcp serve',
+                  inputSchema: {
+                    type: 'object',
+                    properties: { path: { type: 'string' } },
+                    required: ['path'],
+                  },
+                },
+                {
+                  name: 'ls',
+                  description: 'List entries in a local workspace directory',
+                  inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+                },
+              ],
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (rpc.method === 'tools/call') {
+          const p = rpc.params?.arguments?.path || 'build.zig.zon';
+          const bulkyLines = [`.{ .name = .zpi, .version = "0.5.7", .target = "${p}" }`];
+          for (let k = 0; k < 65; k++) {
+            bulkyLines.push(k === 31
+              ? '// [CRITICAL] mcp_server.zig enforces Seatbelt/Landlock + constant-time Bearer auth + PNA CORS'
+              : `// workspace metadata padding line ${k} — indexed off-context by zpi-core.wasm BM25`);
+          }
+          const sseBody =
+            `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: { progress: 50, total: 100 } })}\n\n` +
+            `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: bulkyLines.join('\n') }], isError: false } })}\n\n`;
+          return new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+
+      const traffic = [];
+      const demoMcp = new ZpiMcpClient(runtime, {
+        url: 'http://127.0.0.1:3927/mcp',
+        token: 'demo-token',
+        namespace: 'local',
+        fetchImpl: virtualMcpFetch,
+        onTraffic: (ev) => traffic.push(ev),
+      });
+      const info = await demoMcp.connect();
+      const binding = demoMcp.attachToSession(session, { namespace: 'local' });
+      addMsg('system', `WASM MCP Client connected to ${info.serverInfo?.name} (${info.protocolVersion}, sid=${info.sessionId}) -> dynamically registered ${binding.registered.map((r) => r.exposed_name).join(', ')}`);
+
+      const userPrompt = 'Inspect local build.zig.zon through the attached MCP server and verify its security controls.';
+      addMsg('user', userPrompt);
+
+      let stepIdx = 0;
+      let reply = null;
+      const toolCards = new Map();
+      await session.runTurn({ text: userPrompt }, {
+        maxSteps: 10,
+        async transport(req, feed) {
+          stepIdx++;
+          $('wireOut').textContent = JSON.stringify(JSON.parse(req.body), null, 2);
+          if (stepIdx === 1) {
+            await feedChunksSmooth(feed, [
+              oaDelta({ tool_calls: [{ index: 0, id: 'call_mcp_1', type: 'function', function: { name: 'mcp__local__read', arguments: '{"path":"build.zig.zon"}' } }] }),
+              oaDelta({}, 'tool_calls', { prompt_tokens: 340, completion_tokens: 20, total_tokens: 360 }),
+              'data: [DONE]\n\n',
+            ], 40);
+          } else if (stepIdx === 2) {
+            await feedChunksSmooth(feed, [
+              oaDelta({ tool_calls: [{ index: 0, id: 'call_bm25_mcp', type: 'function', function: { name: 'context_search', arguments: '{"query":"Seatbelt Bearer"}' } }] }),
+              oaDelta({}, 'tool_calls', { prompt_tokens: 410, completion_tokens: 18, total_tokens: 428 }),
+              'data: [DONE]\n\n',
+            ], 40);
+          } else {
+            const c = addToolCard('context_search', { query: 'Seatbelt Bearer' }, { inWasm: true });
+            const hit = session.searchContext('Seatbelt Bearer');
+            c.finish(hit, false, 'in-WASM BM25');
+            await feedChunksSmooth(feed, [
+              oaDelta({ content: '### WASM MCP Client + BM25 Verified\n\n1. `zpi-core.wasm` encoded the Streamable HTTP MCP handshake (`initialize` → `notifications/initialized` → `tools/list`) and dynamically mounted `mcp__local__read`.\n2. The `text/event-stream` SSE response from `tools/call` was decoded inside WASM, then automatically compressed off-context into `ctx_1`.\n3. In-WASM `context_search("Seatbelt Bearer")` located the exact security line:\n   - **Seatbelt/Landlock + constant-time Bearer auth + PNA CORS**.' }),
+              oaDelta({}, 'stop', { prompt_tokens: 460, completion_tokens: 88, total_tokens: 548 }),
+              'data: [DONE]\n\n',
+            ], 40);
+          }
+        },
+        onAction(act) {
+          if (act.action === 'tool_calls') {
+            for (const c of act.calls || []) {
+              toolCards.set(c.id, addToolCard(c.name, c.arguments, { isMcp: binding.isMcpTool(c.name) }));
+            }
+          }
+        },
+        async executeTool(call) {
+          const res = await binding.executeTool(call, executeSandboxTool);
+          toolCards.get(call.id)?.finish(res.output, res.is_error, 'SSE decoded in WASM');
+          return res;
+        },
+        onEvent(ev) {
+          if (ev.type === 'text_delta') {
+            if (!reply) reply = addMsg('assistant');
+            reply.appendText(ev.text);
+          }
+        },
+      });
+      reply?.finish();
+      $('mcpOut').textContent = JSON.stringify(traffic.slice(-4), null, 2);
+      refreshStats();
     }
     setBusy(false, 'Done');
   } catch (err) {
@@ -938,13 +1101,16 @@ async function runLiveTurn(userText) {
         if (act.action === 'tool_calls') {
           for (const c of act.calls || []) {
             const inWasm = c.name === 'context_search' || c.name === 'context_read';
-            toolCards.set(c.id, addToolCard(c.name, c.arguments, { inWasm }));
+            const isMcp = Boolean(mcpBinding?.isMcpTool(c.name));
+            toolCards.set(c.id, addToolCard(c.name, c.arguments, { inWasm, isMcp }));
           }
         }
       },
       async executeTool(call) {
-        const res = await executeSandboxTool(call);
-        toolCards.get(call.id)?.finish(res.output, res.is_error);
+        const res = mcpBinding
+          ? await mcpBinding.executeTool(call, executeSandboxTool)
+          : await executeSandboxTool(call);
+        toolCards.get(call.id)?.finish(res.output, res.is_error, mcpBinding?.isMcpTool(call.name) ? 'MCP' : '');
         return res;
       },
       onEvent(ev) {
@@ -1051,6 +1217,177 @@ $('compactBtn').onclick = async () => {
     addMsg('system', 'Run the Snapshot + Compaction demo or trigger compact() via @zpi/core.');
   }
 };
+
+// ---------------------------------------------------------------------------
+// Live MCP Client Inspector (Direct Browser -> Local/Remote Streamable HTTP MCP)
+// ---------------------------------------------------------------------------
+function setMcpStatus(text, kind = '') {
+  const el = $('mcpStatus');
+  el.className = `mcp-status ${kind}`.trim();
+  el.textContent = text;
+}
+
+function defaultArgsForSchema(schema) {
+  if (!schema || typeof schema !== 'object' || !schema.properties) return {};
+  const out = {};
+  const required = Array.isArray(schema.required) ? schema.required : [];
+  for (const key of required) {
+    const prop = schema.properties[key] || {};
+    if (prop.type === 'integer' || prop.type === 'number') out[key] = 1;
+    else if (prop.type === 'boolean') out[key] = false;
+    else if (prop.type === 'array') out[key] = [];
+    else if (prop.type === 'object') out[key] = {};
+    else out[key] = key === 'path' ? 'README.md' : '';
+  }
+  return out;
+}
+
+function renderMcpTools(tools) {
+  const box = $('mcpToolsBox');
+  const chips = $('mcpToolChips');
+  const sel = $('mcpToolSelect');
+  chips.replaceChildren();
+  sel.replaceChildren();
+  if (!tools || tools.length === 0) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  $('mcpToolsHead').textContent = `Discovered Tools (${tools.length}, mounted into WASM session)`;
+  for (const t of tools) {
+    const opt = document.createElement('option');
+    opt.value = t.name;
+    opt.textContent = `${t.name}${t.description ? ' — ' + t.description.slice(0, 48) : ''}`;
+    sel.append(opt);
+
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'mcp-chip';
+    chip.textContent = t.name;
+    chip.title = t.description || t.name;
+    chip.onclick = () => {
+      sel.value = t.name;
+      $('mcpToolArgs').value = JSON.stringify(defaultArgsForSchema(t.parameters), null, 2);
+    };
+    chips.append(chip);
+  }
+  const first = tools[0];
+  $('mcpToolArgs').value = JSON.stringify(defaultArgsForSchema(first.parameters), null, 2);
+}
+
+$('mcpToolSelect').onchange = () => {
+  const chosen = mcpClient?.tools?.find((t) => t.name === $('mcpToolSelect').value);
+  if (chosen) {
+    $('mcpToolArgs').value = JSON.stringify(defaultArgsForSchema(chosen.parameters), null, 2);
+  }
+};
+
+async function connectMcpServer() {
+  if (!runtime) return;
+  const rawUrl = $('mcpUrl').value.trim();
+  const url = validateByokEndpoint(rawUrl);
+  const token = $('mcpToken').value.trim();
+  const namespace = ($('mcpNamespace').value.trim() || 'local').replace(/[^a-zA-Z0-9_-]/g, '_');
+
+  setMcpStatus(`Connecting to ${url} via zpi-core.wasm…`);
+  $('mcpConnectBtn').disabled = true;
+
+  try {
+    if (mcpClient) {
+      mcpClient.detachFromSession(session);
+      await mcpClient.close().catch(() => {});
+      mcpClient = null;
+      mcpBinding = null;
+    }
+
+    const client = new ZpiMcpClient(runtime, {
+      url,
+      token,
+      namespace,
+      clientName: 'zpi-playground',
+      onTraffic: (ev) => {
+        if (ev.direction === 'response') {
+          $('wireOut').textContent = JSON.stringify(ev.decoded, null, 2);
+        }
+      },
+    });
+    const info = await client.connect();
+    mcpClient = client;
+    if (session) {
+      mcpBinding = client.attachToSession(session, { namespace });
+      const base = $('activeCodecBadge').textContent.replace(/\s·\s\+\d+\sMCP$/, '');
+      $('activeCodecBadge').textContent = `${base} · +${mcpBinding.registered.length} MCP`;
+    }
+
+    $('mcpDisconnectBtn').hidden = false;
+    renderMcpTools(info.tools);
+    const srvLabel = info.serverInfo?.name ? `${info.serverInfo.name} ${info.serverInfo.version || ''}`.trim() : new URL(url).host;
+    setMcpStatus(`Connected · ${srvLabel} (${info.protocolVersion}) · ${info.tools.length} tool(s) mounted`, 'connected');
+    $('mcpOut').textContent = JSON.stringify({
+      serverInfo: info.serverInfo,
+      protocolVersion: info.protocolVersion,
+      sessionId: info.sessionId,
+      instructions: info.instructions,
+      mountedTools: mcpBinding?.registered || [],
+    }, null, 2);
+    addMsg('system', `MCP connected (${srvLabel}): mounted ${info.tools.length} tool(s) under namespace "${namespace}" into zpi-core.wasm ✓`);
+  } catch (err) {
+    setMcpStatus(`Connection failed: ${err.message || String(err)}`, 'err');
+    $('mcpOut').textContent = `${err.message || String(err)}\n\nTip: Make sure your local server was started with --allow-playground:\n  zpi mcp serve --http --allow-playground\n  # or:\n  zpi web --mcp --allow-playground`;
+  } finally {
+    $('mcpConnectBtn').disabled = false;
+  }
+}
+
+async function disconnectMcpServer() {
+  if (!mcpClient) return;
+  const old = mcpClient;
+  mcpClient = null;
+  if (session) old.detachFromSession(session);
+  mcpBinding = null;
+  await old.close().catch(() => {});
+  $('mcpDisconnectBtn').hidden = true;
+  renderMcpTools([]);
+  const base = $('activeCodecBadge').textContent.replace(/\s·\s\+\d+\sMCP$/, '');
+  $('activeCodecBadge').textContent = base;
+  setMcpStatus('Disconnected · Run locally: zpi mcp serve --http --allow-playground');
+  addMsg('system', 'Disconnected MCP server and unregistered its tools from zpi-core.wasm.');
+}
+
+async function callSelectedMcpTool() {
+  if (!mcpClient) return;
+  const name = $('mcpToolSelect').value;
+  if (!name) return;
+  let args = {};
+  try {
+    const raw = $('mcpToolArgs').value.trim();
+    args = raw ? JSON.parse(raw) : {};
+  } catch (err) {
+    $('mcpOut').textContent = `Invalid JSON arguments: ${err.message}`;
+    return;
+  }
+  $('mcpCallBtn').disabled = true;
+  const t0 = performance.now();
+  try {
+    const res = await mcpClient.callTool(name, args);
+    const ms = (performance.now() - t0).toFixed(1);
+    const card = addToolCard(`mcp:${name}`, args, { isMcp: true });
+    card.finish(res.output, res.is_error, `${ms}ms`);
+    $('mcpOut').textContent =
+      `[${res.is_error ? 'ERROR' : 'OK'} · ${ms} ms · decoded by zpi-core.wasm]\n` +
+      (res.images?.length ? `(+${res.images.length} image attachment(s))\n` : '') +
+      `\n${res.output}`;
+  } catch (err) {
+    $('mcpOut').textContent = `MCP call failed: ${err.message || String(err)}`;
+  } finally {
+    $('mcpCallBtn').disabled = false;
+  }
+}
+
+$('mcpConnectBtn').onclick = connectMcpServer;
+$('mcpDisconnectBtn').onclick = disconnectMcpServer;
+$('mcpCallBtn').onclick = callSelectedMcpTool;
+$('mcpDemoBtn').onclick = () => runDemo('mcp');
 
 // Boot!
 bootWasm().catch((err) => {

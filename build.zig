@@ -388,6 +388,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "harness", .module = harness } },
     });
     const acp_tests = b.addTest(.{ .name = "acp-tests", .root_module = acp });
+    const mcp_server = b.createModule(.{
+        .root_source_file = b.path("src/mcp_server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "tool_selection", .module = tool_selection } },
+    });
+    const mcp_server_tests = b.addTest(.{ .name = "mcp-server-tests", .root_module = mcp_server });
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -408,6 +415,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "context_files", .module = context_files },
             .{ .name = "error_hint", .module = error_hint },
             .{ .name = "acp", .module = acp },
+            .{ .name = "mcp_server", .module = mcp_server },
         } else &.{
             .{ .name = "zpi", .module = core },
             .{ .name = "harness", .module = harness },
@@ -422,6 +430,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "context_files", .module = context_files },
             .{ .name = "error_hint", .module = error_hint },
             .{ .name = "acp", .module = acp },
+            .{ .name = "mcp_server", .module = mcp_server },
         },
     });
     exe_module.addOptions("build_options", build_options);
@@ -746,6 +755,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(code_mode_tests).step);
     test_step.dependOn(&b.addRunArtifact(compaction_tests).step);
     test_step.dependOn(&b.addRunArtifact(mcp_tests).step);
+    test_step.dependOn(&b.addRunArtifact(mcp_server_tests).step);
     test_step.dependOn(&b.addRunArtifact(mcp_tool_tests).step);
     test_step.dependOn(&b.addRunArtifact(extension_tool_tests).step);
     test_step.dependOn(&b.addRunArtifact(prompt_template_tests).step);

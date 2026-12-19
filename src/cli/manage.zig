@@ -1637,6 +1637,7 @@ const mcp_help =
     \\  zpi mcp add <name> --url <url> [--transport http|sse] [--header K=V]... [--oauth] [--oauth-client-id ID] [--oauth-scope SCOPE]
     \\  zpi mcp login <name> [--manual] [--no-browser] [--code CODE] [--client-id ID] [--scope SCOPE] [--allow-loopback-web-fetch]
     \\  zpi mcp remove <name>
+    \\  zpi mcp serve [--http] [--port PORT] [--workspace DIR] [--read-only] [--allow-playground] [--cors-origin ORIGIN]
     \\
 ;
 

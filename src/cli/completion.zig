@@ -39,7 +39,7 @@ const bash_script =
     \\      ;;
     \\    mcp)
     \\      if [[ $COMP_CWORD -eq 2 ]]; then
-    \\        COMPREPLY=( $(compgen -W "list add login remove --help" -- "$cur") )
+    \\        COMPREPLY=( $(compgen -W "list add login remove serve --help" -- "$cur") )
     \\      fi
     \\      ;;
     \\    plugin)
@@ -48,7 +48,7 @@ const bash_script =
     \\      fi
     \\      ;;
     \\    web)
-    \\      COMPREPLY=( $(compgen -W "--workspace --edit --binary --provider --model --endpoint --export-extension --help" -- "$cur") )
+    \\      COMPREPLY=( $(compgen -W "--workspace --edit --open --mcp --allow-playground --cors-origin --binary --provider --model --endpoint --export-extension --help" -- "$cur") )
     \\      ;;
     \\    update)
     \\      COMPREPLY=( $(compgen -W "--check --version --plugins --only-plugins --help" -- "$cur") )
