@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ZpiWasmRuntime, ZpiMcpClient } from '../packages/zpi-core/index.mjs';
+import { ZpiWasmRuntime, ZpiMcpClient, ZpiMcpServer, fetchSseTransport } from '../packages/zpi-core/index.mjs';
 import { spawn } from 'node:child_process';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -407,6 +407,181 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
   } else {
     console.log('[ok] Sans-I/O MCP client codec passed (skipping live binary test: zig-out/bin/zpi not built)');
   }
+}
+
+// 7. v0.5.8 kernel additions: abort recovery, updateConfig, getMessages/rewind,
+//    schema auto-rejection, output_schema retry, parallelTools, fetchSseTransport retry,
+//    and ZpiMcpClient <-> ZpiMcpServer (edge Fetch) roundtrip.
+{
+  const sess = rt.createSession({
+    provider: 'openai',
+    model: 'gpt-4.1-mini',
+    system_prompt: 'Initial system',
+    context_mode: 'off',
+    output_schema: {
+      type: 'object',
+      properties: { status: { type: 'string' }, items: { type: 'integer' } },
+      required: ['status', 'items'],
+      additionalProperties: false,
+    },
+    tools: [
+      {
+        name: 'fetch_item',
+        description: 'Fetch item by numeric id',
+        parameters: {
+          type: 'object',
+          properties: { id: { type: 'integer' } },
+          required: ['id'],
+          additionalProperties: false,
+        },
+      },
+    ],
+  });
+
+  // Hot config update
+  const st1 = sess.updateConfig({ provider: 'anthropic', model: 'claude-sonnet-4-5', system_prompt: 'Updated system' });
+  assert.equal(st1.provider, 'anthropic');
+  assert.equal(st1.model, 'claude-sonnet-4-5');
+  sess.updateConfig({ provider: 'openai', model: 'gpt-4.1-mini' });
+
+  // Abort mid-stream with keepPartialText=true, then rewind cleanly
+  const ac = new AbortController();
+  await assert.rejects(
+    sess.runTurn('Stream and abort', {
+      signal: ac.signal,
+      keepPartialTextOnAbort: true,
+      transport: async (_req, onChunk) => {
+        onChunk('data: {"choices":[{"index":0,"delta":{"content":"Halfway"}}]}\n\n');
+        ac.abort(new Error('user_cancelled'));
+        throw ac.signal.reason;
+      },
+    }),
+    /user_cancelled/,
+  );
+  assert.equal(sess.stats().phase, 'idle');
+  const msgsAfterAbort = sess.getMessages();
+  assert.equal(msgsAfterAbort.messages.at(-1).text, 'Halfway');
+  const rw = sess.rewind(1);
+  assert.equal(rw.removed_turns, 1);
+  assert.equal(sess.getMessages().total, 0);
+
+  // Parallel tools + tool schema auto-rejection + output_schema retry
+  let stepN = 0;
+  let maxConcurrent = 0;
+  let currentConcurrent = 0;
+  const done = await sess.runTurn('Fetch 2 items in parallel and return summary JSON', {
+    parallelTools: true,
+    transport: async (req, onChunk) => {
+      stepN++;
+      if (stepN === 1) {
+        // First emit an invalid call (string id) -> auto-rejected in WASM without invoking host!
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"bad_1","type":"function","function":{"name":"fetch_item","arguments":"{\\"id\\":\\"oops\\"}"}}]}}]}\n\n' +
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n' +
+          'data: [DONE]\n\n',
+        );
+      } else if (stepN === 2) {
+        const body = JSON.parse(req.body);
+        const errMsg = body.messages.find((m) => m.tool_call_id === 'bad_1');
+        assert.ok(errMsg.content.includes('Invalid arguments'), 'Expected WASM schema rejection message');
+        // Now emit 2 valid parallel calls
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[' +
+          '{"index":0,"id":"p_1","type":"function","function":{"name":"fetch_item","arguments":"{\\"id\\":1}"}},' +
+          '{"index":1,"id":"p_2","type":"function","function":{"name":"fetch_item","arguments":"{\\"id\\":2}"}}' +
+          ']}}]}\n\n' +
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n' +
+          'data: [DONE]\n\n',
+        );
+      } else if (stepN === 3) {
+        // Emit non-JSON -> triggers automatic output_schema retry
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"content":"not json yet"}}]}\n\n' +
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+          'data: [DONE]\n\n',
+        );
+      } else {
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"content":"{\\"status\\":\\"ok\\",\\"items\\":2}"}}]}\n\n' +
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+          'data: [DONE]\n\n',
+        );
+      }
+    },
+    executeTool: async (call) => {
+      assert.notEqual(call.id, 'bad_1', 'Invalid tool call should never reach host executeTool');
+      currentConcurrent++;
+      maxConcurrent = Math.max(maxConcurrent, currentConcurrent);
+      await new Promise((r) => setTimeout(r, 25));
+      currentConcurrent--;
+      return { output: `item_${call.arguments.id}\0clean` };
+    },
+  });
+  assert.equal(stepN, 4);
+  assert.equal(maxConcurrent, 2, 'Expected parallelTools: true to run both calls concurrently');
+  assert.equal(done.output_schema_valid, true);
+  assert.equal(done.text, '{"status":"ok","items":2}');
+  sess.destroy();
+
+  // fetchSseTransport retry on 429
+  let attempts = 0;
+  let streamed = '';
+  await fetchSseTransport(
+    { url: 'https://retry.test/v1', method: 'POST', headers: {}, body: '{}' },
+    (chunk) => { streamed += typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk); },
+    {
+      retries: 2,
+      baseDelayMs: 5,
+      fetchImpl: async () => {
+        attempts++;
+        if (attempts === 1) return new Response('rate limited', { status: 429 });
+        return new Response('data: ok\n\n', { status: 200 });
+      },
+    },
+  );
+  assert.equal(attempts, 2);
+  assert.equal(streamed, 'data: ok\n\n');
+
+  // Edge ZpiMcpServer <-> ZpiMcpClient pure Web Standard Request/Response roundtrip
+  const edgeServer = new ZpiMcpServer(rt, {
+    name: 'cf-edge-mcp',
+    version: '0.5.8',
+    bearerToken: 'edge-secret-999',
+    corsOrigins: ['https://zpi.yuchu.me'],
+    tools: [
+      {
+        name: 'sum',
+        description: 'Add two integers',
+        parameters: {
+          type: 'object',
+          properties: { a: { type: 'integer' }, b: { type: 'integer' } },
+          required: ['a', 'b'],
+          additionalProperties: false,
+        },
+      },
+    ],
+    executeTool: async (call) => ({ output: String(Number(call.arguments.a) + Number(call.arguments.b)) }),
+  });
+
+  const edgeClient = new ZpiMcpClient(rt, {
+    url: 'https://edge.zpi.test/mcp',
+    token: 'edge-secret-999',
+    namespace: 'edge',
+    headers: { Origin: 'https://zpi.yuchu.me' },
+    fetchImpl: (url, init) => edgeServer.handleFetch(new Request(url, init)),
+  });
+  const edgeInfo = await edgeClient.connect();
+  assert.equal(edgeInfo.serverInfo?.name, 'cf-edge-mcp');
+  assert.equal(edgeInfo.tools.length, 1);
+  const sumRes = await edgeClient.callTool('sum', { a: 19, b: 23 });
+  assert.equal(sumRes.is_error, false);
+  assert.equal(sumRes.output, '42');
+  const badSumRes = await edgeClient.callTool('sum', { a: 'wrong' });
+  assert.equal(badSumRes.is_error, true);
+  assert.ok(badSumRes.output.includes('Invalid arguments'));
+  await edgeClient.close();
+
+  console.log('[ok] v0.5.8 abort, updateConfig, rewind, schema guard, output_schema retry, parallelTools, retry transport & ZpiMcpServer passed');
 }
 
 console.log('\nAll zpi-core.wasm V8 end-to-end checks passed!');

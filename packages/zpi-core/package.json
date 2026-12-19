@@ -1,7 +1,7 @@
 {
   "name": "@zpi/core",
-  "version": "0.5.7",
-  "description": "Zero-dependency (~110 KiB gzip) freestanding Zig/WASM sans-I/O coding & web agent kernel with 4-provider streaming codecs, pure-Zig BM25 Context Mode, observation masking, auto-compaction, and session state snapshots.",
+  "version": "0.5.8",
+  "description": "Zero-dependency (~143 KiB gzip) freestanding Zig/WASM sans-I/O coding & edge agent kernel with 4-provider streaming codecs, pure-Zig BM25 Context Mode, observation masking, auto-compaction, output_schema validation, portable snapshots, and Streamable HTTP MCP Client + Server.",
   "type": "module",
   "main": "./index.mjs",
   "types": "./index.d.ts",
@@ -11,6 +11,11 @@
       "import": "./index.mjs"
     },
     "./wasm": "./zpi-core.wasm"
+  },
+  "scripts": {
+    "sync:wasm": "cp ../../zig-out/bin/zpi-core.wasm ./zpi-core.wasm",
+    "prepack": "test -f ./zpi-core.wasm || npm run sync:wasm",
+    "test": "node ../../scripts/test-wasm-core.mjs"
   },
   "files": [
     "index.mjs",
@@ -22,6 +27,7 @@
     "ai",
     "agent",
     "coding-agent",
+    "mcp",
     "wasm",
     "webassembly",
     "zig",

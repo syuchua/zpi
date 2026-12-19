@@ -444,6 +444,12 @@ pub const CoreSession = struct {
     last_masked_count: usize = 0,
     last_images_pruned: usize = 0,
     last_mask_bytes_saved: usize = 0,
+    output_schema: ?std.json.Parsed(std.json.Value) = null,
+    output_schema_max_retries: u8 = 1,
+    output_schema_retries: u8 = 0,
+    last_output_schema_valid: ?bool = null,
+    last_output_schema_error: []u8 = &.{},
+    max_tool_output_bytes: usize = 2 * 1024 * 1024,
 
     pub fn createFromJson(allocator: std.mem.Allocator, config_json: []const u8) !*CoreSession {
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, config_json, .{ .parse_numbers = false });
@@ -522,8 +528,16 @@ pub const CoreSession = struct {
             .store = context_store.ContextStore.init(allocator, store_io, ctx_policy),
             .mask_policy = mask_policy,
             .compaction_settings = compaction_settings,
+            .output_schema_max_retries = @intCast(@min(getUsize(obj, "output_schema_max_retries") orelse 1, 5)),
+            .max_tool_output_bytes = @max(getUsize(obj, "max_tool_output_bytes") orelse (2 * 1024 * 1024), 4096),
         };
         errdefer self.deinit();
+
+        if (obj.get("output_schema")) |osv| {
+            if (osv != .null) {
+                try self.setOutputSchemaValue(osv);
+            }
+        }
 
         if (getString(obj, "system_prompt")) |sys| {
             if (sys.len > 0) {
@@ -585,7 +599,377 @@ pub const CoreSession = struct {
         self.store.deinit();
         if (self.last_assistant_text.len > 0) a.free(self.last_assistant_text);
         if (self.last_assistant_thinking.len > 0) a.free(self.last_assistant_thinking);
+        if (self.output_schema) |*os| os.deinit();
+        if (self.last_output_schema_error.len > 0) a.free(self.last_output_schema_error);
         a.destroy(self);
+    }
+
+    fn setOutputSchemaValue(self: *CoreSession, val: std.json.Value) !void {
+        const a = self.allocator;
+        if (val == .null) {
+            if (self.output_schema) |*old| old.deinit();
+            self.output_schema = null;
+            return;
+        }
+        var buf = std.Io.Writer.Allocating.init(a);
+        defer buf.deinit();
+        var jw: std.json.Stringify = .{ .writer = &buf.writer };
+        try jw.write(val);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, buf.written(), .{ .parse_numbers = false });
+        errdefer parsed.deinit();
+        try schema.validateDefinition(a, parsed.value);
+        if (self.output_schema) |*old| old.deinit();
+        self.output_schema = parsed;
+    }
+
+    /// Safely aborts an in-flight stream, compaction, or incomplete tool-call batch
+    /// and returns the session cleanly to `.idle` without leaving orphaned `tool_use`
+    /// or `tool_result` entries in conversation history.
+    pub fn abortAlloc(self: *CoreSession, opts_json: []const u8) ![]u8 {
+        const a = self.allocator;
+        var keep_partial_text = false;
+        const trimmed = std.mem.trim(u8, opts_json, " \t\r\n");
+        if (trimmed.len >= 2 and trimmed[0] == '{') {
+            if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{ .parse_numbers = false })) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    keep_partial_text = getBool(parsed.value.object, "keep_partial_text") orelse false;
+                }
+            } else |_| {}
+        }
+
+        var kept_text_bytes: usize = 0;
+        var rolled_back: usize = 0;
+
+        if (self.stream) |s| {
+            if (keep_partial_text and self.pending_compaction == null and s.text_buf.items.len > 0) {
+                var msg: OwnedMessage = .{ .role = .assistant };
+                errdefer msg.deinit(a);
+                try msg.texts.append(a, try a.dupe(u8, s.text_buf.items));
+                try self.messages.append(a, msg);
+                kept_text_bytes = s.text_buf.items.len;
+                if (self.last_assistant_text.len > 0) a.free(self.last_assistant_text);
+                self.last_assistant_text = try a.dupe(u8, s.text_buf.items);
+            }
+            s.deinit();
+            self.stream = null;
+        }
+
+        if (self.pending_compaction) |*pc| {
+            pc.deinit(a);
+            self.pending_compaction = null;
+        }
+
+        if (self.pending_calls.items.len > 0 or self.phase == .needs_tool_results) {
+            self.clearPendingCalls();
+            // Roll back any trailing partial tool_result messages and their parent assistant tool_use turn.
+            while (self.messages.items.len > 0 and self.messages.items[self.messages.items.len - 1].role == .tool_result) {
+                var removed = self.messages.pop().?;
+                removed.deinit(a);
+                rolled_back += 1;
+            }
+            if (self.messages.items.len > 0 and self.messages.items[self.messages.items.len - 1].role == .assistant and
+                self.messages.items[self.messages.items.len - 1].tool_calls.items.len > 0)
+            {
+                var removed = self.messages.pop().?;
+                removed.deinit(a);
+                rolled_back += 1;
+            }
+        }
+
+        self.last_stop_reason = .aborted;
+        self.phase = .idle;
+
+        return a.print(
+            "{{\"ok\":true,\"phase\":\"idle\",\"kept_text_bytes\":{d},\"rolled_back_messages\":{d}}}",
+            .{ kept_text_bytes, rolled_back },
+        );
+    }
+
+    /// Hot-updates session configuration (provider, endpoint, model, api_key, system_prompt,
+    /// thinking_level, context_mode, compaction, output_schema, etc.) while preserving
+    /// conversation history, BM25 `ctx_N` entries, and usage counters.
+    pub fn updateConfigAlloc(self: *CoreSession, patch_json: []const u8) ![]u8 {
+        if (self.phase == .streaming) return error.SessionBusy;
+        const a = self.allocator;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, patch_json, .{ .parse_numbers = false });
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidConfig;
+        const obj = parsed.value.object;
+
+        if (getString(obj, "provider")) |ps| {
+            const next_p = ProviderKind.parse(ps) orelse return error.UnsupportedProvider;
+            self.provider = next_p;
+            if (obj.get("endpoint") == null) {
+                const def_ep = try a.dupe(u8, defaultEndpoint(next_p));
+                a.free(self.endpoint);
+                self.endpoint = def_ep;
+            }
+        }
+        if (getString(obj, "endpoint")) |ep| {
+            const dup = try a.dupe(u8, ep);
+            a.free(self.endpoint);
+            self.endpoint = dup;
+        }
+        if (getString(obj, "model")) |m| {
+            if (m.len == 0) return error.MissingModel;
+            const dup = try a.dupe(u8, m);
+            a.free(self.model_id);
+            self.model_id = dup;
+        }
+        if (getString(obj, "api_key")) |k| {
+            const dup = try a.dupe(u8, k);
+            a.free(self.api_key);
+            self.api_key = dup;
+        }
+        if (getUsize(obj, "max_tokens")) |v| self.max_tokens = @intCast(v);
+        if (getUsize(obj, "context_window")) |v| self.context_window = @intCast(v);
+        if (getString(obj, "thinking_level")) |tl| self.thinking_level = parseThinkingLevel(tl);
+        if (getBool(obj, "browser_direct")) |bd| self.browser_direct = bd;
+        if (getUsize(obj, "keep_recent_images")) |v| self.mask_policy.keep_recent_images = v;
+        if (getUsize(obj, "keep_recent_tool_results")) |v| self.mask_policy.keep_recent_tool_results = v;
+        if (getUsize(obj, "output_schema_max_retries")) |v| self.output_schema_max_retries = @intCast(@min(v, 5));
+        if (getUsize(obj, "max_tool_output_bytes")) |v| self.max_tool_output_bytes = @max(v, 4096);
+
+        if (obj.get("compat")) |cv| if (cv == .object) {
+            if (getBool(cv.object, "supports_usage_in_streaming")) |b| self.openai_compat.supports_usage_in_streaming = b;
+            if (getBool(cv.object, "supports_finish_reason")) |b| self.openai_compat.supports_finish_reason = b;
+            if (getBool(cv.object, "supports_store")) |b| self.openai_compat.supports_store = b;
+        };
+
+        if (obj.get("compaction")) |cv| switch (cv) {
+            .bool => |b| self.compaction_settings.enabled = b,
+            .object => |co| {
+                if (getBool(co, "enabled")) |b| self.compaction_settings.enabled = b;
+                if (getUsize(co, "reserve_tokens")) |v| self.compaction_settings.reserve_tokens = v;
+                if (getUsize(co, "keep_recent_tokens")) |v| self.compaction_settings.keep_recent_tokens = v;
+            },
+            else => {},
+        };
+
+        if (obj.get("context_mode")) |cm| {
+            switch (cm) {
+                .string => |s| if (context_store.Mode.parse(s)) |m| {
+                    self.store.policy.mode = m;
+                },
+                .object => |cm_obj| {
+                    if (getString(cm_obj, "mode")) |s| if (context_store.Mode.parse(s)) |m| {
+                        self.store.policy.mode = m;
+                    };
+                    if (getUsize(cm_obj, "threshold_bytes")) |v| self.store.policy.threshold_bytes = v;
+                    if (getUsize(cm_obj, "on_threshold_bytes")) |v| self.store.policy.on_threshold_bytes = v;
+                    if (getUsize(cm_obj, "preview_head_bytes")) |v| self.store.policy.preview_head_bytes = v;
+                    if (getUsize(cm_obj, "preview_tail_bytes")) |v| self.store.policy.preview_tail_bytes = v;
+                },
+                else => {},
+            }
+            if (self.store.policy.mode != .off) {
+                var has_search = false;
+                for (self.tools.items) |t| {
+                    if (t.builtin_context) {
+                        has_search = true;
+                        break;
+                    }
+                }
+                if (!has_search) {
+                    try self.registerTool(
+                        "context_search",
+                        "BM25 + substring search across large tool outputs indexed by Context Mode (ctx_N). Use this to find exact lines, errors, or symbols without reloading full output into context.",
+                        context_store.search_tool_schema_json,
+                        true,
+                    );
+                    try self.registerTool(
+                        "context_read",
+                        "Read a specific line range from a Context Mode indexed tool output (ctx_N), or omit id to list all indexed entries.",
+                        context_store.read_tool_schema_json,
+                        true,
+                    );
+                }
+            }
+        }
+
+        if (obj.get("system_prompt")) |spv| {
+            if (spv == .string) {
+                const sys_text = spv.string;
+                if (self.messages.items.len > 0 and self.messages.items[0].role == .system) {
+                    if (sys_text.len == 0) {
+                        var removed = self.messages.orderedRemove(0);
+                        removed.deinit(a);
+                    } else {
+                        for (self.messages.items[0].texts.items) |t| a.free(t);
+                        self.messages.items[0].texts.clearRetainingCapacity();
+                        try self.messages.items[0].texts.append(a, try a.dupe(u8, sys_text));
+                    }
+                } else if (sys_text.len > 0) {
+                    var msg: OwnedMessage = .{ .role = .system };
+                    errdefer msg.deinit(a);
+                    try msg.texts.append(a, try a.dupe(u8, sys_text));
+                    try self.messages.insert(a, 0, msg);
+                }
+            }
+        }
+
+        if (obj.get("output_schema")) |osv| {
+            try self.setOutputSchemaValue(osv);
+        }
+
+        return self.statsAlloc();
+    }
+
+    /// Returns a lightweight structured message list (excluding raw BM25 entries)
+    /// suitable for rendering chat histories in web/extension UIs.
+    pub fn getMessagesAlloc(self: *const CoreSession, opts_json: []const u8) ![]u8 {
+        const a = self.allocator;
+        var limit: usize = 0;
+        var include_system = false;
+        const trimmed = std.mem.trim(u8, opts_json, " \t\r\n");
+        if (trimmed.len >= 2 and trimmed[0] == '{') {
+            if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{ .parse_numbers = false })) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    limit = getUsize(parsed.value.object, "limit") orelse 0;
+                    include_system = getBool(parsed.value.object, "include_system") orelse false;
+                }
+            } else |_| {}
+        }
+
+        var indices: std.ArrayList(usize) = .empty;
+        defer indices.deinit(a);
+        for (self.messages.items, 0..) |m, idx| {
+            if (!include_system and m.role == .system) continue;
+            try indices.append(a, idx);
+        }
+        const total = indices.items.len;
+        const start = if (limit > 0 and total > limit) total - limit else 0;
+
+        var out = std.Io.Writer.Allocating.init(a);
+        errdefer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("total");
+        try jw.write(total);
+        try jw.objectField("messages");
+        try jw.beginArray();
+        for (indices.items[start..]) |idx| {
+            const m = &self.messages.items[idx];
+            try jw.beginObject();
+            try jw.objectField("role");
+            try jw.write(@tagName(m.role));
+            if (m.tool_call_id) |tcid| {
+                try jw.objectField("tool_call_id");
+                try jw.write(tcid);
+            }
+            if (m.tool_name) |tn| {
+                try jw.objectField("tool_name");
+                try jw.write(tn);
+            }
+            if (m.is_error) {
+                try jw.objectField("is_error");
+                try jw.write(true);
+            }
+            var joined_text: std.ArrayList(u8) = .empty;
+            defer joined_text.deinit(a);
+            for (m.texts.items, 0..) |t, ti| {
+                if (ti > 0) try joined_text.append(a, '\n');
+                try joined_text.appendSlice(a, t);
+            }
+            try jw.objectField("text");
+            try jw.write(joined_text.items);
+
+            if (m.thinkings.items.len > 0) {
+                var joined_th: std.ArrayList(u8) = .empty;
+                defer joined_th.deinit(a);
+                for (m.thinkings.items, 0..) |th, ti| {
+                    if (ti > 0) try joined_th.append(a, '\n');
+                    try joined_th.appendSlice(a, th.text);
+                }
+                try jw.objectField("thinking");
+                try jw.write(joined_th.items);
+            }
+            if (m.images.items.len > 0) {
+                try jw.objectField("image_count");
+                try jw.write(m.images.items.len);
+            }
+            if (m.tool_calls.items.len > 0) {
+                try jw.objectField("tool_calls");
+                try jw.beginArray();
+                for (m.tool_calls.items) |tc| {
+                    try jw.beginObject();
+                    try jw.objectField("id");
+                    try jw.write(tc.id);
+                    try jw.objectField("name");
+                    try jw.write(tc.name);
+                    try jw.objectField("arguments");
+                    try jw.beginWriteRaw();
+                    try jw.writer.writeAll(tc.arguments_json);
+                    jw.endWriteRaw();
+                    try jw.endObject();
+                }
+                try jw.endArray();
+            }
+            try jw.endObject();
+        }
+        try jw.endArray();
+        try jw.endObject();
+        return out.toOwnedSlice();
+    }
+
+    /// Rewinds conversation history by `turns` user turns (default 1), preserving
+    /// any leading system message and resetting active stream / pending tool state.
+    pub fn rewindAlloc(self: *CoreSession, opts_json: []const u8) ![]u8 {
+        const a = self.allocator;
+        var turns_to_remove: usize = 1;
+        const trimmed = std.mem.trim(u8, opts_json, " \t\r\n");
+        if (trimmed.len >= 2 and trimmed[0] == '{') {
+            if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{ .parse_numbers = false })) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    turns_to_remove = getUsize(parsed.value.object, "turns") orelse 1;
+                }
+            } else |_| {}
+        }
+
+        if (self.stream) |s| {
+            s.deinit();
+            self.stream = null;
+        }
+        if (self.pending_compaction) |*pc| {
+            pc.deinit(a);
+            self.pending_compaction = null;
+        }
+        self.clearPendingCalls();
+        self.phase = .idle;
+
+        var removed_count: usize = 0;
+        var user_turns_removed: usize = 0;
+        while (user_turns_removed < turns_to_remove and self.messages.items.len > 0) {
+            const top = self.messages.items[self.messages.items.len - 1];
+            if (top.role == .system) break;
+            var popped = self.messages.pop().?;
+            const was_user = (popped.role == .user);
+            popped.deinit(a);
+            removed_count += 1;
+            if (was_user) user_turns_removed += 1;
+        }
+
+        // Refresh last_assistant_text from remaining history if available.
+        if (self.last_assistant_text.len > 0) {
+            a.free(self.last_assistant_text);
+            self.last_assistant_text = &.{};
+        }
+        var idx = self.messages.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.messages.items[idx].role == .assistant and self.messages.items[idx].texts.items.len > 0) {
+                self.last_assistant_text = try a.dupe(u8, self.messages.items[idx].texts.items[0]);
+                break;
+            }
+        }
+
+        return a.print(
+            "{{\"ok\":true,\"removed_turns\":{d},\"removed_messages\":{d},\"remaining_messages\":{d},\"phase\":\"idle\"}}",
+            .{ user_turns_removed, removed_count, self.messages.items.len },
+        );
     }
 
     fn registerTool(self: *CoreSession, name: []const u8, description: []const u8, params_json: []const u8, builtin_context: bool) !void {
@@ -722,6 +1106,12 @@ pub const CoreSession = struct {
             self.stream = null;
         }
         self.clearPendingCalls();
+        self.output_schema_retries = 0;
+        self.last_output_schema_valid = null;
+        if (self.last_output_schema_error.len > 0) {
+            a.free(self.last_output_schema_error);
+            self.last_output_schema_error = &.{};
+        }
 
         var msg: OwnedMessage = .{ .role = .user };
         errdefer msg.deinit(a);
@@ -1151,6 +1541,7 @@ pub const CoreSession = struct {
 
         self.clearPendingCalls();
         var auto_executed: usize = 0;
+        var schema_rejected: usize = 0;
         var deferred_results: std.ArrayList(OwnedMessage) = .empty;
         defer {
             for (deferred_results.items) |*m| m.deinit(a);
@@ -1189,25 +1580,91 @@ pub const CoreSession = struct {
                 try deferred_results.append(a, tr);
                 auto_executed += 1;
             } else {
-                try self.pending_calls.append(a, .{
-                    .id = try a.dupe(u8, tc.id),
-                    .name = try a.dupe(u8, tc.name),
-                    .arguments_json = try a.dupe(u8, tc.arguments_json),
-                });
+                // Validate model-generated tool arguments against the tool's JSON Schema before dispatching to host.
+                var rejected_reason: ?[]u8 = null;
+                for (self.tools.items) |*def| {
+                    if (std.mem.eql(u8, def.name, tc.name)) {
+                        const outcome = schema.validate(a, def.parameters_parsed.value, tc.arguments_parsed.value) catch |err| blk: {
+                            rejected_reason = try a.print("Tool argument schema error for '{s}': {s}", .{ tc.name, @errorName(err) });
+                            break :blk schema.Outcome.valid;
+                        };
+                        switch (outcome) {
+                            .valid => {},
+                            .invalid => |reason| {
+                                defer a.free(reason);
+                                rejected_reason = try a.print("Invalid arguments for tool '{s}': {s}. Please fix the arguments and retry.", .{ tc.name, reason });
+                            },
+                        }
+                        break;
+                    }
+                }
+                if (rejected_reason) |reason_text| {
+                    var tr: OwnedMessage = .{
+                        .role = .tool_result,
+                        .tool_call_id = try a.dupe(u8, tc.id),
+                        .tool_name = try a.dupe(u8, tc.name),
+                        .is_error = true,
+                    };
+                    errdefer {
+                        a.free(reason_text);
+                        tr.deinit(a);
+                    }
+                    try tr.texts.append(a, reason_text);
+                    try deferred_results.append(a, tr);
+                    schema_rejected += 1;
+                } else {
+                    try self.pending_calls.append(a, .{
+                        .id = try a.dupe(u8, tc.id),
+                        .name = try a.dupe(u8, tc.name),
+                        .arguments_json = try a.dupe(u8, tc.arguments_json),
+                    });
+                }
             }
         }
 
         try self.messages.append(a, msg);
-        // Append auto-executed built-in context tool results right after assistant turn.
+        // Append auto-executed built-in context / schema-rejected tool results right after assistant turn.
         while (deferred_results.items.len > 0) {
             const tr = deferred_results.orderedRemove(0);
             try self.messages.append(a, tr);
         }
 
+        var output_schema_retry_scheduled = false;
         if (self.pending_calls.items.len > 0) {
             self.phase = .needs_tool_results;
-        } else if (auto_executed > 0) {
+        } else if (auto_executed > 0 or schema_rejected > 0) {
             self.phase = .needs_request;
+        } else if (self.output_schema) |os| {
+            const check = validateAssistantOutputSchemaAlloc(a, os.value, self.last_assistant_text);
+            if (check.valid) {
+                self.last_output_schema_valid = true;
+                if (self.last_output_schema_error.len > 0) {
+                    a.free(self.last_output_schema_error);
+                    self.last_output_schema_error = &.{};
+                }
+                self.phase = .done;
+            } else {
+                const err_reason = check.err_msg orelse try a.dupe(u8, "Output did not match output_schema");
+                if (self.last_output_schema_error.len > 0) a.free(self.last_output_schema_error);
+                self.last_output_schema_error = err_reason;
+                self.last_output_schema_valid = false;
+
+                if (self.output_schema_retries < self.output_schema_max_retries) {
+                    self.output_schema_retries += 1;
+                    var fix_msg: OwnedMessage = .{ .role = .user };
+                    errdefer fix_msg.deinit(a);
+                    const prompt = try a.print(
+                        "Your previous response did not conform to the required JSON output_schema ({s}). Return ONLY a valid JSON value matching the schema with no surrounding prose.",
+                        .{err_reason},
+                    );
+                    try fix_msg.texts.append(a, prompt);
+                    try self.messages.append(a, fix_msg);
+                    self.phase = .needs_request;
+                    output_schema_retry_scheduled = true;
+                } else {
+                    self.phase = .done;
+                }
+            }
         } else {
             self.phase = .done;
         }
@@ -1224,6 +1681,20 @@ pub const CoreSession = struct {
         try json.write(self.pending_calls.items.len);
         try json.objectField("auto_executed_context_calls");
         try json.write(auto_executed);
+        try json.objectField("schema_rejected_calls");
+        try json.write(schema_rejected);
+        if (self.last_output_schema_valid) |v| {
+            try json.objectField("output_schema_valid");
+            try json.write(v);
+            if (!v and self.last_output_schema_error.len > 0) {
+                try json.objectField("output_schema_error");
+                try json.write(self.last_output_schema_error);
+            }
+            if (output_schema_retry_scheduled) {
+                try json.objectField("output_schema_retry");
+                try json.write(self.output_schema_retries);
+            }
+        }
         try json.endObject();
         return a.dupe(u8, out.written());
     }
@@ -1289,6 +1760,14 @@ pub const CoreSession = struct {
         try json.write(self.last_assistant_text);
         try json.objectField("thinking");
         try json.write(self.last_assistant_thinking);
+        if (self.last_output_schema_valid) |v| {
+            try json.objectField("output_schema_valid");
+            try json.write(v);
+            if (!v and self.last_output_schema_error.len > 0) {
+                try json.objectField("output_schema_error");
+                try json.write(self.last_output_schema_error);
+            }
+        }
         try json.objectField("stats");
         try json.beginWriteRaw();
         try json.writer.writeAll(stats_json);
@@ -1308,9 +1787,13 @@ pub const CoreSession = struct {
 
         const call_id = getString(obj, "tool_call_id") orelse return error.MissingToolCallId;
         const tool_name = getString(obj, "tool_name") orelse "tool";
-        const output = getString(obj, "output") orelse "";
+        const raw_output = getString(obj, "output") orelse "";
         const hint = getString(obj, "hint") orelse "";
         const is_error = getBool(obj, "is_error") orelse false;
+
+        // Sanitize invalid UTF-8 / NUL bytes and enforce a bounded output cap.
+        const output = try sanitizeAndBoundToolOutputAlloc(a, raw_output, self.max_tool_output_bytes);
+        defer a.free(output);
 
         // Run real pure-Zig BM25 Context Mode indexing.
         const maybe_digest = try self.store.maybeIndexAlloc(a, tool_name, hint, output, is_error);
@@ -2318,6 +2801,441 @@ fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+fn sanitizeAndBoundToolOutputAlloc(a: std.mem.Allocator, raw: []const u8, max_bytes: usize) ![]u8 {
+    // 1. Lossy UTF-8 + NUL byte sanitization so malformed binary tool results never break JSON/LLM context.
+    var clean: std.ArrayList(u8) = .empty;
+    errdefer clean.deinit(a);
+    try clean.ensureTotalCapacity(a, @min(raw.len, max_bytes));
+
+    var i: usize = 0;
+    while (i < raw.len) {
+        const b = raw[i];
+        if (b == 0) {
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) {
+            try clean.append(a, b);
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            try clean.appendSlice(a, "\xef\xbf\xbd");
+            i += 1;
+            continue;
+        };
+        if (i + seq_len <= raw.len and std.unicode.utf8ValidateSlice(raw[i .. i + seq_len])) {
+            try clean.appendSlice(a, raw[i .. i + seq_len]);
+            i += seq_len;
+        } else {
+            try clean.appendSlice(a, "\xef\xbf\xbd");
+            i += 1;
+        }
+    }
+
+    if (clean.items.len <= max_bytes) return clean.toOwnedSlice(a);
+
+    // 2. Hard cap with head + tail preservation so WASM linear memory stays bounded.
+    const head_budget = (max_bytes * 2) / 3;
+    const tail_budget = max_bytes - head_budget;
+    var head_end = @min(head_budget, clean.items.len);
+    while (head_end > 0 and (clean.items[head_end] & 0xC0) == 0x80) head_end -= 1;
+
+    var tail_start = clean.items.len - @min(tail_budget, clean.items.len - head_end);
+    while (tail_start < clean.items.len and (clean.items[tail_start] & 0xC0) == 0x80) tail_start += 1;
+
+    const omitted = tail_start -| head_end;
+    const bounded = try a.print("{s}\n... [truncated {d} bytes by zpi-core output limit] ...\n{s}", .{
+        clean.items[0..head_end],
+        omitted,
+        clean.items[tail_start..],
+    });
+    clean.deinit(a);
+    return bounded;
+}
+
+const OutputSchemaCheck = struct {
+    valid: bool,
+    err_msg: ?[]u8 = null,
+};
+
+fn extractJsonCandidate(raw: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return trimmed;
+    if (std.mem.startsWith(u8, trimmed, "```")) {
+        if (std.mem.indexOfScalar(u8, trimmed, '\n')) |nl| {
+            const after = trimmed[nl + 1 ..];
+            if (std.mem.lastIndexOf(u8, after, "```")) |end_fence| {
+                return std.mem.trim(u8, after[0..end_fence], " \t\r\n");
+            }
+        }
+    }
+    return trimmed;
+}
+
+fn validateAssistantOutputSchemaAlloc(a: std.mem.Allocator, schema_val: std.json.Value, raw_text: []const u8) OutputSchemaCheck {
+    const candidate = extractJsonCandidate(raw_text);
+    if (candidate.len == 0) {
+        return .{ .valid = false, .err_msg = a.dupe(u8, "empty response; expected JSON") catch null };
+    }
+    const parsed = std.json.parseFromSlice(std.json.Value, a, candidate, .{ .parse_numbers = false }) catch {
+        return .{ .valid = false, .err_msg = a.dupe(u8, "response is not valid JSON") catch null };
+    };
+    defer parsed.deinit();
+
+    const outcome = schema.validate(a, schema_val, parsed.value) catch |err| {
+        return .{ .valid = false, .err_msg = a.print("schema validation error: {s}", .{@errorName(err)}) catch null };
+    };
+    return switch (outcome) {
+        .valid => .{ .valid = true },
+        .invalid => |reason| blk: {
+            defer a.free(reason);
+            break :blk .{ .valid = false, .err_msg = a.dupe(u8, reason) catch null };
+        },
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Sans-I/O MCP Server Frame Handler (for Cloudflare Workers / Edge Hosts)
+// ---------------------------------------------------------------------------
+
+fn writeRpcIdField(jw: *std.json.Stringify, id_val: ?std.json.Value) !void {
+    try jw.objectField("id");
+    if (id_val) |id| try jw.write(id) else try jw.write(null);
+}
+
+fn encodeMcpRpcErrorAlloc(a: std.mem.Allocator, id_val: ?std.json.Value, code: i32, message: []const u8) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.beginObject();
+    try jw.objectField("jsonrpc");
+    try jw.write("2.0");
+    try writeRpcIdField(&jw, id_val);
+    try jw.objectField("error");
+    try jw.beginObject();
+    try jw.objectField("code");
+    try jw.write(code);
+    try jw.objectField("message");
+    try jw.write(message);
+    try jw.endObject();
+    try jw.endObject();
+    return out.toOwnedSlice();
+}
+
+fn wrapMcpServerResponseAlloc(a: std.mem.Allocator, http_status: u16, is_init: bool, response_json: []const u8) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.beginObject();
+    try jw.objectField("kind");
+    try jw.write("response");
+    try jw.objectField("http_status");
+    try jw.write(http_status);
+    try jw.objectField("is_initialize");
+    try jw.write(is_init);
+    try jw.objectField("response_json");
+    try jw.write(response_json);
+    try jw.endObject();
+    return out.toOwnedSlice();
+}
+
+/// Processes a single incoming Streamable HTTP MCP JSON-RPC 2.0 request frame
+/// without any host I/O. Handles `initialize`, `notifications/*`, `ping`,
+/// `tools/list`, `resources/list`, `prompts/list`, and schema-validated `tools/call`.
+pub fn mcpHandleRequestAlloc(a: std.mem.Allocator, input_json: []const u8) ![]u8 {
+    const parsed_in = try std.json.parseFromSlice(std.json.Value, a, input_json, .{ .parse_numbers = false });
+    defer parsed_in.deinit();
+    if (parsed_in.value != .object) return error.InvalidMcpRequest;
+    const in_obj = parsed_in.value.object;
+
+    const raw_body = getString(in_obj, "body") orelse "";
+    const server_name = getString(in_obj, "server_name") orelse "zpi-wasm-mcp";
+    const server_version = getString(in_obj, "server_version") orelse version.VERSION;
+    const instructions = getString(in_obj, "instructions");
+    const tools_arr = if (in_obj.get("tools")) |tv| (if (tv == .array) tv.array.items else &[_]std.json.Value{}) else &[_]std.json.Value{};
+
+    const rpc_parsed = std.json.parseFromSlice(std.json.Value, a, raw_body, .{ .parse_numbers = false }) catch {
+        const err_j = try encodeMcpRpcErrorAlloc(a, null, -32700, "Parse error");
+        defer a.free(err_j);
+        return wrapMcpServerResponseAlloc(a, 200, false, err_j);
+    };
+    defer rpc_parsed.deinit();
+
+    if (rpc_parsed.value != .object) {
+        const err_j = try encodeMcpRpcErrorAlloc(a, null, -32600, "Invalid Request");
+        defer a.free(err_j);
+        return wrapMcpServerResponseAlloc(a, 200, false, err_j);
+    }
+    const obj = rpc_parsed.value.object;
+    const id_val = obj.get("id");
+    const method = getString(obj, "method") orelse {
+        if (id_val == null) return a.dupe(u8, "{\"kind\":\"notification\",\"http_status\":202}");
+        const err_j = try encodeMcpRpcErrorAlloc(a, id_val, -32600, "Invalid Request: missing method");
+        defer a.free(err_j);
+        return wrapMcpServerResponseAlloc(a, 200, false, err_j);
+    };
+
+    if (std.mem.startsWith(u8, method, "notifications/")) {
+        return a.dupe(u8, "{\"kind\":\"notification\",\"http_status\":202}");
+    }
+
+    if (std.mem.eql(u8, method, "initialize")) {
+        var rbuf = std.Io.Writer.Allocating.init(a);
+        defer rbuf.deinit();
+        var jw: std.json.Stringify = .{ .writer = &rbuf.writer };
+        try jw.beginObject();
+        try jw.objectField("jsonrpc");
+        try jw.write("2.0");
+        try writeRpcIdField(&jw, id_val);
+        try jw.objectField("result");
+        try jw.beginObject();
+        try jw.objectField("protocolVersion");
+        try jw.write(mcp_default_protocol_version);
+        try jw.objectField("capabilities");
+        try jw.beginObject();
+        try jw.objectField("tools");
+        try jw.beginObject();
+        try jw.objectField("listChanged");
+        try jw.write(false);
+        try jw.endObject();
+        try jw.endObject();
+        try jw.objectField("serverInfo");
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(server_name);
+        try jw.objectField("version");
+        try jw.write(server_version);
+        try jw.endObject();
+        if (instructions) |instr| {
+            try jw.objectField("instructions");
+            try jw.write(instr);
+        }
+        try jw.endObject();
+        try jw.endObject();
+        return wrapMcpServerResponseAlloc(a, 200, true, rbuf.written());
+    }
+
+    if (std.mem.eql(u8, method, "ping") or std.mem.eql(u8, method, "resources/list") or std.mem.eql(u8, method, "prompts/list")) {
+        var rbuf = std.Io.Writer.Allocating.init(a);
+        defer rbuf.deinit();
+        var jw: std.json.Stringify = .{ .writer = &rbuf.writer };
+        try jw.beginObject();
+        try jw.objectField("jsonrpc");
+        try jw.write("2.0");
+        try writeRpcIdField(&jw, id_val);
+        try jw.objectField("result");
+        if (std.mem.eql(u8, method, "ping")) {
+            try jw.beginObject();
+            try jw.endObject();
+        } else if (std.mem.eql(u8, method, "resources/list")) {
+            try jw.beginObject();
+            try jw.objectField("resources");
+            try jw.beginArray();
+            try jw.endArray();
+            try jw.endObject();
+        } else {
+            try jw.beginObject();
+            try jw.objectField("prompts");
+            try jw.beginArray();
+            try jw.endArray();
+            try jw.endObject();
+        }
+        try jw.endObject();
+        return wrapMcpServerResponseAlloc(a, 200, false, rbuf.written());
+    }
+
+    if (std.mem.eql(u8, method, "tools/list")) {
+        var rbuf = std.Io.Writer.Allocating.init(a);
+        defer rbuf.deinit();
+        var jw: std.json.Stringify = .{ .writer = &rbuf.writer };
+        try jw.beginObject();
+        try jw.objectField("jsonrpc");
+        try jw.write("2.0");
+        try writeRpcIdField(&jw, id_val);
+        try jw.objectField("result");
+        try jw.beginObject();
+        try jw.objectField("tools");
+        try jw.beginArray();
+        for (tools_arr) |item| {
+            if (item != .object) continue;
+            const tname = getString(item.object, "name") orelse continue;
+            const tdesc = getString(item.object, "description") orelse "";
+            const tschema = item.object.get("inputSchema") orelse item.object.get("parameters") orelse std.json.Value{ .object = .empty };
+            try jw.beginObject();
+            try jw.objectField("name");
+            try jw.write(tname);
+            try jw.objectField("description");
+            try jw.write(tdesc);
+            try jw.objectField("inputSchema");
+            try jw.write(tschema);
+            try jw.endObject();
+        }
+        try jw.endArray();
+        try jw.endObject();
+        try jw.endObject();
+        return wrapMcpServerResponseAlloc(a, 200, false, rbuf.written());
+    }
+
+    if (std.mem.eql(u8, method, "tools/call")) {
+        const params = obj.get("params") orelse {
+            const err_j = try encodeMcpRpcErrorAlloc(a, id_val, -32602, "Invalid params: missing params");
+            defer a.free(err_j);
+            return wrapMcpServerResponseAlloc(a, 200, false, err_j);
+        };
+        if (params != .object) {
+            const err_j = try encodeMcpRpcErrorAlloc(a, id_val, -32602, "Invalid params: expected object");
+            defer a.free(err_j);
+            return wrapMcpServerResponseAlloc(a, 200, false, err_j);
+        }
+        const tname = getString(params.object, "name") orelse {
+            const err_j = try encodeMcpRpcErrorAlloc(a, id_val, -32602, "Invalid params: missing tool name");
+            defer a.free(err_j);
+            return wrapMcpServerResponseAlloc(a, 200, false, err_j);
+        };
+        var empty_args = std.json.ObjectMap.empty;
+        const args_val: std.json.Value = if (params.object.get("arguments")) |v| blk: {
+            if (v != .object) {
+                const err_j = try encodeMcpRpcErrorAlloc(a, id_val, -32602, "Invalid params: arguments must be object");
+                defer a.free(err_j);
+                return wrapMcpServerResponseAlloc(a, 200, false, err_j);
+            }
+            break :blk v;
+        } else .{ .object = empty_args };
+        _ = &empty_args;
+
+        var matched_schema: ?std.json.Value = null;
+        var found_tool = false;
+        for (tools_arr) |item| {
+            if (item != .object) continue;
+            const cand = getString(item.object, "name") orelse continue;
+            if (std.mem.eql(u8, cand, tname)) {
+                found_tool = true;
+                matched_schema = item.object.get("inputSchema") orelse item.object.get("parameters");
+                break;
+            }
+        }
+        if (!found_tool) {
+            const msg = try a.print("Unknown tool: {s}", .{tname});
+            defer a.free(msg);
+            const err_j = try encodeMcpRpcErrorAlloc(a, id_val, -32602, msg);
+            defer a.free(err_j);
+            return wrapMcpServerResponseAlloc(a, 200, false, err_j);
+        }
+
+        if (matched_schema) |ms| {
+            const outcome = schema.validate(a, ms, args_val) catch |err| {
+                const msg = try a.print("Tool schema error: {s}", .{@errorName(err)});
+                defer a.free(msg);
+                const tr_j = try encodeMcpServerToolResultJsonAlloc(a, id_val, msg, &.{}, true);
+                defer a.free(tr_j);
+                return wrapMcpServerResponseAlloc(a, 200, false, tr_j);
+            };
+            switch (outcome) {
+                .valid => {},
+                .invalid => |reason| {
+                    defer a.free(reason);
+                    const msg = try a.print("Invalid arguments for tool '{s}': {s}", .{ tname, reason });
+                    defer a.free(msg);
+                    const tr_j = try encodeMcpServerToolResultJsonAlloc(a, id_val, msg, &.{}, true);
+                    defer a.free(tr_j);
+                    return wrapMcpServerResponseAlloc(a, 200, false, tr_j);
+                },
+            }
+        }
+
+        var out = std.Io.Writer.Allocating.init(a);
+        errdefer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write("tool_call");
+        try writeRpcIdField(&jw, id_val);
+        try jw.objectField("tool_name");
+        try jw.write(tname);
+        try jw.objectField("arguments");
+        try jw.write(args_val);
+        try jw.endObject();
+        return out.toOwnedSlice();
+    }
+
+    if (id_val == null) return a.dupe(u8, "{\"kind\":\"notification\",\"http_status\":202}");
+    const err_j = try encodeMcpRpcErrorAlloc(a, id_val, -32601, "Method not found");
+    defer a.free(err_j);
+    return wrapMcpServerResponseAlloc(a, 200, false, err_j);
+}
+
+const McpImgRef = struct { mime_type: []const u8, data: []const u8 };
+
+fn encodeMcpServerToolResultJsonAlloc(
+    a: std.mem.Allocator,
+    id_val: ?std.json.Value,
+    text: []const u8,
+    images: []const McpImgRef,
+    is_error: bool,
+) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.beginObject();
+    try jw.objectField("jsonrpc");
+    try jw.write("2.0");
+    try writeRpcIdField(&jw, id_val);
+    try jw.objectField("result");
+    try jw.beginObject();
+    try jw.objectField("content");
+    try jw.beginArray();
+    if (text.len > 0 or images.len == 0) {
+        try jw.beginObject();
+        try jw.objectField("type");
+        try jw.write("text");
+        try jw.objectField("text");
+        try jw.write(text);
+        try jw.endObject();
+    }
+    for (images) |img| {
+        try jw.beginObject();
+        try jw.objectField("type");
+        try jw.write("image");
+        try jw.objectField("mimeType");
+        try jw.write(img.mime_type);
+        try jw.objectField("data");
+        try jw.write(img.data);
+        try jw.endObject();
+    }
+    try jw.endArray();
+    try jw.objectField("isError");
+    try jw.write(is_error);
+    try jw.endObject();
+    try jw.endObject();
+    return out.toOwnedSlice();
+}
+
+/// Encodes a host-executed MCP tool result into a JSON-RPC 2.0 `tools/call` response body.
+pub fn mcpEncodeToolResultAlloc(a: std.mem.Allocator, input_json: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, input_json, .{ .parse_numbers = false });
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidToolResult;
+    const obj = parsed.value.object;
+
+    const id_val = obj.get("id");
+    const output = getString(obj, "output") orelse "";
+    const is_error = getBool(obj, "is_error") orelse false;
+
+    var imgs: std.ArrayList(McpImgRef) = .empty;
+    defer imgs.deinit(a);
+    if (obj.get("images")) |iv| if (iv == .array) {
+        for (iv.array.items) |item| {
+            if (item != .object) continue;
+            const mime = getString(item.object, "mime_type") orelse getString(item.object, "mimeType") orelse "image/png";
+            const data = getString(item.object, "data") orelse continue;
+            try imgs.append(a, .{ .mime_type = mime, .data = data });
+        }
+    };
+
+    return encodeMcpServerToolResultJsonAlloc(a, id_val, output, imgs.items, is_error);
+}
+
 // ---------------------------------------------------------------------------
 // C-ABI WASM Exports (compiled only for wasm32 targets)
 // ---------------------------------------------------------------------------
@@ -2482,6 +3400,53 @@ const wasm_abi = if (is_wasm) struct {
         setResult(out);
         return 0;
     }
+
+    pub export fn zpi_session_abort(handle: usize, ptr: ?[*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const opts: []const u8 = if (ptr) |p| p[0..len] else "";
+        const out = session.abortAlloc(opts) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_update_config(handle: usize, ptr: [*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const out = session.updateConfigAlloc(ptr[0..len]) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_get_messages(handle: usize, ptr: ?[*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const opts: []const u8 = if (ptr) |p| p[0..len] else "";
+        const out = session.getMessagesAlloc(opts) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_session_rewind(handle: usize, ptr: ?[*]const u8, len: usize) i32 {
+        if (handle == 0) return setError(error.InvalidHandle);
+        const session: *CoreSession = @ptrFromInt(handle);
+        const opts: []const u8 = if (ptr) |p| p[0..len] else "";
+        const out = session.rewindAlloc(opts) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_mcp_handle_request(ptr: [*]const u8, len: usize) i32 {
+        const out = mcpHandleRequestAlloc(gpa, ptr[0..len]) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
+
+    pub export fn zpi_mcp_encode_tool_result(ptr: [*]const u8, len: usize) i32 {
+        const out = mcpEncodeToolResultAlloc(gpa, ptr[0..len]) catch |err| return setError(err);
+        setResult(out);
+        return 0;
+    }
 } else struct {};
 
 comptime {
@@ -2504,8 +3469,14 @@ comptime {
         _ = &wasm_abi.zpi_session_export_state;
         _ = &wasm_abi.zpi_session_import_state;
         _ = &wasm_abi.zpi_session_register_tools;
+        _ = &wasm_abi.zpi_session_abort;
+        _ = &wasm_abi.zpi_session_update_config;
+        _ = &wasm_abi.zpi_session_get_messages;
+        _ = &wasm_abi.zpi_session_rewind;
         _ = &wasm_abi.zpi_mcp_encode_request;
         _ = &wasm_abi.zpi_mcp_decode_response;
+        _ = &wasm_abi.zpi_mcp_handle_request;
+        _ = &wasm_abi.zpi_mcp_encode_tool_result;
     }
 }
 
@@ -2709,4 +3680,136 @@ test "wasm_core sans-IO MCP client codec and dynamic tool registration" {
     const reg2 = try sess.registerToolsAlloc("{\"namespace\":\"local\",\"replace_namespace\":true,\"tools\":[]}");
     defer a.free(reg2);
     try std.testing.expect(std.mem.indexOf(u8, reg2, "\"total_tools\":2") != null); // only context_search + context_read remain
+}
+
+test "wasm_core abort, updateConfig, schema auto-rejection, output_schema retry, rewind, and MCP server codec" {
+    const a = std.testing.allocator;
+    const cfg =
+        \\{
+        \\  "provider": "openai",
+        \\  "model": "gpt-4.1-mini",
+        \\  "system_prompt": "Initial prompt",
+        \\  "context_mode": "off",
+        \\  "output_schema": {
+        \\    "type": "object",
+        \\    "properties": { "ok": { "type": "boolean" }, "score": { "type": "integer" } },
+        \\    "required": ["ok", "score"],
+        \\    "additionalProperties": false
+        \\  },
+        \\  "tools": [
+        \\    {
+        \\      "name": "lookup",
+        \\      "description": "Lookup item by numeric id",
+        \\      "parameters": {
+        \\        "type": "object",
+        \\        "properties": { "id": { "type": "integer" } },
+        \\        "required": ["id"],
+        \\        "additionalProperties": false
+        \\      }
+        \\    }
+        \\  ]
+        \\}
+    ;
+    var sess = try CoreSession.createFromJson(a, cfg);
+    defer sess.deinit();
+
+    // 1. Hot-update config to anthropic and back to openai while preserving system prompt update
+    const upd1 = try sess.updateConfigAlloc("{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"system_prompt\":\"Updated prompt\",\"thinking_level\":\"medium\"}");
+    defer a.free(upd1);
+    try std.testing.expect(std.mem.indexOf(u8, upd1, "\"provider\":\"anthropic\"") != null);
+    const upd2 = try sess.updateConfigAlloc("{\"provider\":\"openai\",\"model\":\"gpt-4.1-mini\",\"thinking_level\":\"off\"}");
+    defer a.free(upd2);
+    try std.testing.expect(std.mem.indexOf(u8, upd2, "\"provider\":\"openai\"") != null);
+
+    // 2. Abort mid-stream with keep_partial_text=true cleanly resets phase to idle
+    try sess.pushUser("Start streaming");
+    const r0 = try sess.stepAlloc();
+    defer a.free(r0);
+    const ev0 = try sess.feedSseAlloc("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial answer\"}}]}\n\n");
+    defer a.free(ev0);
+    const ab0 = try sess.abortAlloc("{\"keep_partial_text\":true}");
+    defer a.free(ab0);
+    try std.testing.expect(std.mem.indexOf(u8, ab0, "\"kept_text_bytes\":14") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ab0, "\"phase\":\"idle\"") != null);
+
+    // Rewind that aborted turn so history is clean again
+    const rw = try sess.rewindAlloc("{\"turns\":1}");
+    defer a.free(rw);
+    try std.testing.expect(std.mem.indexOf(u8, rw, "\"removed_turns\":1") != null);
+
+    // 3. Tool call schema auto-rejection + output_schema retry
+    try sess.pushUser("Lookup item and return JSON");
+    const r1 = try sess.stepAlloc();
+    defer a.free(r1);
+    // Model passes wrong type ("abc" instead of integer) -> WASM rejects before host execution!
+    const bad_tc_sse =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c_bad\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"id\\\":\\\"abc\\\"}\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const ev1 = try sess.feedSseAlloc(bad_tc_sse);
+    defer a.free(ev1);
+    const fin1 = try sess.finishStreamAlloc();
+    defer a.free(fin1);
+    try std.testing.expect(std.mem.indexOf(u8, fin1, "\"schema_rejected_calls\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fin1, "\"phase\":\"needs_request\"") != null);
+
+    // Next step feeds invalid non-JSON assistant response -> triggers automatic output_schema retry!
+    const r2 = try sess.stepAlloc();
+    defer a.free(r2);
+    const bad_out_sse =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Sorry, not JSON\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const ev2 = try sess.feedSseAlloc(bad_out_sse);
+    defer a.free(ev2);
+    const fin2 = try sess.finishStreamAlloc();
+    defer a.free(fin2);
+    try std.testing.expect(std.mem.indexOf(u8, fin2, "\"output_schema_valid\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fin2, "\"phase\":\"needs_request\"") != null);
+
+    // Retry succeeds with valid fenced JSON matching output_schema
+    const r3 = try sess.stepAlloc();
+    defer a.free(r3);
+    const good_out_sse =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"```json\\n{\\\"ok\\\":true,\\\"score\\\":99}\\n```\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const ev3 = try sess.feedSseAlloc(good_out_sse);
+    defer a.free(ev3);
+    const fin3 = try sess.finishStreamAlloc();
+    defer a.free(fin3);
+    try std.testing.expect(std.mem.indexOf(u8, fin3, "\"output_schema_valid\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fin3, "\"phase\":\"done\"") != null);
+
+    const msgs = try sess.getMessagesAlloc("{\"limit\":10}");
+    defer a.free(msgs);
+    try std.testing.expect(std.mem.indexOf(u8, msgs, "\"total\":") != null);
+
+    // 4. Sans-I/O MCP Server handler: tools/list + schema-validated tools/call + response encoding
+    const tools_spec = "[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]";
+    const list_in = try a.print("{{\"body\":\"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1,\\\"method\\\":\\\"tools/list\\\"}}\",\"tools\":{s}}}", .{tools_spec});
+    defer a.free(list_in);
+    const list_out = try mcpHandleRequestAlloc(a, list_in);
+    defer a.free(list_out);
+    try std.testing.expect(std.mem.indexOf(u8, list_out, "\"kind\":\"response\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_out, "echo") != null);
+
+    const bad_call_in = try a.print("{{\"body\":\"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{{\\\"name\\\":\\\"echo\\\",\\\"arguments\\\":{{}}}}}}\",\"tools\":{s}}}", .{tools_spec});
+    defer a.free(bad_call_in);
+    const bad_call_out = try mcpHandleRequestAlloc(a, bad_call_in);
+    defer a.free(bad_call_out);
+    try std.testing.expect(std.mem.indexOf(u8, bad_call_out, "\"kind\":\"response\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bad_call_out, "Invalid arguments") != null);
+
+    const ok_call_in = try a.print("{{\"body\":\"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":3,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{{\\\"name\\\":\\\"echo\\\",\\\"arguments\\\":{{\\\"text\\\":\\\"hi edge\\\"}}}}}}\",\"tools\":{s}}}", .{tools_spec});
+    defer a.free(ok_call_in);
+    const ok_call_out = try mcpHandleRequestAlloc(a, ok_call_in);
+    defer a.free(ok_call_out);
+    try std.testing.expect(std.mem.indexOf(u8, ok_call_out, "\"kind\":\"tool_call\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok_call_out, "\"tool_name\":\"echo\"") != null);
+
+    const enc_tr = try mcpEncodeToolResultAlloc(a, "{\"id\":3,\"output\":\"hi edge\",\"is_error\":false}");
+    defer a.free(enc_tr);
+    try std.testing.expect(std.mem.indexOf(u8, enc_tr, "\"isError\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, enc_tr, "\"text\":\"hi edge\"") != null);
 }

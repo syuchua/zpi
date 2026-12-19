@@ -61,8 +61,13 @@ export interface ZpiSessionConfig {
   compaction?: boolean | ZpiCompactionConfig;
   keep_recent_images?: number;
   keep_recent_tool_results?: number;
+  output_schema?: Record<string, unknown> | null;
+  output_schema_max_retries?: number;
+  max_tool_output_bytes?: number;
   tools?: ZpiToolDefinition[];
 }
+
+export type ZpiSessionConfigPatch = Partial<Omit<ZpiSessionConfig, 'tools'>>;
 
 export interface ZpiImageAttachment {
   mime_type: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' | string;
@@ -145,6 +150,8 @@ export interface ZpiDoneAction {
   stop_reason: ZpiStopReason;
   text: string;
   thinking: string;
+  output_schema_valid?: boolean;
+  output_schema_error?: string;
   stats: ZpiSessionStats;
 }
 
@@ -179,6 +186,10 @@ export interface ZpiFinishStreamResult {
   stop_reason?: ZpiStopReason;
   pending_host_calls?: number;
   auto_executed_context_calls?: number;
+  schema_rejected_calls?: number;
+  output_schema_valid?: boolean;
+  output_schema_error?: string;
+  output_schema_retry?: number;
   compacted?: boolean;
   before_messages?: number;
   after_messages?: number;
@@ -302,6 +313,67 @@ export interface ZpiRunTurnOptions {
     meta: ZpiToolResultMeta,
   ) => void;
   maxSteps?: number;
+  parallelTools?: boolean;
+  signal?: AbortSignal;
+  keepPartialTextOnAbort?: boolean;
+}
+
+export interface ZpiAbortResult {
+  ok: true;
+  phase: 'idle';
+  kept_text_bytes: number;
+  rolled_back_messages: number;
+}
+
+export interface ZpiLightweightMessage {
+  role: ZpiMessageRole;
+  tool_call_id?: string;
+  tool_name?: string;
+  is_error?: boolean;
+  text: string;
+  thinking?: string;
+  image_count?: number;
+  tool_calls?: ZpiToolCall[];
+}
+
+export interface ZpiMessagesResult {
+  total: number;
+  messages: ZpiLightweightMessage[];
+}
+
+export interface ZpiRewindResult {
+  ok: true;
+  removed_turns: number;
+  removed_messages: number;
+  remaining_messages: number;
+  phase: 'idle';
+}
+
+export interface ZpiMcpHandleRequestInput {
+  body: string;
+  server_name?: string;
+  server_version?: string;
+  instructions?: string;
+  tools?: ZpiToolDefinition[];
+}
+
+export type ZpiMcpHandleRequestResult =
+  | { kind: 'notification'; http_status: 202 }
+  | { kind: 'response'; http_status: number; is_initialize: boolean; response_json: string }
+  | { kind: 'tool_call'; id: number | string | null; tool_name: string; arguments: Record<string, unknown> };
+
+export interface ZpiMcpServerOptions {
+  name?: string;
+  version?: string;
+  instructions?: string;
+  tools?: ZpiToolDefinition[];
+  executeTool: (
+    call: { id: number | string | null; name: string; arguments: Record<string, unknown> },
+    context?: { request: Request; env?: unknown; ctx?: unknown },
+  ) => Promise<string | { output: string; is_error?: boolean; images?: ZpiImageAttachment[] }>;
+  bearerToken?: string;
+  corsOrigins?: string[];
+  sessionId?: string;
 }
 
 export interface ZpiCompactOptions {
@@ -381,6 +453,13 @@ export declare class ZpiWasmRuntime {
   createSession(config: ZpiSessionConfig | string): ZpiWasmSession;
   encodeMcpRequest(request: ZpiMcpEncodeRequestInput | string): ZpiMcpEncodedRequest;
   decodeMcpResponse(response: ZpiMcpDecodeResponseInput | string): Record<string, unknown>;
+  handleMcpRequest(input: ZpiMcpHandleRequestInput | string): ZpiMcpHandleRequestResult;
+  encodeMcpToolResult(result: {
+    id?: number | string | null;
+    output: string;
+    is_error?: boolean;
+    images?: ZpiImageAttachment[];
+  }): string;
 }
 
 export declare class ZpiWasmSession {
@@ -406,6 +485,10 @@ export declare class ZpiWasmSession {
     options?: { namespace?: string; replaceNamespace?: boolean },
   ): ZpiRegisterToolsResult;
   unregisterTools(namespace: string): ZpiRegisterToolsResult;
+  abort(options?: { keepPartialText?: boolean }): ZpiAbortResult;
+  updateConfig(patch: ZpiSessionConfigPatch | string): ZpiSessionStats;
+  getMessages(options?: { limit?: number; includeSystem?: boolean }): ZpiMessagesResult;
+  rewind(turns?: number): ZpiRewindResult;
   runTurn(userInput: string | ZpiUserPayload, options: ZpiRunTurnOptions): Promise<ZpiDoneAction | ZpiIdleAction>;
 }
 
@@ -443,8 +526,26 @@ export declare class ZpiMcpClient {
   close(): Promise<void>;
 }
 
+export declare class ZpiMcpServer {
+  readonly rt: ZpiWasmRuntime;
+  name: string;
+  version: string;
+  instructions: string;
+  tools: ZpiToolDefinition[];
+  sessionId: string;
+
+  constructor(runtime: ZpiWasmRuntime, options: ZpiMcpServerOptions);
+  handleFetch(request: Request, env?: unknown, ctx?: unknown): Promise<Response>;
+}
+
 export declare function fetchSseTransport(
   httpReq: ZpiHttpRequestAction,
   onChunk: (chunk: Uint8Array | string) => void,
-  options?: { signal?: AbortSignal },
+  options?: {
+    signal?: AbortSignal;
+    retries?: number;
+    baseDelayMs?: number;
+    fetchImpl?: typeof fetch;
+    onRetry?: (info: { attempt: number; delayMs: number; status?: number; error?: unknown }) => void;
+  },
 ): Promise<void>;

@@ -103,6 +103,34 @@ export class ZpiWasmRuntime {
     if (rc !== 0) throw new Error(res?.error || `decodeMcpResponse failed (${rc})`);
     return res;
   }
+
+  /**
+   * Sans-I/O MCP Server request handler inside WASM (for Cloudflare Workers / edge hosts).
+   */
+  handleMcpRequest(input) {
+    const payload = typeof input === 'string' ? input : JSON.stringify(input);
+    const rc = this._withBytes(payload, (ptr, len) => this.exports.zpi_mcp_handle_request(ptr, len));
+    const res = this._readResultJson();
+    if (rc !== 0) throw new Error(res?.error || `handleMcpRequest failed (${rc})`);
+    return res;
+  }
+
+  /**
+   * Encodes a host-executed MCP tool result into a JSON-RPC 2.0 `tools/call` response body.
+   */
+  encodeMcpToolResult(result) {
+    const payload = typeof result === 'string' ? result : JSON.stringify(result);
+    const rc = this._withBytes(payload, (ptr, len) => this.exports.zpi_mcp_encode_tool_result(ptr, len));
+    const text = this._readResultText();
+    if (rc !== 0) {
+      let msg = text;
+      try {
+        msg = JSON.parse(text)?.error || text;
+      } catch {}
+      throw new Error(msg || `encodeMcpToolResult failed (${rc})`);
+    }
+    return text;
+  }
 }
 
 export class ZpiWasmSession {
@@ -288,78 +316,222 @@ export class ZpiWasmSession {
   }
 
   /**
+   * Safely aborts any in-flight stream, compaction, or partial tool batch and
+   * returns the session state machine cleanly to `idle`.
+   */
+  abort({ keepPartialText = false } = {}) {
+    this._ensureOpen();
+    const payload = JSON.stringify({ keep_partial_text: Boolean(keepPartialText) });
+    const rc = this.rt._withBytes(payload, (ptr, len) => this.rt.exports.zpi_session_abort(this.handle, ptr, len));
+    const res = this.rt._readResultJson();
+    if (rc !== 0) throw new Error(res?.error || `abort failed (${rc})`);
+    return res;
+  }
+
+  /**
+   * Hot-updates session settings (`provider`, `endpoint`, `model`, `api_key`,
+   * `system_prompt`, `thinking_level`, `context_mode`, `compaction`, `output_schema`, ...)
+   * while preserving conversation history, BM25 entries, and usage counters.
+   */
+  updateConfig(patch) {
+    this._ensureOpen();
+    const payload = typeof patch === 'string' ? patch : JSON.stringify(patch);
+    const rc = this.rt._withBytes(payload, (ptr, len) =>
+      this.rt.exports.zpi_session_update_config(this.handle, ptr, len),
+    );
+    const res = this.rt._readResultJson();
+    if (rc !== 0) throw new Error(res?.error || `updateConfig failed (${rc})`);
+    return res;
+  }
+
+  /**
+   * Returns a lightweight structured message history (excluding raw BM25 blobs).
+   */
+  getMessages({ limit = 0, includeSystem = false } = {}) {
+    this._ensureOpen();
+    const payload = JSON.stringify({ limit, include_system: Boolean(includeSystem) });
+    const rc = this.rt._withBytes(payload, (ptr, len) =>
+      this.rt.exports.zpi_session_get_messages(this.handle, ptr, len),
+    );
+    const res = this.rt._readResultJson();
+    if (rc !== 0) throw new Error(res?.error || `getMessages failed (${rc})`);
+    return res;
+  }
+
+  /**
+   * Rewinds conversation history by `turns` user turns (default 1), preserving
+   * any leading system prompt and resetting active stream / pending tool state.
+   */
+  rewind(turns = 1) {
+    this._ensureOpen();
+    const payload = JSON.stringify({ turns });
+    const rc = this.rt._withBytes(payload, (ptr, len) => this.rt.exports.zpi_session_rewind(this.handle, ptr, len));
+    const res = this.rt._readResultJson();
+    if (rc !== 0) throw new Error(res?.error || `rewind failed (${rc})`);
+    return res;
+  }
+
+  /**
    * High-level async driver loop: pushes `userInput` and drives `step()` until
    * `done`, handling streaming LLM requests, automatic context compaction,
-   * built-in in-WASM `context_search`/`context_read` calls, and host tool calls.
+   * built-in in-WASM `context_search`/`context_read` calls, automatic schema
+   * validation / `output_schema` retries, and sequential or parallel host tool calls.
    */
-  async runTurn(userInput, { transport, executeTool, onEvent, onAction, onToolResult, maxSteps = 16 } = {}) {
+  async runTurn(
+    userInput,
+    {
+      transport,
+      executeTool,
+      onEvent,
+      onAction,
+      onToolResult,
+      maxSteps = 16,
+      parallelTools = false,
+      signal,
+      keepPartialTextOnAbort = false,
+    } = {},
+  ) {
     this.pushUser(userInput);
-    for (let i = 0; i < maxSteps; i++) {
-      const action = this.step();
-      if (onAction) onAction(action);
-
-      if (action.action === 'http_request') {
-        await transport(action, (chunk) => {
-          const events = this.feedSse(chunk);
-          if (onEvent) {
-            for (const ev of events) onEvent(ev);
-          }
-        });
-        const fin = this.finishStream();
-        if (onAction) onAction({ action: 'stream_finished', ...fin });
-      } else if (action.action === 'tool_calls') {
-        for (const call of action.calls) {
-          let result;
-          try {
-            result = await executeTool(call);
-          } catch (err) {
-            result = { output: `Tool error: ${err?.message || String(err)}`, is_error: true };
-          }
-          const normalized = typeof result === 'string' ? { output: result, is_error: false } : result;
-          const meta = this.submitToolResult({
-            tool_call_id: call.id,
-            tool_name: call.name,
-            output: normalized.output ?? '',
-            is_error: Boolean(normalized.is_error),
-            hint: normalized.hint ?? '',
-            images: normalized.images,
-          });
-          if (onToolResult) onToolResult(call, normalized, meta);
+    try {
+      for (let i = 0; i < maxSteps; i++) {
+        if (signal?.aborted) {
+          this.abort({ keepPartialText: keepPartialTextOnAbort });
+          throw signal.reason || new DOMException('Aborted', 'AbortError');
         }
-      } else if (action.action === 'done' || action.action === 'idle') {
-        return action;
-      } else {
-        throw new Error(`Unexpected action: ${JSON.stringify(action)}`);
+        const action = this.step();
+        if (onAction) onAction(action);
+
+        if (action.action === 'http_request') {
+          await transport(action, (chunk) => {
+            const events = this.feedSse(chunk);
+            if (onEvent) {
+              for (const ev of events) onEvent(ev);
+            }
+          });
+          const fin = this.finishStream();
+          if (onAction) onAction({ action: 'stream_finished', ...fin });
+        } else if (action.action === 'tool_calls') {
+          const runOne = async (call) => {
+            try {
+              const res = await executeTool(call);
+              return typeof res === 'string' ? { output: res, is_error: false } : res;
+            } catch (err) {
+              return { output: `Tool error: ${err?.message || String(err)}`, is_error: true };
+            }
+          };
+          const results = parallelTools
+            ? await Promise.all(action.calls.map(runOne))
+            : await (async () => {
+                const arr = [];
+                for (const call of action.calls) arr.push(await runOne(call));
+                return arr;
+              })();
+          for (let j = 0; j < action.calls.length; j++) {
+            const call = action.calls[j];
+            const normalized = results[j] || { output: '', is_error: false };
+            const meta = this.submitToolResult({
+              tool_call_id: call.id,
+              tool_name: call.name,
+              output: normalized.output ?? '',
+              is_error: Boolean(normalized.is_error),
+              hint: normalized.hint ?? '',
+              images: normalized.images,
+            });
+            if (onToolResult) onToolResult(call, normalized, meta);
+          }
+        } else if (action.action === 'done' || action.action === 'idle') {
+          return action;
+        } else {
+          throw new Error(`Unexpected action: ${JSON.stringify(action)}`);
+        }
       }
+      throw new Error(`Exceeded maxSteps (${maxSteps})`);
+    } catch (err) {
+      try {
+        const st = this.stats();
+        if (st.phase === 'streaming' || st.phase === 'needs_tool_results' || st.phase === 'needs_compaction_request') {
+          this.abort({ keepPartialText: keepPartialTextOnAbort });
+        }
+      } catch {}
+      throw err;
     }
-    throw new Error(`Exceeded maxSteps (${maxSteps})`);
   }
 }
 
-/**
- * Default browser / Cloudflare Workers / Node 20+ `fetch()` SSE transport.
- */
-export async function fetchSseTransport(httpReq, onChunk, { signal } = {}) {
-  const resp = await fetch(httpReq.url, {
-    method: httpReq.method || 'POST',
-    headers: httpReq.headers,
-    body: httpReq.body,
-    signal,
+function isRetryableStatus(status) {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
   });
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    throw new Error(`HTTP ${resp.status} ${resp.statusText}: ${errText.slice(0, 400)}`);
-  }
-  if (!resp.body) {
-    const text = await resp.text();
-    onChunk(text);
-    return;
-  }
-  const reader = resp.body.getReader();
+}
+
+/**
+ * Default browser / Cloudflare Workers / Node 20+ `fetch()` SSE transport
+ * with exponential backoff retries on 429 / 5xx / transient network errors.
+ */
+export async function fetchSseTransport(
+  httpReq,
+  onChunk,
+  { signal, retries = 2, baseDelayMs = 500, fetchImpl = globalThis.fetch?.bind(globalThis), onRetry = null } = {},
+) {
+  let attempt = 0;
   while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value && value.byteLength > 0) onChunk(value);
+    let resp;
+    try {
+      resp = await fetchImpl(httpReq.url, {
+        method: httpReq.method || 'POST',
+        headers: httpReq.headers,
+        body: httpReq.body,
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || attempt >= retries) throw err;
+      const delay = baseDelayMs * Math.pow(2, attempt);
+      attempt++;
+      if (onRetry) onRetry({ attempt, delayMs: delay, error: err });
+      await sleepAbortable(delay, signal);
+      continue;
+    }
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      if (isRetryableStatus(resp.status) && attempt < retries && !signal?.aborted) {
+        const retryAfterSec = Number(resp.headers?.get?.('retry-after'));
+        const delay = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 30_000)
+          : baseDelayMs * Math.pow(2, attempt);
+        attempt++;
+        if (onRetry) onRetry({ attempt, delayMs: delay, status: resp.status });
+        await sleepAbortable(delay, signal);
+        continue;
+      }
+      throw new Error(`HTTP ${resp.status} ${resp.statusText}: ${errText.slice(0, 400)}`);
+    }
+
+    if (!resp.body) {
+      const text = await resp.text();
+      onChunk(text);
+      return;
+    }
+    const reader = resp.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) onChunk(value);
+    }
+    return;
   }
 }
 
@@ -552,5 +724,163 @@ export class ZpiMcpClient {
       cache: 'no-store',
       referrerPolicy: 'no-referrer',
     }).catch(() => {});
+  }
+}
+
+function constantTimeStringEql(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * Zero-dependency Web Standard (`Request` -> `Response`) Streamable HTTP MCP Server
+ * driven by `zpi-core.wasm` (`zpi_mcp_handle_request` / `zpi_mcp_encode_tool_result`).
+ *
+ * Designed for Cloudflare Workers, Durable Objects, Deno, Bun, and Node Fetch servers.
+ */
+export class ZpiMcpServer {
+  constructor(
+    runtime,
+    {
+      name = 'zpi-edge-mcp',
+      version = '0.5.8',
+      instructions = '',
+      tools = [],
+      executeTool,
+      bearerToken = '',
+      corsOrigins = [],
+      sessionId = '',
+    } = {},
+  ) {
+    if (!runtime) throw new Error('ZpiMcpServer requires a ZpiWasmRuntime instance');
+    this.rt = runtime;
+    this.name = name;
+    this.version = version;
+    this.instructions = instructions;
+    this.tools = tools;
+    this.executeTool = executeTool;
+    this.bearerToken = bearerToken;
+    this.corsOrigins = Array.isArray(corsOrigins) ? corsOrigins : [];
+    this.sessionId = sessionId || (globalThis.crypto?.randomUUID?.() ?? `zpi_mcp_${Date.now()}`);
+  }
+
+  _resolveCorsOrigin(origin) {
+    if (!origin || this.corsOrigins.length === 0) return '';
+    if (this.corsOrigins.includes('*')) return origin;
+    return this.corsOrigins.includes(origin) ? origin : '';
+  }
+
+  _baseHeaders(corsOrigin, sessionId = '') {
+    const h = {
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    };
+    if (corsOrigin) {
+      h['Access-Control-Allow-Origin'] = corsOrigin;
+      h['Access-Control-Expose-Headers'] = 'Mcp-Session-Id';
+      h['Access-Control-Allow-Private-Network'] = 'true';
+      h['Vary'] = 'Origin';
+    }
+    if (sessionId) h['Mcp-Session-Id'] = sessionId;
+    return h;
+  }
+
+  async handleFetch(request, env = undefined, ctx = undefined) {
+    const origin = request.headers.get('origin') || '';
+    const corsOrigin = this._resolveCorsOrigin(origin);
+
+    if (request.method === 'OPTIONS') {
+      if (origin && !corsOrigin) {
+        return new Response(JSON.stringify({ error: 'Origin not allowed' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...this._baseHeaders(corsOrigin),
+          'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version',
+          'Access-Control-Max-Age': '600',
+        },
+      });
+    }
+
+    if (origin && this.corsOrigins.length > 0 && !corsOrigin) {
+      return new Response(JSON.stringify({ error: 'Origin not allowed' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (this.bearerToken) {
+      const auth = request.headers.get('authorization') || '';
+      if (!constantTimeStringEql(auth, `Bearer ${this.bearerToken}`)) {
+        return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+          headers: { ...this._baseHeaders(corsOrigin), 'Content-Type': 'application/json' },
+        });
+      }
+    }
+
+    if (request.method === 'DELETE') {
+      return new Response(null, { status: 204, headers: this._baseHeaders(corsOrigin) });
+    }
+
+    if (request.method !== 'POST') {
+      return new Response(JSON.stringify({ error: 'Method not allowed' }), {
+        status: 405,
+        headers: { ...this._baseHeaders(corsOrigin), 'Content-Type': 'application/json' },
+      });
+    }
+
+    const body = await request.text();
+    const res = this.rt.handleMcpRequest({
+      body,
+      server_name: this.name,
+      server_version: this.version,
+      ...(this.instructions ? { instructions: this.instructions } : {}),
+      tools: this.tools,
+    });
+
+    const reqSid = request.headers.get('mcp-session-id') || '';
+    if (res.kind === 'notification') {
+      return new Response(null, { status: 202, headers: this._baseHeaders(corsOrigin, reqSid) });
+    }
+    if (res.kind === 'response') {
+      const sid = res.is_initialize ? this.sessionId : reqSid;
+      return new Response(res.response_json, {
+        status: res.http_status || 200,
+        headers: { ...this._baseHeaders(corsOrigin, sid), 'Content-Type': 'application/json' },
+      });
+    }
+    if (res.kind === 'tool_call') {
+      let toolResult;
+      try {
+        if (!this.executeTool) throw new Error('No executeTool handler configured');
+        const raw = await this.executeTool({ id: res.id, name: res.tool_name, arguments: res.arguments || {} }, { request, env, ctx });
+        toolResult = typeof raw === 'string' ? { output: raw, is_error: false } : (raw || { output: '', is_error: false });
+      } catch (err) {
+        toolResult = { output: `Tool error: ${err?.message || String(err)}`, is_error: true };
+      }
+      const encoded = this.rt.encodeMcpToolResult({
+        id: res.id,
+        output: toolResult.output ?? '',
+        is_error: Boolean(toolResult.is_error),
+        images: toolResult.images,
+      });
+      return new Response(encoded, {
+        status: 200,
+        headers: { ...this._baseHeaders(corsOrigin, reqSid), 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response(JSON.stringify({ error: 'Internal MCP handler error' }), {
+      status: 500,
+      headers: { ...this._baseHeaders(corsOrigin), 'Content-Type': 'application/json' },
+    });
   }
 }

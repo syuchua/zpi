@@ -51,8 +51,20 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.5.7 — Zpi Web &amp; Markdown Copy</h2>
+          <h2>v0.5.8 — Built-in MCP Server &amp; Full-Stack WASM Kernel</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li>Added built-in pure-Zig <code>zpi mcp serve</code> (stdio + Streamable HTTP <code>--http</code>, MCP <code>2025-11-25</code>) exposing OS-sandboxed workspace tools with constant-time Bearer auth and <code>--allow-playground</code> / <code>--cors-origin</code> Private Network Access preflight.</li>
+          <li>Added optional <code>/mcp</code> endpoint to the pure-Zig <code>zpi-web</code> plugin (<code>zpi web --mcp --allow-playground</code>) sharing the terminal pairing token for workspace/Git tools and <code>zpi_status</code>.</li>
+          <li>Upgraded <code>zpi-core.wasm</code> (<code>0 host imports</code>, ~143 KiB gzip) and <code>@zpi/core</code> with Streamable HTTP <code>ZpiMcpClient</code> + edge <code>ZpiMcpServer</code>, safe <code>abort()</code>, hot <code>updateConfig()</code>, lightweight <code>getMessages()</code> / <code>rewind()</code>, JSON Schema tool-argument auto-rejection, lossy UTF-8 + bounded tool outputs, <code>output_schema</code> auto-retry, <code>parallelTools</code>, and exponential backoff SSE retries.</li>
+          <li>Added the live <strong>MCP Client</strong> tab and built-in <strong>MCP Client + SSE</strong> scenario to the <a href="/playground/">WASM Playground</a>.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.5.7 — Zpi Web &amp; Markdown Copy</h2>
         </div>
         <ul>
           <li>Added standalone <code>kind: "app"</code> plugin support and <code>zpi web</code> dispatch; install the optional pure-Zig <a href="https://github.com/syuchua/zpi/blob/v0.5.7/docs/zpi-web.md">Zpi Web plugin</a> (~555 KB, zero Node.js) with <code>zpi plugin install syuchua/zpi-plugins/plugins/web</code> for Markdown + Thinking chat, live tool approvals, Plan/Compact/stats, image paste, file editing, Git diffs, and WASM extension export.</li>

@@ -13,7 +13,7 @@ const i18nZh = {
   'nav.cta': '安装',
   'pg.kicker': '浏览器原生运行 · WASM32-FREESTANDING',
   'pg.title': 'zpi-core.wasm 在线演练场',
-  'pg.sub': '真正的 ~350 KiB（~120 KiB gzip）纯 Zig 0.17 sans-I/O Agent 内核直接运行在你的浏览器标签页里——零服务端代理、0 host imports。一键体验内置离线 WASM 演示、接入自有 CORS 模型，或通过内置 WASM MCP Client 直连本机 zpi mcp serve / zpi web --mcp。',
+  'pg.sub': '真正的 ~412 KiB（~143 KiB gzip）纯 Zig 0.17 sans-I/O Agent 内核直接运行在你的浏览器标签页里——零服务端代理、0 host imports。一键体验内置离线 WASM 演示、接入自有 CORS 模型，或通过内置 WASM MCP Client 直连本机 zpi mcp serve / zpi web --mcp。',
   'pg.modeDemo': '⚡ 一键 WASM 实测',
   'pg.modeLive': '🔌 接入自有模型',
   'stat.kernel': 'WASM 内核',
@@ -31,7 +31,7 @@ const i18nZh = {
   'demo.snap.title': '状态快照 + 上下文压缩',
   'demo.snap.desc': '调用 exportState() 导出完整状态、销毁并重建新 WASM 会话导入恢复，再执行 compact() 压缩。',
   'demo.anth.title': 'Anthropic 协议 + 缓存',
-  'demo.anth.desc': '同一份 350 KB WASM 切换 Anthropic Messages 协议，流式解析 thinking_delta 与 96% 缓存命中。',
+  'demo.anth.desc': '同一份 WASM 切换 Anthropic Messages 协议，流式解析 thinking_delta 与 96% 缓存命中。',
   'demo.mcp.title': 'MCP Client + SSE',
   'demo.mcp.desc': '在 WASM 内完成 Streamable HTTP MCP 握手、解析 SSE 工具响应并动态挂载 MCP 工具。',
   'byok.provider': '协议格式',
@@ -59,7 +59,7 @@ const i18nZh = {
   'mcp.call': '调用工具',
   'mcp.output': 'MCP 调用输出与报文',
   'bm25.desc': '直接调用 WebAssembly 内部的 zpi_session_search_context() 对所有已索引 ctx_N 执行纯 Zig BM25 检索。',
-  'embed.title': '在你的项目里嵌入同一份 ~120 KB gzip Zig Agent 内核',
+  'embed.title': '在你的项目里嵌入同一份 ~143 KB gzip Zig Agent 内核',
 };
 
 const i18nEn = {};
@@ -713,7 +713,7 @@ async function runDemo(kind) {
       switchTab('sandbox');
       resetSandboxWidget();
       createDefaultSession({ provider: 'openai', model: 'wasm-dom-agent', context_mode: 'auto' });
-      const userPrompt = 'Inspect the Release Gate widget, bump version to v0.5.7, select production, check both gates, write release notes, and approve.';
+      const userPrompt = 'Inspect the Release Gate widget, bump version to v0.5.8, select production, check both gates, write release notes, and approve.';
       addMsg('user', userPrompt);
 
       let stepCount = 0;
@@ -734,7 +734,7 @@ async function runDemo(kind) {
             await feedChunksSmooth(feed, [
               oaDelta({
                 tool_calls: [
-                  { index: 0, id: 'dom_2', type: 'function', function: { name: 'dom_fill', arguments: '{"id":"sbVersion","value":"v0.5.7"}' } },
+                  { index: 0, id: 'dom_2', type: 'function', function: { name: 'dom_fill', arguments: '{"id":"sbVersion","value":"v0.5.8"}' } },
                   { index: 1, id: 'dom_3', type: 'function', function: { name: 'dom_fill', arguments: '{"id":"sbChannel","value":"production"}' } },
                   { index: 2, id: 'dom_4', type: 'function', function: { name: 'dom_fill', arguments: '{"id":"sbNotes","value":"Pure-Zig zpi-web + 110KB WASM playground"}' } },
                   { index: 3, id: 'dom_5', type: 'function', function: { name: 'dom_fill', arguments: '{"id":"sbCheckTests","value":"true"}' } },
@@ -749,7 +749,7 @@ async function runDemo(kind) {
               'data: [DONE]\n\n',
             ], 80);
           } else {
-            const answer = 'Done! `zpi-core.wasm` inspected the live DOM widget, updated all 5 fields to **`v0.5.7` / `production`**, checked both release gates, and clicked **Approve Release**.';
+            const answer = 'Done! `zpi-core.wasm` inspected the live DOM widget, updated all 5 fields to **`v0.5.8` / `production`**, checked both release gates, and clicked **Approve Release**.';
             const chunks = answer.match(/.{1,20}/gs) || [answer];
             await feedChunksSmooth(feed, [
               ...chunks.map((c) => oaDelta({ content: c })),
@@ -885,7 +885,7 @@ async function runDemo(kind) {
             result: {
               protocolVersion: '2025-11-25',
               capabilities: { tools: { listChanged: false } },
-              serverInfo: { name: 'zpi-local-demo', version: '0.5.7' },
+              serverInfo: { name: 'zpi-local-demo', version: '0.5.8' },
               instructions: 'Simulated local `zpi mcp serve --http` endpoint (SSE enabled).',
             },
           }), {
@@ -919,7 +919,7 @@ async function runDemo(kind) {
         }
         if (rpc.method === 'tools/call') {
           const p = rpc.params?.arguments?.path || 'build.zig.zon';
-          const bulkyLines = [`.{ .name = .zpi, .version = "0.5.7", .target = "${p}" }`];
+          const bulkyLines = [`.{ .name = .zpi, .version = "0.5.8", .target = "${p}" }`];
           for (let k = 0; k < 65; k++) {
             bulkyLines.push(k === 31
               ? '// [CRITICAL] mcp_server.zig enforces Seatbelt/Landlock + constant-time Bearer auth + PNA CORS'
@@ -1065,6 +1065,9 @@ async function runLiveTurn(userText) {
   try {
     await session.runTurn({ text: userText }, {
       maxSteps: 8,
+      parallelTools: true,
+      signal: activeAbort.signal,
+      keepPartialTextOnAbort: true,
       async transport(req, feed) {
         const headers = new Headers(req.headers || {});
         if (key) {
