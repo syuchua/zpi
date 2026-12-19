@@ -385,7 +385,7 @@ export class ZpiWasmSession {
       onEvent,
       onAction,
       onToolResult,
-      maxSteps = 16,
+      maxSteps = 48,
       parallelTools = false,
       signal,
       keepPartialTextOnAbort = false,
@@ -449,7 +449,7 @@ export class ZpiWasmSession {
     } catch (err) {
       try {
         const st = this.stats();
-        if (st.phase === 'streaming' || st.phase === 'needs_tool_results' || st.phase === 'needs_compaction_request') {
+        if (st.phase !== 'idle') {
           this.abort({ keepPartialText: keepPartialTextOnAbort });
         }
       } catch {}
