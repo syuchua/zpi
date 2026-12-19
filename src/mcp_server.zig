@@ -825,7 +825,10 @@ pub const HttpMcpServer = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const req = readHttpRequest(a, stream) catch |err| {
+        const req = readHttpRequest(a, self.io, stream) catch |err| {
+            if (self.oauth != null) {
+                std.log.warn("zpi-mcp readHttpRequest failed: {s}", .{@errorName(err)});
+            }
             switch (err) {
                 error.RequestTooLarge => sendHttpResponse(a, self.io, stream, 413, "application/json", "{\"error\":\"Request too large\"}", null, null),
                 error.BadRequest => sendHttpResponse(a, self.io, stream, 400, "application/json", "{\"error\":\"Bad request\"}", null, null),
@@ -833,6 +836,10 @@ pub const HttpMcpServer = struct {
             }
             return;
         };
+
+        if (self.oauth != null) {
+            std.log.info("zpi-mcp {s} {s} host={s} body={d}", .{ req.method, req.path, req.host orelse "-", req.body.len });
+        }
 
         // Host header check (DNS rebinding defense).
         if (!self.isAllowedHost(a, req.host)) {
@@ -1366,7 +1373,7 @@ fn readFromStream(stream: std.Io.net.Stream, buf: []u8) !usize {
     }
 }
 
-fn readHttpRequest(a: std.mem.Allocator, stream: std.Io.net.Stream) !HttpRequest {
+fn readHttpRequest(a: std.mem.Allocator, io: std.Io, stream: std.Io.net.Stream) !HttpRequest {
     var raw: std.ArrayList(u8) = .empty;
     var tmp: [4096]u8 = undefined;
     var header_end: ?usize = null;
@@ -1400,6 +1407,7 @@ fn readHttpRequest(a: std.mem.Allocator, stream: std.Io.net.Stream) !HttpRequest
     var req: HttpRequest = .{ .method = method, .path = path, .query = query };
     var content_length: usize = 0;
     var is_chunked = false;
+    var expect_continue = false;
 
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -1418,6 +1426,8 @@ fn readHttpRequest(a: std.mem.Allocator, stream: std.Io.net.Stream) !HttpRequest
             req.authorization = val;
         } else if (std.ascii.eqlIgnoreCase(name, "mcp-session-id")) {
             req.mcp_session_id = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "expect")) {
+            if (std.ascii.eqlIgnoreCase(val, "100-continue")) expect_continue = true;
         } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
             var te_parts = std.mem.splitScalar(u8, val, ',');
             while (te_parts.next()) |p| {
@@ -1433,6 +1443,9 @@ fn readHttpRequest(a: std.mem.Allocator, stream: std.Io.net.Stream) !HttpRequest
     }
 
     const body_start = hend + 4;
+    if (expect_continue and (is_chunked or raw.items.len - body_start < content_length)) {
+        writeAllStream(io, stream, "HTTP/1.1 100 Continue\r\n\r\n");
+    }
     if (is_chunked) {
         req.body = try readChunkedBody(a, stream, &raw, body_start);
         return req;

@@ -51,8 +51,19 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.5.8 — Built-in MCP Server &amp; Full-Stack WASM Kernel</h2>
+          <h2>v0.5.9 — Pure-Zig MCP OAuth 2.1 &amp; Edge Runtime Fixes</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li>Added built-in pure-Zig single-user OAuth 2.1 (<code>--oauth</code>, <code>--public-url</code>, <code>--oauth-state</code>) to <code>zpi mcp serve --http</code> with RFC 9728 / 8414 discovery, RFC 7591 Dynamic Client Registration, PKCE <code>S256</code>, rotating refresh tokens, and persistent <code>~/.zpi/mcp-oauth.json</code> hash storage for direct Gemini Web, Claude Web, and ChatGPT Connectors integration.</li>
+          <li>Hardened <code>zpi mcp serve</code> HTTP/1.1 parsing with RFC 9112 <code>Transfer-Encoding: chunked</code> decoding and <code>Expect: 100-continue</code> support for HTTP/2 reverse proxies (Tailscale Funnel, Cloudflare Tunnel, nginx, Caddy).</li>
+          <li>Improved <code>@zpi/core</code> Cloudflare Workers compatibility (<code>redirect: "manual"</code> in <code>ZpiMcpClient</code>, higher default <code>maxSteps</code>, and clean non-<code>idle</code> abort recovery).</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.5.8 — Built-in MCP Server &amp; Full-Stack WASM Kernel</h2>
         </div>
         <ul>
           <li>Added built-in pure-Zig <code>zpi mcp serve</code> (stdio + Streamable HTTP <code>--http</code>, MCP <code>2025-11-25</code>) exposing OS-sandboxed workspace tools with constant-time Bearer auth and <code>--allow-playground</code> / <code>--cors-origin</code> Private Network Access preflight.</li>
