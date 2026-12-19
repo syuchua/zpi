@@ -136,7 +136,7 @@ pub const OAuthStore = struct {
 
         const uris_val = obj.get("redirect_uris") orelse return error.InvalidRedirectUris;
         if (uris_val != .array) return error.InvalidRedirectUris;
-        if (uris_val.array.items.len == 0 or uris_val.array.items.len > 10) return error.InvalidRedirectUris;
+        if (uris_val.array.items.len == 0 or uris_val.array.items.len > 32) return error.InvalidRedirectUris;
 
         var uris_list: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -218,6 +218,10 @@ pub const OAuthStore = struct {
         try json.beginArray();
         for (redirect_uris_owned) |u| try json.write(u);
         try json.endArray();
+        try json.objectField("grant_types");
+        try json.write(.{ "authorization_code", "refresh_token" });
+        try json.objectField("response_types");
+        try json.write(.{"code"});
         try json.objectField("token_endpoint_auth_method");
         try json.write(auth_method_owned);
         try json.objectField("client_id_issued_at");

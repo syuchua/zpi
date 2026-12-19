@@ -848,6 +848,7 @@ pub const HttpMcpServer = struct {
 
         const cors_origin: ?[]const u8 = if (req.origin) |orig| blk: {
             if (isAllowedCorsOrigin(orig, self.allow_playground, self.cors_origins)) break :blk orig;
+            if (self.oauth != null and std.mem.eql(u8, req.path, "/mcp") and isValidOrigin(orig)) break :blk orig;
             break :blk null;
         } else null;
 
@@ -988,8 +989,9 @@ pub const HttpMcpServer = struct {
             return;
         }
 
-        // 2. RFC 8414 Authorization Server Metadata (+ OpenID discovery alias)
+        // 2. RFC 8414 Authorization Server Metadata (+ path-suffixed & OpenID discovery aliases)
         if (std.mem.eql(u8, req.path, "/.well-known/oauth-authorization-server") or
+            std.mem.eql(u8, req.path, "/.well-known/oauth-authorization-server/mcp") or
             std.mem.eql(u8, req.path, "/.well-known/openid-configuration"))
         {
             if (!std.mem.eql(u8, req.method, "GET")) {
@@ -1012,6 +1014,7 @@ pub const HttpMcpServer = struct {
                 return;
             }
             const res = store.registerClientJson(a, req.body) catch |err| {
+                std.log.warn("zpi-oauth DCR rejected ({s}, body_len={d})", .{ @errorName(err), req.body.len });
                 const msg = switch (err) {
                     error.InvalidRedirectUris => "{\"error\":\"invalid_redirect_uri\",\"error_description\":\"redirect_uris must be valid HTTPS or loopback URLs\"}",
                     else => "{\"error\":\"invalid_client_metadata\",\"error_description\":\"Malformed client registration payload\"}",
@@ -1205,6 +1208,7 @@ fn isOAuthPath(path: []const u8) bool {
     return std.mem.eql(u8, path, "/.well-known/oauth-protected-resource") or
         std.mem.eql(u8, path, "/.well-known/oauth-protected-resource/mcp") or
         std.mem.eql(u8, path, "/.well-known/oauth-authorization-server") or
+        std.mem.eql(u8, path, "/.well-known/oauth-authorization-server/mcp") or
         std.mem.eql(u8, path, "/.well-known/openid-configuration") or
         std.mem.eql(u8, path, "/oauth/register") or
         std.mem.eql(u8, path, "/oauth/authorize") or
@@ -1395,6 +1399,7 @@ fn readHttpRequest(a: std.mem.Allocator, stream: std.Io.net.Stream) !HttpRequest
 
     var req: HttpRequest = .{ .method = method, .path = path, .query = query };
     var content_length: usize = 0;
+    var is_chunked = false;
 
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -1413,6 +1418,14 @@ fn readHttpRequest(a: std.mem.Allocator, stream: std.Io.net.Stream) !HttpRequest
             req.authorization = val;
         } else if (std.ascii.eqlIgnoreCase(name, "mcp-session-id")) {
             req.mcp_session_id = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            var te_parts = std.mem.splitScalar(u8, val, ',');
+            while (te_parts.next()) |p| {
+                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, p, " \t"), "chunked")) {
+                    is_chunked = true;
+                    break;
+                }
+            }
         } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             content_length = std.fmt.parseInt(usize, val, 10) catch return error.BadRequest;
             if (content_length > max_http_body_bytes) return error.RequestTooLarge;
@@ -1420,6 +1433,11 @@ fn readHttpRequest(a: std.mem.Allocator, stream: std.Io.net.Stream) !HttpRequest
     }
 
     const body_start = hend + 4;
+    if (is_chunked) {
+        req.body = try readChunkedBody(a, stream, &raw, body_start);
+        return req;
+    }
+
     while (raw.items.len - body_start < content_length) {
         const remaining = content_length - (raw.items.len - body_start);
         const want = @min(remaining, tmp.len);
@@ -1429,6 +1447,61 @@ fn readHttpRequest(a: std.mem.Allocator, stream: std.Io.net.Stream) !HttpRequest
     }
     req.body = raw.items[body_start .. body_start + content_length];
     return req;
+}
+
+fn readChunkedBody(a: std.mem.Allocator, stream: std.Io.net.Stream, raw: *std.ArrayList(u8), body_start: usize) ![]u8 {
+    var decoded: std.ArrayList(u8) = .empty;
+    var cursor: usize = body_start;
+    var tmp: [4096]u8 = undefined;
+
+    while (true) {
+        // Ensure we have a full chunk-size line ending in CRLF.
+        var line_end: ?usize = null;
+        while (line_end == null) {
+            if (std.mem.indexOfPos(u8, raw.items, cursor, "\r\n")) |idx| {
+                line_end = idx;
+                break;
+            }
+            const n = try readFromStream(stream, &tmp);
+            if (n == 0) return error.BadRequest;
+            if (raw.items.len + n > max_http_header_bytes + max_http_body_bytes) return error.RequestTooLarge;
+            try raw.appendSlice(a, tmp[0..n]);
+        }
+
+        const size_line = raw.items[cursor..line_end.?];
+        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
+        const size_hex = std.mem.trim(u8, size_line[0..semi], " \t");
+        const chunk_len = std.fmt.parseInt(usize, size_hex, 16) catch return error.BadRequest;
+        cursor = line_end.? + 2;
+
+        if (chunk_len == 0) {
+            // Read optional trailers until final CRLF (or already terminated).
+            while (raw.items.len < cursor + 2) {
+                const n = readFromStream(stream, &tmp) catch break;
+                if (n == 0) break;
+                try raw.appendSlice(a, tmp[0..n]);
+            }
+            break;
+        }
+
+        if (decoded.items.len + chunk_len > max_http_body_bytes) return error.RequestTooLarge;
+
+        // Ensure chunk data + trailing CRLF are buffered.
+        const need_end = cursor + chunk_len + 2;
+        while (raw.items.len < need_end) {
+            const n = try readFromStream(stream, &tmp);
+            if (n == 0) return error.BadRequest;
+            if (raw.items.len + n > max_http_header_bytes + max_http_body_bytes) return error.RequestTooLarge;
+            try raw.appendSlice(a, tmp[0..n]);
+        }
+        if (raw.items[cursor + chunk_len] != '\r' or raw.items[cursor + chunk_len + 1] != '\n') {
+            return error.BadRequest;
+        }
+        try decoded.appendSlice(a, raw.items[cursor .. cursor + chunk_len]);
+        cursor = need_end;
+    }
+
+    return decoded.toOwnedSlice(a);
 }
 
 fn isJsonContentType(ct: []const u8) bool {
@@ -1766,12 +1839,13 @@ test "mcp_server HTTP OAuth 2.1 discovery, DCR, PKCE exchange, and /mcp call" {
     try std.testing.expect(std.mem.startsWith(u8, as_resp, "HTTP/1.1 200 "));
     try std.testing.expect(std.mem.indexOf(u8, as_resp, "\"registration_endpoint\":\"https://demo.ts.net/oauth/register\"") != null);
 
-    // 3. DCR registration -> 201 Created
-    const dcr_body = "{\"client_name\":\"Gemini Smoke\",\"redirect_uris\":[\"https://gemini.google.com/oauth/callback\"],\"token_endpoint_auth_method\":\"none\"}";
+    // 3. DCR registration via Transfer-Encoding: chunked (as forwarded by Tailscale Funnel / HTTP/2 proxies) -> 201 Created
+    const dcr_part1 = "{\"client_name\":\"Gemini Smoke\",";
+    const dcr_part2 = "\"redirect_uris\":[\"https://gemini.google.com/oauth/callback\"],\"token_endpoint_auth_method\":\"none\"}";
     const dcr_req = try std.fmt.allocPrint(
         a,
-        "POST /oauth/register HTTP/1.1\r\nHost: demo.ts.net\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
-        .{ dcr_body.len, dcr_body },
+        "POST /oauth/register HTTP/1.1\r\nHost: demo.ts.net\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{x}\r\n{s}\r\n{x}\r\n{s}\r\n0\r\n\r\n",
+        .{ dcr_part1.len, dcr_part1, dcr_part2.len, dcr_part2 },
     );
     defer a.free(dcr_req);
     const dcr_resp = try sendRawLoopback(a, io, http_srv.port, dcr_req);
