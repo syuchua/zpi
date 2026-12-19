@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zpi = @import("zpi");
 const tool_selection = @import("tool_selection");
+const oauth_mod = @import("mcp_oauth.zig");
 
 pub const protocol_version = "2025-11-25";
 
@@ -46,6 +47,9 @@ pub const help_text =
     \\  --allow-playground       Allow CORS from https://zpi.yuchu.me and localhost dev origins
     \\  --cors-origin ORIGIN     Allow an explicit browser Origin (repeatable)
     \\  --trust-proxy            Accept reverse-proxy / tunnel Host headers (still requires Bearer token)
+    \\  --oauth                  Enable built-in single-user OAuth 2.1 (PKCE + DCR) for Gemini/Claude/ChatGPT
+    \\  --public-url URL         Explicit public HTTPS origin for OAuth metadata (default: auto from Host)
+    \\  --oauth-state PATH       OAuth client/token hash persistence file (default: ~/.zpi/mcp-oauth.json)
     \\  -h, --help               Show this help message
     \\
 ;
@@ -67,6 +71,9 @@ pub const ServeOptions = struct {
     allow_playground: bool = false,
     cors_origins: std.ArrayList([]const u8) = .empty,
     trust_proxy: bool = false,
+    oauth: bool = false,
+    public_url: ?[]const u8 = null,
+    oauth_state_path: ?[]const u8 = null,
     show_help: bool = false,
 
     pub fn deinit(self: *ServeOptions, a: std.mem.Allocator) void {
@@ -94,6 +101,8 @@ pub fn parseServeArgs(a: std.mem.Allocator, env: *const std.process.Environ.Map,
             opts.allow_playground = true;
         } else if (std.mem.eql(u8, arg, "--trust-proxy")) {
             opts.trust_proxy = true;
+        } else if (std.mem.eql(u8, arg, "--oauth")) {
+            opts.oauth = true;
         } else if (std.mem.eql(u8, arg, "--allow-loopback-web-fetch")) {
             opts.allow_loopback_web_fetch = true;
         } else if (try takeOption(args, &i, "--transport")) |v| {
@@ -132,6 +141,12 @@ pub fn parseServeArgs(a: std.mem.Allocator, env: *const std.process.Environ.Map,
         } else if (try takeOption(args, &i, "--cors-origin")) |v| {
             if (!isValidOrigin(v)) return error.InvalidMcpArguments;
             try opts.cors_origins.append(a, v);
+        } else if (try takeOption(args, &i, "--public-url")) |v| {
+            if (!isValidOrigin(v)) return error.InvalidMcpArguments;
+            opts.public_url = std.mem.trimEnd(u8, v, "/");
+        } else if (try takeOption(args, &i, "--oauth-state")) |v| {
+            if (v.len == 0) return error.InvalidMcpArguments;
+            opts.oauth_state_path = v;
         } else {
             return error.InvalidMcpArguments;
         }
@@ -650,6 +665,8 @@ pub const HttpMcpServer = struct {
     allow_playground: bool,
     cors_origins: []const []const u8,
     trust_proxy: bool,
+    public_url: ?[]u8 = null,
+    oauth: ?oauth_mod.OAuthStore = null,
     tcp_server: std.Io.net.Server,
     stop_flag: std.atomic.Value(bool) = .init(false),
     active_conns: std.atomic.Value(usize) = .init(0),
@@ -682,6 +699,15 @@ pub const HttpMcpServer = struct {
         const bind_host = try gpa.dupe(u8, opts.host);
         errdefer gpa.free(bind_host);
 
+        const public_url = if (opts.public_url) |u| try gpa.dupe(u8, u) else null;
+        errdefer if (public_url) |u| gpa.free(u);
+
+        var oauth_store: ?oauth_mod.OAuthStore = null;
+        if (opts.oauth) {
+            oauth_store = try oauth_mod.OAuthStore.init(gpa, io, opts.oauth_state_path);
+        }
+        errdefer if (oauth_store) |*o| o.deinit();
+
         var raw_sid: [24]u8 = undefined;
         io.random(&raw_sid);
         var sid: [32]u8 = undefined;
@@ -700,6 +726,8 @@ pub const HttpMcpServer = struct {
             .allow_playground = opts.allow_playground,
             .cors_origins = opts.cors_origins.items,
             .trust_proxy = opts.trust_proxy,
+            .public_url = public_url,
+            .oauth = oauth_store,
             .tcp_server = tcp_server,
         };
         return self;
@@ -712,6 +740,8 @@ pub const HttpMcpServer = struct {
             self.io.sleep(.fromMilliseconds(10), .awake) catch {};
         }
         self.tcp_server.deinit(self.io);
+        if (self.oauth) |*o| o.deinit();
+        if (self.public_url) |u| self.gpa.free(u);
         self.gpa.free(self.bind_host);
         self.gpa.free(self.token);
         self.gpa.free(self.bearer_expected);
@@ -810,6 +840,12 @@ pub const HttpMcpServer = struct {
             return;
         }
 
+        // OAuth 2.1 + PKCE + DCR endpoints (when --oauth is enabled).
+        if (self.oauth != null and isOAuthPath(req.path)) {
+            self.handleOAuthRequest(a, stream, req);
+            return;
+        }
+
         const cors_origin: ?[]const u8 = if (req.origin) |orig| blk: {
             if (isAllowedCorsOrigin(orig, self.allow_playground, self.cors_origins)) break :blk orig;
             break :blk null;
@@ -818,6 +854,10 @@ pub const HttpMcpServer = struct {
         // CORS preflight for /mcp and /health.
         if (std.mem.eql(u8, req.method, "OPTIONS")) {
             if (cors_origin == null) {
+                if (self.oauth != null and std.mem.eql(u8, req.path, "/mcp")) {
+                    sendOAuthPreflight(a, self.io, stream);
+                    return;
+                }
                 sendHttpResponse(a, self.io, stream, 403, "application/json", "{\"error\":\"Origin not allowed. Pass --allow-playground or --cors-origin <origin>.\"}", null, null);
                 return;
             }
@@ -832,7 +872,7 @@ pub const HttpMcpServer = struct {
         }
 
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/health")) {
-            const health = std.fmt.allocPrint(a, "{{\"ok\":true,\"server\":\"zpi-mcp\",\"version\":\"{s}\",\"tools\":{d}}}", .{ zpi.VERSION, self.mcp.enabled_tools.len }) catch return;
+            const health = std.fmt.allocPrint(a, "{{\"ok\":true,\"server\":\"zpi-mcp\",\"version\":\"{s}\",\"tools\":{d},\"oauth\":{}}}", .{ zpi.VERSION, self.mcp.enabled_tools.len, self.oauth != null }) catch return;
             sendHttpResponse(a, self.io, stream, 200, "application/json", health, cors_origin, null);
             return;
         }
@@ -842,9 +882,26 @@ pub const HttpMcpServer = struct {
             return;
         }
 
-        // Mandatory constant-time Bearer token check on /mcp.
-        if (req.authorization == null or !constantTimeEql(req.authorization.?, self.bearer_expected)) {
-            sendHttpResponse(a, self.io, stream, 401, "application/json", "{\"error\":\"Unauthorized: missing or invalid Bearer token\"}", cors_origin, null);
+        // Mandatory constant-time Bearer token check on /mcp (static token OR OAuth 2.1 access_token).
+        var authorized = false;
+        if (req.authorization) |auth| {
+            if (constantTimeEql(auth, self.bearer_expected)) {
+                authorized = true;
+            } else if (self.oauth) |*store| {
+                if (std.mem.startsWith(u8, auth, "Bearer ")) {
+                    const tok = std.mem.trim(u8, auth[7..], " \t");
+                    if (store.verifyAccessToken(tok)) authorized = true;
+                }
+            }
+        }
+        if (!authorized) {
+            if (self.oauth != null) {
+                const origin = self.resolvePublicOrigin(a, req) catch return;
+                const www_auth = std.fmt.allocPrint(a, "Bearer realm=\"zpi\", resource_metadata=\"{s}/.well-known/oauth-protected-resource\"", .{origin}) catch return;
+                sendHttpResponseEx(a, self.io, stream, 401, "application/json", "{\"error\":\"Unauthorized: OAuth 2.1 Bearer token or static token required\"}", cors_origin orelse "*", null, www_auth, null);
+            } else {
+                sendHttpResponse(a, self.io, stream, 401, "application/json", "{\"error\":\"Unauthorized: missing or invalid Bearer token\"}", cors_origin, null);
+            }
             return;
         }
 
@@ -889,7 +946,270 @@ pub const HttpMcpServer = struct {
         if (std.mem.eql(u8, host, h4)) return true;
         return false;
     }
+
+    fn resolvePublicOrigin(self: *const HttpMcpServer, a: std.mem.Allocator, req: HttpRequest) ![]u8 {
+        if (self.public_url) |u| return a.dupe(u8, u);
+        const host = req.host orelse return std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{self.port});
+        const is_loopback = std.mem.startsWith(u8, host, "127.0.0.1") or
+            std.mem.startsWith(u8, host, "localhost") or
+            std.mem.startsWith(u8, host, "[::1]");
+        const proto: []const u8 = if (req.forwarded_proto) |fp|
+            (if (std.ascii.eqlIgnoreCase(fp, "https")) "https" else "http")
+        else if (self.trust_proxy and !is_loopback)
+            "https"
+        else
+            "http";
+        return std.fmt.allocPrint(a, "{s}://{s}", .{ proto, host });
+    }
+
+    fn handleOAuthRequest(self: *HttpMcpServer, a: std.mem.Allocator, stream: std.Io.net.Stream, req: HttpRequest) void {
+        const store = &(self.oauth orelse return);
+        const origin = self.resolvePublicOrigin(a, req) catch return;
+
+        if (std.mem.eql(u8, req.method, "OPTIONS")) {
+            sendOAuthPreflight(a, self.io, stream);
+            return;
+        }
+
+        // 1. RFC 9728 Protected Resource Metadata
+        if (std.mem.eql(u8, req.path, "/.well-known/oauth-protected-resource") or
+            std.mem.eql(u8, req.path, "/.well-known/oauth-protected-resource/mcp"))
+        {
+            if (!std.mem.eql(u8, req.method, "GET")) {
+                sendHttpResponseEx(a, self.io, stream, 405, "application/json", "{\"error\":\"method_not_allowed\"}", "*", null, null, null);
+                return;
+            }
+            const body = std.fmt.allocPrint(
+                a,
+                "{{\"resource\":\"{s}/mcp\",\"authorization_servers\":[\"{s}\"],\"bearer_methods_supported\":[\"header\"],\"scopes_supported\":[\"mcp\"]}}",
+                .{ origin, origin },
+            ) catch return;
+            sendHttpResponseEx(a, self.io, stream, 200, "application/json", body, "*", null, null, null);
+            return;
+        }
+
+        // 2. RFC 8414 Authorization Server Metadata (+ OpenID discovery alias)
+        if (std.mem.eql(u8, req.path, "/.well-known/oauth-authorization-server") or
+            std.mem.eql(u8, req.path, "/.well-known/openid-configuration"))
+        {
+            if (!std.mem.eql(u8, req.method, "GET")) {
+                sendHttpResponseEx(a, self.io, stream, 405, "application/json", "{\"error\":\"method_not_allowed\"}", "*", null, null, null);
+                return;
+            }
+            const body = std.fmt.allocPrint(
+                a,
+                "{{\"issuer\":\"{s}\",\"authorization_endpoint\":\"{s}/oauth/authorize\",\"token_endpoint\":\"{s}/oauth/token\",\"registration_endpoint\":\"{s}/oauth/register\",\"response_types_supported\":[\"code\"],\"response_modes_supported\":[\"query\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_post\",\"client_secret_basic\"],\"code_challenge_methods_supported\":[\"S256\"],\"scopes_supported\":[\"mcp\"]}}",
+                .{ origin, origin, origin, origin },
+            ) catch return;
+            sendHttpResponseEx(a, self.io, stream, 200, "application/json", body, "*", null, null, null);
+            return;
+        }
+
+        // 3. RFC 7591 Dynamic Client Registration
+        if (std.mem.eql(u8, req.path, "/oauth/register")) {
+            if (!std.mem.eql(u8, req.method, "POST")) {
+                sendHttpResponseEx(a, self.io, stream, 405, "application/json", "{\"error\":\"method_not_allowed\"}", "*", null, null, null);
+                return;
+            }
+            const res = store.registerClientJson(a, req.body) catch |err| {
+                const msg = switch (err) {
+                    error.InvalidRedirectUris => "{\"error\":\"invalid_redirect_uri\",\"error_description\":\"redirect_uris must be valid HTTPS or loopback URLs\"}",
+                    else => "{\"error\":\"invalid_client_metadata\",\"error_description\":\"Malformed client registration payload\"}",
+                };
+                sendHttpResponseEx(a, self.io, stream, 400, "application/json", msg, "*", null, null, null);
+                return;
+            };
+            sendHttpResponseEx(a, self.io, stream, 201, "application/json", res.response_json, "*", null, null, null);
+            return;
+        }
+
+        // 4. OAuth 2.1 Authorization Screen (GET / POST /oauth/authorize)
+        if (std.mem.eql(u8, req.path, "/oauth/authorize")) {
+            const sandbox_lbl = if (self.mcp.read_only) "read-only" else self.mcp.sandbox_mode.name();
+            if (std.mem.eql(u8, req.method, "GET")) {
+                var q = oauth_mod.parseQueryOrForm(a, req.query) catch {
+                    const html = oauth_mod.renderErrorHtml(a, "BAD REQUEST", "Malformed query string.") catch return;
+                    sendHttpResponseEx(a, self.io, stream, 400, "text/html; charset=utf-8", html, null, null, null, null);
+                    return;
+                };
+                const resp_type = q.get("response_type") orelse "";
+                const client_id = q.get("client_id") orelse "";
+                const redirect_uri = q.get("redirect_uri") orelse "";
+                const scope = q.get("scope") orelse "mcp";
+                const state = q.get("state") orelse "";
+                const code_challenge = q.get("code_challenge") orelse "";
+                const challenge_method = q.get("code_challenge_method") orelse "S256";
+
+                if (!std.mem.eql(u8, resp_type, "code")) {
+                    const html = oauth_mod.renderErrorHtml(a, "UNSUPPORTED RESPONSE TYPE", "Only response_type=code is supported.") catch return;
+                    sendHttpResponseEx(a, self.io, stream, 400, "text/html; charset=utf-8", html, null, null, null, null);
+                    return;
+                }
+                if (code_challenge.len > 0 and !std.mem.eql(u8, challenge_method, "S256")) {
+                    const html = oauth_mod.renderErrorHtml(a, "UNSUPPORTED PKCE METHOD", "Only PKCE code_challenge_method=S256 is supported.") catch return;
+                    sendHttpResponseEx(a, self.io, stream, 400, "text/html; charset=utf-8", html, null, null, null, null);
+                    return;
+                }
+                const summary = (store.lookupClientForAuthorize(a, client_id, redirect_uri) catch null) orelse {
+                    const html = oauth_mod.renderErrorHtml(a, "UNKNOWN CLIENT", "This OAuth client_id is not registered.") catch return;
+                    sendHttpResponseEx(a, self.io, stream, 400, "text/html; charset=utf-8", html, null, null, null, null);
+                    return;
+                };
+                if (!summary.redirect_uri_valid) {
+                    const html = oauth_mod.renderErrorHtml(a, "REDIRECT URI MISMATCH", "redirect_uri is not registered for this client.") catch return;
+                    sendHttpResponseEx(a, self.io, stream, 400, "text/html; charset=utf-8", html, null, null, null, null);
+                    return;
+                }
+                const html = oauth_mod.renderAuthorizeHtml(a, .{
+                    .client_id = summary.client_id,
+                    .client_name = summary.client_name,
+                    .redirect_uri = redirect_uri,
+                    .scope = scope,
+                    .state = state,
+                    .code_challenge = code_challenge,
+                    .workspace = self.mcp.workspace,
+                    .sandbox_label = sandbox_lbl,
+                }) catch return;
+                sendHttpResponseEx(a, self.io, stream, 200, "text/html; charset=utf-8", html, null, null, null, null);
+                return;
+            }
+
+            if (std.mem.eql(u8, req.method, "POST")) {
+                var form = oauth_mod.parseQueryOrForm(a, req.body) catch {
+                    const html = oauth_mod.renderErrorHtml(a, "BAD REQUEST", "Malformed form submission.") catch return;
+                    sendHttpResponseEx(a, self.io, stream, 400, "text/html; charset=utf-8", html, null, null, null, null);
+                    return;
+                };
+                const client_id = form.get("client_id") orelse "";
+                const redirect_uri = form.get("redirect_uri") orelse "";
+                const scope = form.get("scope") orelse "mcp";
+                const state = form.get("state") orelse "";
+                const code_challenge = form.get("code_challenge") orelse "";
+                const decision = form.get("decision") orelse "deny";
+                const op_token = std.mem.trim(u8, form.get("operator_token") orelse "", " \t\r\n");
+
+                const summary = (store.lookupClientForAuthorize(a, client_id, redirect_uri) catch null) orelse {
+                    const html = oauth_mod.renderErrorHtml(a, "INVALID CLIENT", "Client or redirect_uri is invalid.") catch return;
+                    sendHttpResponseEx(a, self.io, stream, 400, "text/html; charset=utf-8", html, null, null, null, null);
+                    return;
+                };
+                if (!summary.redirect_uri_valid) {
+                    const html = oauth_mod.renderErrorHtml(a, "REDIRECT URI MISMATCH", "redirect_uri is not registered for this client.") catch return;
+                    sendHttpResponseEx(a, self.io, stream, 400, "text/html; charset=utf-8", html, null, null, null, null);
+                    return;
+                }
+
+                if (!std.mem.eql(u8, decision, "approve")) {
+                    var loc = oauth_mod.appendQueryParam(a, redirect_uri, "error", "access_denied") catch return;
+                    if (state.len > 0) loc = oauth_mod.appendQueryParam(a, loc, "state", state) catch return;
+                    sendHttpResponseEx(a, self.io, stream, 302, "text/plain", "", null, null, null, loc);
+                    return;
+                }
+
+                if (!constantTimeEql(op_token, self.token)) {
+                    const html = oauth_mod.renderAuthorizeHtml(a, .{
+                        .client_id = summary.client_id,
+                        .client_name = summary.client_name,
+                        .redirect_uri = redirect_uri,
+                        .scope = scope,
+                        .state = state,
+                        .code_challenge = code_challenge,
+                        .workspace = self.mcp.workspace,
+                        .sandbox_label = sandbox_lbl,
+                        .error_msg = "Invalid Bearer token — authorization denied.",
+                    }) catch return;
+                    sendHttpResponseEx(a, self.io, stream, 401, "text/html; charset=utf-8", html, null, null, null, null);
+                    return;
+                }
+
+                const code = store.createCode(a, client_id, redirect_uri, code_challenge, scope) catch return;
+                var loc = oauth_mod.appendQueryParam(a, redirect_uri, "code", code) catch return;
+                if (state.len > 0) loc = oauth_mod.appendQueryParam(a, loc, "state", state) catch return;
+                sendHttpResponseEx(a, self.io, stream, 302, "text/plain", "", null, null, null, loc);
+                return;
+            }
+
+            sendHttpResponseEx(a, self.io, stream, 405, "text/plain", "Method Not Allowed", null, null, null, null);
+            return;
+        }
+
+        // 5. OAuth 2.1 Token Endpoint (POST /oauth/token)
+        if (std.mem.eql(u8, req.path, "/oauth/token")) {
+            if (!std.mem.eql(u8, req.method, "POST")) {
+                sendHttpResponseEx(a, self.io, stream, 405, "application/json", "{\"error\":\"method_not_allowed\"}", "*", null, null, null);
+                return;
+            }
+            var params: std.StringHashMapUnmanaged([]u8) = .empty;
+            if (req.content_type != null and isJsonContentType(req.content_type.?)) {
+                const parsed = std.json.parseFromSlice(std.json.Value, a, req.body, .{}) catch {
+                    sendHttpResponseEx(a, self.io, stream, 400, "application/json", "{\"error\":\"invalid_request\",\"error_description\":\"Malformed JSON body\"}", "*", null, null, null);
+                    return;
+                };
+                if (parsed.value == .object) {
+                    var it = parsed.value.object.iterator();
+                    while (it.next()) |e| {
+                        if (e.value_ptr.* == .string) {
+                            params.put(a, e.key_ptr.*, a.dupe(u8, e.value_ptr.string) catch continue) catch {};
+                        }
+                    }
+                }
+            } else {
+                params = oauth_mod.parseQueryOrForm(a, req.body) catch {
+                    sendHttpResponseEx(a, self.io, stream, 400, "application/json", "{\"error\":\"invalid_request\",\"error_description\":\"Malformed form body\"}", "*", null, null, null);
+                    return;
+                };
+            }
+
+            const basic = oauth_mod.parseBasicAuth(a, req.authorization);
+            const grant_type = params.get("grant_type") orelse "";
+            const client_id = params.get("client_id") orelse (if (basic) |b| b.client_id else "");
+            const client_secret: ?[]const u8 = params.get("client_secret") orelse (if (basic) |b| b.client_secret else null);
+
+            if (std.mem.eql(u8, grant_type, "authorization_code")) {
+                const res = store.exchangeCode(
+                    a,
+                    params.get("code") orelse "",
+                    client_id,
+                    client_secret,
+                    params.get("redirect_uri") orelse "",
+                    params.get("code_verifier") orelse "",
+                ) catch {
+                    sendHttpResponseEx(a, self.io, stream, 500, "application/json", "{\"error\":\"server_error\"}", "*", null, null, null);
+                    return;
+                };
+                sendHttpResponseEx(a, self.io, stream, res.status, "application/json", res.response_json, "*", null, null, null);
+                return;
+            }
+
+            if (std.mem.eql(u8, grant_type, "refresh_token")) {
+                const res = store.refreshToken(
+                    a,
+                    params.get("refresh_token") orelse "",
+                    if (client_id.len > 0) client_id else null,
+                    client_secret,
+                ) catch {
+                    sendHttpResponseEx(a, self.io, stream, 500, "application/json", "{\"error\":\"server_error\"}", "*", null, null, null);
+                    return;
+                };
+                sendHttpResponseEx(a, self.io, stream, res.status, "application/json", res.response_json, "*", null, null, null);
+                return;
+            }
+
+            sendHttpResponseEx(a, self.io, stream, 400, "application/json", "{\"error\":\"unsupported_grant_type\",\"error_description\":\"Supported: authorization_code, refresh_token\"}", "*", null, null, null);
+            return;
+        }
+    }
 };
+
+fn isOAuthPath(path: []const u8) bool {
+    return std.mem.eql(u8, path, "/.well-known/oauth-protected-resource") or
+        std.mem.eql(u8, path, "/.well-known/oauth-protected-resource/mcp") or
+        std.mem.eql(u8, path, "/.well-known/oauth-authorization-server") or
+        std.mem.eql(u8, path, "/.well-known/openid-configuration") or
+        std.mem.eql(u8, path, "/oauth/register") or
+        std.mem.eql(u8, path, "/oauth/authorize") or
+        std.mem.eql(u8, path, "/oauth/token");
+}
 
 var global_http_server: std.atomic.Value(?*HttpMcpServer) = .init(null);
 
@@ -941,6 +1261,14 @@ pub fn run(
         },
         .http => {
             if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
+            var default_oauth_path: ?[]u8 = null;
+            defer if (default_oauth_path) |p| gpa.free(p);
+            if (opts.oauth and opts.oauth_state_path == null) {
+                if (env.get("HOME")) |home| {
+                    default_oauth_path = try std.fmt.allocPrint(gpa, "{s}/.zpi/mcp-oauth.json", .{home});
+                    opts.oauth_state_path = default_oauth_path;
+                }
+            }
             const http_srv = try HttpMcpServer.init(gpa, io, &mcp, opts);
             defer {
                 global_http_server.store(null, .release);
@@ -983,6 +1311,9 @@ pub fn run(
             } else {
                 try stdout_writer.writeAll("CORS         disabled (add --allow-playground for browser Playground)\n");
             }
+            if (opts.oauth) {
+                try stdout_writer.print("OAuth 2.1    enabled (PKCE + DCR; state={s})\n", .{opts.oauth_state_path orelse "in-memory"});
+            }
             try stdout_writer.flush();
 
             http_srv.serve();
@@ -997,8 +1328,10 @@ pub fn run(
 const HttpRequest = struct {
     method: []const u8,
     path: []const u8,
+    query: []const u8 = "",
     host: ?[]const u8 = null,
     origin: ?[]const u8 = null,
+    forwarded_proto: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
     authorization: ?[]const u8 = null,
     mcp_session_id: ?[]const u8 = null,
@@ -1056,9 +1389,11 @@ fn readHttpRequest(a: std.mem.Allocator, stream: std.Io.net.Stream) !HttpRequest
     const raw_target = parts.next() orelse return error.BadRequest;
     const version = parts.next() orelse return error.BadRequest;
     if (!std.mem.startsWith(u8, version, "HTTP/1.")) return error.BadRequest;
-    const path = if (std.mem.indexOfScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
+    const q_idx = std.mem.indexOfScalar(u8, raw_target, '?');
+    const path = if (q_idx) |q| raw_target[0..q] else raw_target;
+    const query = if (q_idx) |q| raw_target[q + 1 ..] else "";
 
-    var req: HttpRequest = .{ .method = method, .path = path };
+    var req: HttpRequest = .{ .method = method, .path = path, .query = query };
     var content_length: usize = 0;
 
     while (lines.next()) |line| {
@@ -1070,6 +1405,8 @@ fn readHttpRequest(a: std.mem.Allocator, stream: std.Io.net.Stream) !HttpRequest
             req.host = val;
         } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
             req.origin = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "x-forwarded-proto")) {
+            req.forwarded_proto = val;
         } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
             req.content_type = val;
         } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
@@ -1103,8 +1440,10 @@ fn isJsonContentType(ct: []const u8) bool {
 fn statusText(code: u16) []const u8 {
     return switch (code) {
         200 => "OK",
+        201 => "Created",
         202 => "Accepted",
         204 => "No Content",
+        302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1114,6 +1453,21 @@ fn statusText(code: u16) []const u8 {
         415 => "Unsupported Media Type",
         else => "Internal Server Error",
     };
+}
+
+fn sendOAuthPreflight(a: std.mem.Allocator, io: std.Io, stream: std.Io.net.Stream) void {
+    const resp =
+        "HTTP/1.1 204 No Content\r\n" ++
+        "Access-Control-Allow-Origin: *\r\n" ++
+        "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n" ++
+        "Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\n" ++
+        "Access-Control-Expose-Headers: WWW-Authenticate, Mcp-Session-Id\r\n" ++
+        "Access-Control-Max-Age: 600\r\n" ++
+        "Cache-Control: no-store\r\n" ++
+        "Connection: close\r\n" ++
+        "Content-Length: 0\r\n\r\n";
+    _ = a;
+    writeAllStream(io, stream, resp);
 }
 
 fn sendPreflightResponse(a: std.mem.Allocator, io: std.Io, stream: std.Io.net.Stream, origin: []const u8) void {
@@ -1145,20 +1499,49 @@ fn sendHttpResponse(
     cors_origin: ?[]const u8,
     session_id: ?[]const u8,
 ) void {
+    sendHttpResponseEx(a, io, stream, code, content_type, body, cors_origin, session_id, null, null);
+}
+
+fn sendHttpResponseEx(
+    a: std.mem.Allocator,
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    code: u16,
+    content_type: []const u8,
+    body: []const u8,
+    cors_origin: ?[]const u8,
+    session_id: ?[]const u8,
+    www_authenticate: ?[]const u8,
+    location: ?[]const u8,
+) void {
     var buf = std.Io.Writer.Allocating.init(a);
     defer buf.deinit();
     const w = &buf.writer;
     w.print("HTTP/1.1 {d} {s}\r\n", .{ code, statusText(code) }) catch return;
-    w.writeAll("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n") catch return;
+    w.writeAll("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n") catch return;
     if (cors_origin) |orig| {
-        w.print("Access-Control-Allow-Origin: {s}\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n", .{orig}) catch return;
+        if (std.mem.eql(u8, orig, "*")) {
+            w.writeAll("Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: WWW-Authenticate, Mcp-Session-Id\r\n") catch return;
+        } else {
+            w.print("Access-Control-Allow-Origin: {s}\r\nAccess-Control-Expose-Headers: WWW-Authenticate, Mcp-Session-Id\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n", .{orig}) catch return;
+        }
+    }
+    if (www_authenticate) |wa| {
+        if (std.mem.indexOfAny(u8, wa, "\r\n") == null) {
+            w.print("WWW-Authenticate: {s}\r\n", .{wa}) catch return;
+        }
+    }
+    if (location) |loc| {
+        if (std.mem.indexOfAny(u8, loc, "\r\n") == null) {
+            w.print("Location: {s}\r\n", .{loc}) catch return;
+        }
     }
     if (session_id) |sid| {
         if (sid.len > 0 and std.mem.indexOfAny(u8, sid, "\r\n") == null) {
             w.print("Mcp-Session-Id: {s}\r\n", .{sid}) catch return;
         }
     }
-    if (code != 204 and code != 202) {
+    if (code != 204 and code != 202 and code != 302) {
         w.print("Content-Type: {s}\r\n", .{content_type}) catch return;
     }
     w.print("Content-Length: {d}\r\n\r\n", .{body.len}) catch return;
@@ -1193,6 +1576,10 @@ fn constantTimeEql(a: []const u8, b: []const u8) bool {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+comptime {
+    _ = oauth_mod;
+}
 
 test "mcp_server JSON-RPC initialize, tools/list, tools/call, and workspace isolation" {
     const a = std.testing.allocator;
@@ -1319,6 +1706,137 @@ test "mcp_server Streamable HTTP auth, CORS preflight, and live tool call" {
     defer a.free(call_resp);
     try std.testing.expect(std.mem.startsWith(u8, call_resp, "HTTP/1.1 200 "));
     try std.testing.expect(std.mem.indexOf(u8, call_resp, "hello-over-http-mcp") != null);
+}
+
+test "mcp_server HTTP OAuth 2.1 discovery, DCR, PKCE exchange, and /mcp call" {
+    if (builtin.os.tag == .windows) return;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "oauth-note.txt", .data = "oauth-2.1-verified\n" });
+
+    const ws_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(ws_path);
+    const oauth_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/oauth-state.json", .{tmp.sub_path});
+    defer a.free(oauth_path);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+
+    var mcp = try McpServer.init(a, io, ".", &env, .{
+        .workspace = ws_path,
+        .read_only = true,
+    });
+    defer mcp.deinit();
+
+    const http_srv = try HttpMcpServer.init(a, io, &mcp, .{
+        .transport = .http,
+        .host = "127.0.0.1",
+        .port = 0,
+        .token = "master-operator-token-999",
+        .trust_proxy = true,
+        .oauth = true,
+        .oauth_state_path = oauth_path,
+    });
+    defer http_srv.deinit();
+
+    const srv_thread = try std.Thread.spawn(.{}, HttpMcpServer.serve, .{http_srv});
+    defer {
+        http_srv.requestStop();
+        srv_thread.join();
+    }
+
+    // 1. Unauthenticated /mcp returns 401 with WWW-Authenticate resource_metadata
+    const unauth_req = "POST /mcp HTTP/1.1\r\nHost: demo.ts.net\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    const unauth_resp = try sendRawLoopback(a, io, http_srv.port, unauth_req);
+    defer a.free(unauth_resp);
+    try std.testing.expect(std.mem.startsWith(u8, unauth_resp, "HTTP/1.1 401 "));
+    try std.testing.expect(std.mem.indexOf(u8, unauth_resp, "resource_metadata=\"https://demo.ts.net/.well-known/oauth-protected-resource\"") != null);
+
+    // 2. Protected resource & authorization server metadata
+    const pr_resp = try sendRawLoopback(a, io, http_srv.port, "GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: demo.ts.net\r\n\r\n");
+    defer a.free(pr_resp);
+    try std.testing.expect(std.mem.startsWith(u8, pr_resp, "HTTP/1.1 200 "));
+    try std.testing.expect(std.mem.indexOf(u8, pr_resp, "\"resource\":\"https://demo.ts.net/mcp\"") != null);
+
+    const as_resp = try sendRawLoopback(a, io, http_srv.port, "GET /.well-known/oauth-authorization-server HTTP/1.1\r\nHost: demo.ts.net\r\n\r\n");
+    defer a.free(as_resp);
+    try std.testing.expect(std.mem.startsWith(u8, as_resp, "HTTP/1.1 200 "));
+    try std.testing.expect(std.mem.indexOf(u8, as_resp, "\"registration_endpoint\":\"https://demo.ts.net/oauth/register\"") != null);
+
+    // 3. DCR registration -> 201 Created
+    const dcr_body = "{\"client_name\":\"Gemini Smoke\",\"redirect_uris\":[\"https://gemini.google.com/oauth/callback\"],\"token_endpoint_auth_method\":\"none\"}";
+    const dcr_req = try std.fmt.allocPrint(
+        a,
+        "POST /oauth/register HTTP/1.1\r\nHost: demo.ts.net\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ dcr_body.len, dcr_body },
+    );
+    defer a.free(dcr_req);
+    const dcr_resp = try sendRawLoopback(a, io, http_srv.port, dcr_req);
+    defer a.free(dcr_resp);
+    try std.testing.expect(std.mem.startsWith(u8, dcr_resp, "HTTP/1.1 201 "));
+    const dcr_json_start = std.mem.indexOf(u8, dcr_resp, "\r\n\r\n").? + 4;
+    const dcr_parsed = try std.json.parseFromSlice(std.json.Value, a, dcr_resp[dcr_json_start..], .{});
+    defer dcr_parsed.deinit();
+    const client_id = dcr_parsed.value.object.get("client_id").?.string;
+
+    // 4. POST /oauth/authorize approves & redirects with code
+    const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const challenge = oauth_mod.sha256Base64Url(verifier);
+    const auth_form = try std.fmt.allocPrint(
+        a,
+        "client_id={s}&redirect_uri=https%3A%2F%2Fgemini.google.com%2Foauth%2Fcallback&scope=mcp&state=xyz&code_challenge={s}&operator_token=master-operator-token-999&decision=approve",
+        .{ client_id, challenge },
+    );
+    defer a.free(auth_form);
+    const auth_req = try std.fmt.allocPrint(
+        a,
+        "POST /oauth/authorize HTTP/1.1\r\nHost: demo.ts.net\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ auth_form.len, auth_form },
+    );
+    defer a.free(auth_req);
+    const auth_resp = try sendRawLoopback(a, io, http_srv.port, auth_req);
+    defer a.free(auth_resp);
+    try std.testing.expect(std.mem.startsWith(u8, auth_resp, "HTTP/1.1 302 "));
+    const code_pos = std.mem.indexOf(u8, auth_resp, "code=").? + 5;
+    const code_end = std.mem.indexOfAnyPos(u8, auth_resp, code_pos, "&\r\n").?;
+    const code = auth_resp[code_pos..code_end];
+
+    // 5. POST /oauth/token exchanges code + PKCE verifier for access_token
+    const tok_form = try std.fmt.allocPrint(
+        a,
+        "grant_type=authorization_code&code={s}&client_id={s}&redirect_uri=https%3A%2F%2Fgemini.google.com%2Foauth%2Fcallback&code_verifier={s}",
+        .{ code, client_id, verifier },
+    );
+    defer a.free(tok_form);
+    const tok_req = try std.fmt.allocPrint(
+        a,
+        "POST /oauth/token HTTP/1.1\r\nHost: demo.ts.net\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ tok_form.len, tok_form },
+    );
+    defer a.free(tok_req);
+    const tok_resp = try sendRawLoopback(a, io, http_srv.port, tok_req);
+    defer a.free(tok_resp);
+    try std.testing.expect(std.mem.startsWith(u8, tok_resp, "HTTP/1.1 200 "));
+    const tok_json_start = std.mem.indexOf(u8, tok_resp, "\r\n\r\n").? + 4;
+    const tok_parsed = try std.json.parseFromSlice(std.json.Value, a, tok_resp[tok_json_start..], .{});
+    defer tok_parsed.deinit();
+    const access_tok = tok_parsed.value.object.get("access_token").?.string;
+
+    // 6. Call /mcp using OAuth access_token
+    const call_body = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"oauth-note.txt\"}}}";
+    const call_req = try std.fmt.allocPrint(
+        a,
+        "POST /mcp HTTP/1.1\r\nHost: demo.ts.net\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ access_tok, call_body.len, call_body },
+    );
+    defer a.free(call_req);
+    const call_resp = try sendRawLoopback(a, io, http_srv.port, call_req);
+    defer a.free(call_resp);
+    try std.testing.expect(std.mem.startsWith(u8, call_resp, "HTTP/1.1 200 "));
+    try std.testing.expect(std.mem.indexOf(u8, call_resp, "oauth-2.1-verified") != null);
 }
 
 fn sendRawLoopback(a: std.mem.Allocator, io: std.Io, port: u16, payload: []const u8) ![]u8 {
