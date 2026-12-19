@@ -603,11 +603,11 @@ export class ZpiMcpClient {
       headers,
       body: encoded.body,
       signal,
-      credentials: 'omit',
-      redirect: 'error',
-      cache: 'no-store',
-      referrerPolicy: 'no-referrer',
+      redirect: 'manual',
     });
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new Error(`MCP server returned unexpected redirect (HTTP ${resp.status})`);
+    }
     const sid = resp.headers?.get?.('mcp-session-id') || resp.headers?.get?.('Mcp-Session-Id');
     if (sid) this.sessionId = sid;
 
@@ -719,10 +719,7 @@ export class ZpiMcpClient {
     await this.fetchImpl(this.url, {
       method: 'DELETE',
       headers,
-      credentials: 'omit',
-      redirect: 'error',
-      cache: 'no-store',
-      referrerPolicy: 'no-referrer',
+      redirect: 'manual',
     }).catch(() => {});
   }
 }
