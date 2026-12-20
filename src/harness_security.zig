@@ -2,6 +2,7 @@
 //! extracted from `harness.zig` to keep security rule I/O isolated and unit-testable.
 const std = @import("std");
 const files = @import("platform").filesystem;
+const platform_env = @import("platform").env;
 const zpi = @import("zpi");
 
 pub fn userApprovalRulesPath(a: std.mem.Allocator, host_cwd: []const u8, env: *const std.process.Environ.Map) !?[]u8 {
@@ -12,7 +13,7 @@ pub fn userApprovalRulesPath(a: std.mem.Allocator, host_cwd: []const u8, env: *c
             return try std.fs.path.join(a, &.{ resolved, "approval-rules.json" });
         }
     }
-    const home = env.get("HOME") orelse return null;
+    const home = platform_env.homeDir(env) orelse return null;
     return try std.fs.path.join(a, &.{ home, ".zpi", "agent", "approval-rules.json" });
 }
 
@@ -66,6 +67,7 @@ pub fn saveUserApprovalRule(
     defer gpa.free(json_bytes);
     var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .permissions = try files.privatePermissions(), .replace = true });
     defer atomic.deinit(io);
+    try files.restrictPrivate(atomic.file);
     try atomic.file.writePositionalAll(io, json_bytes, 0);
     try atomic.file.sync(io);
     try atomic.replace(io);

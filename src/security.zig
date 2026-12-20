@@ -248,15 +248,34 @@ fn targetMatches(grant: Grant, target: Target) bool {
         const actual = target.value orelse return false;
         return switch (grant.target_match) {
             .exact => std.mem.eql(u8, actual, expected),
-            .subtree => target.kind == .path and std.fs.path.isAbsolute(actual) and
-                (std.mem.eql(u8, actual, expected) or (std.mem.startsWith(u8, actual, expected) and
-                    (std.mem.eql(u8, expected, "/") or actual[expected.len] == '/'))),
+            .subtree => target.kind == .path and pathSubtreeMatches(actual, expected),
             .prefix => target.kind == .command and commandPrefixMatches(actual, expected, grant.effect),
             .origin => target.kind == .url and urlOriginMatches(actual, expected),
             .host => target.kind == .url and urlHostMatches(actual, expected),
         };
     }
     return true;
+}
+
+fn pathSubtreeMatches(actual: []const u8, expected: []const u8) bool {
+    if (!std.fs.path.isAbsolute(actual)) return false;
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        const norm_exp = std.mem.trimEnd(u8, expected, "/\\");
+        const norm_act = std.mem.trimEnd(u8, actual, "/\\");
+        if (norm_act.len < norm_exp.len) return false;
+        for (norm_act[0..norm_exp.len], norm_exp) |ca, ce| {
+            const na: u8 = if (ca == '/') '\\' else std.ascii.toLower(ca);
+            const ne: u8 = if (ce == '/') '\\' else std.ascii.toLower(ce);
+            if (na != ne) return false;
+        }
+        if (norm_act.len == norm_exp.len) return true;
+        if (norm_exp.len == 2 and std.ascii.isAlphabetic(norm_exp[0]) and norm_exp[1] == ':') {
+            return norm_act[2] == '\\' or norm_act[2] == '/';
+        }
+        return norm_act[norm_exp.len] == '\\' or norm_act[norm_exp.len] == '/';
+    }
+    return std.mem.eql(u8, actual, expected) or (std.mem.startsWith(u8, actual, expected) and
+        (std.mem.eql(u8, expected, "/") or actual[expected.len] == '/'));
 }
 
 fn isSafePrefixCommand(command: []const u8) bool {
@@ -712,14 +731,19 @@ test "derivePersistentGrant creates safe scoped rules and round-trips through se
     try std.testing.expectEqual(TargetMatch.prefix, g_cmd.target_match);
     try std.testing.expectEqualStrings("zig build", g_cmd.target_value.?);
 
+    const is_win = comptime @import("builtin").target.os.tag == .windows;
+    const sample_file = if (is_win) "C:\\tmp\\workspace\\中文文件.txt" else "/tmp/workspace/中文文件.txt";
+    const expected_dir = if (is_win) "C:\\tmp\\workspace" else "/tmp/workspace";
+    const sample_sub = if (is_win) "C:\\tmp\\workspace\\sub\\a.zig" else "/tmp/workspace/sub/a.zig";
+
     const g_path = try derivePersistentGrant(a, .{
         .capability = .filesystem_write,
         .source = .builtin_tool,
-        .target = .{ .kind = .path, .value = "/tmp/workspace/中文文件.txt" },
+        .target = .{ .kind = .path, .value = sample_file },
     });
     defer if (g_path.target_value) |v| a.free(v);
     try std.testing.expectEqual(TargetMatch.subtree, g_path.target_match);
-    try std.testing.expectEqualStrings("/tmp/workspace", g_path.target_value.?);
+    try std.testing.expectEqualStrings(expected_dir, g_path.target_value.?);
 
     const g_url = try derivePersistentGrant(a, .{
         .capability = .network_connect,
@@ -740,6 +764,6 @@ test "derivePersistentGrant creates safe scoped rules and round-trips through se
     try std.testing.expectEqual(@as(usize, 3), parsed.len);
     const policy: Policy = .{ .mode = .secure, .grants = parsed, .active_scopes = .{ .persistent = true } };
     try std.testing.expect(evaluate(policy, .{ .capability = .process_exec, .source = .builtin_tool, .target = .{ .kind = .command, .value = "zig build install" } }).allowed());
-    try std.testing.expect(evaluate(policy, .{ .capability = .filesystem_write, .source = .builtin_tool, .target = .{ .kind = .path, .value = "/tmp/workspace/sub/a.zig" } }).allowed());
+    try std.testing.expect(evaluate(policy, .{ .capability = .filesystem_write, .source = .builtin_tool, .target = .{ .kind = .path, .value = sample_sub } }).allowed());
     try std.testing.expect(evaluate(policy, .{ .capability = .network_connect, .source = .builtin_tool, .target = .{ .kind = .url, .value = "https://docs.example.org/other" } }).allowed());
 }

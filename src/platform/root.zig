@@ -8,6 +8,7 @@ pub const filesystem = @import("filesystem.zig");
 pub const network = @import("network.zig");
 pub const process = @import("process.zig");
 pub const shell = @import("shell.zig");
+pub const env = @import("env.zig");
 
 test "wake stays signaled until reset and can be reused" {
     var wake = try Wake.init();
@@ -26,6 +27,8 @@ test {
     _ = terminal;
     _ = signals;
     _ = filesystem;
+    _ = network;
     _ = process;
     _ = shell;
+    _ = env;
 }

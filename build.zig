@@ -379,7 +379,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "session", .module = session } },
     });
-    for ([_]*std.Build.Module{ model, sandbox, session, pi_session, audit, harness, tools, bg_tasks, plugin_manifest, mcp, mcp_config, web_fetch, search, clipboard, code_mode, extensions, skill_tools, plugins }) |mod|
+    for ([_]*std.Build.Module{ model, sandbox, session, pi_session, audit, harness, tools, bg_tasks, plugin_manifest, mcp, mcp_config, web_fetch, search, clipboard, code_mode, extensions, skill_tools, plugins, config, oauth, settings, catalog, doctor }) |mod|
         mod.addImport("platform", platform);
     const acp = b.createModule(.{
         .root_source_file = b.path("src/acp.zig"),
@@ -392,7 +392,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/mcp_server.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "tool_selection", .module = tool_selection } },
+        .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "tool_selection", .module = tool_selection }, .{ .name = "platform", .module = platform } },
     });
     const mcp_server_tests = b.addTest(.{ .name = "mcp-server-tests", .root_module = mcp_server });
     const exe_module = b.createModule(.{
@@ -623,6 +623,7 @@ pub fn build(b: *std.Build) void {
     const native_json_tests = b.addTest(.{ .name = "native-json-tests", .root_module = native_json });
     const test_step = b.step("test", "Run unit tests");
     const native_fixtures = b.step("native-fixtures", "Install native plugin test fixture libraries");
+    const platform_install = b.step("install-platform-probes", "Install CLI and platform test probe binaries into prefix/bin");
     const test_binaries = b.step("test-binaries", "Install test executables for guest execution");
     for ([_][]const u8{ "c", "zig" }) |language| {
         const fixture_module = b.createModule(.{
@@ -659,6 +660,8 @@ pub fn build(b: *std.Build) void {
         run_tests.addFileInput(library.getEmittedBin());
         test_step.dependOn(&run_tests.step);
         native_fixtures.dependOn(&install_library.step);
+        platform_install.dependOn(&install_library.step);
+        platform_install.dependOn(&b.addInstallArtifact(runtime_tests, .{}).step);
         test_binaries.dependOn(&install_library.step);
         test_binaries.dependOn(&b.addInstallArtifact(runtime_tests, .{}).step);
     }
@@ -814,9 +817,11 @@ pub fn build(b: *std.Build) void {
     // Cross-compile the CLI and probes without requiring a target emulator.
     const platform_check = b.step("platform-check", "Compile the CLI and platform probes without running them");
     platform_check.dependOn(&exe.step);
+    platform_install.dependOn(&b.addInstallArtifact(exe, .{}).step);
     const platform_test = b.step("test-platform", "Run native platform and core probes");
-    for ([_]*std.Build.Step.Compile{ platform_tests, model_tests, wasm_core_tests, http_transport_tests, openai_tests, tui_tests }) |probe| {
+    for ([_]*std.Build.Step.Compile{ platform_tests, model_tests, wasm_core_tests, http_transport_tests, openai_tests, tui_tests, security_tests, audit_tests, session_tests, sandbox_tests, mcp_server_tests, web_fetch_tests, native_tests, code_mode_tests, doctor_tests, error_hint_tests, worktree_tests }) |probe| {
         platform_check.dependOn(&probe.step);
+        platform_install.dependOn(&b.addInstallArtifact(probe, .{}).step);
         platform_test.dependOn(&b.addRunArtifact(probe).step);
     }
 

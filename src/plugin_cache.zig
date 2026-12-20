@@ -3,6 +3,7 @@
 //! subscribe to `session_open`.
 const std = @import("std");
 const manifest_mod = @import("plugin_manifest");
+const platform_env = @import("platform").env;
 
 const max_cache_bytes = 1024 * 1024;
 const max_cached_entries = 64;
@@ -10,8 +11,8 @@ const max_cached_entries = 64;
 pub fn cacheFilePath(a: std.mem.Allocator, host_cwd: []const u8, env: *const std.process.Environ.Map) !?[]const u8 {
     if (env.get("PI_CODING_AGENT_DIR")) |dir| {
         if (dir.len > 0) {
-            if (std.mem.eql(u8, dir, "~") or std.mem.startsWith(u8, dir, "~/")) {
-                const home = env.get("HOME") orelse return null;
+            if (std.mem.eql(u8, dir, "~") or std.mem.startsWith(u8, dir, "~/") or std.mem.startsWith(u8, dir, "~\\")) {
+                const home = platform_env.homeDir(env) orelse return null;
                 const expanded = if (dir.len == 1) home else try std.fs.path.join(a, &.{ home, dir[2..] });
                 return try std.fs.path.join(a, &.{ expanded, "plugin-cache.json" });
             }
@@ -19,7 +20,7 @@ pub fn cacheFilePath(a: std.mem.Allocator, host_cwd: []const u8, env: *const std
             return try std.fs.path.join(a, &.{ resolved, "plugin-cache.json" });
         }
     }
-    const home = env.get("HOME") orelse return null;
+    const home = platform_env.homeDir(env) orelse return null;
     return try std.fs.path.join(a, &.{ home, ".zpi", "agent", "plugin-cache.json" });
 }
 
@@ -123,6 +124,7 @@ pub const Store = struct {
             .replace = true,
         }) catch return;
         defer atomic.deinit(io);
+        @import("platform").filesystem.restrictPrivate(atomic.file) catch return;
         atomic.file.writePositionalAll(io, payload, 0) catch return;
         atomic.replace(io) catch return;
         self.dirty = false;

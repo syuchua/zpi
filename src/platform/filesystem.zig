@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = builtin.target.os.tag == .windows;
+const win_sec = if (windows) @import("windows/security.zig") else struct {};
 
 pub const Access = enum { read, read_write, audit };
 
@@ -17,11 +18,24 @@ pub fn openInput(io: std.Io, dir: std.Io.Dir, path: []const u8) !std.Io.File {
 
 fn open(io: std.Io, dir: std.Io.Dir, path: []const u8, access: Access, comptime follow: bool) !std.Io.File {
     if (comptime windows) {
-        if (access == .audit) return error.PrivateFilePermissionsUnavailable;
-        return dir.openFile(io, path, .{
-            .mode = if (access == .read) .read_only else .read_write,
-            .follow_symlinks = follow,
-        });
+        const opened = if (access == .audit)
+            try openOrCreateAuditWindows(io, dir, path)
+        else
+            try dir.openFile(io, path, .{
+                .mode = if (access == .read) .read_only else .read_write,
+                .follow_symlinks = follow,
+            });
+        if (!follow) {
+            const st = opened.stat(io) catch |err| {
+                opened.close(io);
+                return err;
+            };
+            if (st.kind == .sym_link) {
+                opened.close(io);
+                return error.SymLinkLoop;
+            }
+        }
+        return opened;
     }
     const handle = try std.posix.openat(dir.handle, path, .{
         .ACCMODE = if (access == .read) .RDONLY else .RDWR,
@@ -33,14 +47,78 @@ fn open(io: std.Io, dir: std.Io.Dir, path: []const u8, access: Access, comptime 
     return .{ .handle = handle, .flags = .{ .nonblocking = true } };
 }
 
-/// A Windows file's read-only attribute cannot express owner-only access.
+fn openOrCreateAuditWindows(io: std.Io, dir: std.Io.Dir, path: []const u8) !std.Io.File {
+    // Open existing without following symlinks or truncating.
+    if (dir.openFile(io, path, .{ .mode = .read_write, .follow_symlinks = false })) |existing| {
+        return existing;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    // Create exclusively with owner-only DACL; handle creation race cleanly.
+    const created = dir.createFile(io, path, .{
+        .read = true,
+        .exclusive = true,
+        .truncate = false,
+    }) catch |err| switch (err) {
+        error.PathAlreadyExists => return dir.openFile(io, path, .{ .mode = .read_write, .follow_symlinks = false }),
+        else => return err,
+    };
+    errdefer created.close(io);
+    try restrictPrivate(created);
+    return created;
+}
+
+/// Read all bytes from stdin up to `max_bytes`, handling overlapped Windows
+/// stdin pipes (e.g. OpenSSH / ConPTY) safely.
+pub fn readAllStdin(io: std.Io, a: std.mem.Allocator, max_bytes: usize) ![]u8 {
+    if (comptime windows) {
+        return win_sec.readAllHandle(std.Io.File.stdin().handle, a, max_bytes);
+    }
+    var input_buffer: [8192]u8 = undefined;
+    var stdin_reader = std.Io.File.stdin().readerStreaming(io, &input_buffer);
+    return stdin_reader.interface.allocRemaining(a, .limited(max_bytes));
+}
+
+/// Acquire a non-blocking exclusive writer lock without blocking concurrent
+/// read-only snapshots of committed bytes on Windows.
+pub fn tryLockExclusive(io: std.Io, file: std.Io.File) !bool {
+    if (comptime windows) {
+        return win_sec.tryLockSentinel(file.handle);
+    }
+    return file.tryLock(io, .exclusive);
+}
+
+/// Enforce owner-only DACL on an open Windows file handle.
+/// No-op on POSIX where `privatePermissions()` applies mode 0600 at creation.
+pub fn restrictPrivate(file: std.Io.File) !void {
+    if (comptime windows) {
+        try win_sec.restrictHandleToOwner(file.handle);
+    }
+}
+
+/// Create a private directory with owner-only permissions/DACL.
+pub fn createPrivateDir(io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
+    if (comptime windows) {
+        try dir.createDir(io, path, .default_dir);
+        errdefer dir.deleteDir(io, path) catch {};
+        var opened = try dir.openDir(io, path, .{});
+        defer opened.close(io);
+        try win_sec.restrictDirHandleToOwner(opened.handle);
+        return;
+    }
+    try dir.createDir(io, path, .fromMode(0o700));
+}
+
+/// File creation permissions for private files. Callers on Windows MUST also
+/// invoke `restrictPrivate(file)` on the created handle before publishing.
 pub fn privatePermissions() !std.Io.File.Permissions {
-    if (comptime windows) return error.PrivateFilePermissionsUnavailable;
+    if (comptime windows) return .default_file;
     return .fromMode(0o600);
 }
 
 pub fn privateDirPermissions() !std.Io.File.Permissions {
-    if (comptime windows) return error.PrivateFilePermissionsUnavailable;
+    if (comptime windows) return .default_dir;
     return .fromMode(0o700);
 }
 
@@ -52,8 +130,11 @@ pub fn executableCandidate(path: []const u8, stat: std.Io.File.Stat) bool {
 }
 
 pub fn isPrivateFile(file: std.Io.File, stat: std.Io.File.Stat) bool {
-    if (comptime windows) return false; // No owner/DACL verifier yet.
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return false;
+    if (stat.kind != .file or stat.nlink != 1) return false;
+    if (comptime windows) {
+        return win_sec.isHandlePrivate(file.handle);
+    }
+    if (stat.permissions.toMode() & 0o077 != 0) return false;
     if (comptime builtin.os.tag == .linux) {
         var metadata: std.os.linux.Statx = undefined;
         const rc = std.os.linux.statx(file.handle, "", std.os.linux.AT.EMPTY_PATH, .{ .UID = true }, &metadata);
@@ -70,11 +151,6 @@ test "private files require owner-only access and audit opens do not truncate" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    if (comptime windows) {
-        try std.testing.expectError(error.PrivateFilePermissionsUnavailable, privatePermissions());
-        try std.testing.expectError(error.PrivateFilePermissionsUnavailable, openNoFollow(io, tmp.dir, "log", .audit));
-        return;
-    }
     const log = try openNoFollow(io, tmp.dir, "log", .audit);
     defer log.close(io);
     try std.testing.expect(isPrivateFile(log, try log.stat(io)));
@@ -82,8 +158,31 @@ test "private files require owner-only access and audit opens do not truncate" {
     const reopened = try openNoFollow(io, tmp.dir, "log", .audit);
     defer reopened.close(io);
     try std.testing.expectEqual(6, try reopened.length(io));
-    try log.setPermissions(io, .fromMode(0o644));
-    try std.testing.expect(!isPrivateFile(log, try log.stat(io)));
+    if (comptime windows) {
+        try win_sec.grantWorldReadForTest(log.handle);
+        try std.testing.expect(!isPrivateFile(log, try log.stat(io)));
+    } else {
+        try log.setPermissions(io, .fromMode(0o644));
+        try std.testing.expect(!isPrivateFile(log, try log.stat(io)));
+    }
+}
+
+test "createPrivateDir creates an owner-only directory and child files stay private" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createPrivateDir(io, tmp.dir, "priv-dir");
+    var sub = try tmp.dir.openDir(io, "priv-dir", .{});
+    defer sub.close(io);
+    if (comptime windows) {
+        try std.testing.expect(win_sec.isHandlePrivate(sub.handle));
+    }
+    try sub.writeFile(io, .{ .sub_path = "child.txt", .data = "ok" });
+    if (comptime windows) {
+        const f = try sub.openFile(io, "child.txt", .{});
+        defer f.close(io);
+        try std.testing.expect(isPrivateFile(f, try f.stat(io)));
+    }
 }
 
 pub fn installedPermissions(executable: bool) std.Io.File.Permissions {

@@ -75,6 +75,7 @@ fn messageVersion(message: model.Message) !u32 {
 pub fn writeTranscript(allocator: std.mem.Allocator, io: std.Io, path: []const u8, cwd: []const u8, messages: []const model.Message) !void {
     var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .permissions = try files.privatePermissions() });
     defer atomic.deinit(io);
+    try files.restrictPrivate(atomic.file);
     var offset: u64 = 0;
     try writeRecordAt(allocator, io, atomic.file, &offset, .{ .type = .session, .cwd = cwd });
     for (messages, 0..) |message, i| {
@@ -151,13 +152,18 @@ pub const Store = struct {
         if (!self.pending_create) return;
         const path = self.file_path orelse return;
         if (std.fs.path.dirname(path)) |parent| if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(self.io, parent);
-        self.file = try std.Io.Dir.cwd().createFile(self.io, path, .{
+        const created = try std.Io.Dir.cwd().createFile(self.io, path, .{
             .read = true,
             .exclusive = true,
-            .lock = .exclusive,
-            .lock_nonblocking = true,
             .permissions = try files.privatePermissions(),
         });
+        errdefer {
+            created.close(self.io);
+            std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
+        }
+        if (!try files.tryLockExclusive(self.io, created)) return error.SessionBusy;
+        try files.restrictPrivate(created);
+        self.file = created;
         // Bind the sidecar identity before any record write refreshes it.
         self.file_inode = @intCast((try self.file.?.stat(self.io)).inode);
         try self.writeRecord(.{ .type = .session, .cwd = self.cwd });
@@ -199,6 +205,7 @@ pub const Store = struct {
 
         var target = try std.Io.Dir.cwd().createFileAtomic(io, destination_path, .{ .permissions = try files.privatePermissions() });
         defer target.deinit(io);
+        try files.restrictPrivate(target.file);
         var offset = source.write_offset;
         try target.file.writePositionalAll(io, bytes[0..@intCast(offset)], 0);
         // Embed the saved selection so the snapshot publishes as a single file.
@@ -217,7 +224,7 @@ pub const Store = struct {
         const metadata = try file.stat(io);
         if (metadata.kind != .file) return error.SessionNotRegularFile;
         store.file_inode = @intCast(metadata.inode);
-        if (!try file.tryLock(io, .exclusive)) return error.SessionBusy;
+        if (!try files.tryLockExclusive(io, file)) return error.SessionBusy;
         store.file_path = try store.arena.allocator().dupe(u8, path);
         const len = try file.length(io);
         if (len > max_session_bytes) return error.SessionTooLarge;
@@ -317,6 +324,7 @@ pub const Store = struct {
         defer self.allocator.free(path);
         var atomic = try std.Io.Dir.cwd().createFileAtomic(self.io, path, .{ .permissions = try files.privatePermissions(), .replace = true });
         defer atomic.deinit(self.io);
+        try files.restrictPrivate(atomic.file);
         const session_path = self.file_path orelse return;
         const encoded = try std.json.Stringify.valueAlloc(self.allocator, SessionConfigFile{ .version = 1, .session_path = session_path, .session_inode = self.file_inode, .config = config }, .{});
         defer self.allocator.free(encoded);

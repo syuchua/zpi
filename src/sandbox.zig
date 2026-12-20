@@ -182,7 +182,7 @@ pub fn canonicalizePath(
         };
         defer a.free(canonical);
         if (ancestor.len == resolved.len) return a.dupe(u8, canonical);
-        const rest = std.mem.trimStart(u8, resolved[ancestor.len..], "/");
+        const rest = std.mem.trimStart(u8, resolved[ancestor.len..], "/\\");
         if (rest.len == 0) return a.dupe(u8, canonical);
         return std.fs.path.join(a, &.{ canonical, rest });
     }
@@ -194,6 +194,20 @@ pub fn canonicalizePath(
 pub fn isSafeUserGrantDir(canonical_dir: []const u8, home: ?[]const u8) bool {
     if (canonical_dir.len <= 1 or !std.fs.path.isAbsolute(canonical_dir)) return false;
     if (std.mem.eql(u8, canonical_dir, "/")) return false;
+    if (comptime builtin.target.os.tag == .windows) {
+        const trimmed_dir = std.mem.trimEnd(u8, canonical_dir, "/\\");
+        // Reject bare drive roots like `C:` or `C:\`.
+        if (trimmed_dir.len == 2 and std.ascii.isAlphabetic(trimmed_dir[0]) and trimmed_dir[1] == ':') return false;
+        const win_blocked = [_][]const u8{
+            "C:\\Windows",
+            "C:\\Program Files",
+            "C:\\Program Files (x86)",
+            "C:\\ProgramData",
+        };
+        for (win_blocked) |root| {
+            if (isWithinSubtree(canonical_dir, root)) return false;
+        }
+    }
     const blocked_roots = [_][]const u8{
         "/etc",
         "/private/etc",
@@ -212,12 +226,13 @@ pub fn isSafeUserGrantDir(canonical_dir: []const u8, home: ?[]const u8) bool {
         if (isWithinSubtree(canonical_dir, root)) return false;
     }
     if (home) |raw_home| {
-        const trimmed_home = std.mem.trimEnd(u8, raw_home, "/");
+        const trimmed_home = std.mem.trimEnd(u8, raw_home, "/\\");
         if (trimmed_home.len > 0) {
-            if (std.mem.eql(u8, canonical_dir, trimmed_home)) return false;
+            if (pathEql(canonical_dir, trimmed_home)) return false;
             var cred_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const sep: u8 = if (comptime builtin.target.os.tag == .windows) '\\' else '/';
             for (credential_home_entries) |rel| {
-                const cred_path = std.fmt.bufPrint(&cred_buf, "{s}/{s}", .{ trimmed_home, rel }) catch continue;
+                const cred_path = std.fmt.bufPrint(&cred_buf, "{s}{c}{s}", .{ trimmed_home, sep, rel }) catch continue;
                 if (isWithinSubtree(canonical_dir, cred_path)) return false;
             }
         }
@@ -225,11 +240,54 @@ pub fn isSafeUserGrantDir(canonical_dir: []const u8, home: ?[]const u8) bool {
     return true;
 }
 
+fn pathCharEql(a: u8, b: u8) bool {
+    if (comptime builtin.target.os.tag == .windows) {
+        const na: u8 = if (a == '/') '\\' else std.ascii.toLower(a);
+        const nb: u8 = if (b == '/') '\\' else std.ascii.toLower(b);
+        return na == nb;
+    }
+    return a == b;
+}
+
+fn pathEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (!pathCharEql(ca, cb)) return false;
+    }
+    return true;
+}
+
+fn pathStartsWith(path: []const u8, prefix: []const u8) bool {
+    if (path.len < prefix.len) return false;
+    return pathEql(path[0..prefix.len], prefix);
+}
+
+fn isPathSep(c: u8) bool {
+    return if (comptime builtin.target.os.tag == .windows) (c == '/' or c == '\\') else (c == '/');
+}
+
 pub fn isWithinSubtree(path: []const u8, root: []const u8) bool {
     if (!std.fs.path.isAbsolute(path) or !std.fs.path.isAbsolute(root)) return false;
-    if (std.mem.eql(u8, path, root)) return true;
-    if (!std.mem.startsWith(u8, path, root)) return false;
-    return std.mem.eql(u8, root, "/") or path[root.len] == '/';
+    const norm_root = if (root.len > 1 and isPathSep(root[root.len - 1])) blk: {
+        // Keep POSIX `/` and Windows drive root `C:\` intact.
+        if (comptime builtin.target.os.tag == .windows) {
+            if (root.len == 3 and std.ascii.isAlphabetic(root[0]) and root[1] == ':') break :blk root;
+        }
+        break :blk std.mem.trimEnd(u8, root, "/\\");
+    } else root;
+    const norm_path = if (path.len > 1 and isPathSep(path[path.len - 1])) blk: {
+        if (comptime builtin.target.os.tag == .windows) {
+            if (path.len == 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') break :blk path;
+        }
+        break :blk std.mem.trimEnd(u8, path, "/\\");
+    } else path;
+    if (pathEql(norm_path, norm_root)) return true;
+    if (!pathStartsWith(norm_path, norm_root)) return false;
+    if (std.mem.eql(u8, norm_root, "/")) return true;
+    if (comptime builtin.target.os.tag == .windows) {
+        if (norm_root.len == 3 and std.ascii.isAlphabetic(norm_root[0]) and norm_root[1] == ':' and isPathSep(norm_root[2])) return true;
+    }
+    return isPathSep(norm_path[norm_root.len]);
 }
 
 /// Canonical-path boundary check for built-in file tools (`read`, `write`, `edit`, `ls`, `find`, `grep`).
@@ -306,12 +364,13 @@ fn isWithinSafeSystemTemp(
     canonical: []const u8,
     parent_environ: ?*const std.process.Environ.Map,
 ) bool {
-    if (canonicalizePath(a, io, cwd, "/tmp", false)) |tmp_canon| {
+    const default_tmp = @import("platform").env.defaultTempDir();
+    if (canonicalizePath(a, io, cwd, default_tmp, false)) |tmp_canon| {
         defer a.free(tmp_canon);
         if (isSafeSystemTempDir(tmp_canon) and isWithinSubtree(canonical, tmp_canon)) return true;
     } else |_| {}
     if (parent_environ) |env| {
-        if (env.get("TMPDIR")) |tmpdir| {
+        if (@import("platform").env.tempDirOverride(env)) |tmpdir| {
             if (tmpdir.len > 0) {
                 if (canonicalizePath(a, io, cwd, tmpdir, false)) |td_canon| {
                     defer a.free(td_canon);
@@ -698,7 +757,26 @@ const PreparedCommand = struct {
     }
 };
 
+fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (haystack.len < needle.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
 fn isSafeSystemTempDir(canon: []const u8) bool {
+    if (comptime builtin.target.os.tag == .windows) {
+        if (isWithinSubtree(canon, "C:\\Windows\\Temp")) return true;
+        // Per-user AppData\Local\Temp (e.g. C:\Users\<user>\AppData\Local\Temp)
+        if (indexOfIgnoreCase(canon, "\\AppData\\Local\\Temp")) |idx| {
+            const after = canon[idx + "\\AppData\\Local\\Temp".len ..];
+            if (after.len == 0 or isPathSep(after[0])) return true;
+        }
+        return false;
+    }
     if (std.mem.eql(u8, canon, "/tmp") or std.mem.startsWith(u8, canon, "/tmp/")) return true;
     if (std.mem.eql(u8, canon, "/private/tmp") or std.mem.startsWith(u8, canon, "/private/tmp/")) return true;
     if (std.mem.eql(u8, canon, "/var/tmp") or std.mem.startsWith(u8, canon, "/var/tmp/")) return true;
@@ -727,7 +805,7 @@ fn appendDefaultTempWritePaths(
         if (isSafeSystemTempDir(tmp_canon)) try appendUniquePath(a, writes, tmp_canon);
     } else |_| {}
     if (config.parent_environ) |env| {
-        if (env.get("TMPDIR")) |tmpdir| {
+        if (@import("platform").env.tempDirOverride(env)) |tmpdir| {
             if (tmpdir.len > 0) {
                 if (canonicalizePath(a, io, cwd_canon, tmpdir, false)) |td_canon| {
                     if (isSafeSystemTempDir(td_canon)) try appendUniquePath(a, writes, td_canon);
@@ -775,7 +853,7 @@ fn prepareCommand(
 
     const backend = try detectBackend(io, config.backend);
 
-    const real_home: ?[]const u8 = if (config.parent_environ) |env| env.get("HOME") else null;
+    const real_home: ?[]const u8 = if (config.parent_environ) |env| @import("platform").env.homeDir(env) else null;
 
     var reads: std.ArrayList([]const u8) = .empty;
     for (config.extra_read_paths) |p| {
@@ -1262,7 +1340,7 @@ test "canonical path checks confine file tools and block symlink escapes" {
 
     const dir_link = try std.fs.path.join(a, &.{ ws, "dir-escape" });
     defer a.free(dir_link);
-    try std.Io.Dir.cwd().symLink(io, outside, dir_link, .{});
+    try std.Io.Dir.cwd().symLink(io, outside, dir_link, .{ .is_directory = true });
 
     const dangling = try std.fs.path.join(a, &.{ ws, "dangling.txt" });
     defer a.free(dangling);
@@ -1295,6 +1373,7 @@ test "canonical path checks confine file tools and block symlink escapes" {
 }
 
 test "seatbelt profile escapes quotes and denies network and credential dirs by default" {
+    if (comptime builtin.target.os.tag == .windows) return;
     const a = std.testing.allocator;
     const profile = try buildSeatbeltProfile(
         a,
@@ -1446,19 +1525,43 @@ test "macos seatbelt blocks out-of-workspace writes and strips secret env vars" 
 }
 
 test "system temp dir guard and compatibility /tmp tool path policy" {
-    try std.testing.expect(isSafeSystemTempDir("/tmp"));
-    try std.testing.expect(isSafeSystemTempDir("/private/tmp"));
-    try std.testing.expect(isSafeSystemTempDir("/private/var/folders/ab/cd/T"));
-    try std.testing.expect(!isSafeSystemTempDir("/"));
-    try std.testing.expect(!isSafeSystemTempDir("/Users/alice"));
-    try std.testing.expect(!isSafeSystemTempDir("/etc"));
-
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const ws = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(ws);
+
+    if (comptime builtin.target.os.tag == .windows) {
+        try std.testing.expect(isSafeSystemTempDir("C:\\Windows\\Temp"));
+        try std.testing.expect(isSafeSystemTempDir("C:\\Users\\alice\\AppData\\Local\\Temp"));
+        try std.testing.expect(!isSafeSystemTempDir("C:\\"));
+        try std.testing.expect(!isSafeSystemTempDir("C:\\Users\\alice"));
+        try std.testing.expect(!isSafeSystemTempDir("C:\\Windows"));
+
+        const strict_cfg: Config = .{ .mode = .workspace_write, .workspace = ws, .restrict_reads = true };
+        try std.testing.expectError(error.PathOutsideWorkspace, resolveToolPath(a, io, strict_cfg, ws, "C:\\Windows\\Temp\\zpi-strict-denied.txt", true));
+
+        const compat_cfg: Config = .{ .mode = .workspace_write, .workspace = ws, .restrict_reads = false };
+        const resolved = try resolveToolPath(a, io, compat_cfg, ws, "C:\\Windows\\Temp\\zpi-compat-allowed.txt", true);
+        defer a.free(resolved);
+        try std.testing.expect(std.mem.endsWith(u8, resolved, "\\zpi-compat-allowed.txt"));
+
+        try std.testing.expect(!isSafeUserGrantDir("C:\\", "C:\\Users\\alice"));
+        try std.testing.expect(!isSafeUserGrantDir("C:\\Users\\alice", "C:\\Users\\alice"));
+        try std.testing.expect(!isSafeUserGrantDir("C:\\Users\\alice\\.ssh", "C:\\Users\\alice"));
+        try std.testing.expect(!isSafeUserGrantDir("C:\\Users\\alice\\.zpi\\agent", "C:\\Users\\alice"));
+        try std.testing.expect(!isSafeUserGrantDir("C:\\Windows", "C:\\Users\\alice"));
+        try std.testing.expect(isSafeUserGrantDir("C:\\Users\\alice\\workspace\\other-repo", "C:\\Users\\alice"));
+        return;
+    }
+
+    try std.testing.expect(isSafeSystemTempDir("/tmp"));
+    try std.testing.expect(isSafeSystemTempDir("/private/tmp"));
+    try std.testing.expect(isSafeSystemTempDir("/private/var/folders/ab/cd/T"));
+    try std.testing.expect(!isSafeSystemTempDir("/"));
+    try std.testing.expect(!isSafeSystemTempDir("/Users/alice"));
+    try std.testing.expect(!isSafeSystemTempDir("/etc"));
 
     const strict_cfg: Config = .{ .mode = .workspace_write, .workspace = ws, .restrict_reads = true };
     try std.testing.expectError(error.PathOutsideWorkspace, resolveToolPath(a, io, strict_cfg, ws, "/tmp/zpi-strict-denied.txt", true));

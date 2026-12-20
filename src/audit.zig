@@ -72,7 +72,7 @@ pub const Sink = struct {
         errdefer file.close(io);
         const stat = try file.stat(io);
         if (!isPrivateFile(file, stat)) return error.InvalidAuditFile;
-        if (!try file.tryLock(io, .exclusive)) return error.AuditLogBusy;
+        if (!try files.tryLockExclusive(io, file)) return error.AuditLogBusy;
         const length = try file.length(io);
         if (length > 0) {
             var last: [1]u8 = undefined;

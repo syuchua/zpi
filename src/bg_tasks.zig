@@ -237,6 +237,7 @@ pub const Manager = struct {
             out_file.close(self.io);
             std.Io.Dir.cwd().deleteFile(self.io, output_path) catch {};
         }
+        try @import("platform").filesystem.restrictPrivate(out_file);
 
         const owned_name = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(owned_name);
@@ -329,6 +330,7 @@ pub const Manager = struct {
             out_file.close(self.io);
             std.Io.Dir.cwd().deleteFile(self.io, output_path) catch {};
         }
+        try @import("platform").filesystem.restrictPrivate(out_file);
 
         const take = @min(initial_output.len, max_log_bytes);
         if (take > 0) {
@@ -716,6 +718,7 @@ fn writeMetaFile(a: std.mem.Allocator, io: std.Io, task: *const Task) !void {
 
     var atomic = try std.Io.Dir.cwd().createFileAtomic(io, task.meta_path, .{ .permissions = try @import("platform").filesystem.privatePermissions(), .replace = true });
     defer atomic.deinit(io);
+    try @import("platform").filesystem.restrictPrivate(atomic.file);
     try atomic.file.writePositionalAll(io, encoded, 0);
     try atomic.file.writePositionalAll(io, "\n", encoded.len);
     try atomic.replace(io);
