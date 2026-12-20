@@ -174,7 +174,7 @@ pub fn install(
     subdir_override: ?[]const u8,
     ref_override: ?[]const u8,
 ) !InstallResult {
-    const parsed = try parseSource(a, io, launch_cwd, env.get("HOME"), raw_source, subdir_override, ref_override);
+    const parsed = try parseSource(a, io, launch_cwd, @import("platform").env.homeDir(env), raw_source, subdir_override, ref_override);
     const plugins_root = try std.fs.path.join(a, &.{ agent_dir, "plugins" });
     try std.Io.Dir.cwd().createDirPath(io, plugins_root);
 
@@ -189,7 +189,7 @@ pub fn install(
                 try std.fs.path.join(a, &.{ path_in, sub })
             else
                 path_in;
-            break :blk try plugin_manifest.loadForInstall(a, io, launch_cwd, env.get("HOME"), target);
+            break :blk try plugin_manifest.loadForInstall(a, io, launch_cwd, @import("platform").env.homeDir(env), target);
         },
         .git => |g| blk: {
             var rand: [8]u8 = undefined;

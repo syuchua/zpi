@@ -8,6 +8,7 @@
 //! `sandbox.network = off` (Seatbelt / Landlock+seccomp / bwrap).
 const std = @import("std");
 const child_process = @import("platform").process;
+const platform_env = @import("platform").env;
 const agent = @import("agent");
 const sandbox_mod = @import("sandbox");
 
@@ -45,7 +46,7 @@ pub const Bridge = struct {
     get_sandbox: *const fn (*anyopaque) sandbox_mod.Config,
     list_tools: *const fn (*anyopaque, std.mem.Allocator) anyerror![]ToolSummary,
     call_tool: *const fn (*anyopaque, agent.ToolContext, []const u8, std.json.Value) anyerror!BridgeCallResult,
-    temp_dir: []const u8 = "/tmp",
+    temp_dir: []const u8 = "",
 };
 
 pub fn isBridgeAllowedTool(tool: agent.Tool) bool {
@@ -138,15 +139,15 @@ fn waitCancel(cancel: agent.model.Cancel, io: std.Io) std.Io.Cancelable!void {
 
 fn makeTempScriptDir(allocator: std.mem.Allocator, io: std.Io, temp_dir: []const u8) ![]u8 {
     const base = blk: {
-        const trimmed = std.mem.trimEnd(u8, temp_dir, "/");
-        break :blk if (trimmed.len == 0) "/tmp" else trimmed;
+        const trimmed = std.mem.trimEnd(u8, temp_dir, "/\\");
+        break :blk if (trimmed.len == 0) platform_env.defaultTempDir() else trimmed;
     };
     for (0..8) |_| {
         var rand_bytes: [8]u8 = undefined;
         io.random(&rand_bytes);
         const dir_path = try std.fmt.allocPrint(allocator, "{s}/zpi-code-{x}", .{ base, rand_bytes });
         errdefer allocator.free(dir_path);
-        std.Io.Dir.cwd().createDir(io, dir_path, try @import("platform").filesystem.privateDirPermissions()) catch |err| switch (err) {
+        @import("platform").filesystem.createPrivateDir(io, std.Io.Dir.cwd(), dir_path) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 allocator.free(dir_path);
                 continue;
@@ -276,9 +277,11 @@ fn runSandboxedScript(bridge: *Bridge, ctx: agent.ToolContext, lang: Language, c
     const sentinel = try std.fmt.allocPrint(a, "__ZPI_CODE_RPC_{x}__:", .{nonce});
     defer a.free(sentinel);
 
-    var argv_buf: [4][]const u8 = undefined;
+    var argv_buf: [6][]const u8 = undefined;
     var argv_len: usize = 0;
     var script_path: []u8 = undefined;
+    var owned_shell_exe: ?[]u8 = null;
+    defer if (owned_shell_exe) |p| a.free(p);
 
     switch (lang) {
         .python => {
@@ -290,10 +293,19 @@ fn runSandboxedScript(bridge: *Bridge, ctx: agent.ToolContext, lang: Language, c
 
             script_path = try std.fs.path.join(a, &.{ script_dir, "script.py" });
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = code });
-            argv_buf[0] = "python3";
-            argv_buf[1] = "-u";
-            argv_buf[2] = script_path;
-            argv_len = 3;
+            if (comptime @import("builtin").target.os.tag == .windows) {
+                argv_buf[0] = "python";
+                argv_buf[1] = "-X";
+                argv_buf[2] = "utf8";
+                argv_buf[3] = "-u";
+                argv_buf[4] = script_path;
+                argv_len = 5;
+            } else {
+                argv_buf[0] = "python3";
+                argv_buf[1] = "-u";
+                argv_buf[2] = script_path;
+                argv_len = 3;
+            }
         },
         .javascript => {
             const helper_path = try std.fs.path.join(a, &.{ script_dir, "zpi.cjs" });
@@ -311,11 +323,45 @@ fn runSandboxedScript(bridge: *Bridge, ctx: agent.ToolContext, lang: Language, c
             argv_len = 2;
         },
         .sh => {
-            script_path = try std.fs.path.join(a, &.{ script_dir, "script.sh" });
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = code });
-            argv_buf[0] = "/bin/sh";
-            argv_buf[1] = script_path;
-            argv_len = 2;
+            if (comptime @import("builtin").target.os.tag == .windows) {
+                if (try @import("platform").shell.Shell.findPosixShellAlloc(a)) |bash_exe| {
+                    owned_shell_exe = bash_exe;
+                    script_path = try std.fs.path.join(a, &.{ script_dir, "script.sh" });
+                    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = code });
+                    argv_buf[0] = bash_exe;
+                    argv_buf[1] = script_path;
+                    argv_len = 2;
+                } else {
+                    const sh = try @import("platform").shell.Shell.native();
+                    switch (sh) {
+                        .pwsh7 => |pwsh_exe| {
+                            script_path = try std.fs.path.join(a, &.{ script_dir, "script.ps1" });
+                            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = code });
+                            argv_buf[0] = pwsh_exe;
+                            argv_buf[1] = "-NoLogo";
+                            argv_buf[2] = "-NoProfile";
+                            argv_buf[3] = "-NonInteractive";
+                            argv_buf[4] = "-File";
+                            argv_buf[5] = script_path;
+                            argv_len = 6;
+                        },
+                        .git_bash => |bash_exe| {
+                            script_path = try std.fs.path.join(a, &.{ script_dir, "script.sh" });
+                            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = code });
+                            argv_buf[0] = bash_exe;
+                            argv_buf[1] = script_path;
+                            argv_len = 2;
+                        },
+                        .posix => return error.ShellNotConfigured,
+                    }
+                }
+            } else {
+                script_path = try std.fs.path.join(a, &.{ script_dir, "script.sh" });
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = code });
+                argv_buf[0] = "/bin/sh";
+                argv_buf[1] = script_path;
+                argv_len = 2;
+            }
         },
     }
     defer a.free(script_path);
@@ -445,7 +491,7 @@ fn handleStdoutLine(
     had_newline: bool,
 ) !void {
     if (std.mem.startsWith(u8, line, sentinel)) {
-        const json_payload = line[sentinel.len..];
+        const json_payload = std.mem.trimEnd(u8, line[sentinel.len..], "\r");
         const response_line = try dispatchBridgeRpc(a, bridge, ctx, json_payload, bridge_calls);
         defer a.free(response_line);
         child_stdin.writeStreamingAll(io, response_line) catch {};

@@ -9,7 +9,7 @@ pub fn resolveAgentDir(allocator: std.mem.Allocator, environ: *const std.process
     if (environ.get("PI_CODING_AGENT_DIR")) |dir| {
         if (dir.len > 0) return try allocator.dupe(u8, dir);
     }
-    if (environ.get("HOME")) |home| {
+    if (@import("platform").env.homeDir(environ)) |home| {
         if (home.len > 0) return try std.fs.path.join(allocator, &.{ home, ".zpi", "agent" });
     }
     return null;

@@ -344,7 +344,7 @@ pub fn cacheFilePath(allocator: std.mem.Allocator, env: *const std.process.Envir
     if (env.get("PI_CODING_AGENT_DIR")) |dir| {
         if (dir.len > 0) return try std.fs.path.join(allocator, &.{ dir, "models-cache.json" });
     }
-    const home = env.get("HOME") orelse return null;
+    const home = @import("platform").env.homeDir(env) orelse return null;
     return try std.fs.path.join(allocator, &.{ home, ".zpi", "agent", "models-cache.json" });
 }
 

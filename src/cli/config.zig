@@ -480,19 +480,19 @@ fn modelsFilePath(allocator: std.mem.Allocator, env: *const std.process.Environ.
     if (env.get("ZPI_MODELS_FILE")) |path| return path;
     if (env.get("PI_CODING_AGENT_DIR")) |agent_dir| {
         if (agent_dir.len == 0) {
-            const home = env.get("HOME") orelse return null;
+            const home = @import("platform").env.homeDir(env) orelse return null;
             return try std.fs.path.join(allocator, &.{ home, ".zpi", "agent", "models.json" });
         }
         if (std.mem.indexOfScalar(u8, agent_dir, 0) != null or !std.unicode.utf8ValidateSlice(agent_dir)) return error.InvalidAgentDirectory;
-        if (std.mem.eql(u8, agent_dir, "~") or std.mem.startsWith(u8, agent_dir, "~/")) {
-            const home = env.get("HOME") orelse return error.MissingHome;
+        if (std.mem.eql(u8, agent_dir, "~") or std.mem.startsWith(u8, agent_dir, "~/") or std.mem.startsWith(u8, agent_dir, "~\\")) {
+            const home = @import("platform").env.homeDir(env) orelse return error.MissingHome;
             const expanded = if (agent_dir.len == 1) try allocator.dupe(u8, home) else try std.fs.path.join(allocator, &.{ home, agent_dir[2..] });
             defer allocator.free(expanded);
             return try std.fs.path.join(allocator, &.{ expanded, "models.json" });
         }
         return try std.fs.path.join(allocator, &.{ agent_dir, "models.json" });
     }
-    const home = env.get("HOME") orelse return null;
+    const home = @import("platform").env.homeDir(env) orelse return null;
     return try std.fs.path.join(allocator, &.{ home, ".zpi", "agent", "models.json" });
 }
 

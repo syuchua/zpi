@@ -10,7 +10,7 @@ pub fn resolve(a: std.mem.Allocator, io: std.Io, cwd: []const u8, home: ?[]const
     if (!std.unicode.utf8ValidateSlice(input) or std.mem.indexOfScalar(u8, input, 0) != null) return error.InvalidSystemPrompt;
     if (input.len == 0) return a.dupe(u8, "");
     if (std.mem.indexOfAny(u8, input, "\r\n") != null) return a.dupe(u8, input);
-    const expanded = if (std.mem.eql(u8, input, "~")) try a.dupe(u8, home orelse return error.MissingHome) else if (std.mem.startsWith(u8, input, "~/")) try std.fs.path.join(a, &.{ home orelse return error.MissingHome, input[2..] }) else try a.dupe(u8, input);
+    const expanded = if (std.mem.eql(u8, input, "~")) try a.dupe(u8, home orelse return error.MissingHome) else if (std.mem.startsWith(u8, input, "~/") or std.mem.startsWith(u8, input, "~\\")) try std.fs.path.join(a, &.{ home orelse return error.MissingHome, input[2..] }) else try a.dupe(u8, input);
     defer a.free(expanded);
     const path = try std.fs.path.resolveAlloc(a, &.{ cwd, expanded });
     defer a.free(path);

@@ -109,6 +109,7 @@ const help =
     \\  --full-access              Use compatibility security, sandbox off, and inherited child environment
     \\  --sandbox-network MODE     Child network under sandbox: on (default in compatibility) or off (default in secure/explicit --sandbox)
     \\  --sandbox-backend NAME     Backend: auto (default), seatbelt, landlock, or bwrap
+    \\  --shell NAME               Agent shell on Windows: auto (default), pwsh, or git-bash
     \\  --env-isolation MODE       Child env: inherit (default in compatibility) or strict (default in secure/explicit --sandbox)
     \\  --env-allow NAME           Forward an env var under strict isolation (repeatable)
     \\  --subagent-isolation MODE  Subagent workspace: auto (default), shared, or worktree
@@ -331,9 +332,7 @@ fn run(init: std.process.Init) !void {
     if (options.mode == .interactive and !build_options.enable_tui) return error.TuiDisabled;
 
     const piped_input = if (input_tty or options.mode == .rpc or options.mode == .acp) "" else blk: {
-        var input_buffer: [8192]u8 = undefined;
-        var stdin_reader = std.Io.File.stdin().readerStreaming(init.io, &input_buffer);
-        const piped = stdin_reader.interface.allocRemaining(a, .limited(1024 * 1024 + 1)) catch |err| switch (err) {
+        const piped = @import("platform").filesystem.readAllStdin(init.io, a, 1024 * 1024 + 1) catch |err| switch (err) {
             error.StreamTooLong => return error.StdinTooLarge,
             else => return err,
         };
@@ -366,6 +365,9 @@ fn run(init: std.process.Init) !void {
     const security_policy = options.security_policy_file orelse if (security_mode == .secure and !options.unattended) settings.security_policy else null;
     const audit_log = options.audit_log orelse settings.audit_log;
     const requested_sandbox_mode = options.sandbox_mode orelse settings.sandbox_mode;
+    if (options.shell orelse settings.shell) |shell_pref| {
+        _ = try @import("platform").shell.Shell.configure(shell_pref);
+    }
     const requested_sandbox_network = options.sandbox_network orelse settings.sandbox_network;
     const require_sandbox = options.require_sandbox or settings.sandbox_required;
     // Resolve provider/model and credential presence before launching MCP or
@@ -901,7 +903,7 @@ const CliAdapter = struct {
         defer a.free(canonical_dir);
         if (std.mem.eql(u8, canonical_dir, "/")) return false;
 
-        const can_persist = zpi.sandbox.isSafeUserGrantDir(canonical_dir, h.environ.get("HOME"));
+        const can_persist = zpi.sandbox.isSafeUserGrantDir(canonical_dir, @import("platform").env.homeDir(h.environ));
         const access_kind = if (write_access) "write" else "read";
         const question = try std.fmt.allocPrint(
             a,
@@ -1700,7 +1702,7 @@ const CliAdapter = struct {
                 try self.historyText("zpi: refusing to grant `/` (too broad).\n", false);
                 return;
             }
-            if (save and !zpi.sandbox.isSafeUserGrantDir(canonical_dir, h.environ.get("HOME"))) {
+            if (save and !zpi.sandbox.isSafeUserGrantDir(canonical_dir, @import("platform").env.homeDir(h.environ))) {
                 const msg = try std.fmt.allocPrint(self.allocator, "zpi: refusing to persist sensitive or broad root `{s}` to settings.json (use without --save for session-only access).\n", .{canonical_dir});
                 defer self.allocator.free(msg);
                 try self.historyText(msg, false);

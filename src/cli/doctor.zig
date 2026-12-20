@@ -61,10 +61,27 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     try pluginsAndHooksReport(io, a, writer, options);
     const sandbox_backend = zpi.sandbox.detectBackend(io, .auto) catch null;
     const sandbox_status = if (sandbox_backend) |backend| @tagName(backend) else "unavailable";
-    try writer.print("  sandbox:  {s} (default: workspace-write when available, + /tmp in compatibility mode; override with --sandbox or settings.json)\n", .{sandbox_status});
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        if (@import("platform").shell.Shell.native()) |sh| {
+            const path_str = switch (sh) {
+                .pwsh7 => |p| p,
+                .git_bash => |p| p,
+                .posix => "/bin/sh",
+            };
+            try writer.print("  shell:    {s} ({s})\n", .{ sh.dialect().label(), path_str });
+        } else |_| {
+            try writer.writeAll("  shell:    unavailable (install PowerShell 7 `pwsh.exe` or Git for Windows)\n");
+            warnings += 1;
+        }
+    }
+    try writer.print("  sandbox:  {s} (default: workspace-write when available, + temp in compatibility mode; override with --sandbox or settings.json)\n", .{sandbox_status});
     if (sandbox_backend == null) {
         try writer.writeAll("            warning: default compatibility mode will fall back to unconfined execution on this host\n");
-        try writer.writeAll("            hint: install bubblewrap (`bwrap`) on Linux or upgrade to kernel 5.13+ for Landlock; pass --require-sandbox (or settings.json `sandboxRequired: true`) to fail closed\n");
+        if (comptime @import("builtin").target.os.tag == .windows) {
+            try writer.writeAll("            hint: OS kernel sandboxing is not yet supported on Windows; default compatibility mode falls back to unconfined execution; pass --require-sandbox to fail closed\n");
+        } else {
+            try writer.writeAll("            hint: install bubblewrap (`bwrap`) on Linux or upgrade to kernel 5.13+ for Landlock; pass --require-sandbox (or settings.json `sandboxRequired: true`) to fail closed\n");
+        }
         warnings += 1;
     }
     try subagentReport(io, a, writer, options);
@@ -329,9 +346,12 @@ fn searchReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, option
 /// PATH lookup only. Doctor never executes a probed binary, so no local or
 /// user-supplied program runs to produce this report.
 fn findExecutable(io: std.Io, a: std.mem.Allocator, path_env: []const u8, name: []const u8) !bool {
-    var it = std.mem.splitScalar(u8, path_env, ':');
+    const exe_name = try std.fmt.allocPrint(a, "{s}{s}", .{ name, @import("builtin").target.exeFileExt() });
+    defer a.free(exe_name);
+    var it = std.mem.splitScalar(u8, path_env, std.fs.path.delimiter);
     while (it.next()) |dir| {
-        const candidate = try std.fs.path.join(a, &.{ if (dir.len == 0) "." else dir, name });
+        if (dir.len == 0) continue;
+        const candidate = try std.fs.path.join(a, &.{ dir, exe_name });
         defer a.free(candidate);
         const stat = std.Io.Dir.cwd().statFile(io, candidate, .{ .follow_symlinks = true }) catch continue;
         if (stat.kind == .file or stat.kind == .sym_link) return true;

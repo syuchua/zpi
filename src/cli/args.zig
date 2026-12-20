@@ -65,6 +65,7 @@ pub const Options = struct {
     sandbox_mode: ?zpi.sandbox.Mode = null,
     sandbox_network: ?zpi.sandbox.Network = null,
     sandbox_backend: zpi.sandbox.Backend = .auto,
+    shell: ?@import("platform").shell.Preference = null,
     require_sandbox: bool = false,
     env_isolation: ?zpi.sandbox.EnvIsolation = null,
     env_allow: std.ArrayList([]const u8) = .empty,
@@ -331,6 +332,12 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
             const prefix = "--sandbox-backend=";
             const value = if (std.mem.eql(u8, arg, "--sandbox-backend")) try takeValue(args, &i) else arg[prefix.len..];
             result.sandbox_backend = zpi.sandbox.Backend.parse(value) orelse return error.InvalidSandboxBackend;
+            continue;
+        }
+        if (!positional_only and (std.mem.eql(u8, arg, "--shell") or std.mem.startsWith(u8, arg, "--shell="))) {
+            const prefix = "--shell=";
+            const value = if (std.mem.eql(u8, arg, "--shell")) try takeValue(args, &i) else arg[prefix.len..];
+            result.shell = @import("platform").shell.Preference.parse(value) orelse return error.InvalidShell;
             continue;
         }
         if (!positional_only and (std.mem.eql(u8, arg, "--env-isolation") or std.mem.startsWith(u8, arg, "--env-isolation="))) {

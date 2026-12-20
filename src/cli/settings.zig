@@ -50,6 +50,7 @@ pub const Settings = struct {
     sandbox_mode: ?zpi.sandbox.Mode = null,
     sandbox_network: ?zpi.sandbox.Network = null,
     sandbox_required: bool = false,
+    shell: ?@import("platform").shell.Preference = null,
     sandbox_extra_read_paths: []const []const u8 = &.{},
     sandbox_extra_write_paths: []const []const u8 = &.{},
     image_paste_max_bytes: usize = 2 * 1024 * 1024,
@@ -162,8 +163,8 @@ fn readSettings(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) !Se
 
 fn resolveSettingPath(a: std.mem.Allocator, base: []const u8, env: *const std.process.Environ.Map, value: []const u8) ![]const u8 {
     if (!std.unicode.utf8ValidateSlice(value) or std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidSettings;
-    if (std.mem.startsWith(u8, value, "~/")) {
-        return std.fs.path.resolveAlloc(a, &.{ env.get("HOME") orelse return error.MissingHome, value[2..] });
+    if (std.mem.startsWith(u8, value, "~/") or std.mem.startsWith(u8, value, "~\\")) {
+        return std.fs.path.resolveAlloc(a, &.{ @import("platform").env.homeDir(env) orelse return error.MissingHome, value[2..] });
     }
     return std.fs.path.resolveAlloc(a, &.{ base, value });
 }
@@ -172,8 +173,8 @@ pub fn settingsFilePath(allocator: std.mem.Allocator, launch_cwd: []const u8, en
     if (env.get("PI_CODING_AGENT_DIR")) |agent_dir| {
         if (agent_dir.len > 0) {
             if (std.mem.indexOfScalar(u8, agent_dir, 0) != null or !std.unicode.utf8ValidateSlice(agent_dir)) return error.InvalidAgentDirectory;
-            if (std.mem.eql(u8, agent_dir, "~") or std.mem.startsWith(u8, agent_dir, "~/")) {
-                const home = env.get("HOME") orelse return error.MissingHome;
+            if (std.mem.eql(u8, agent_dir, "~") or std.mem.startsWith(u8, agent_dir, "~/") or std.mem.startsWith(u8, agent_dir, "~\\")) {
+                const home = @import("platform").env.homeDir(env) orelse return error.MissingHome;
                 const expanded = if (agent_dir.len == 1) try allocator.dupe(u8, home) else try std.fs.path.join(allocator, &.{ home, agent_dir[2..] });
                 const resolved = try std.fs.path.resolveAlloc(allocator, &.{ launch_cwd, expanded });
                 return try std.fs.path.join(allocator, &.{ resolved, "settings.json" });
@@ -182,7 +183,7 @@ pub fn settingsFilePath(allocator: std.mem.Allocator, launch_cwd: []const u8, en
             return try std.fs.path.join(allocator, &.{ resolved, "settings.json" });
         }
     }
-    const home = env.get("HOME") orelse return null;
+    const home = @import("platform").env.homeDir(env) orelse return null;
     return try std.fs.path.join(allocator, &.{ home, ".zpi", "agent", "settings.json" });
 }
 
@@ -225,6 +226,10 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
     if (obj.get("sandboxRequired")) |v| {
         if (v != .bool) return error.InvalidSettings;
         out.sandbox_required = v.bool;
+    }
+    if (obj.get("shell")) |v| {
+        if (v != .string) return error.InvalidSettings;
+        out.shell = @import("platform").shell.Preference.parse(v.string) orelse return error.InvalidSettings;
     }
     if (obj.get("sandboxExtraReadPaths")) |v| {
         if (v != .array or v.array.items.len > 32) return error.InvalidSettings;

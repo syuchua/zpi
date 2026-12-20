@@ -2,6 +2,7 @@
 //! not a sandbox. Calls are serialized by the agent; no hidden approval UI.
 const std = @import("std");
 const child_process = @import("platform").process;
+const platform_env = @import("platform").env;
 const agent = @import("agent");
 const replacements = @import("replacements");
 const search = @import("search");
@@ -29,7 +30,7 @@ pub const UnsandboxedBashCallback = *const fn (
 ) anyerror!bool;
 
 pub const Options = struct {
-    temp_dir: []const u8 = "/tmp",
+    temp_dir: []const u8 = "",
     allow_loopback_web_fetch: bool = false,
     web_search_config: web_search.Config = .{},
     io: ?std.Io = null,
@@ -65,7 +66,7 @@ pub const ToolSet = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const owned_temp = try a.dupe(u8, if (opts.temp_dir.len > 0) opts.temp_dir else "/tmp");
+        const owned_temp = try a.dupe(u8, if (opts.temp_dir.len > 0) opts.temp_dir else platform_env.defaultTempDir());
         const runtime_ctx: *RuntimeContext = try a.create(RuntimeContext);
         runtime_ctx.* = .{ .temp_dir = owned_temp, .sandbox = opts.sandbox };
 
@@ -601,7 +602,7 @@ fn optionalBool(args: std.json.Value, key: []const u8, default: bool) !bool {
 
 fn bash(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
     const rt: ?*RuntimeContext = if (context) |ptr| @ptrCast(@alignCast(ptr)) else null;
-    const temp_dir = if (rt) |r| r.temp_dir else "/tmp";
+    const temp_dir = if (rt) |r| r.temp_dir else platform_env.defaultTempDir();
     var sb = if (rt) |r| r.sandbox else sandbox_mod.Config{};
     try validate(args, &.{ "command", "timeout", "unsandboxed" });
     const command = try string(args, "command");
@@ -717,6 +718,11 @@ const BashAccumulator = struct {
                     continue;
                 },
                 else => return err,
+            };
+            @import("platform").filesystem.restrictPrivate(file) catch |err| {
+                file.close(self.io);
+                std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
+                return err;
             };
             self.spill_file = file;
             self.spill_path = path;

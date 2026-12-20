@@ -9,6 +9,19 @@ const oauth = @import("oauth");
 const settings_mod = @import("settings");
 const tool_selection = @import("tool_selection");
 const system_prompt = @import("cli/system_prompt.zig");
+
+fn activeDefaultPrompt() []const u8 {
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        if (@import("platform").shell.Shell.native()) |sh| {
+            return switch (sh) {
+                .pwsh7 => system_prompt.default_prompt ++ " Host OS: Windows; the `bash` tool executes commands in PowerShell 7 (pwsh.exe).",
+                .git_bash => system_prompt.default_prompt ++ " Host OS: Windows; the `bash` tool executes commands in Git Bash (bash.exe).",
+                .posix => system_prompt.default_prompt,
+            };
+        } else |_| {}
+    }
+    return system_prompt.default_prompt;
+}
 const recent_session = @import("cli/recent_session.zig");
 const skills = @import("skills");
 const prompt_templates = @import("prompt_templates");
@@ -400,7 +413,7 @@ pub const Harness = struct {
         const a = self.arena.allocator();
         if (options.plugin_paths.len > 0 and (options.extensions.len > 0 or options.native_plugins.len > 0)) return error.PluginModeConflict;
         if (options.plugin_paths.len > 0 and options.unattended) return error.PluginUnsupportedMode;
-        const all_manifests = try plugin_manifest.loadAllWithHome(a, io, options.host_cwd, environ.get("HOME"), options.plugin_paths);
+        const all_manifests = try plugin_manifest.loadAllWithHome(a, io, options.host_cwd, @import("platform").env.homeDir(environ), options.plugin_paths);
         var worker_manifests: std.ArrayList(plugin_manifest.Manifest) = .empty;
         for (all_manifests) |m| {
             if (m.kind == .worker) try worker_manifests.append(a, m);
@@ -484,7 +497,7 @@ pub const Harness = struct {
         };
 
         const host_cwd = try a.dupe(u8, options.host_cwd);
-        const home = if (environ.get("HOME")) |h| try a.dupe(u8, h) else null;
+        const home = if (@import("platform").env.homeDir(environ)) |h| try a.dupe(u8, h) else null;
         self.host_cwd = host_cwd;
         self.home = home;
         self.session_dir_override = if (options.session_dir) |p| try a.dupe(u8, p) else null;
@@ -724,7 +737,7 @@ pub const Harness = struct {
         });
 
         self.tool_set = try zpi.tools.ToolSet.initWithOptions(gpa, .{
-            .temp_dir = environ.get("TMPDIR") orelse "/tmp",
+            .temp_dir = @import("platform").env.tempDir(environ),
             .allow_loopback_web_fetch = options.allow_loopback_web_fetch,
             .web_search_config = zpi.web_search.Config.fromEnv(environ, options.allow_loopback_web_fetch),
             .io = io,
@@ -791,7 +804,7 @@ pub const Harness = struct {
         const previous = try self.store.projectedPathFrom(gpa, options.branch orelse self.store.active_leaf);
         defer gpa.free(previous);
         const instructions_update: ?[]const u8 = if (replacement != null or additions.len > 0) blk: {
-            var base: []const u8 = system_prompt.default_prompt;
+            var base: []const u8 = activeDefaultPrompt();
             var prior: std.ArrayList([]const u8) = .empty;
             defer prior.deinit(a);
             for (previous) |entry| {
@@ -804,7 +817,7 @@ pub const Harness = struct {
                 };
             }
             if (prior.items.len > 0) base = try std.mem.join(a, "\n", prior.items);
-            if (replacement) |text| base = if (text.len == 0) system_prompt.default_prompt else text;
+            if (replacement) |text| base = if (text.len == 0) activeDefaultPrompt() else text;
             break :blk try system_prompt.compose(a, base, additions);
         } else null;
 
@@ -1121,7 +1134,7 @@ pub const Harness = struct {
         try loadStoredMessages(&self.runtime, previous);
         if (options.branch) |id| try self.store.branch(id);
         if (self.runtime.messages.items.len == 0) {
-            try self.runtime.append(.{ .role = .system, .content = &.{.{ .text = system_prompt.default_prompt }} });
+            try self.runtime.append(.{ .role = .system, .content = &.{.{ .text = activeDefaultPrompt() }} });
             _ = try self.store.appendMessage(self.runtime.messages.items[0]);
         }
 
@@ -1923,7 +1936,7 @@ pub const Harness = struct {
             if (entry.message.role != .system) continue;
             try staged.append(entry.message);
         }
-        if (staged.messages.items.len == 0) try staged.append(.{ .role = .system, .content = &.{.{ .text = system_prompt.default_prompt }} });
+        if (staged.messages.items.len == 0) try staged.append(.{ .role = .system, .content = &.{.{ .text = activeDefaultPrompt() }} });
         for (staged.messages.items) |message| _ = try next.appendMessage(message);
         try self.attachSkills(&staged);
         self.runtime.deinit();
@@ -2024,7 +2037,7 @@ pub const Harness = struct {
 
         try loadStoredMessages(&staged, projected);
         if (staged.messages.items.len == 0) {
-            try staged.append(.{ .role = .system, .content = &.{.{ .text = system_prompt.default_prompt }} });
+            try staged.append(.{ .role = .system, .content = &.{.{ .text = activeDefaultPrompt() }} });
             _ = try next_store.appendMessage(staged.messages.items[0]);
         }
         try self.attachSkills(&staged);
@@ -3217,8 +3230,8 @@ pub const Harness = struct {
         const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
         if (trimmed.len == 0) return error.InvalidPath;
         const expanded = blk: {
-            if (std.mem.eql(u8, trimmed, "~") or std.mem.startsWith(u8, trimmed, "~/")) {
-                const home = self.environ.get("HOME") orelse return error.MissingHome;
+            if (std.mem.eql(u8, trimmed, "~") or std.mem.startsWith(u8, trimmed, "~/") or std.mem.startsWith(u8, trimmed, "~\\")) {
+                const home = @import("platform").env.homeDir(self.environ) orelse return error.MissingHome;
                 if (trimmed.len == 1) break :blk try a.dupe(u8, home);
                 break :blk try std.fs.path.join(a, &.{ home, trimmed[2..] });
             }
@@ -3928,7 +3941,7 @@ pub const Harness = struct {
                 else => return error.UnsupportedSystemPrompt,
             };
         }
-        const base = if (active.items.len == 0) system_prompt.default_prompt else try std.mem.join(a, "\n", active.items);
+        const base = if (active.items.len == 0) activeDefaultPrompt() else try std.mem.join(a, "\n", active.items);
         const composed = try system_prompt.compose(a, base, additions);
         try runtime.append(.{ .role = .system, .content = &.{.{ .text = composed }}, .system_prompt_replace = true });
     }
