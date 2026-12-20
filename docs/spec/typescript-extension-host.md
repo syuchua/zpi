@@ -1,6 +1,6 @@
 # TypeScript Extension Host Compatibility
 
-Status: experimental opt-in Node child host integrated into Zpi's CLI/agent loop for the enumerated subset below. The existing `scripts/probe-ts-extensions.mjs` remains a stub-only feasibility probe. `scripts/ts-host.mjs` uses the actual loader, `ExtensionRunner`, SDK tool validator and an unmodified upstream extension in executable fixtures. Current test evidence uses installed `@earendil-works/pi-coding-agent` **1.5.2** and **1.6.0**, Node 24.22.1, and the matching installed `pi-ai` and TypeBox dependency graph. The pinned pi source is a post-release snapshot at `c815ddaa3736bd0b009ce6a997ee5003f8a3a532`; same-version package identity does not establish exact source equivalence. The runtime probes the installed SDK for the extension APIs it uses rather than checking a version allowlist. It still rejects `pi-ai` version drift.
+Status: experimental opt-in Node child host integrated into Zpi's CLI/agent loop for the enumerated subset below. The existing `tests/fixtures/probe-ts-extensions.mjs` remains a stub-only feasibility probe. `runtime/js/ts-host.mjs` uses the actual loader, `ExtensionRunner`, SDK tool validator and an unmodified upstream extension in executable fixtures. Current test evidence uses installed `@earendil-works/pi-coding-agent` **1.5.2** and **1.6.0**, Node 24.22.1, and the matching installed `pi-ai` and TypeBox dependency graph. The pinned pi source is a post-release snapshot at `c815ddaa3736bd0b009ce6a997ee5003f8a3a532`; same-version package identity does not establish exact source equivalence. The runtime probes the installed SDK for the extension APIs it uses rather than checking a version allowlist. It still rejects `pi-ai` version drift.
 
 ## Runtime Boundary
 
@@ -25,12 +25,12 @@ Use explicitly selected trusted extensions and a user-installed SDK:
 Run offline fixtures with the user-installed SDK path, without credentials or network:
 
 ```sh
-python3 scripts/test-ts-host.py /absolute/path/to/@earendil-works/pi-coding-agent
+python3 tests/integration/test-ts-host.py /absolute/path/to/@earendil-works/pi-coding-agent
 ZPI_PI_SDK=/absolute/path/to/@earendil-works/pi-coding-agent zig build test
-ZPI_PI_SDK=/absolute/path/to/@earendil-works/pi-coding-agent python3 scripts/test-cli.py
+ZPI_PI_SDK=/absolute/path/to/@earendil-works/pi-coding-agent python3 tests/integration/test-cli.py
 ```
 
-The test loads upstream `hello.ts` and `input-transform.ts` unchanged, plus `scripts/fixtures/ts-extension.ts`. It asserts real pi SDK imports, TypeBox schema registration/validation, input transform/handled/source routing, tool execution, tool-call block/mutation/throw semantics, error surfacing, progress output, `ctx.signal` identity and cancellation, busy rejection, recovery after cancellation, session shutdown, version metadata, and stdout purity. The Zig bridge fixture checks response ownership across requests, tool validation rejection, shutdown and timeout cleanup. The CLI fixture drives the real upstream `hello` tool plus input transformation, checks that a blocked write produces no file, verifies mutated write arguments, and checks persisted extension result details. These establish a bounded real-host subset, not full extension compatibility.
+The test loads upstream `hello.ts` and `input-transform.ts` unchanged, plus `tests/fixtures/ts-extension.ts`. It asserts real pi SDK imports, TypeBox schema registration/validation, input transform/handled/source routing, tool execution, tool-call block/mutation/throw semantics, error surfacing, progress output, `ctx.signal` identity and cancellation, busy rejection, recovery after cancellation, session shutdown, version metadata, and stdout purity. The Zig bridge fixture checks response ownership across requests, tool validation rejection, shutdown and timeout cleanup. The CLI fixture drives the real upstream `hello` tool plus input transformation, checks that a blocked write produces no file, verifies mutated write arguments, and checks persisted extension result details. These establish a bounded real-host subset, not full extension compatibility.
 
 ## Deferred Compatibility
 

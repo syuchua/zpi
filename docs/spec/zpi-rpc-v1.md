@@ -131,7 +131,7 @@ Cancels any active turn, wakes and denies any pending approval requests, waits f
 
 Queues a steering message for an active turn (injected between tool steps). Requires an active turn (`NotStreaming` when idle) and `rpc.control` authorization in secure mode.
 
-Request: `{"id":"s1","type":"steer","message":"Focus on src/rpc.zig only"}`
+Request: `{"id":"s1","type":"steer","message":"Focus on src/protocol/rpc.zig only"}`
 
 Response `data`: `{"pendingMessageCount": 1}`
 
@@ -241,11 +241,11 @@ All commands below require the server to be idle (`AgentBusy` otherwise):
 - Python black-box suite (v1.0 backward compatibility + v1.1 commands, images, steering, session tree, interactive approval roundtrip, and JSON Schema validation):
 
 ```sh
-python3 scripts/test-rpc.py /absolute/path/to/zpi
+python3 tests/integration/test-rpc.py /absolute/path/to/zpi
 ```
 
-- Reference Node/TypeScript client fixture (`scripts/test-rpc-client.mjs`):
+- Reference Node/TypeScript client fixture (`tests/integration/test-rpc-client.mjs`):
 
 ```sh
-node scripts/test-rpc-client.mjs /absolute/path/to/zpi
+node tests/integration/test-rpc-client.mjs /absolute/path/to/zpi
 ```

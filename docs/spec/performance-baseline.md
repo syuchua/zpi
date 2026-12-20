@@ -9,7 +9,7 @@ For an interactive coding agent, restoring a long conversation is a first-class 
 The primary Zpi workload is therefore the native session restore benchmark, not the version benchmark:
 
 ```sh
-python3 scripts/bench-product.py /path/to/zpi \
+python3 benchmarks/bench-product.py /path/to/zpi \
   --restore-only --tui-mode fullscreen \
   --samples 20 --messages 8192 --message-padding 128 \
   --environment 'OS, CPU, build mode, binary hash'
@@ -23,10 +23,10 @@ The cross-tool RPC benchmark generates the same logical history for each CLI and
 
 | Track | Zpi | pi | rpi | Purpose |
 | --- | --- | --- | --- | --- |
-| Startup | `scripts/bench-startup.py` | native `pi --version` | `rpi --version` from the release binary | Process creation and version command |
-| Session restore | `scripts/bench-rpc.py` with Zpi JSONL | Native pi v3 JSONL | Native rpi v4 JSONL | Process launch through the `get_state` response |
-| Stream and tool response | `scripts/bench-rpc.py` | Same loopback SSE fixture | Same loopback SSE fixture | First and last text, tool result, turn settlement |
-| TUI restore | `scripts/bench-product.py --restore-only` | — | — | Restore latency, PTY output and peak RSS |
+| Startup | `benchmarks/bench-startup.py` | native `pi --version` | `rpi --version` from the release binary | Process creation and version command |
+| Session restore | `benchmarks/bench-rpc.py` with Zpi JSONL | Native pi v3 JSONL | Native rpi v4 JSONL | Process launch through the `get_state` response |
+| Stream and tool response | `benchmarks/bench-rpc.py` | Same loopback SSE fixture | Same loopback SSE fixture | First and last text, tool result, turn settlement |
+| TUI restore | `benchmarks/bench-product.py --restore-only` | — | — | Restore latency, PTY output and peak RSS |
 
 ## Cross-tool RPC benchmark
 
@@ -35,7 +35,7 @@ The history fixture uses linked text-only user messages. The runner starts a fre
 The streaming fixture sends 64 KiB in 64 SSE text chunks over loopback. The read fixture enables only `read` and checks that the agent returns the contents of the same 4,097-byte local file before issuing its follow-up model request. Turn timings start after RPC readiness. The tool response interval uses the client's observed `tool_execution_start` and `tool_execution_end` events, including each CLI’s event delivery overhead. The runner also timestamps the loopback provider’s request and response boundaries.
 
 ```sh
-python3 scripts/bench-rpc.py \
+python3 benchmarks/bench-rpc.py \
   --zpi /path/to/zpi --pi /path/to/pi --rpi /path/to/rpi \
   --messages 128 8192 --warmup 3 --samples 20 > rpc-benchmark.json
 ```
@@ -74,14 +74,14 @@ This is a secondary CLI/import/resume track. It complements, but does not replac
 The earlier baseline measures fresh-process `--version`, pi v3 text-session import, and one resumed request against a loopback HTTP/SSE fixture. Reproduction and the historical raw samples remain in the sections below. These results use different binaries and workloads from the TUI baseline; do not compare their values directly.
 
 ```sh
-python3 scripts/bench-cli.py /absolute/path/to/zpi \
+python3 benchmarks/bench-cli.py /absolute/path/to/zpi \
   --samples 20 --environment 'Describe OS, CPU, build mode and execution method'
 ```
 
 For the startup comparison:
 
 ```sh
-python3 scripts/bench-startup.py \
+python3 benchmarks/bench-startup.py \
   --zpi ./zig-out/bin/zpi --pi "$(command -v pi)" \
   --rpi /absolute/path/to/rpi --samples 20
 ```
@@ -119,7 +119,7 @@ gh release download v0.1.0 -R syuchua/zpi -D "$scratch" \
   -p 'zpi-0.1.0-macos-arm64.tar.gz' -p 'zpi-0.1.0-macos-arm64.tar.gz.sha256'
 (cd "$scratch" && shasum -a 256 -c zpi-0.1.0-macos-arm64.tar.gz.sha256 && \
   tar -xzf zpi-0.1.0-macos-arm64.tar.gz)
-python3 scripts/bench-product.py \
+python3 benchmarks/bench-product.py \
   "$scratch/zpi-0.1.0-macos-arm64/bin/zpi" --samples 20 --messages 8192 \
   --message-padding 128 \
   --environment 'Describe hardware, OS, build mode and execution method' > product-baseline.json
@@ -145,7 +145,7 @@ Environment: Apple M4, macOS 27.2.1 / Darwin 27.2.0, arm64, Python 3.9.6, 20 sam
 Reproduce the same track with:
 
 ```sh
-python3 scripts/bench-startup.py \
+python3 benchmarks/bench-startup.py \
   --zpi /path/to/zpi \
   --pi "$(command -v pi)" \
   --rpi /path/to/rpi \

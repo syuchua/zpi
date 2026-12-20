@@ -56,6 +56,19 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
+          <h2>v0.5.10 — Windows x64 Preview &amp; Modular Runtime</h2>
+          <span class="release-badge">Upcoming</span>
+        </div>
+        <ul>
+          <li>Added a native Windows x64 preview with a PowerShell installer, verified ZIP archives, running-executable updates, PowerShell 7 / Git Bash selection, Job Object cleanup, private-file DACLs, session locks, VT/UTF-8 terminal support, and native C/Zig DLL loading.</li>
+          <li>Windows compatibility mode runs with the launching account's permissions and warns that OS sandbox confinement is unavailable. Required sandbox configurations fail closed. Interactive terminal, clipboard image paste, and clean-profile install/update checks remain pending.</li>
+          <li>Fixed truncated UTF-8 rendering and JSON number-string handling in <code>web_fetch</code>. Split CLI, runtime, TUI, and WASM modules, reorganized tests and JavaScript hosts, and repaired stale extension fixture paths.</li>
+          <li>Native CI passed on macOS x64/arm64, Linux x64/arm64, and Windows x64. See the <a href="https://github.com/syuchua/zpi/blob/main/docs/releases/v0.5.10.md">release preparation notes</a> for coverage and limits.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
           <h2>v0.5.9 — Pure-Zig MCP OAuth 2.1 &amp; Edge Runtime Fixes</h2>
           <span class="release-badge">Latest</span>
         </div>

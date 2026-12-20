@@ -2,7 +2,7 @@
 
 Use an existing source tree to build Zpi with Zig **0.17.0**, or install an archive built for your OS, CPU architecture and C library. The build script can produce local development archives.
 
-For release tags, CI first completes the four-platform native test matrix, then creates or verifies the tagged GitHub Release. Each of the six archive matrix jobs independently builds, smoke-tests, checksum-verifies and uploads its archive and `.sha256` file. A failed platform can be rerun from its job without rebuilding or removing the other platforms' assets. `workflow_dispatch` with `refresh_release` reruns all six archive jobs against an existing version tag; uploads use `--clobber` only for identically named assets, and the annotated tag is not moved.
+For release tags, CI first completes native checks on macOS x64/arm64, Linux x64/arm64, and Windows x64, then creates or verifies the tagged GitHub Release. Six macOS/Linux archive jobs, a Windows x64 ZIP job, and a WASM job build and upload their artifacts and checksums. The macOS/Linux jobs run offline smoke checks against unpacked archives. The Windows job checks the staged executable version before packaging. A failed platform can be rerun without removing other assets. `workflow_dispatch` with `refresh_release` rebuilds assets only when the tagged runtime sources match the selected default-branch revision. Uploads replace identically named assets and leave the version tag unchanged.
 
 Install `rg` and `fd` (or `fdfind`) separately if you use the corresponding search tools. To run existing pi TypeScript extensions, provide Node and your own pi SDK (**1.5.2** or **1.6.0**) installation. The default installation includes the Zpi extension host scripts and native ABI headers. [TypeScript extension setup](spec/typescript-extension-host.md)
 
@@ -31,6 +31,24 @@ Add `~/.local/bin` to `PATH` when needed:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+## Install on Windows x64 preview
+
+The Windows preview provides `zpi-VERSION-windows-x64.zip` and a matching `.sha256` file. Run the installer from PowerShell.
+
+```powershell
+irm https://zpi.yuchu.me/install.ps1 | iex
+zpi doctor
+zpi --shell pwsh
+```
+
+The installer verifies the archive checksum, stores the runtime under `%LOCALAPPDATA%\Programs\zpi\opt\zpi`, copies the executable to `%LOCALAPPDATA%\Programs\zpi\bin`, and adds that directory to the user `PATH`. Restart existing terminals if they do not see the updated path. Set `ZPI_VERSION` to select a published version or `ZPI_INSTALL_ROOT` to choose a different installation root.
+
+Install PowerShell 7 (`pwsh.exe`) or Git for Windows separately for agent shell commands. `--shell auto` prefers PowerShell 7 and then Git Bash. `--shell pwsh` and `--shell git-bash` select one explicitly. Windows PowerShell 5.1 can launch the installer, while agent shell execution requires PowerShell 7 or Git Bash. CMD and the WSL Bash launcher are excluded as agent shells. Windows ARM64 archives are not provided.
+
+Windows has no OS sandbox backend. Compatibility mode warns and runs with the launching account's permissions. `--require-sandbox` and explicit enabled sandbox configurations fail closed. Job Objects provide child process cleanup without filesystem or network isolation. The interactive terminal, clipboard image paste, and clean-profile installation/update flows remain preview features requiring manual verification. See [Windows support](spec/windows-and-web.md).
+
+`zpi update` downloads a verified ZIP and replaces the executable using a rename swap. To uninstall, remove the installation directory and its user `PATH` entry. Configuration and sessions remain separate under the user's `.zpi` directory.
+
 ## Install with Homebrew
 
 ```sh
@@ -49,7 +67,7 @@ docker run --rm -it -e ANTHROPIC_API_KEY -v "$PWD:/workspace" ghcr.io/syuchua/zp
 
 ## Install a release archive
 
-GitHub release archives cover Linux x64 and arm64 with separate glibc and musl builds, plus macOS x64 and arm64. Each versioned `.tar.gz` has a matching `.sha256` file and extracts to a version/platform-named directory containing `bin/`, `include/` and `share/`. Linux glibc archives target glibc 2.17 and run offline CLI smoke tests in manylinux2014 containers. The search-tool scenarios run in the standard Linux CI matrix, which installs `rg` and `fd`. Musl archives are tested on Alpine 3.24. The macOS x64 binary declares a Catalina 10.15 deployment target; Apple Silicon declares a Big Sur 11.0 target. CI checks these load-command minimums and runs the binaries on current macOS runners, not on macOS 10.15/11 systems. All binaries target baseline CPU features. Verify the checksum before extraction.
+GitHub release archives cover Linux x64 and arm64 with separate glibc and musl builds, plus macOS x64 and arm64. Each versioned `.tar.gz` has a matching `.sha256` file and extracts to a version/platform-named directory containing `bin/`, `include/` and `share/`. The Windows x64 preview uses a ZIP with the same runtime directories. Linux glibc archives target glibc 2.17 and run offline CLI smoke tests in manylinux2014 containers. The search-tool scenarios run in the standard Linux CI matrix, which installs `rg` and `fd`. Musl archives are tested on Alpine 3.24. The macOS x64 binary declares a Catalina 10.15 deployment target and Apple Silicon declares a Big Sur 11.0 target. CI checks these load-command minimums and runs the binaries on current macOS runners. Execution on macOS 10.15/11 systems remains unverified. macOS/Linux release builds target baseline CPU features. Verify the checksum before extraction.
 
 You can also build a local archive for the machine running Zig. Choose a filename that identifies its OS, architecture and, on Linux, libc. The script requires Python 3 and a filesystem that supports hard links. It runs the core offline CLI suite from the unpacked archive before creating the output files.
 

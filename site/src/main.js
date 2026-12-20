@@ -2,6 +2,7 @@
 const installPresets = {
   curl: "curl -fsSL https://zpi.yuchu.me/install.sh | bash",
   brew: "brew install syuchua/tap/zpi",
+  windows: "irm https://zpi.yuchu.me/install.ps1 | iex",
   docker: "docker run --rm -it -e ANTHROPIC_API_KEY -v \"$PWD:/workspace\" ghcr.io/syuchua/zpi:latest",
   update: "zpi update",
 };

@@ -8,6 +8,8 @@ Default `compatibility` mode automatically enables OS write confinement (`worksp
 
 To **require** OS sandboxing and fail closed without enabling the full `secure` policy layer, pass `--require-sandbox` or set `"sandboxRequired": true` in `~/.zpi/agent/settings.json`. To opt out of default sandboxing, pass `--sandbox off` or set `"sandboxMode": "off"`.
 
+The Windows x64 preview has no OS sandbox backend. Compatibility mode warns and runs with the launching account's permissions. Required or explicit enabled sandbox configurations fail closed. Windows Job Objects provide child process cleanup without restricting filesystem or network access. Owner-only DACLs protect private files, and byte-range locks protect active session writers. These controls do not confine tool execution. See [Windows support limits](spec/windows-and-web.md).
+
 Enabling `--security secure` turns on capability policy checks, requires `--audit-log`, enforces strict OS confinement (`--sandbox workspace-write`, `--sandbox-network off`, host `/tmp` blocked, `--env-isolation strict`), and enforces canonical-path checks on built-in file tools.
 
 ```sh

@@ -1,12 +1,12 @@
 # Native Windows and browser hosts
 
-Updated for Zpi 0.6.0, 2026-12-20. Native Windows x64 (`zpi.exe`) is now implemented and runtime-verified on Windows 11 (x64) alongside macOS and Linux.
+Updated for the Zpi v0.5.10 preview, 2026-12-20. Native Windows x64 (`zpi.exe`) is implemented. [CI at `b4be48e`](https://github.com/syuchua/zpi/actions/runs/50594184977) passed native Windows platform/core probes, C/Zig DLL fixtures, and CLI version/help/doctor checks. Interactive Windows Terminal, VS Code, Mintty, and clean-profile install/update checks remain pending.
 
 ## Decision
 
 Build a native `zpi.exe` for Windows 11 x64. Prioritize Windows Terminal and the VS Code integrated terminal with PowerShell **7** (`pwsh.exe`). Git Bash from Git for Windows is the second shell. Test Mintty separately because its pipes and console detection differ from ConPTY. ARM64 can follow the x64 preview. Exclude Windows PowerShell 5.1 (`powershell.exe`) and CMD as agent shells. WSL, Node.js and a WASM runtime are unnecessary for the native CLI. Existing optional Node-based extensions retain their own runtime requirements.
 
-Keep the native agent and the browser host separate at the I/O boundary. Both can reuse Zig codecs, SSE framing, context search, masking and compaction. The native CLI still drives the agent through `harness.zig` and `agent.zig`. The browser runs the explicit `CoreSession` state machine in `wasm_core.zig`. Its snapshots and the native session JSONL log have different schemas and semantics. Do not start a third agent loop for Windows or promise seamless session interchange.
+Keep the native agent and the browser host separate at the I/O boundary. Both can reuse Zig codecs, SSE framing, context search, masking and compaction. The native CLI drives the agent through `src/runtime/harness.zig` and `src/core/agent.zig`. The browser runs the explicit `CoreSession` state machine in `src/wasm/wasm_core.zig`. Its snapshots and the native session JSONL log have different schemas and semantics. Keep the existing native agent loop on Windows and document the separate session formats.
 
 ## Initial cross-compilation results
 
@@ -28,17 +28,17 @@ Isolated compile-only probes in a temporary build graph gave the following resul
 | Tools, background tasks, MCP, plugins, clipboard | Process groups, pipe waiting, PID versus handle assumptions |
 | TUI | Terminal attributes, size ioctl and input polling |
 
-## Implementation status (`v0.6.0`)
+## Implementation status (`v0.5.10` preview)
 
 The [platform module](../../src/platform/root.zig) owns interrupt and console handlers, timed terminal reads, Win32 Job Object process trees and non-blocking pipes, PowerShell 7 / Git Bash shell discovery, owner-only DACL file security, Windows environment resolution (`USERPROFILE`/`TEMP`/`TMP`), and AFD + `iphlpapi.GetExtendedTcpTable` connected-peer verification. The WASM build retains zero platform imports.
 
-| Area | Implemented & Verified on Windows 11 x64 | Notes |
+| Area | Implementation | Verification and limits |
 | --- | --- | --- |
 | Console & TUI | VT output (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`), UTF-8 code pages (`65001`), raw VT input, non-key resize record draining, full restore on exit, `WT_SESSION`/`vscode` 24-bit truecolor, Win32 `CF_UNICODETEXT` clipboard, PowerShell STA PNG clipboard paste | Ready for live Windows Terminal & VS Code interactive visual check |
 | Shell & Process Trees | Auto-discovery for PowerShell 7 (`pwsh.exe`) and Git Bash (`bash.exe`, excluding WSL `System32\bash.exe`), `--shell auto\|pwsh\|git-bash`, UTF-16LE `-EncodedCommand` with UTF-8/stderr/exit-code fidelity, Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `PeekNamedPipe` non-blocking I/O | Legacy PowerShell 5.1 and CMD remain excluded as agent shells |
 | Storage & Security | Win32 owner-only protected DACL (`SetSecurityInfo`/`GetSecurityInfo` via `ReOpenFile`), sentinel byte-range exclusive writer locks (`LockFileEx`), symlink/reparse-point `SymLinkLoop` rejection, Windows path & drive-root guards | OS kernel sandboxing (AppContainer) is deferred; Zpi explicitly warns and runs unconfined while keeping path checks and approval gates active |
-| Network, MCP & Plugins | `connectedPeer` via `IOCTL_AFD_GET_ADDRESS` + `GetExtendedTcpTable` (IPv4/IPv6), `web_fetch` SSRF guard, `zpi mcp serve --http --oauth` (OAuth 2.1 + PKCE + DCR + chunked body), native `.dll` plugins (`LoadLibraryW`/`GetProcAddress`/`FreeLibrary`) | Verified with both C and Zig `.dll` fixtures |
-| Distribution & CI | `windows-latest` CI test suite, `windows-x64` `.zip` + `.sha256` release job, `install.ps1`, and Windows `zpi update` (`.zip` + running `.exe` rename swap) | Stripped `ReleaseSafe` `zpi.exe` is ~5.3 MB (~2.2 MB zipped) |
+| Network, MCP & Plugins | `connectedPeer` via `IOCTL_AFD_GET_ADDRESS` + `GetExtendedTcpTable` (IPv4/IPv6), `web_fetch` SSRF guard, `zpi mcp serve --http --oauth` (OAuth 2.1 + PKCE + DCR + chunked body), native `.dll` plugins (`LoadLibraryW`/`GetProcAddress`/`FreeLibrary`) | Native DLL loading is verified with C and Zig fixtures. Automated MCP HTTP tests run in the Windows platform suite |
+| Distribution & CI | `windows-latest` CI test suite, `windows-x64` `.zip` + `.sha256` release job, `install.ps1`, and Windows `zpi update` (`.zip` + running `.exe` rename swap) | Archive publication runs on version tags. Clean-profile install/update/uninstall remains unverified |
 
 Reproduce the checks from the repository root with Zig 0.17.0. Use separate prefixes to avoid overwriting a host installation.
 
@@ -49,10 +49,10 @@ zig build platform-check -Dtarget=x86_64-windows-gnu -Ddebug
 zig build -Dtarget=x86_64-windows-gnu -Ddebug --prefix zig-out/windows
 zig build -Dtarget=x86_64-windows-gnu -Ddebug -Dtui=none --prefix zig-out/windows-headless
 zig build wasm
-node scripts/test-wasm-core.mjs
+node tests/unit/test-wasm-core.mjs
 ```
 
-The CI cross-build step checks the CLI and six test executables (platform, model, CoreSession, HTTP, OpenAI and TUI) without executing Windows code. On a Windows runner, start with `zig build test-platform -Ddebug`, `zpi.exe --version` and `zpi.exe --help`. Add runtime gates for each milestone below before distributing binaries.
+The Linux x64 CI job cross-compiles the CLI and 20 platform/core test executables for Windows. The native `windows-latest` job runs `zig build test-platform -Ddebug`, installs the probes, runs the C/Zig DLL runtime tests, and builds a stripped CLI before checking version, help, and doctor. The Windows job covers a subset of the full macOS/Linux suite. Manual terminal and clean-profile distribution checks remain part of preview validation.
 
 ## Platform contracts
 
@@ -69,7 +69,7 @@ Keep OS handles and policy decisions separate. Use Zig standard I/O where it sup
 
 ### Shell contract
 
-The launcher and the shell that executes tools are independent. Proposed settings are `"shell": "auto"` and an invocation override `--shell pwsh|git-bash`. On Windows, auto should prefer a verified PowerShell 7 executable and then Git for Windows Bash. Reject an unavailable explicit choice. Avoid resolving WSL's bash launcher as Git Bash. Never invoke legacy Windows PowerShell as a fallback. Preserve the existing POSIX default.
+The launcher and the shell that executes tools are independent. User settings accept `"shell": "auto"` and the CLI accepts `--shell auto|pwsh|git-bash`. On Windows, auto prefers PowerShell 7 and then Git for Windows Bash. Reject an unavailable explicit choice. Avoid resolving WSL's bash launcher as Git Bash. Never invoke legacy Windows PowerShell as a fallback. Preserve the existing POSIX default.
 
 Use a common command builder for foreground commands, background jobs and hooks. Keep explicit argv tools such as Git and MCP out of the shell. Keep the `bash` tool identifier compatible with existing histories and hook matchers. Tell the model which dialect is active and display that shell on tool cards. Interactive shells require a distinct launch path. For PowerShell 7, test `-NoLogo -NoProfile -NonInteractive -EncodedCommand` with UTF-16LE Base64. Authorize the original command before encoding. Validate resulting command-line length, stdin payload delivery, text output and exit semantics for both cmdlets and native programs. Avoid recording encoded commands as a substitute for redaction.
 

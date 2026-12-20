@@ -76,6 +76,7 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `defaultTools` | `string[]` | `null` | Tool selection patterns/deltas applied before CLI `--tools` / `--exclude-tools` (e.g. `["-subagent"]` or `["read", "grep", "find"]`). |
+| `shell` | `string` | `"auto"` | Windows agent shell selection. `"auto"` prefers PowerShell 7 and then Git Bash. `"pwsh"` and `"git-bash"` require that shell. Overridden by `--shell`. Windows PowerShell 5.1 and CMD are excluded as agent shells. |
 | `plugins` | `string[]` | `[]` | Up to 8 local plugin manifest/directory paths (`~/` and paths relative to `settings.json` are supported). Managed by `zpi plugin install\|add\|remove`; skipped per run with `--no-plugins`. |
 | `hooks` | `object` | `{}` | Local shell lifecycle hooks with optional arrays `preToolUse`, `postToolUse`, and `stop` (max 16 rules per event). Each rule accepts `{ "command": "...", "matcher": "*", "timeoutMs": 10000 }` (`timeoutMs`: `100`–`60000`). |
 

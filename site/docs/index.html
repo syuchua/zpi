@@ -69,7 +69,7 @@
       <article class="doc-article">
         <section id="install">
           <h2>Installation &amp; First Run</h2>
-          <p>Zpi ships as a single SHA-256 verified native binary for macOS (arm64/x64) and Linux (x64/arm64, glibc &amp; static musl) with zero Node.js or Python runtime dependencies.</p>
+          <p>Zpi provides a SHA-256 verified native executable for macOS (arm64/x64), Linux (x64/arm64, glibc &amp; musl), and a Windows x64 preview with zero Node.js runtime dependencies. Code Mode and optional extensions have their own runtime requirements.</p>
 <pre><code># Shell installer (auto-detects OS/arch &amp; verifies SHA-256)
 curl -fsSL https://zpi.yuchu.me/install.sh | bash
 
@@ -79,6 +79,11 @@ brew install syuchua/tap/zpi
 # Interactive setup wizard + environment diagnostics
 zpi init
 zpi doctor &amp;&amp; zpi</code></pre>
+          <p>The upcoming v0.5.10 Windows x64 preview adds a PowerShell installer. Use PowerShell 7 or Git Bash for agent shell commands.</p>
+<pre><code>irm https://zpi.yuchu.me/install.ps1 | iex
+zpi doctor
+zpi --shell pwsh</code></pre>
+          <p>Windows currently runs without OS sandbox confinement and warns in compatibility mode. Required sandbox configurations fail closed. Interactive terminal and clean-profile installation/update checks remain pending. Read the <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/windows-and-web.md">Windows support limits</a> before use.</p>
         </section>
 
         <section id="context-mode">
