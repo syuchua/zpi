@@ -63,6 +63,11 @@ pub fn hostPlatformKeys() []const []const u8 {
             .x86_64 => &.{"linux-x64"},
             else => &.{},
         },
+        .windows => switch (@import("builtin").cpu.arch) {
+            .x86_64 => &.{"windows-x64"},
+            .aarch64 => &.{"windows-arm64"},
+            else => &.{},
+        },
         else => &.{},
     };
 }
@@ -75,6 +80,8 @@ fn validPlatformKey(key: []const u8) bool {
         "macos-x64",
         "linux-x64",
         "linux-arm64",
+        "windows-x64",
+        "windows-arm64",
     };
     for (allowed) |item| {
         if (std.mem.eql(u8, key, item)) return true;

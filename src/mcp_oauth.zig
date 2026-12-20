@@ -639,8 +639,10 @@ pub const OAuthStore = struct {
         if (std.fs.path.dirname(path)) |dir| {
             std.Io.Dir.cwd().createDirPath(self.io, dir) catch {};
         }
-        const file = std.Io.Dir.cwd().createFile(self.io, path, .{ .truncate = true, .permissions = .fromMode(0o600) }) catch return;
+        const perms = @import("platform").filesystem.privatePermissions() catch return;
+        const file = std.Io.Dir.cwd().createFile(self.io, path, .{ .truncate = true, .permissions = perms }) catch return;
         defer file.close(self.io);
+        @import("platform").filesystem.restrictPrivate(file) catch {};
         file.writeStreamingAll(self.io, out.written()) catch {};
     }
 };

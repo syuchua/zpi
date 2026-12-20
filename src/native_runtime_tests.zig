@@ -6,11 +6,14 @@ const native_tools = @import("native_tools");
 const agent = @import("agent");
 
 fn openFixture() !runtime.Module {
-    const cwd = try std.process.currentPathAlloc(std.testing.io, std.testing.allocator);
-    defer std.testing.allocator.free(cwd);
-    const selected = std.process.Environ.getPosix(std.testing.environ, "ZPI_NATIVE_FIXTURE") orelse fixture.path;
-    const path = try std.fs.path.resolveAlloc(std.testing.allocator, &.{ cwd, selected });
-    defer std.testing.allocator.free(path);
+    const a = std.testing.allocator;
+    const cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    defer a.free(cwd);
+    var env_map = try std.testing.environ.createMap(a);
+    defer env_map.deinit();
+    const selected = env_map.get("ZPI_NATIVE_FIXTURE") orelse fixture.path;
+    const path = try std.fs.path.resolveAlloc(a, &.{ cwd, selected });
+    defer a.free(path);
     return runtime.Module.open(path);
 }
 

@@ -750,13 +750,13 @@ pub const HttpMcpServer = struct {
 
     pub fn requestStop(self: *HttpMcpServer) void {
         if (self.stop_flag.swap(true, .acq_rel)) return;
-        if (builtin.os.tag != .windows) {
-            // On macOS, shutdown() on a listening socket does not always wake accept();
-            // perform a brief self-connect to unblock accept() immediately.
-            const wake_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = self.port } };
-            if (wake_addr.connect(self.io, .{ .mode = .stream })) |s| {
-                s.close(self.io);
-            } else |_| {}
+        // Perform a brief loopback self-connect so accept() unblocks immediately
+        // on macOS and Windows.
+        const wake_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = self.port } };
+        if (wake_addr.connect(self.io, .{ .mode = .stream })) |s| {
+            s.close(self.io);
+        } else |_| {}
+        if (comptime builtin.os.tag != .windows) {
             _ = std.posix.system.shutdown(self.tcp_server.socket.handle, std.posix.SHUT.RDWR);
         }
     }
@@ -830,6 +830,7 @@ pub const HttpMcpServer = struct {
                 std.log.warn("zpi-mcp readHttpRequest failed: {s}", .{@errorName(err)});
             }
             switch (err) {
+                error.UnsupportedEncoding => sendHttpResponse(a, self.io, stream, 415, "application/json", "{\"error\":\"Unsupported encoding\"}", null, null),
                 error.RequestTooLarge => sendHttpResponse(a, self.io, stream, 413, "application/json", "{\"error\":\"Request too large\"}", null, null),
                 error.BadRequest => sendHttpResponse(a, self.io, stream, 400, "application/json", "{\"error\":\"Bad request\"}", null, null),
                 else => {},
@@ -1230,8 +1231,20 @@ fn handleSignal(_: std.posix.SIG) callconv(.c) void {
     }
 }
 
+fn handleWinCtrl(_: u32) callconv(.winapi) i32 {
+    if (global_http_server.load(.acquire)) |srv| {
+        srv.requestStop();
+    }
+    return 1;
+}
+
+extern "kernel32" fn SetConsoleCtrlHandler(*const fn (u32) callconv(.winapi) i32, i32) callconv(.winapi) i32;
+
 fn installSignalHandlers() void {
-    if (builtin.os.tag == .windows) return;
+    if (comptime builtin.os.tag == .windows) {
+        _ = SetConsoleCtrlHandler(handleWinCtrl, 1);
+        return;
+    }
     const act = std.posix.Sigaction{
         .handler = .{ .handler = handleSignal },
         .mask = std.posix.sigemptyset(),
@@ -1271,12 +1284,11 @@ pub fn run(
             try runStdio(&mcp);
         },
         .http => {
-            if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
             var default_oauth_path: ?[]u8 = null;
             defer if (default_oauth_path) |p| gpa.free(p);
             if (opts.oauth and opts.oauth_state_path == null) {
-                if (env.get("HOME")) |home| {
-                    default_oauth_path = try std.fmt.allocPrint(gpa, "{s}/.zpi/mcp-oauth.json", .{home});
+                if (@import("platform").env.homeDir(env)) |home| {
+                    default_oauth_path = try std.fs.path.join(gpa, &.{ home, ".zpi", "mcp-oauth.json" });
                     opts.oauth_state_path = default_oauth_path;
                 }
             }
@@ -1344,6 +1356,7 @@ const HttpRequest = struct {
     origin: ?[]const u8 = null,
     forwarded_proto: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
+    content_encoding: ?[]const u8 = null,
     authorization: ?[]const u8 = null,
     mcp_session_id: ?[]const u8 = null,
     body: []const u8 = "",
@@ -1362,8 +1375,15 @@ fn parseBindAddress(host: []const u8, port: u16) !std.Io.net.IpAddress {
     return std.Io.net.IpAddress.parseIp4(host, port);
 }
 
-fn readFromStream(stream: std.Io.net.Stream, buf: []u8) !usize {
-    if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
+fn readFromStream(io: std.Io, stream: std.Io.net.Stream, buf: []u8) !usize {
+    if (comptime builtin.os.tag == .windows) {
+        var r = stream.reader(io, &.{});
+        var vec = [_][]u8{buf};
+        return r.interface.vtable.readVec(&r.interface, &vec) catch |err| switch (err) {
+            error.EndOfStream => return 0,
+            else => return error.ConnectionReset,
+        };
+    }
     while (true) {
         const rc = std.posix.system.read(stream.socket.handle, buf.ptr, buf.len);
         if (rc >= 0) return @intCast(rc);
@@ -1379,7 +1399,7 @@ fn readHttpRequest(a: std.mem.Allocator, io: std.Io, stream: std.Io.net.Stream) 
     var header_end: ?usize = null;
 
     while (header_end == null) {
-        const n = try readFromStream(stream, &tmp);
+        const n = try readFromStream(io, stream, &tmp);
         if (n == 0) return error.ConnectionClosed;
         if (raw.items.len + n > max_http_header_bytes + max_http_body_bytes) return error.RequestTooLarge;
         try raw.appendSlice(a, tmp[0..n]);
@@ -1422,6 +1442,8 @@ fn readHttpRequest(a: std.mem.Allocator, io: std.Io, stream: std.Io.net.Stream) 
             req.forwarded_proto = val;
         } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
             req.content_type = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-encoding")) {
+            req.content_encoding = val;
         } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
             req.authorization = val;
         } else if (std.ascii.eqlIgnoreCase(name, "mcp-session-id")) {
@@ -1446,23 +1468,26 @@ fn readHttpRequest(a: std.mem.Allocator, io: std.Io, stream: std.Io.net.Stream) 
     if (expect_continue and (is_chunked or raw.items.len - body_start < content_length)) {
         writeAllStream(io, stream, "HTTP/1.1 100 Continue\r\n\r\n");
     }
+    var bb: std.ArrayList(u8) = .empty;
+    try bb.appendSlice(a, raw.items[body_start..]);
     if (is_chunked) {
-        req.body = try readChunkedBody(a, stream, &raw, body_start);
+        const raw_body = try readChunkedBody(a, io, stream, &bb, 0);
+        req.body = try decodeContentEncoding(a, req.content_encoding, raw_body);
         return req;
     }
 
-    while (raw.items.len - body_start < content_length) {
-        const remaining = content_length - (raw.items.len - body_start);
+    while (bb.items.len < content_length) {
+        const remaining = content_length - bb.items.len;
         const want = @min(remaining, tmp.len);
-        const n = try readFromStream(stream, tmp[0..want]);
+        const n = try readFromStream(io, stream, tmp[0..want]);
         if (n == 0) return error.BadRequest;
-        try raw.appendSlice(a, tmp[0..n]);
+        try bb.appendSlice(a, tmp[0..n]);
     }
-    req.body = raw.items[body_start .. body_start + content_length];
+    req.body = try decodeContentEncoding(a, req.content_encoding, bb.items[0..content_length]);
     return req;
 }
 
-fn readChunkedBody(a: std.mem.Allocator, stream: std.Io.net.Stream, raw: *std.ArrayList(u8), body_start: usize) ![]u8 {
+fn readChunkedBody(a: std.mem.Allocator, io: std.Io, stream: std.Io.net.Stream, raw: *std.ArrayList(u8), body_start: usize) ![]u8 {
     var decoded: std.ArrayList(u8) = .empty;
     var cursor: usize = body_start;
     var tmp: [4096]u8 = undefined;
@@ -1475,7 +1500,7 @@ fn readChunkedBody(a: std.mem.Allocator, stream: std.Io.net.Stream, raw: *std.Ar
                 line_end = idx;
                 break;
             }
-            const n = try readFromStream(stream, &tmp);
+            const n = try readFromStream(io, stream, &tmp);
             if (n == 0) return error.BadRequest;
             if (raw.items.len + n > max_http_header_bytes + max_http_body_bytes) return error.RequestTooLarge;
             try raw.appendSlice(a, tmp[0..n]);
@@ -1490,7 +1515,7 @@ fn readChunkedBody(a: std.mem.Allocator, stream: std.Io.net.Stream, raw: *std.Ar
         if (chunk_len == 0) {
             // Read optional trailers until final CRLF (or already terminated).
             while (raw.items.len < cursor + 2) {
-                const n = readFromStream(stream, &tmp) catch break;
+                const n = readFromStream(io, stream, &tmp) catch break;
                 if (n == 0) break;
                 try raw.appendSlice(a, tmp[0..n]);
             }
@@ -1502,7 +1527,7 @@ fn readChunkedBody(a: std.mem.Allocator, stream: std.Io.net.Stream, raw: *std.Ar
         // Ensure chunk data + trailing CRLF are buffered.
         const need_end = cursor + chunk_len + 2;
         while (raw.items.len < need_end) {
-            const n = try readFromStream(stream, &tmp);
+            const n = try readFromStream(io, stream, &tmp);
             if (n == 0) return error.BadRequest;
             if (raw.items.len + n > max_http_header_bytes + max_http_body_bytes) return error.RequestTooLarge;
             try raw.appendSlice(a, tmp[0..n]);
@@ -1516,7 +1541,23 @@ fn readChunkedBody(a: std.mem.Allocator, stream: std.Io.net.Stream, raw: *std.Ar
 
     return decoded.toOwnedSlice(a);
 }
-
+fn inflateBody(a: std.mem.Allocator, c: std.compress.flate.Container, data: []const u8) ![]u8 {
+    var r: std.Io.Reader = .fixed(data);
+    var wbuf: [std.compress.flate.max_window_len]u8 = undefined;
+    var d = std.compress.flate.Decompress.init(&r, c, &wbuf);
+    return d.reader.allocRemaining(a, .limited(max_http_body_bytes)) catch |e| switch (e) {
+        error.StreamTooLong => return error.RequestTooLarge,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadRequest,
+    };
+}
+fn decodeContentEncoding(a: std.mem.Allocator, eo: ?[]const u8, b: []const u8) ![]const u8 {
+    const e = std.mem.trim(u8, eo orelse return b, " \t");
+    if (e.len == 0 or std.ascii.eqlIgnoreCase(e, "identity")) return b;
+    if (std.ascii.eqlIgnoreCase(e, "gzip") or std.ascii.eqlIgnoreCase(e, "x-gzip")) return inflateBody(a, .gzip, b);
+    if (std.ascii.eqlIgnoreCase(e, "deflate")) return inflateBody(a, .zlib, b) catch inflateBody(a, .raw, b);
+    return error.UnsupportedEncoding;
+}
 fn isJsonContentType(ct: []const u8) bool {
     const semi = std.mem.indexOfScalar(u8, ct, ';') orelse ct.len;
     const base = std.mem.trim(u8, ct[0..semi], " \t");
@@ -1673,9 +1714,11 @@ test "mcp_server JSON-RPC initialize, tools/list, tools/call, and workspace isol
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "line1\nsecret-token-42\nline3\n" });
+    try tmp.dir.createDir(io, "ws", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/hello.txt", .data = "line1\nsecret-token-42\nline3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "should-never-be-read\n" });
 
-    const ws_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const ws_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/ws", .{tmp.sub_path});
     defer a.free(ws_path);
 
     var env = std.process.Environ.Map.init(a);
@@ -1713,14 +1756,13 @@ test "mcp_server JSON-RPC initialize, tools/list, tools/call, and workspace isol
     try std.testing.expect(std.mem.indexOf(u8, read_out.response_json.?, "\"isError\":false") != null);
 
     // 5. tools/call read outside workspace is blocked
-    const escape_out = try srv.handleMessage(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"../../../build.zig\"}}}");
+    const escape_out = try srv.handleMessage(a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"../outside.txt\"}}}");
     defer if (escape_out.response_json) |r| a.free(r);
     try std.testing.expect(std.mem.indexOf(u8, escape_out.response_json.?, "\"isError\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, escape_out.response_json.?, "outside the authorized workspace") != null);
 }
 
 test "mcp_server Streamable HTTP auth, CORS preflight, and live tool call" {
-    if (builtin.os.tag == .windows) return;
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1795,7 +1837,6 @@ test "mcp_server Streamable HTTP auth, CORS preflight, and live tool call" {
 }
 
 test "mcp_server HTTP OAuth 2.1 discovery, DCR, PKCE exchange, and /mcp call" {
-    if (builtin.os.tag == .windows) return;
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1935,9 +1976,22 @@ fn sendRawLoopback(a: std.mem.Allocator, io: std.Io, port: u16, payload: []const
     errdefer out.deinit(a);
     var buf: [2048]u8 = undefined;
     while (true) {
-        const n = readFromStream(stream, &buf) catch break;
+        const n = readFromStream(io, stream, &buf) catch break;
         if (n == 0) break;
         try out.appendSlice(a, buf[0..n]);
     }
     return out.toOwnedSlice(a);
+}
+
+test "decodeContentEncoding" {
+    const a = std.testing.allocator;
+    const g = [_]u8{ 31, 139, 8, 0, 87, 2, 39, 107, 2, 255, 171, 86, 202, 207, 86, 178, 42, 41, 42, 77, 173, 5, 0, 144, 95, 212, 167, 11, 0, 0, 0 };
+    const z = [_]u8{ 120, 156, 171, 86, 202, 207, 86, 178, 42, 41, 42, 77, 173, 5, 0, 22, 227, 4, 17 };
+    const dg = try decodeContentEncoding(a, "gzip", &g);
+    defer a.free(dg);
+    try std.testing.expectEqualStrings("{\"ok\":true}", dg);
+    const dz = try decodeContentEncoding(a, "deflate", &z);
+    defer a.free(dz);
+    try std.testing.expectEqualStrings("{\"ok\":true}", dz);
+    try std.testing.expectError(error.UnsupportedEncoding, decodeContentEncoding(a, "br", &g));
 }

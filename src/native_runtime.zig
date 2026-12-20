@@ -59,8 +59,35 @@ pub fn validateTable(table: *const Table, capabilities: u64) !void {
     if (table.create == null or table.shutdown == null or table.tool_count == null or table.tool_at == null or table.start == null or table.poll == null or table.cancel == null or table.destroy == null) return error.PluginMissingCallback;
 }
 
+const Library = if (@import("builtin").os.tag == .windows) struct {
+    const HModule = *anyopaque;
+    handle: HModule,
+
+    extern "kernel32" fn LoadLibraryW([*:0]const u16) callconv(.winapi) ?HModule;
+    extern "kernel32" fn GetProcAddress(HModule, [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn FreeLibrary(HModule) callconv(.winapi) i32;
+
+    pub fn open(path: []const u8) !@This() {
+        var wbuf: [1024]u16 = undefined;
+        const wlen = std.unicode.utf8ToUtf16Le(&wbuf, path) catch return error.FileNotFound;
+        if (wlen >= wbuf.len) return error.FileNotFound;
+        wbuf[wlen] = 0;
+        const h = LoadLibraryW(@ptrCast(wbuf[0..wlen :0].ptr)) orelse return error.FileNotFound;
+        return .{ .handle = h };
+    }
+
+    pub fn close(self: *@This()) void {
+        _ = FreeLibrary(self.handle);
+    }
+
+    pub fn lookup(self: *@This(), comptime T: type, name: [:0]const u8) ?T {
+        const ptr = GetProcAddress(self.handle, name.ptr) orelse return null;
+        return @ptrCast(@alignCast(ptr));
+    }
+} else std.DynLib;
+
 pub const Module = struct {
-    library: std.DynLib,
+    library: Library,
     table: *const Table,
     instance: ?*anyopaque,
     live_operations: usize = 0,
@@ -71,8 +98,7 @@ pub const Module = struct {
     /// HostTable is callback-borrowed; plugins must copy any retained fields.
     pub fn open(path: []const u8) !Module {
         if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPluginPath;
-        if (comptime @import("builtin").os.tag == .windows) return error.NativePluginUnsupported;
-        var library = try std.DynLib.open(path);
+        var library = try Library.open(path);
         errdefer library.close();
         const descriptor = library.lookup(Descriptor, "zpi_plugin_descriptor_v1") orelse return error.PluginMissingSymbol;
         const header_ptr = descriptor() orelse return error.PluginNullDescriptor;
@@ -91,7 +117,7 @@ pub const Module = struct {
         if (self.closed) return;
         if (self.live_operations != 0 or self.live_outputs != 0) return error.PluginBusy;
         if (self.table.shutdown.?(self.instance) != 0) return error.PluginShutdownRejected;
-        if (comptime @import("builtin").os.tag != .windows) self.library.close();
+        self.library.close();
         self.instance = null;
         self.closed = true;
     }

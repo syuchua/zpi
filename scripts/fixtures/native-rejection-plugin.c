@@ -11,12 +11,18 @@
 #if CASE == 0
 int zpi_fixture_without_descriptor(void) { return 0; }
 #elif CASE == 1
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
 const zpi_plugin_header_v1 *zpi_plugin_descriptor_v1(void) { return NULL; }
 #elif CASE == 2 || CASE == 3
 static const zpi_plugin_header_v1 header = {
     CASE == 2 ? 99u : ZPI_ABI_MAJOR, ZPI_ABI_MINOR,
     sizeof(zpi_plugin_header_v1), 0, 0,
 };
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
 const zpi_plugin_header_v1 *zpi_plugin_descriptor_v1(void) { return &header; }
 #else
 static int32_t create(const zpi_host_v1 *host, void **instance) {
@@ -85,6 +91,9 @@ static const struct extended_table extended = { .table = {
 };
 #else
 } };
+#endif
+#ifdef _WIN32
+__declspec(dllexport)
 #endif
 const zpi_plugin_header_v1 *zpi_plugin_descriptor_v1(void) {
 #if CASE == 7

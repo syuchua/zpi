@@ -119,7 +119,12 @@ static const zpi_plugin_v1 descriptor = {
     .cancel = cancel_operation, .destroy = destroy_operation,
     .name = { tool_name, sizeof(tool_name) - 1 },
 };
-uint32_t zpi_fixture_cancel_count(void *handle) { return ((struct operation *)handle)->cancels; }
-const zpi_plugin_header_v1 *zpi_plugin_descriptor_v1(void) {
+#ifdef _WIN32
+#define ZPI_EXPORT __declspec(dllexport)
+#else
+#define ZPI_EXPORT
+#endif
+ZPI_EXPORT uint32_t zpi_fixture_cancel_count(void *handle) { return ((struct operation *)handle)->cancels; }
+ZPI_EXPORT const zpi_plugin_header_v1 *zpi_plugin_descriptor_v1(void) {
     return (const zpi_plugin_header_v1 *)&descriptor;
 }
