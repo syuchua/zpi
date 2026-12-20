@@ -187,10 +187,72 @@ jobs:
           python3 scripts/run-e2e-suites.py --zpi "$(pwd)/zig-out/bin/zpi" --pi-sdk "$ZPI_PI_SDK"
           python3 scripts/bench-smoke.py --zpi "$(pwd)/zig-out/bin/zpi"
 
+  windows:
+    name: windows-x64 with Zig 0.17.0
+    runs-on: windows-latest
+    timeout-minutes: 35
+    concurrency:
+      group: windows-${{ github.ref }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Zig 0.17.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.17.0.zip'
+          $expected = 'b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428'
+          try {
+            Invoke-WebRequest -Uri 'https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip' -OutFile $archive
+          } catch {
+            Invoke-WebRequest -Uri 'https://pkg.hexops.org/zig/zig-x86_64-windows-0.17.0.zip' -OutFile $archive
+          }
+          $actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Zig SHA-256 mismatch: got $actual expected $expected" }
+          $extract = Join-Path $env:RUNNER_TEMP 'zig-extract'
+          Expand-Archive -Path $archive -DestinationPath $extract -Force
+          $zigDir = (Get-ChildItem -Path $extract -Directory | Select-Object -First 1).FullName
+          $ver = (& (Join-Path $zigDir 'zig.exe') version).Trim()
+          if ($ver -ne '0.17.0') { throw "Unexpected zig version: $ver" }
+          Add-Content -Path $env:GITHUB_PATH -Value $zigDir
+
+      - name: Restore Zig build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            .zig-cache
+            ~\AppData\Local\zig
+          key: zig-0.17.0-v2-windows-x64-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'include/**/*.h', 'scripts/fixtures/**') }}
+          restore-keys: |
+            zig-0.17.0-v2-windows-x64-
+
+      - name: Build and run Windows test suites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path .zig-cache\tmp | Out-Null
+          zig build test-platform -Ddebug --summary all
+          zig build install-platform-probes -Ddebug --prefix zig-out\win-probes --summary all
+          $env:ZPI_NATIVE_FIXTURE = (Resolve-Path 'zig-out\win-probes\bin\zpi-native-c-fixture.dll').Path
+          & .\zig-out\win-probes\bin\native-runtime-c-tests.exe
+          if ($LASTEXITCODE -ne 0) { throw "native-runtime-c-tests failed" }
+          $env:ZPI_NATIVE_FIXTURE = (Resolve-Path 'zig-out\win-probes\bin\zpi-native-zig-fixture.dll').Path
+          & .\zig-out\win-probes\bin\native-runtime-zig-tests.exe
+          if ($LASTEXITCODE -ne 0) { throw "native-runtime-zig-tests failed" }
+          zig build install -Dstrip --summary all
+          $ver = (& .\zig-out\bin\zpi.exe --version).Trim()
+          Write-Host "Built: $ver"
+          if (-not $ver.StartsWith('zpi ')) { throw "Unexpected version output: $ver" }
+          & .\zig-out\bin\zpi.exe --help | Out-Null
+          & .\zig-out\bin\zpi.exe doctor
+
   release-init:
     name: Prepare GitHub release
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch && inputs.refresh_release != '')
-    needs: [native]
+    needs: [native, windows]
     concurrency:
       group: release-init-${{ inputs.refresh_release || github.ref_name }}
     runs-on: ubuntu-24.04
@@ -413,10 +475,72 @@ jobs:
           shasum -a 256 -c zpi-core.wasm.sha256
           gh release upload "$RELEASE_TAG" zpi-core.wasm zpi-core.wasm.sha256 --clobber
 
+  release-build-windows:
+    name: windows-x64 release archive
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch && inputs.refresh_release != '')
+    needs: [release-init]
+    concurrency:
+      group: release-${{ inputs.refresh_release || github.ref_name }}-windows-x64
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Zig 0.17.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.17.0.zip'
+          $expected = 'b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428'
+          try {
+            Invoke-WebRequest -Uri 'https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip' -OutFile $archive
+          } catch {
+            Invoke-WebRequest -Uri 'https://pkg.hexops.org/zig/zig-x86_64-windows-0.17.0.zip' -OutFile $archive
+          }
+          $actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Zig SHA-256 mismatch" }
+          $extract = Join-Path $env:RUNNER_TEMP 'zig-extract'
+          Expand-Archive -Path $archive -DestinationPath $extract -Force
+          $zigDir = (Get-ChildItem -Path $extract -Directory | Select-Object -First 1).FullName
+          Add-Content -Path $env:GITHUB_PATH -Value $zigDir
+
+      - name: Build, verify, and upload windows-x64 zip
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.refresh_release || github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_TAG.TrimStart('v')
+          $releaseName = "zpi-$ver-windows-x64"
+          $outRoot = Join-Path $env:RUNNER_TEMP 'zpi-release-win'
+          $stage = Join-Path $outRoot $releaseName
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          zig build install -Doptimize=ReleaseSafe -Dstrip --prefix $stage --summary all
+          Copy-Item -Path LICENSE, README.md -Destination $stage -Force
+
+          $builtVer = (& (Join-Path $stage 'bin\zpi.exe') --version).Trim()
+          if ($builtVer -ne "zpi $ver") { throw "Expected 'zpi $ver', got '$builtVer'" }
+
+          $zipPath = Join-Path $outRoot "$releaseName.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "$zipPath.sha256"
+          Set-Content -Path $shaPath -Value "$hash  $releaseName.zip" -NoNewline
+
+          gh release upload $env:RELEASE_TAG $zipPath $shaPath --clobber
+
   release-packages:
     name: Publish GHCR & Homebrew packages
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.refresh_release != '')
-    needs: [release-build, release-wasm]
+    needs: [release-build, release-build-windows, release-wasm]
     permissions:
       contents: read
       packages: write

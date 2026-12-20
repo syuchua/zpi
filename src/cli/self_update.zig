@@ -74,6 +74,11 @@ pub fn hostReleasePlatform() ![]const u8 {
             .aarch64 => if (builtin.abi.isMusl()) "linux-arm64-musl" else "linux-arm64-gnu",
             else => error.UnsupportedPlatform,
         },
+        .windows => switch (builtin.cpu.arch) {
+            .x86_64 => "windows-x64",
+            .aarch64 => "windows-arm64",
+            else => error.UnsupportedPlatform,
+        },
         else => error.UnsupportedPlatform,
     };
 }
@@ -234,24 +239,37 @@ fn updateBinary(
         return;
     }
 
-    const home = env.get("HOME") orelse return error.MissingHome;
+    const is_windows = comptime builtin.os.tag == .windows;
+    const home = @import("platform").env.homeDir(env) orelse return error.MissingHome;
     const local_root = if (env.get("ZPI_INSTALL_ROOT")) |r|
-        if (r.len > 0) r else try std.fs.path.join(a, &.{ home, ".local" })
-    else
-        try std.fs.path.join(a, &.{ home, ".local" });
+        if (r.len > 0) r else if (is_windows) blk: {
+            if (env.get("LOCALAPPDATA")) |lad| {
+                if (lad.len > 0) break :blk try std.fs.path.join(a, &.{ lad, "Programs", "zpi" });
+            }
+            break :blk try std.fs.path.join(a, &.{ home, "AppData", "Local", "Programs", "zpi" });
+        } else try std.fs.path.join(a, &.{ home, ".local" })
+    else if (is_windows) blk: {
+        if (env.get("LOCALAPPDATA")) |lad| {
+            if (lad.len > 0) break :blk try std.fs.path.join(a, &.{ lad, "Programs", "zpi" });
+        }
+        break :blk try std.fs.path.join(a, &.{ home, "AppData", "Local", "Programs", "zpi" });
+    } else try std.fs.path.join(a, &.{ home, ".local" });
     const opt_dir = try std.fs.path.join(a, &.{ local_root, "opt", "zpi" });
     const bin_dir = try std.fs.path.join(a, &.{ local_root, "bin" });
-    const link_path = try std.fs.path.join(a, &.{ bin_dir, "zpi" });
+    const bin_name = if (is_windows) "zpi.exe" else "zpi";
+    const link_path = try std.fs.path.join(a, &.{ bin_dir, bin_name });
     try std.Io.Dir.cwd().createDirPath(io, opt_dir);
     try std.Io.Dir.cwd().createDirPath(io, bin_dir);
 
-    // Match install.sh safety check: refuse to overwrite a regular non-symlink binary at ~/.local/bin/zpi.
-    if (std.Io.Dir.cwd().statFile(io, link_path, .{ .follow_symlinks = false })) |st| {
-        if (st.kind != .sym_link) return error.UpdateRefusedNonSymlink;
-    } else |_| {}
+    // Match install.sh safety check on POSIX: refuse to overwrite a regular non-symlink binary.
+    if (!is_windows) {
+        if (std.Io.Dir.cwd().statFile(io, link_path, .{ .follow_symlinks = false })) |st| {
+            if (st.kind != .sym_link) return error.UpdateRefusedNonSymlink;
+        } else |_| {}
+    }
 
     const release_name = try std.fmt.allocPrint(a, "zpi-{s}-{s}", .{ target_version, platform });
-    const archive_name = try std.fmt.allocPrint(a, "{s}.tar.gz", .{release_name});
+    const archive_name = try std.fmt.allocPrint(a, "{s}{s}", .{ release_name, if (is_windows) ".zip" else ".tar.gz" });
     const base_url = if (env.get("ZPI_UPDATE_BASE_URL")) |u|
         if (u.len > 0) std.mem.trimEnd(u8, u, "/") else try std.fmt.allocPrint(a, "{s}/releases/download/v{s}", .{ repo_url, target_version })
     else
@@ -279,8 +297,12 @@ fn updateBinary(
     const extract_dir = try std.fs.path.join(a, &.{ stage_dir, "extract" });
     try std.Io.Dir.cwd().createDirPath(io, extract_dir);
 
+    const tar_argv: []const []const u8 = if (is_windows)
+        &.{ "tar", "-xf", tmp_archive, "-C", extract_dir }
+    else
+        &.{ "tar", "-xzf", tmp_archive, "-C", extract_dir };
     const tar_res = std.process.run(a, io, .{
-        .argv = &.{ "tar", "-xzf", tmp_archive, "-C", extract_dir },
+        .argv = tar_argv,
         .cwd = .{ .path = launch_cwd },
         .environ_map = env,
         .stdout_limit = .limited(16 * 1024),
@@ -293,7 +315,7 @@ fn updateBinary(
     if (!tar_ok) return error.UpdateFailed;
 
     const extracted_runtime = try std.fs.path.join(a, &.{ extract_dir, release_name });
-    const extracted_bin = try std.fs.path.join(a, &.{ extracted_runtime, "bin", "zpi" });
+    const extracted_bin = try std.fs.path.join(a, &.{ extracted_runtime, "bin", bin_name });
     const bin_stat = std.Io.Dir.cwd().statFile(io, extracted_bin, .{}) catch return error.UpdateFailed;
     if (bin_stat.kind != .file) return error.UpdateFailed;
 
@@ -317,11 +339,20 @@ fn updateBinary(
     const dest_runtime = try std.fs.path.join(a, &.{ dest_parent, "runtime" });
     try std.Io.Dir.rename(std.Io.Dir.cwd(), extracted_runtime, std.Io.Dir.cwd(), dest_runtime, io);
 
-    const target_bin = try std.fs.path.join(a, &.{ dest_runtime, "bin", "zpi" });
-    const tmp_link = try std.fmt.allocPrint(a, "{s}/.zpi-link-{x}", .{ bin_dir, &rand2 });
-    defer std.Io.Dir.cwd().deleteFile(io, tmp_link) catch {};
-    try std.Io.Dir.cwd().symLink(io, target_bin, tmp_link, .{});
-    try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_link, std.Io.Dir.cwd(), link_path, io);
+    const target_bin = try std.fs.path.join(a, &.{ dest_runtime, "bin", bin_name });
+    if (is_windows) {
+        // Windows locks running .exe files against overwrite, but allows renaming them.
+        const old_path = try std.fs.path.join(a, &.{ bin_dir, "zpi.exe.old" });
+        std.Io.Dir.cwd().deleteFile(io, old_path) catch {};
+        std.Io.Dir.rename(std.Io.Dir.cwd(), link_path, std.Io.Dir.cwd(), old_path, io) catch {};
+        const bin_bytes = try std.Io.Dir.cwd().readFileAlloc(io, target_bin, a, .limited(max_archive_bytes));
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = link_path, .data = bin_bytes });
+    } else {
+        const tmp_link = try std.fmt.allocPrint(a, "{s}/.zpi-link-{x}", .{ bin_dir, &rand2 });
+        defer std.Io.Dir.cwd().deleteFile(io, tmp_link) catch {};
+        try std.Io.Dir.cwd().symLink(io, target_bin, tmp_link, .{});
+        try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_link, std.Io.Dir.cwd(), link_path, io);
+    }
 
     try writer.print("Updated Zpi {s} -> {s} ({s}) at {s}\n", .{ current_version, target_version, platform, link_path });
 }

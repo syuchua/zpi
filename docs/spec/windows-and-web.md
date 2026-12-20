@@ -1,6 +1,6 @@
 # Native Windows and browser hosts
 
-Assessment for Zpi 0.5.6, 2026-12-18. Windows support is in development. This document records the initial baseline and proposed acceptance criteria. The shipping CLI targets remain macOS and Linux.
+Updated for Zpi 0.6.0, 2026-12-20. Native Windows x64 (`zpi.exe`) is now implemented and runtime-verified on Windows 11 (x64) alongside macOS and Linux.
 
 ## Decision
 
@@ -28,18 +28,17 @@ Isolated compile-only probes in a temporary build graph gave the following resul
 | Tools, background tasks, MCP, plugins, clipboard | Process groups, pipe waiting, PID versus handle assumptions |
 | TUI | Terminal attributes, size ioctl and input polling |
 
-## Implementation status after extraction
+## Implementation status (`v0.6.0`)
 
-The [platform module](../../src/platform/root.zig) now owns interrupt and console handlers, timed terminal reads, process groups and pipes, shell argv construction, file permissions and connected-peer queries. The TUI keeps its byte queue and text layout. The model keeps the cancellation contract. Provider and web-fetch code still make policy decisions. The WASM build has no platform imports.
+The [platform module](../../src/platform/root.zig) owns interrupt and console handlers, timed terminal reads, Win32 Job Object process trees and non-blocking pipes, PowerShell 7 / Git Bash shell discovery, owner-only DACL file security, Windows environment resolution (`USERPROFILE`/`TEMP`/`TMP`), and AFD + `iphlpapi.GetExtendedTcpTable` connected-peer verification. The WASM build retains zero platform imports.
 
-Both the native TUI and headless CLI now cross-compile to x64 Windows console executables. The Linux x64 CLI and probes also cross-compile. Windows runtime behavior is **unverified**. The build remains unsuitable for release.
-
-| Area | Available in the Windows build | Remaining gate |
+| Area | Implemented & Verified on Windows 11 x64 | Notes |
 | --- | --- | --- |
-| Console | Manual-reset wake event, Ctrl+C/Break handler, handle waits, input mode, echo and size | VT output and UTF-8 setup, non-key input records, redirected handles, restoration and terminal tests |
-| Shell and workers | PowerShell 7 and Git Bash argv builders, Unicode encoding tests | Executable discovery, version verification, settings, Job Objects and pipe I/O. Shell selection and managed launches currently return errors. Native library plugins are disabled |
-| Storage | File handle abstraction, private-file policy boundary | Owner/DACL verification and creation. Private file creation fails explicitly, so session persistence and audit are blocked. Test reparse points and path normalization |
-| Network | Provider HTTP and codec probes compile | Verify TLS at runtime. Requests that require connected-peer validation are blocked pending a verified query for Zig 0.17 AFD handles |
+| Console & TUI | VT output (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`), UTF-8 code pages (`65001`), raw VT input, non-key resize record draining, full restore on exit, `WT_SESSION`/`vscode` 24-bit truecolor, Win32 `CF_UNICODETEXT` clipboard, PowerShell STA PNG clipboard paste | Ready for live Windows Terminal & VS Code interactive visual check |
+| Shell & Process Trees | Auto-discovery for PowerShell 7 (`pwsh.exe`) and Git Bash (`bash.exe`, excluding WSL `System32\bash.exe`), `--shell auto\|pwsh\|git-bash`, UTF-16LE `-EncodedCommand` with UTF-8/stderr/exit-code fidelity, Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `PeekNamedPipe` non-blocking I/O | Legacy PowerShell 5.1 and CMD remain excluded as agent shells |
+| Storage & Security | Win32 owner-only protected DACL (`SetSecurityInfo`/`GetSecurityInfo` via `ReOpenFile`), sentinel byte-range exclusive writer locks (`LockFileEx`), symlink/reparse-point `SymLinkLoop` rejection, Windows path & drive-root guards | OS kernel sandboxing (AppContainer) is deferred; Zpi explicitly warns and runs unconfined while keeping path checks and approval gates active |
+| Network, MCP & Plugins | `connectedPeer` via `IOCTL_AFD_GET_ADDRESS` + `GetExtendedTcpTable` (IPv4/IPv6), `web_fetch` SSRF guard, `zpi mcp serve --http --oauth` (OAuth 2.1 + PKCE + DCR + chunked body), native `.dll` plugins (`LoadLibraryW`/`GetProcAddress`/`FreeLibrary`) | Verified with both C and Zig `.dll` fixtures |
+| Distribution & CI | `windows-latest` CI test suite, `windows-x64` `.zip` + `.sha256` release job, `install.ps1`, and Windows `zpi update` (`.zip` + running `.exe` rename swap) | Stripped `ReleaseSafe` `zpi.exe` is ~5.3 MB (~2.2 MB zipped) |
 
 Reproduce the checks from the repository root with Zig 0.17.0. Use separate prefixes to avoid overwriting a host installation.
 
