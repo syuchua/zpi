@@ -8,7 +8,7 @@
 
 <p>
   <strong>An experimental terminal coding agent written in Zig 0.17.0.</strong><br />
-  4.17 MB standalone binary · 2.73 ms startup · 2.16 MiB peak RSS · OS-sandboxed · Zero-Node official plugins
+  4.5–5.6 MB standalone binary · 2.73 ms startup · 2.16 MiB peak RSS · OS-sandboxed · Zero-Node official plugins
 </p>
 
 <p>
@@ -103,7 +103,7 @@ zig build -Dtui=none           # Headless binary for -p, --mode json, --mode rpc
 
 ### Optional browser UI (`zpi-web` plugin) &amp; Live WASM Playground
 
-- **Live in your browser (zero install)**: Try the 309 KiB (~110 KiB gzip, 0 host imports) freestanding Zig WASM kernel at **[zpi.yuchu.me/playground](https://zpi.yuchu.me/playground/)** — includes 1-click BM25 Context Mode, live DOM agent, state snapshot/compaction, Anthropic wire/cache demos, and BYOK mode.
+- **Live in your browser (zero install)**: Try the 412 KiB (~143 KiB gzip, 0 host imports) freestanding Zig WASM kernel at **[zpi.yuchu.me/playground](https://zpi.yuchu.me/playground/)** — includes 1-click BM25 Context Mode, live DOM agent, state snapshot/compaction, Anthropic wire/cache demos, and BYOK mode.
 - **Local workspace (`zpi-web`)**: [Zpi Web](docs/zpi-web.md) is an optional **pure-Zig app plugin** (`~555 KB`, zero Node.js required) with safe Markdown rendering, collapsible Thinking blocks, live tool cards &amp; native approvals, Plan Mode / Compact / token telemetry, image attachments, session history, scoped file editing, Git diffs, and a standalone WASM Chromium extension exporter:
 
 ```sh
@@ -127,7 +127,7 @@ Measured on Apple M4, macOS 27.2.1 (`arm64`), isolated temporary `HOME`, 3 warmu
 | **OpenCode 2.4.5** | Bun single executable | 224.9 MB | 41.83 ms | 40.92 ms (43.07) | 86.52 MiB |
 | **pi 1.7.0** | Node.js 24 (TS/JS) | 121.0 MB (+ Node) | 115.40 ms | 137.48 ms (143.99) | 126.20 MiB |
 
-<sub>\*For fairness, Codex was timed directly on its underlying Rust native binary; launching via the default npm wrapper (`codex.js`) measured 38.15 ms (`--version`) / 37.74 ms (`--help`). CLI startup benchmarks measure process launch and initialization, not remote LLM API latency.</sub>
+<sub>\*For fairness, Codex was timed directly on its underlying Rust native binary; launching via the default npm wrapper (`codex.js`) measured 38.15 ms (`--version`) / 37.74 ms (`--help`). CLI startup benchmarks measure process launch and initialization, not remote LLM API latency. Current `v0.6.0` stripped standalone binaries measure **4.46 MB** (macOS arm64), **5.28 MB** (macOS x64), **5.35 MB** (Linux x64), and **5.62 MB** (Windows x64).</sub>
 
 ### Deep Session Restore, Streaming & Native TUI
 
@@ -247,7 +247,7 @@ In fullscreen mode, typing `/` opens a searchable command drawer. Enter accepts 
 
 | | Zpi | pi |
 | --- | --- | --- |
-| Runtime | Standalone Zig executable (`4.17 MB` stripped); zero Node required for core & Zig plugins | Node.js 22.19+ |
+| Runtime | Standalone Zig executable (`4.5–5.6 MB` stripped across macOS/Linux/Windows); zero Node required for core & Zig plugins | Node.js 22.19+ |
 | Interactive UI | Fullscreen & native-scrollback Zig TUI, streaming, search, `/rewind`, `/goal`, OSC 7501 | Full-featured interactive TUI with broader extension UI |
 | Built-in Web & Jobs | Pure-Zig `web_search`, `web_fetch`, `get_content` (SSRF-hardened), `bg_run` / `bg_*` | Available via tool/extension ecosystem |
 | Plugins & Extensions | Native Zig/C executable workers (`lsp`, `memory`, `render`, `browser`), JS/TS workers, opt-in pi TS extension host | Broad TypeScript extension and package ecosystem |
