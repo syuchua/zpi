@@ -41,14 +41,14 @@ Status: `not implemented` = absent in this checkout; `research needed` = exact s
 | Codemode and deferred tool search | `coding-agent/docs/codemode.md`, `cli.md`, built-in extension sources | QuickJS execution and resource limits; tool lookup/exposure; session-persisted store; choose engine and define non-parity alternatives explicitly | not implemented; JS engine/design gate |
 | Library SDK, telemetry and exports | `coding-agent/docs/sdk.md`, `packages/telemetry`, `core/export-html/` | Stable embeddable Zig API independent of CLI/TUI; memory sessions; event subscription/disposal; HTML export and opt-in telemetry boundaries | not implemented; expose scope research needed |
 
-## Platform and release matrix for v0.5.10 preparation
+## Platform and release matrix for v0.6.0
 
 | Platform or channel | Automated verification | Notes and limits |
 | --- | --- | --- |
 | macOS arm64 and x64 | Full Zig tests with pi SDK fixtures, 19 offline integration suites, WASM V8 checks, performance smoke | Native CI passed at `b4be48e`. Release tarballs and archive smoke tests run on version tags |
 | Linux x64 and arm64 | Full Zig tests with pi SDK fixtures, 19 offline integration suites, WASM V8 checks, performance smoke | Native CI passed at `b4be48e`. glibc 2.17 and Alpine musl release archive checks run on tags. Clipboard helpers depend on the desktop environment |
 | Windows x64 preview | Platform/core tests, C/Zig DLL runtime fixtures, stripped CLI build, version/help/doctor | Native CI passed at `b4be48e`. No OS sandbox backend. Manual terminal, clipboard image paste, and clean-profile install/update/uninstall checks remain pending. Windows ARM64 archives are unavailable |
-| Distribution | Six macOS/Linux tarballs, a Windows x64 ZIP, and WASM, with SHA-256 files. Shell and PowerShell installers, Homebrew, GHCR, and `zpi update` | v0.5.10 publication remains pending the version-tag workflow. Release attestation/signing is not implemented |
+| Distribution | Six macOS/Linux tarballs, a Windows x64 ZIP, and WASM, with SHA-256 files. Shell and PowerShell installers, Homebrew, GHCR, and `zpi update` | The version-tag workflow builds and publishes v0.6.0 assets. Release attestation/signing is not implemented |
 | Remaining gaps | Custom themes/keybindings, full pi compatibility, stable native C/Rust ABI, native Windows confinement | See the feature-specific rows above and the Windows support document |
 
 See [platform verification](platform-verification.md) and [performance baseline](performance-baseline.md) for historical benchmark and guest-matrix evidence.

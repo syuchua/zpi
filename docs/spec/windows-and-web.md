@@ -1,6 +1,6 @@
 # Native Windows and browser hosts
 
-Updated for the Zpi v0.5.10 preview, 2026-12-20. Native Windows x64 (`zpi.exe`) is implemented. [CI at `b4be48e`](https://github.com/syuchua/zpi/actions/runs/50594184977) passed native Windows platform/core probes, C/Zig DLL fixtures, and CLI version/help/doctor checks. Interactive Windows Terminal, VS Code, Mintty, and clean-profile install/update checks remain pending.
+Updated for the Zpi v0.6.0 preview, 2026-12-20. Native Windows x64 (`zpi.exe`) is implemented. [CI at `b4be48e`](https://github.com/syuchua/zpi/actions/runs/50594184977) passed native Windows platform/core probes, C/Zig DLL fixtures, and CLI version/help/doctor checks. Interactive Windows Terminal, VS Code, Mintty, and clean-profile install/update checks remain pending.
 
 ## Decision
 
@@ -28,7 +28,7 @@ Isolated compile-only probes in a temporary build graph gave the following resul
 | Tools, background tasks, MCP, plugins, clipboard | Process groups, pipe waiting, PID versus handle assumptions |
 | TUI | Terminal attributes, size ioctl and input polling |
 
-## Implementation status (`v0.5.10` preview)
+## Implementation status (`v0.6.0` preview)
 
 The [platform module](../../src/platform/root.zig) owns interrupt and console handlers, timed terminal reads, Win32 Job Object process trees and non-blocking pipes, PowerShell 7 / Git Bash shell discovery, owner-only DACL file security, Windows environment resolution (`USERPROFILE`/`TEMP`/`TMP`), and AFD + `iphlpapi.GetExtendedTcpTable` connected-peer verification. The WASM build retains zero platform imports.
 
