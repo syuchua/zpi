@@ -18,7 +18,7 @@ pub const plain_hotkeys_text =
     "Enter     Submit prompt (or queue follow-up while busy)\n" ++
     "Ctrl-C    Cancel current turn or clear prompt\n" ++
     "Ctrl-D    Exit on empty line / delete char\n" ++
-    "Ctrl-V    Attach an image from the clipboard\n" ++
+    "Ctrl-V    Attach an image from the clipboard (Alt+V on Windows Terminal)\n" ++
     "Up/Down   Navigate history or lines\n" ++
     "Left/Right Move cursor (Ctrl-A/E home/end)\n" ++
     "Ctrl-W/U/K Delete word / to start / to end\n" ++

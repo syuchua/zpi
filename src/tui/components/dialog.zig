@@ -110,6 +110,7 @@ pub const hotkeys_lines = [_][]const u8{
     "Tab         Complete /command or @path",
     "Shift+Tab   Cycle thinking level (off -> minimal -> ... -> max)",
     "Alt+Enter   Insert newline (or trailing \\)",
+    "Alt+V       Attach an image from the clipboard (or Ctrl-V)",
     "Alt+Up      Edit queued follow-up messages",
     "Esc         Clear draft / dismiss overlay / open search when empty",
     "/model      Fuzzy model picker (/model [ref] | --list)",

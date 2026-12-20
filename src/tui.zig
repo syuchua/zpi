@@ -132,7 +132,7 @@ fn copyTextSelection(submit: Submit, screen: ScreenIo, text: []u8) !bool {
     };
     copy(submit.context, text) catch |err| {
         try screen.writeStderr(switch (err) {
-            error.ClipboardUnavailable => "zpi: clipboard unavailable. Check pbcopy (macOS) or wl-copy / xclip (Linux).\n",
+            error.ClipboardUnavailable => "zpi: clipboard unavailable. Check Win32 clipboard (Windows), pbcopy (macOS), or wl-copy / xclip (Linux).\n",
             error.ClipboardTimeout => "zpi: clipboard helper timed out\n",
             error.InvalidClipboardPayload => "zpi: selected text is too large or is not valid UTF-8\n",
             else => "zpi: failed to copy selection to clipboard\n",
@@ -401,7 +401,7 @@ fn copyLastReply(submit: Submit, screen: ScreenIo) !void {
     const copy_reply = submit.copy_last_reply orelse return screen.writeStderr("zpi: clipboard is unavailable\n");
     copy_reply(submit.context) catch |err| return screen.writeStderr(switch (err) {
         error.NoAssistantReply => "zpi: no assistant reply to copy yet\n",
-        error.ClipboardUnavailable => "zpi: clipboard unavailable. Check pbcopy (macOS) or install wl-copy / xclip and check your display session (Linux).\n",
+        error.ClipboardUnavailable => "zpi: clipboard unavailable. Check Win32 clipboard (Windows), pbcopy (macOS), or install wl-copy / xclip and check your display session (Linux).\n",
         error.ClipboardTimeout => "zpi: clipboard helper timed out. Check your display session and try again.\n",
         error.InvalidClipboardPayload => "zpi: reply is too large or is not valid UTF-8\n",
         else => "zpi: copy failed. Check your clipboard helper and display session.\n",
@@ -2685,6 +2685,14 @@ fn readPromptLine(
                         editor.moveWordRight();
                         dirty = true;
                     },
+                    'v', 'V' => {
+                        if (!in_paste) {
+                            pasted_images.paste(io, submit, &editor) catch |err| {
+                                try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
+                            };
+                            dirty = true;
+                        }
+                    },
                     'O' => {
                         const code = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse continue;
                         switch (code) {
@@ -4858,6 +4866,18 @@ fn runTurnWithLiveEditor(
                     'f' => {
                         editor.moveWordRight();
                         dirty = true;
+                    },
+                    'v', 'V' => {
+                        if (!in_paste and submit.paste_image != null) {
+                            pasted_images.paste(io, submit, &editor) catch |err| {
+                                if (submit.write_notice) |write| {
+                                    const message = try submit.allocator.print("zpi: paste image failed: {s}\n", .{@errorName(err)});
+                                    defer submit.allocator.free(message);
+                                    try write(submit.context, message);
+                                }
+                            };
+                            dirty = true;
+                        }
                     },
                     0x1b => {
                         if (submit.conversation_view) |view| view.mouse_gesture = null;

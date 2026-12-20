@@ -193,6 +193,13 @@ pub const Theme = struct {
                     return .truecolor;
                 }
             }
+            // Windows Terminal sets WT_SESSION; VS Code sets TERM_PROGRAM=vscode.
+            if (env.get("WT_SESSION")) |wt| {
+                if (wt.len > 0) return .truecolor;
+            }
+            if (env.get("TERM_PROGRAM")) |tp| {
+                if (std.ascii.eqlIgnoreCase(tp, "vscode")) return .truecolor;
+            }
         }
         return .ansi16;
     }

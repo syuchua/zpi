@@ -132,7 +132,7 @@ pub fn authFilePath(allocator: std.mem.Allocator, env: *const std.process.Enviro
     if (env.get("PI_CODING_AGENT_DIR")) |dir| {
         if (dir.len > 0) return try std.fs.path.join(allocator, &.{ dir, "auth.json" });
     }
-    const home = env.get("HOME") orelse return null;
+    const home = @import("platform").env.homeDir(env) orelse return null;
     return try std.fs.path.join(allocator, &.{ home, ".zpi", "agent", "auth.json" });
 }
 
@@ -1146,30 +1146,29 @@ pub fn extractCodeFromUserInput(allocator: std.mem.Allocator, raw: []const u8, e
 }
 
 fn openBrowserBestEffort(allocator: std.mem.Allocator, io: std.Io, url: []const u8) void {
-    const cmd: []const u8 = switch (builtin.target.os.tag) {
-        .macos => "open",
-        .linux => "xdg-open",
+    _ = allocator;
+    const argv: []const []const u8 = switch (builtin.target.os.tag) {
+        .macos => &.{ "open", url },
+        .linux => &.{ "xdg-open", url },
+        .windows => &.{ "rundll32.exe", "url.dll,FileProtocolHandler", url },
         else => return,
     };
     var child = std.process.spawn(io, .{
-        .argv = &.{ cmd, url },
+        .argv = argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
     }) catch return;
-    _ = allocator;
     _ = child.wait(io) catch {};
 }
 
 fn readSingleLineStdin(allocator: std.mem.Allocator, io: std.Io) ![]const u8 {
-    var buf: [4096]u8 = undefined;
-    var reader = std.Io.File.stdin().readerStreaming(io, &buf);
-    const data = reader.interface.allocRemaining(allocator, .limited(16 * 1024)) catch |err| switch (err) {
+    const data = @import("platform").filesystem.readAllStdin(io, allocator, 16 * 1024) catch |err| switch (err) {
         error.StreamTooLong => return error.InvalidCredential,
         else => return err,
     };
-    if (std.mem.indexOfScalar(u8, data, '\n')) |nl| return data[0..nl];
-    return data;
+    if (std.mem.indexOfScalar(u8, data, '\n')) |nl| return std.mem.trimEnd(u8, data[0..nl], "\r");
+    return std.mem.trimEnd(u8, data, "\r");
 }
 
 fn parseTokenResponse(

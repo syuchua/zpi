@@ -37,7 +37,7 @@ pub const Error = error{
 
 /// Platform family, kept separate from `builtin.target.os.tag` so tests can
 /// exercise Linux selection on any host.
-pub const Platform = enum { macos, linux, other };
+pub const Platform = enum { macos, linux, windows, other };
 
 /// How the clipboard is reached on Linux. Wayland and X11 need different
 /// helpers and are distinguished from the process environment.
@@ -108,6 +108,7 @@ pub fn systemCommand(platform: Platform, display: Display) ?Command {
             .x11 => .{ .argv = &.{ "xclip", "-selection", "clipboard", "-in", "-t", "UTF8_STRING" } },
             .unknown => null,
         },
+        .windows => .{ .argv = &.{"win32:clipboard"} },
         .other => null,
     };
 }
@@ -123,6 +124,7 @@ pub fn nativePlatform() Platform {
     return switch (builtin.os.tag) {
         .macos => .macos,
         .linux => .linux,
+        .windows => .windows,
         else => .other,
     };
 }
@@ -163,6 +165,11 @@ pub fn spawnCopy(context: ?*anyopaque, io: std.Io, command: Command, bytes: []co
     _ = context;
     try validatePayload(bytes);
     if (command.argv.len == 0 or command.program().len == 0) return Error.Unavailable;
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        if (std.mem.eql(u8, command.program(), "win32:clipboard")) {
+            return copyWindowsNative(bytes);
+        }
+    }
 
     var child = child_process.spawnGroup(io, .{
         .argv = command.argv,
@@ -210,6 +217,42 @@ pub fn spawnCopy(context: ?*anyopaque, io: std.Io, command: Command, bytes: []co
         .exited => |code| if (code == 0) {} else Error.Failed,
         .signal, .stopped, .unknown => Error.Failed,
     };
+}
+
+const GMEM_MOVEABLE: u32 = 0x0002;
+const CF_UNICODETEXT: u32 = 13;
+
+extern "user32" fn OpenClipboard(?*anyopaque) callconv(.winapi) i32;
+extern "user32" fn EmptyClipboard() callconv(.winapi) i32;
+extern "user32" fn SetClipboardData(u32, ?*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "user32" fn CloseClipboard() callconv(.winapi) i32;
+extern "kernel32" fn GlobalAlloc(u32, usize) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GlobalLock(*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GlobalUnlock(*anyopaque) callconv(.winapi) i32;
+extern "kernel32" fn GlobalFree(*anyopaque) callconv(.winapi) ?*anyopaque;
+
+fn copyWindowsNative(bytes: []const u8) Error!void {
+    const utf16 = std.unicode.utf8ToUtf16LeAlloc(std.heap.page_allocator, bytes) catch return Error.Failed;
+    defer std.heap.page_allocator.free(utf16);
+    const byte_len = (utf16.len + 1) * @sizeOf(u16);
+
+    const hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len) orelse return Error.Failed;
+    var owned = true;
+    defer if (owned) {
+        _ = GlobalFree(hmem);
+    };
+
+    const locked = GlobalLock(hmem) orelse return Error.Failed;
+    const dst: [*]u16 = @ptrCast(@alignCast(locked));
+    @memcpy(dst[0..utf16.len], utf16);
+    dst[utf16.len] = 0;
+    _ = GlobalUnlock(hmem);
+
+    if (OpenClipboard(null) == 0) return Error.Failed;
+    defer _ = CloseClipboard();
+    if (EmptyClipboard() == 0) return Error.Failed;
+    if (SetClipboardData(CF_UNICODETEXT, hmem) == null) return Error.Failed;
+    owned = false; // OS now owns hmem.
 }
 
 /// The production runner.
