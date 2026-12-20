@@ -6,7 +6,7 @@ test "Zig extension bridge invokes the real SDK and keeps result ownership acros
     const sdk = std.process.Environ.getPosix(std.testing.environ, "ZPI_PI_SDK") orelse return error.SkipZigTest;
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(cwd);
-    const script = try std.fs.path.join(a, &.{ cwd, "scripts", "ts-host.mjs" });
+    const script = try std.fs.path.join(a, &.{ cwd, "runtime", "js", "ts-host.mjs" });
     defer a.free(script);
     const hello = try std.fs.path.join(a, &.{ cwd, ".reference/pi/packages/coding-agent/examples/extensions/hello.ts" });
     defer a.free(hello);
@@ -37,7 +37,7 @@ test "tool runtime errors keep the TypeScript host available for later hooks" {
     const sdk = std.process.Environ.getPosix(std.testing.environ, "ZPI_PI_SDK") orelse return error.SkipZigTest;
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(cwd);
-    const script = try std.fs.path.join(a, &.{ cwd, "scripts", "ts-host.mjs" });
+    const script = try std.fs.path.join(a, &.{ cwd, "runtime", "js", "ts-host.mjs" });
     defer a.free(script);
     const fixture = try std.fs.path.join(a, &.{ cwd, "scripts", "fixtures", "ts-extension.ts" });
     defer a.free(fixture);
@@ -56,7 +56,7 @@ test "extension gate errors reject execution while preserving host availability"
     const sdk = std.process.Environ.getPosix(std.testing.environ, "ZPI_PI_SDK") orelse return error.SkipZigTest;
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(cwd);
-    const script = try std.fs.path.join(a, &.{ cwd, "scripts", "ts-host.mjs" });
+    const script = try std.fs.path.join(a, &.{ cwd, "runtime", "js", "ts-host.mjs" });
     defer a.free(script);
     const fixture = try std.fs.path.join(a, &.{ cwd, "scripts", "fixtures", "ts-extension.ts" });
     defer a.free(fixture);

@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def make_archive(directory, version, platform='macos-arm64', plugin_host=False):

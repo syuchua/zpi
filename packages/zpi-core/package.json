@@ -15,7 +15,7 @@
   "scripts": {
     "sync:wasm": "cp ../../zig-out/bin/zpi-core.wasm ./zpi-core.wasm",
     "prepack": "test -f ./zpi-core.wasm || npm run sync:wasm",
-    "test": "node ../../scripts/test-wasm-core.mjs"
+    "test": "node ../../tests/unit/test-wasm-core.mjs"
   },
   "files": [
     "index.mjs",

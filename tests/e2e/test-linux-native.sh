@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build and execute the current project in an aarch64 Linux guest using native Zig.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
 stage=${ZPI_LINUX_ZIG_STAGE:-/tmp/zpi-linux-zig-0.17.0}
 archive="$stage/zig.tar.xz"
@@ -21,7 +21,7 @@ cp -R build.zig build.zig.zon README.md .gitignore src scripts examples include 
 colima status >/dev/null 2>&1 || colima start
 image=${ZPI_LINUX_NATIVE_IMAGE:-zpi-linux-native:0.17.0}
 docker --context colima build --platform linux/arm64 \
-    --file scripts/linux-native-tests.Containerfile --tag "$image" "$staging/toolchain"
+    --file tests/e2e/containers/linux-native-tests.Containerfile --tag "$image" "$staging/toolchain"
 
 docker --context colima run --rm --platform linux/arm64 --network none \
     --volume "$staging/source:/source:ro" \
@@ -34,9 +34,9 @@ printf "Zig version: "; zig version
 printf "Guest: "; uname -sm
 printf "Compiler: "; cc --version | head -n 1
 zig fmt --check build.zig src
-python3 -m py_compile scripts/test-cli.py scripts/test-rpc.py scripts/test-context-budget.py
+python3 -m py_compile tests/integration/test-cli.py tests/integration/test-rpc.py tests/integration/test-context-budget.py
 zig build install test-binaries --summary all
-cp scripts/test-cli.py scripts/test-rpc.py scripts/test-context-budget.py zig-out/
-sh scripts/test-linux-artifacts.sh "$PWD/zig-out"
+cp tests/integration/test-cli.py tests/integration/test-rpc.py tests/integration/test-context-budget.py zig-out/
+sh tests/e2e/test-linux-artifacts.sh "$PWD/zig-out"
 sha256sum zig-out/test-cli.py zig-out/test-rpc.py zig-out/test-context-budget.py
 '

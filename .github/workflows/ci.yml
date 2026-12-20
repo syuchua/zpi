@@ -133,15 +133,15 @@ jobs:
       - name: Check formatting and scripts
         run: |
           zig fmt --check build.zig build.zig.zon src
-          python3 -m py_compile scripts/*.py scripts/_ci_site/sitecustomize.py
-          for script in scripts/*.sh; do sh -n "$script"; done
-          node --check scripts/ts-host.mjs
-          node --check scripts/pi-sdk.mjs
-          node --check scripts/zpi-plugin-host.mjs
-          node --check scripts/zpi-worker-fixture.mjs
-          node --check scripts/test-pi-session-parity.mjs
-          node --check scripts/test-rpc-client.mjs
-          node --check scripts/test-wasm-core.mjs
+          python3 -m py_compile scripts/*.py benchmarks/*.py tests/unit/*.py tests/integration/*.py tests/e2e/*.py tests/helpers/sitecustomize.py
+          for script in scripts/*.sh tests/e2e/*.sh; do sh -n "$script"; done
+          node --check runtime/js/ts-host.mjs
+          node --check runtime/js/pi-sdk.mjs
+          node --check runtime/js/zpi-plugin-host.mjs
+          node --check tests/fixtures/zpi-worker-fixture.mjs
+          node --check tests/unit/test-pi-session-parity.mjs
+          node --check tests/integration/test-rpc-client.mjs
+          node --check tests/unit/test-wasm-core.mjs
           node --check packages/zpi-core/index.mjs
           node --check examples/wasm-browser/serve.mjs
           node --check examples/wasm-cf-worker/src/index.js
@@ -149,10 +149,10 @@ jobs:
           node --check packages/zpi-rpc-sdk/index.mjs
           node --check examples/zpi-memory-plugin/plugin.mjs
           python3 -m py_compile packages/zpi-rpc-sdk-py/zpi_rpc_sdk/*.py
-          node --check scripts/probe-ts-installed.mjs
+          node --check tests/fixtures/probe-ts-installed.mjs
           sh -n install.sh
-          python3 scripts/test-package-release.py
-          python3 scripts/test-install.py
+          python3 tests/unit/test-package-release.py
+          python3 tests/unit/test-install.py
           rg --version
           if command -v fd >/dev/null; then fd --version; else fdfind --version; fi
 
@@ -162,7 +162,7 @@ jobs:
           path: |
             .zig-cache
             ~/.cache/zig
-          key: zig-0.17.0-v2-${{ matrix.platform }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'include/**/*.h', 'scripts/fixtures/**') }}
+          key: zig-0.17.0-v2-${{ matrix.platform }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'include/**/*.h', 'tests/fixtures/**') }}
           restore-keys: |
             zig-0.17.0-v2-${{ matrix.platform }}-
 
@@ -173,7 +173,7 @@ jobs:
           # Measure the same stripped executable format shipped in release archives.
           zig build install native-fixtures -Dstrip --summary all
           zig build wasm --summary all
-          node scripts/test-wasm-core.mjs
+          node tests/unit/test-wasm-core.mjs
           rm -rf .zig-cache/tmp/*
 
       - name: Cross-compile Windows CLI and platform probes
@@ -184,8 +184,8 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = macOS ]; then extension=dylib; else extension=so; fi
           export ZPI_TEST_NATIVE_PLUGINS="$PWD/zig-out/lib/libzpi-native-c-fixture.$extension:$PWD/zig-out/lib/libzpi-native-zig-fixture.$extension"
-          python3 scripts/run-e2e-suites.py --zpi "$(pwd)/zig-out/bin/zpi" --pi-sdk "$ZPI_PI_SDK"
-          python3 scripts/bench-smoke.py --zpi "$(pwd)/zig-out/bin/zpi"
+          python3 tests/e2e/run-all.py --zpi "$(pwd)/zig-out/bin/zpi" --pi-sdk "$ZPI_PI_SDK"
+          python3 benchmarks/bench-smoke.py --zpi "$(pwd)/zig-out/bin/zpi"
 
   windows:
     name: windows-x64 with Zig 0.17.0
@@ -225,7 +225,7 @@ jobs:
           path: |
             .zig-cache
             ~\AppData\Local\zig
-          key: zig-0.17.0-v2-windows-x64-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'include/**/*.h', 'scripts/fixtures/**') }}
+          key: zig-0.17.0-v2-windows-x64-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'include/**/*.h', 'tests/fixtures/**') }}
           restore-keys: |
             zig-0.17.0-v2-windows-x64-
 
@@ -278,7 +278,7 @@ jobs:
           if [ "$IS_REFRESH" = false ]; then
             test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
           fi
-          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- src include examples packages build.zig build.zig.zon LICENSE scripts/pi-sdk.mjs scripts/ts-host.mjs scripts/zpi-plugin-host.mjs
+          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- src include examples packages runtime/js build.zig build.zig.zon LICENSE
           if [ "$IS_REFRESH" = true ]; then
             gh release view "$RELEASE_TAG" --json tagName --jq .tagName
           elif ! gh release view "$RELEASE_TAG" --json tagName >/dev/null 2>&1; then
@@ -391,7 +391,7 @@ jobs:
             printf 'Expected a version tag, got %s\n' "$RELEASE_TAG" >&2
             exit 1
           fi
-          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- src include examples packages build.zig build.zig.zon LICENSE scripts/pi-sdk.mjs scripts/ts-host.mjs scripts/zpi-plugin-host.mjs
+          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- src include examples packages runtime/js build.zig build.zig.zon LICENSE
           export ZPI_RELEASE_VERSION="${RELEASE_TAG#v}"
           archive="zpi-$ZPI_RELEASE_VERSION-$RELEASE_PLATFORM.tar.gz"
           sh scripts/build-release.sh "$archive" "$RELEASE_OUTPUT"
@@ -467,7 +467,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.refresh_release || github.ref_name }}
         run: |
           zig build wasm --summary all
-          node scripts/test-wasm-core.mjs
+          node tests/unit/test-wasm-core.mjs
           mkdir -p "$RUNNER_TEMP/zpi-wasm"
           cp zig-out/bin/zpi-core.wasm "$RUNNER_TEMP/zpi-wasm/zpi-core.wasm"
           cd "$RUNNER_TEMP/zpi-wasm"

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build and test in the existing arm64 Ubuntu Colima VM with a pinned Zig archive.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-archive=${1:?Usage: sh scripts/test-linux-native-glibc.sh ZIG_AARCH64_LINUX_ARCHIVE}
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+archive=${1:?Usage: sh tests/e2e/test-linux-native-glibc.sh ZIG_AARCH64_LINUX_ARCHIVE}
 case "$archive" in
     /*) ;;
     *) printf '%s\n' 'The Zig archive path must be absolute.' >&2; exit 2 ;;
@@ -41,8 +41,8 @@ getconf GNU_LIBC_VERSION
 printf 'Zig version: '; zig version
 zig fmt --check build.zig src
 zig build install test-binaries -j2 --summary all
-cp scripts/test-cli.py scripts/test-rpc.py scripts/test-context-budget.py zig-out/
+cp tests/integration/test-cli.py tests/integration/test-rpc.py tests/integration/test-context-budget.py zig-out/
 ldd zig-out/bin/zpi
-sh scripts/test-linux-artifacts.sh "$PWD/zig-out" --allow-search-skips
+sh tests/e2e/test-linux-artifacts.sh "$PWD/zig-out" --allow-search-skips
 sha256sum src/pi_session.zig zig-out/test-cli.py zig-out/test-rpc.py zig-out/test-context-budget.py
 GUEST

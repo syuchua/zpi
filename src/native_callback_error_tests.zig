@@ -1,6 +1,6 @@
 //! Callback-error matrix: each independently compiled fixture returns a nonzero
 //! status from exactly one callback, so the host mapping is verified in
-//! isolation. See `scripts/fixtures/native-callback-error-plugin.c`.
+//! isolation. See `tests/fixtures/native-callback-error-plugin.c`.
 const std = @import("std");
 const runtime = @import("native_runtime");
 const native = @import("native_plugin");

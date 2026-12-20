@@ -440,9 +440,9 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_module,
     });
     b.installArtifact(exe);
-    b.installFile("scripts/ts-host.mjs", "share/zpi/ts-host.mjs");
-    b.installFile("scripts/pi-sdk.mjs", "share/zpi/pi-sdk.mjs");
-    b.installFile("scripts/zpi-plugin-host.mjs", "share/zpi/zpi-plugin-host.mjs");
+    b.installFile("runtime/js/ts-host.mjs", "share/zpi/ts-host.mjs");
+    b.installFile("runtime/js/pi-sdk.mjs", "share/zpi/pi-sdk.mjs");
+    b.installFile("runtime/js/zpi-plugin-host.mjs", "share/zpi/zpi-plugin-host.mjs");
     b.installDirectory(.{ .source_dir = b.path("examples/zpi-plugin"), .install_dir = .{ .custom = "share/zpi/examples/zpi-plugin" }, .install_subdir = "" });
     b.installDirectory(.{ .source_dir = b.path("examples/zpi-memory-plugin"), .install_dir = .{ .custom = "share/zpi/examples/zpi-memory-plugin" }, .install_subdir = "" });
     b.installDirectory(.{ .source_dir = b.path("examples/zpi-native-plugin"), .install_dir = .{ .custom = "share/zpi/examples/zpi-native-plugin" }, .install_subdir = "" });
@@ -618,7 +618,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     native_tests.root_module.addIncludePath(b.path("include"));
-    native_tests.root_module.addCSourceFile(.{ .file = b.path("scripts/fixtures/native-c-plugin.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+    native_tests.root_module.addCSourceFile(.{ .file = b.path("tests/fixtures/native-c-plugin.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
     const native_value_tests = b.addTest(.{ .name = "native-value-tests", .root_module = native_plugin });
     const native_json_tests = b.addTest(.{ .name = "native-json-tests", .root_module = native_json });
     const test_step = b.step("test", "Run unit tests");
@@ -627,7 +627,7 @@ pub fn build(b: *std.Build) void {
     const test_binaries = b.step("test-binaries", "Install test executables for guest execution");
     for ([_][]const u8{ "c", "zig" }) |language| {
         const fixture_module = b.createModule(.{
-            .root_source_file = if (std.mem.eql(u8, language, "zig")) b.path("scripts/fixtures/native-runtime-plugin.zig") else b.path("scripts/fixtures/native-runtime-empty.zig"),
+            .root_source_file = if (std.mem.eql(u8, language, "zig")) b.path("tests/fixtures/native-runtime-plugin.zig") else b.path("tests/fixtures/native-runtime-empty.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -635,7 +635,7 @@ pub fn build(b: *std.Build) void {
         });
         if (std.mem.eql(u8, language, "c")) {
             fixture_module.addIncludePath(b.path("include"));
-            fixture_module.addCSourceFile(.{ .file = b.path("scripts/fixtures/native-runtime-plugin.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+            fixture_module.addCSourceFile(.{ .file = b.path("tests/fixtures/native-runtime-plugin.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
         }
         const library = b.addLibrary(.{ .name = b.fmt("zpi-native-{s}-fixture", .{language}), .linkage = .dynamic, .root_module = fixture_module });
         const fixture_options = b.addOptions();
@@ -671,7 +671,7 @@ pub fn build(b: *std.Build) void {
         const fixture_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
         fixture_module.addIncludePath(b.path("include"));
         fixture_module.addCSourceFile(.{
-            .file = b.path("scripts/fixtures/native-rejection-plugin.c"),
+            .file = b.path("tests/fixtures/native-rejection-plugin.c"),
             .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", b.fmt("-DCASE={d}", .{index}) },
         });
         const library = b.addLibrary(.{ .name = b.fmt("zpi-rejection-{d}", .{index}), .linkage = .dynamic, .root_module = fixture_module });
@@ -686,7 +686,7 @@ pub fn build(b: *std.Build) void {
         const fixture_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
         fixture_module.addIncludePath(b.path("include"));
         fixture_module.addCSourceFile(.{
-            .file = b.path("scripts/fixtures/native-callback-error-plugin.c"),
+            .file = b.path("tests/fixtures/native-callback-error-plugin.c"),
             .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", b.fmt("-DCASE={d}", .{index}) },
         });
         const library = b.addLibrary(.{ .name = b.fmt("zpi-callback-error-{d}", .{index}), .linkage = .dynamic, .root_module = fixture_module });

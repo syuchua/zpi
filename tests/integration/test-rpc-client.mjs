@@ -14,7 +14,7 @@ import readline from 'node:readline';
 
 const binary = process.argv[2];
 if (!binary) {
-  console.error('Usage: node scripts/test-rpc-client.mjs /path/to/zpi');
+  console.error('Usage: node tests/integration/test-rpc-client.mjs /path/to/zpi');
   process.exit(2);
 }
 

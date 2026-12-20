@@ -9,8 +9,8 @@ import sys
 import threading
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
-HOST = ROOT / 'scripts/zpi-plugin-host.mjs'
+ROOT = Path(__file__).resolve().parents[2]
+HOST = ROOT / 'runtime/js/zpi-plugin-host.mjs'
 
 PLUGIN = r'''
 export default function setup(api) {

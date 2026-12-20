@@ -445,7 +445,7 @@ def check_persistent_policy(command, env, root, server):
 
 
 def check_schema_file():
-    schema_path = Path(__file__).resolve().parent.parent / "docs" / "spec" / "rpc-v1.schema.json"
+    schema_path = Path(__file__).resolve().parents[2] / "docs" / "spec" / "rpc-v1.schema.json"
     schema = json.loads(schema_path.read_text())
     assert schema["$schema"].startswith("https://json-schema.org/"), schema
     defs = schema["$defs"]

@@ -36,7 +36,7 @@ if [ "$version" != 0.17.0 ]; then
     exit 1
 fi
 zig fmt --check build.zig build.zig.zon src
-python3 scripts/test-package-release.py
+python3 tests/unit/test-package-release.py
 zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dcpu=baseline --prefix "$stage/prefix" --summary all
 cp LICENSE "$stage/prefix/LICENSE"
 root_name=zpi
@@ -54,7 +54,7 @@ fi
 if [ "${ZPI_RELEASE_EXECUTE:-0}" = 1 ]; then
     binary_version=$("$binary" --version)
     printf '%s\n' "$binary_version"
-    sh "$root/scripts/smoke-release.sh" "$binary" "${ZPI_RELEASE_VERSION:-}" full
+    sh "$root/tests/e2e/smoke-release.sh" "$binary" "${ZPI_RELEASE_VERSION:-}" full
 elif [ -n "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ]; then
     image=$ZPI_RELEASE_CONTAINER_IMAGE
     platform=${ZPI_RELEASE_CONTAINER_PLATFORM:?Set ZPI_RELEASE_CONTAINER_PLATFORM with the container image}
@@ -77,7 +77,7 @@ elif [ -n "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ]; then
         -e ZPI_RELEASE_VERSION="${ZPI_RELEASE_VERSION:-}" \\
         -e ZPI_RELEASE_ROOT="$root_name" \\
         -e ZPI_RELEASE_INSTALL="$install" \\
-        "$image" sh -ec 'eval "$ZPI_RELEASE_INSTALL"; exec sh /source/scripts/smoke-release.sh "/release/$ZPI_RELEASE_ROOT/bin/zpi" "$ZPI_RELEASE_VERSION" full'
+        "$image" sh -ec 'eval "$ZPI_RELEASE_INSTALL"; exec sh /source/tests/e2e/smoke-release.sh "/release/$ZPI_RELEASE_ROOT/bin/zpi" "$ZPI_RELEASE_VERSION" full'
 fi
 python3 - "$stage/$name" "$out/$name" <<'PY'
 import os

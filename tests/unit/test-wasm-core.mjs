@@ -9,11 +9,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ZpiWasmRuntime, ZpiMcpClient, ZpiMcpServer, fetchSseTransport } from '../packages/zpi-core/index.mjs';
+import { ZpiWasmRuntime, ZpiMcpClient, ZpiMcpServer, fetchSseTransport } from '../../packages/zpi-core/index.mjs';
 import { spawn } from 'node:child_process';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const wasmPath = path.resolve(__dirname, '../zig-out/bin/zpi-core.wasm');
+const wasmPath = path.resolve(__dirname, '../../zig-out/bin/zpi-core.wasm');
 
 const wasmBytes = fs.readFileSync(wasmPath);
 const wasmMod = await WebAssembly.compile(wasmBytes);
@@ -324,11 +324,11 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
   assert.equal(sseDecoded.output, 'mcp sse ok');
   assert.equal(sseDecoded.is_error, false);
 
-  const zpiBin = path.resolve(__dirname, '../zig-out/bin/zpi');
+  const zpiBin = path.resolve(__dirname, '../../zig-out/bin/zpi');
   if (fs.existsSync(zpiBin)) {
     const child = spawn(
       zpiBin,
-      ['mcp', 'serve', '--http', '--port', '0', '--read-only', '--allow-playground', '--workspace', path.resolve(__dirname, '..')],
+      ['mcp', 'serve', '--http', '--port', '0', '--read-only', '--allow-playground', '--workspace', path.resolve(__dirname, '../..')],
       { stdio: ['ignore', 'pipe', 'pipe'] },
     );
     try {

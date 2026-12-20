@@ -807,7 +807,7 @@ test "worker deadline drains a late response and quarantines duplicates or missi
     var env: std.process.Environ.Map = .init(a);
     defer env.deinit();
     try env.put("PATH", path);
-    const host = try std.Io.Dir.cwd().realPathFileAlloc(io, "scripts/zpi-worker-fixture.mjs", a);
+    const host = try std.Io.Dir.cwd().realPathFileAlloc(io, "tests/fixtures/zpi-worker-fixture.mjs", a);
     defer a.free(host);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -860,7 +860,7 @@ test "lazy worker ensureStarted transfers handshake buffer without leaking" {
     var env: std.process.Environ.Map = .init(a);
     defer env.deinit();
     try env.put("PATH", path);
-    const host = try std.Io.Dir.cwd().realPathFileAlloc(io, "scripts/zpi-worker-fixture.mjs", a);
+    const host = try std.Io.Dir.cwd().realPathFileAlloc(io, "tests/fixtures/zpi-worker-fixture.mjs", a);
     defer a.free(host);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

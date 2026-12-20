@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 PNG_FIXTURE = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-payload"
 
 

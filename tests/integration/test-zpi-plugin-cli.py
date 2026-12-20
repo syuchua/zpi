@@ -18,7 +18,7 @@ import termios
 import threading
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(os.environ.get('ZPI_TEST_BINARY', ROOT / 'zig-out/bin/zpi')).resolve()
 TOOL = 'zpi_demo__echo'
 SECOND_TOOL = 'zpi_alpha__echo'

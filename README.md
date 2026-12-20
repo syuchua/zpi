@@ -263,7 +263,7 @@ Zpi is a daily-usable native coding agent with automated 4-platform CI (`macos-a
 ```sh
 zig fmt --check build.zig build.zig.zon src
 zig build test -Ddebug
-zig build wasm && node scripts/test-wasm-core.mjs
+zig build wasm && node tests/unit/test-wasm-core.mjs
 zig build install native-fixtures
-python3 scripts/run-e2e-suites.py --zpi ./zig-out/bin/zpi
+python3 tests/e2e/run-all.py --zpi ./zig-out/bin/zpi
 ```

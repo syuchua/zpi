@@ -12,35 +12,51 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-CI_SITE = ROOT / "scripts" / "_ci_site"
+ROOT = Path(__file__).resolve().parents[2]
+CI_SITE = ROOT / "tests" / "helpers"
 
 
-def build_suites(zpi: Path, pi_sdk: str) -> list[tuple[str, list[str]]]:
+def build_unit_suites() -> list[tuple[str, list[str]]]:
+    py = sys.executable
+    return [
+        ("unit/test-package-release.py", [py, "tests/unit/test-package-release.py"]),
+        ("unit/test-install.py", [py, "tests/unit/test-install.py"]),
+    ]
+
+
+def build_integration_suites(zpi: Path, pi_sdk: str) -> list[tuple[str, list[str]]]:
     py = sys.executable
     zpi_str = str(zpi)
     # Schedule heavier suites first (LPT) to minimize parallel tail latency.
     suites: list[tuple[str, list[str]]] = [
-        ("test-cli.py", [py, "scripts/test-cli.py"]),
-        ("test-sdk-and-examples.py", [py, "scripts/test-sdk-and-examples.py", zpi_str]),
-        ("test-zpi-plugin-cli.py", [py, "scripts/test-zpi-plugin-cli.py"]),
-        ("test-zpi-plugin-cli.py --examples-only", [py, "scripts/test-zpi-plugin-cli.py", "--examples-only"]),
-        ("test-trusted-execution.py", [py, "scripts/test-trusted-execution.py", zpi_str]),
-        ("test-rpc.py", [py, "scripts/test-rpc.py", zpi_str]),
-        ("test-opt4.py", [py, "scripts/test-opt4.py", zpi_str]),
-        ("test-waves-1-3.py", [py, "scripts/test-waves-1-3.py", zpi_str]),
-        ("test-ux-protocol-subagent.py", [py, "scripts/test-ux-protocol-subagent.py", zpi_str]),
-        ("test-subagent-goal.py", [py, "scripts/test-subagent-goal.py", zpi_str]),
-        ("test-usability-upgrades.py", [py, "scripts/test-usability-upgrades.py", zpi_str]),
-        ("test-connectivity-extensibility.py", [py, "scripts/test-connectivity-extensibility.py"]),
-        ("test-context-budget.py", [py, "scripts/test-context-budget.py"]),
-        ("test-acp.py", [py, "scripts/test-acp.py", zpi_str]),
-        ("test-rpc-client.mjs", ["node", "scripts/test-rpc-client.mjs", zpi_str]),
-        ("test-zpi-plugin-host.py", [py, "scripts/test-zpi-plugin-host.py"]),
+        ("integration/test-cli.py", [py, "tests/integration/test-cli.py"]),
+        ("integration/test-sdk-and-examples.py", [py, "tests/integration/test-sdk-and-examples.py", zpi_str]),
+        ("integration/test-zpi-plugin-cli.py", [py, "tests/integration/test-zpi-plugin-cli.py"]),
+        ("integration/test-zpi-plugin-cli.py --examples-only", [py, "tests/integration/test-zpi-plugin-cli.py", "--examples-only"]),
+        ("integration/test-trusted-execution.py", [py, "tests/integration/test-trusted-execution.py", zpi_str]),
+        ("integration/test-rpc.py", [py, "tests/integration/test-rpc.py", zpi_str]),
+        ("integration/test-opt4.py", [py, "tests/integration/test-opt4.py", zpi_str]),
+        ("integration/test-waves-1-3.py", [py, "tests/integration/test-waves-1-3.py", zpi_str]),
+        ("integration/test-ux-protocol-subagent.py", [py, "tests/integration/test-ux-protocol-subagent.py", zpi_str]),
+        ("integration/test-subagent-goal.py", [py, "tests/integration/test-subagent-goal.py", zpi_str]),
+        ("integration/test-usability-upgrades.py", [py, "tests/integration/test-usability-upgrades.py", zpi_str]),
+        ("integration/test-connectivity-extensibility.py", [py, "tests/integration/test-connectivity-extensibility.py"]),
+        ("integration/test-context-budget.py", [py, "tests/integration/test-context-budget.py"]),
+        ("integration/test-acp.py", [py, "tests/integration/test-acp.py", zpi_str]),
+        ("integration/test-rpc-client.mjs", ["node", "tests/integration/test-rpc-client.mjs", zpi_str]),
+        ("integration/test-zpi-plugin-host.py", [py, "tests/integration/test-zpi-plugin-host.py"]),
     ]
     if pi_sdk:
-        suites.append(("test-ts-host.py", [py, "scripts/test-ts-host.py", pi_sdk]))
+        suites.append(("integration/test-ts-host.py", [py, "tests/integration/test-ts-host.py", pi_sdk]))
     return suites
+
+
+def build_suites(zpi: Path, pi_sdk: str, tier: str = "all") -> list[tuple[str, list[str]]]:
+    if tier == "unit":
+        return build_unit_suites()
+    if tier == "integration":
+        return build_integration_suites(zpi, pi_sdk)
+    return build_integration_suites(zpi, pi_sdk) + build_unit_suites()
 
 
 def make_env(zpi: Path) -> dict[str, str]:
@@ -78,15 +94,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run Zpi offline E2E suites in parallel.")
     parser.add_argument("--zpi", type=Path, default=ROOT / "zig-out" / "bin" / "zpi")
     parser.add_argument("--pi-sdk", default=os.environ.get("ZPI_PI_SDK", ""))
+    parser.add_argument("--tier", choices=["unit", "integration", "all"], default="all")
     parser.add_argument("--jobs", type=int, default=min(4, max(2, os.cpu_count() or 2)))
     args = parser.parse_args()
 
     zpi = args.zpi.resolve()
-    if not zpi.exists():
+    if args.tier != "unit" and not zpi.exists():
         print(f"error: zpi binary not found at {zpi}", file=sys.stderr)
         return 2
 
-    suites = build_suites(zpi, args.pi_sdk)
+    suites = build_suites(zpi, args.pi_sdk, args.tier)
     env = make_env(zpi)
     jobs = max(1, min(args.jobs, len(suites)))
     print(f"Running {len(suites)} E2E suites with jobs={jobs} (zpi={zpi})", flush=True)

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Cross-build GNU/Linux arm64 artifacts on macOS and run them in Colima's VM.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
 zig_exe=$(command -v zig)
 printf 'Zig version: %s\n' "$(zig version)"
@@ -16,7 +16,7 @@ target=aarch64-linux-gnu.2.39
 out="$root/zig-out/$target"
 zig build test-binaries "-Dtarget=$target" --prefix "$out"
 zig build "-Dtarget=$target" --prefix "$out"
-cp scripts/test-cli.py scripts/test-rpc.py scripts/test-context-budget.py scripts/test-linux-artifacts.sh "$out/"
+cp tests/integration/test-cli.py tests/integration/test-rpc.py tests/integration/test-context-budget.py tests/e2e/test-linux-artifacts.sh "$out/"
 colima ssh -- sh -s -- "$out" <<'GUEST'
 set -eu
 out=$1
@@ -31,5 +31,5 @@ cd "$guest"
 env -i PATH=/usr/local/bin:/usr/bin:/bin sh "$guest/test-linux-artifacts.sh" "$guest" --allow-search-skips
 sha256sum "$guest/test-cli.py" "$guest/test-rpc.py" "$guest/test-context-budget.py"
 GUEST
-shasum -a 256 scripts/test-cli.py scripts/test-context-budget.py \
+shasum -a 256 tests/integration/test-cli.py tests/integration/test-context-budget.py \
     "$out/test-cli.py" "$out/test-context-budget.py"

@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadPiAi } from './pi-sdk.mjs';
+import { loadPiAi } from '../../runtime/js/pi-sdk.mjs';
 
 const [source, converted] = process.argv.slice(2);
 const sdkPath = process.env.ZPI_PI_SESSION_SDK || process.env.ZPI_PI_SDK;
 if (!sdkPath || !source || !converted || process.argv.length !== 4) {
-  throw new Error('Usage: ZPI_PI_SESSION_SDK=PACKAGE_DIR node scripts/test-pi-session-parity.mjs SOURCE CONVERTED');
+  throw new Error('Usage: ZPI_PI_SESSION_SDK=PACKAGE_DIR node tests/unit/test-pi-session-parity.mjs SOURCE CONVERTED');
 }
 const sdkRoot = resolve(sdkPath);
 const manifestPath = join(sdkRoot, 'package.json');

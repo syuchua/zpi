@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadPiAi } from './pi-sdk.mjs';
+import { loadPiAi } from '../../runtime/js/pi-sdk.mjs';
 const root = resolve(process.argv[2] ?? process.env.ZPI_PI_SDK ?? '');
 if (!process.argv[2] && !process.env.ZPI_PI_SDK) throw new Error('Provide explicit SDK package directory');
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));

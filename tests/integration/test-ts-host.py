@@ -9,12 +9,12 @@ import sys
 import threading
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 SDK = Path(sys.argv[1] if len(sys.argv) > 1 else os.environ['ZPI_PI_SDK']).resolve()
 
 class Host:
     def __init__(self):
-        self.process = subprocess.Popen(['node', str(ROOT / 'scripts/ts-host.mjs'), str(SDK)],
+        self.process = subprocess.Popen(['node', str(ROOT / 'runtime/js/ts-host.mjs'), str(SDK)],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE)
         self.records = queue.Queue()
@@ -74,7 +74,7 @@ def check():
         result = host.call('load', {'cwd': str(ROOT), 'paths': [
             str(ROOT / '.reference/pi/packages/coding-agent/examples/extensions/hello.ts'),
             str(ROOT / '.reference/pi/packages/coding-agent/examples/extensions/input-transform.ts'),
-            str(ROOT / 'scripts/fixtures/ts-extension.ts'),
+            str(ROOT / 'tests/fixtures/ts-extension.ts'),
         ]})
         assert result['ok'], result
         assert result['result']['version'] == json.loads((SDK / 'package.json').read_text())['version']
@@ -130,7 +130,7 @@ def check_deadline():
     host = Host()
     try:
         assert host.call('load', {'cwd': str(ROOT), 'paths': [
-            str(ROOT / 'scripts/fixtures/ts-extension.ts'),
+            str(ROOT / 'tests/fixtures/ts-extension.ts'),
         ]})['ok']
         ident = host.send('tool_exec', {'name': 'wait_fixture', 'callId': 'deadline', 'arguments': {}}, timeout=100)
         response = host.receive(lambda r: r.get('id') == ident and 'ok' in r)

@@ -2,7 +2,7 @@
 # Build once in Colima, load the identical image into Apple Container, and run
 # the same guest executables. No user credentials/config are mounted.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
 zig_exe=$(command -v zig)
 printf 'Zig version: %s\n' "$(zig version)"
@@ -25,7 +25,7 @@ run_tests() {
     tag="$image-$arch"
     zig build test-binaries "-Dtarget=$target" --prefix "$out"
     zig build "-Dtarget=$target" --prefix "$out"
-    cp scripts/test-cli.py scripts/test-rpc.py scripts/test-context-budget.py scripts/test-linux-artifacts.sh "$out/"
+    cp tests/integration/test-cli.py tests/integration/test-rpc.py tests/integration/test-context-budget.py tests/e2e/test-linux-artifacts.sh "$out/"
     if [ "${ZPI_BUILD_TEST_IMAGE:-1}" = 1 ]; then
         set --
         # A proxy address inside a guest may differ from the host's loopback.
@@ -34,7 +34,7 @@ run_tests() {
             set -- --build-arg "http_proxy=$ZPI_TEST_BUILD_PROXY" --build-arg "https_proxy=$ZPI_TEST_BUILD_PROXY"
         fi
         docker --context colima build --platform "$platform" "$@" \
-            --file scripts/linux-tests.Containerfile --tag "$tag" scripts
+            --file tests/e2e/containers/linux-tests.Containerfile --tag "$tag" tests/e2e/containers
     fi
     docker --context colima image save --output "zig-out/test-images/$arch.tar" "$tag"
     container image load --input "zig-out/test-images/$arch.tar"

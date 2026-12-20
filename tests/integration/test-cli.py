@@ -21,7 +21,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(os.environ.get('ZPI_TEST_BINARY', ROOT / 'zig-out/bin/zpi')).resolve()
 HAS_SEARCH = bool(shutil.which('rg') and (shutil.which('fd') or shutil.which('fdfind')))
 MARKDOWN_CHUNKS = (
@@ -3972,7 +3972,7 @@ def check_pi_import(root, resume_args, environment, server):
         if parity_sdk:
             parity_environment = dict(import_environment, ZPI_PI_SESSION_SDK=parity_sdk)
             parity = subprocess.run(
-                ['node', str(ROOT / 'scripts/test-pi-session-parity.mjs'), str(pi_source), str(zpi_target)],
+                ['node', str(ROOT / 'tests/unit/test-pi-session-parity.mjs'), str(pi_source), str(zpi_target)],
                 text=True, capture_output=True, env=parity_environment, timeout=15,
             )
             assert parity.returncode == 0, parity.stderr
@@ -6496,7 +6496,7 @@ for line in sys.stdin:
             assert result.returncode == 0 and result.stdout == 'interrupted branch complete\n', (result.stderr, server.failures)
             assert (root / 'sample.txt').read_bytes() == original_sample
             if environment.get('ZPI_PI_SDK'):
-                probe = subprocess.run(['node', str(ROOT / 'scripts/probe-ts-installed.mjs'),
+                probe = subprocess.run(['node', str(ROOT / 'tests/fixtures/probe-ts-installed.mjs'),
                                         environment['ZPI_PI_SDK']], text=True, capture_output=True,
                                        env=environment, timeout=15)
                 assert probe.returncode == 0, probe.stderr
@@ -6508,7 +6508,7 @@ for line in sys.stdin:
                 ext_args.extend(['--pi-sdk', environment['ZPI_PI_SDK'],
                                  '-e', str(ROOT / '.reference/pi/packages/coding-agent/examples/extensions/hello.ts'),
                                  '-e', str(ROOT / '.reference/pi/packages/coding-agent/examples/extensions/input-transform.ts'),
-                                 '-e', str(ROOT / 'scripts/fixtures/ts-extension.ts')])
+                                 '-e', str(ROOT / 'tests/fixtures/ts-extension.ts')])
                 extension = run_repo_cli(ext_args + ['-p', '?quick extension-workflow'], text=True,
                                            capture_output=True, env=environment, timeout=20)
                 assert extension.returncode == 0, (extension.stderr, server.failures)

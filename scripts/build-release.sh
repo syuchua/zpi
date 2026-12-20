@@ -36,7 +36,7 @@ if [ -n "${ZPI_RELEASE_TARGET:-}" ]; then
     set -- "$@" "-Dtarget=$ZPI_RELEASE_TARGET"
 fi
 zig fmt --check build.zig build.zig.zon src
-python3 scripts/test-package-release.py
+python3 tests/unit/test-package-release.py
 zig build "$@"
 cp LICENSE "$stage/prefix/LICENSE"
 root_name=zpi
@@ -82,17 +82,17 @@ if [ -n "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ]; then
                     ;;
                 *) exit 2 ;;
             esac
-            sh /source/scripts/smoke-release.sh "$2" "$3"
+            sh /source/tests/e2e/smoke-release.sh "$2" "$3"
             if [ "$1" = musl ] && [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ]; then
-                ZPI_TEST_BINARY="$2" python3 /source/scripts/test-zpi-plugin-cli.py --examples-only
+                ZPI_TEST_BINARY="$2" python3 /source/tests/integration/test-zpi-plugin-cli.py --examples-only
             fi
         ' sh "$runtime_kind" "/release/$root_name/bin/zpi" "${ZPI_RELEASE_VERSION:-}"
 else
-    sh scripts/smoke-release.sh "$binary" "${ZPI_RELEASE_VERSION:-}"
+    sh tests/e2e/smoke-release.sh "$binary" "${ZPI_RELEASE_VERSION:-}"
 fi
 if [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ] &&
     { [ -z "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ] || [ "$runtime_kind" = gnu ]; }; then
-    ZPI_TEST_BINARY="$binary" python3 scripts/test-zpi-plugin-cli.py --examples-only
+    ZPI_TEST_BINARY="$binary" python3 tests/integration/test-zpi-plugin-cli.py --examples-only
 fi
 
 python3 - "$stage/$name" "$out/$name" <<'PY'

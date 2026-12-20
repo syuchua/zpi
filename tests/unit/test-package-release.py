@@ -8,7 +8,7 @@ import sys
 import tarfile
 import tempfile
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 PACKAGER = ROOT / 'scripts/package-release.py'
 EXAMPLE_DIR = ROOT / 'examples/zpi-plugin'
 MEMORY_DIR = ROOT / 'examples/zpi-memory-plugin'
