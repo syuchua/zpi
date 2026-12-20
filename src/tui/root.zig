@@ -4,28 +4,28 @@
 //! and restores termios attributes before every command turn or exit.
 const std = @import("std");
 const agent = @import("agent");
-pub const program_status = @import("tui/program_status.zig");
-pub const approval_util = @import("tui/approval.zig");
-pub const commands_util = @import("tui/commands.zig");
-const fullscreen_render = @import("tui/fullscreen_render.zig");
-const pickers = @import("tui/pickers.zig");
-const command_palette = @import("tui/command_palette.zig");
-const prompt_overlay = @import("tui/components/prompt_overlay.zig");
-pub const terminal = @import("tui/terminal.zig");
-pub const theme = @import("tui/theme.zig");
-pub const renderer = @import("tui/renderer.zig");
+pub const program_status = @import("program_status.zig");
+pub const approval_util = @import("approval.zig");
+pub const commands_util = @import("commands.zig");
+const fullscreen_render = @import("fullscreen_render.zig");
+const pickers = @import("pickers.zig");
+const command_palette = @import("command_palette.zig");
+const prompt_overlay = @import("components/prompt_overlay.zig");
+pub const terminal = @import("terminal.zig");
+pub const theme = @import("theme.zig");
+pub const renderer = @import("renderer.zig");
 pub const components = struct {
-    pub const text_selection = @import("tui/text_selection.zig");
-    pub const markdown = @import("tui/components/markdown.zig");
-    pub const diff_view = @import("tui/components/diff_view.zig");
-    pub const message = @import("tui/components/message.zig");
-    pub const tool_card = @import("tui/components/tool_card.zig");
-    pub const chrome = @import("tui/components/chrome.zig");
-    pub const select_list = @import("tui/components/select_list.zig");
-    pub const dialog = @import("tui/components/dialog.zig");
-    pub const autocomplete = @import("tui/components/autocomplete.zig");
-    pub const search = @import("tui/components/search.zig");
-    pub const conversation_view = @import("tui/components/conversation_view.zig");
+    pub const text_selection = @import("text_selection.zig");
+    pub const markdown = @import("components/markdown.zig");
+    pub const diff_view = @import("components/diff_view.zig");
+    pub const message = @import("components/message.zig");
+    pub const tool_card = @import("components/tool_card.zig");
+    pub const chrome = @import("components/chrome.zig");
+    pub const select_list = @import("components/select_list.zig");
+    pub const dialog = @import("components/dialog.zig");
+    pub const autocomplete = @import("components/autocomplete.zig");
+    pub const search = @import("components/search.zig");
+    pub const conversation_view = @import("components/conversation_view.zig");
 };
 
 const DialogKind = enum { help, hotkeys };
@@ -59,10 +59,10 @@ const ScreenIo = struct {
 };
 
 const InputQueue = terminal.InputQueue;
-const mouse = @import("tui/mouse.zig");
-const pending_message = @import("tui/pending_message.zig");
+const mouse = @import("mouse.zig");
+const pending_message = @import("pending_message.zig");
 pub const PendingPreview = pending_message.Preview;
-pub const TaskItem = @import("tui/task_drawer.zig").Item;
+pub const TaskItem = @import("task_drawer.zig").Item;
 
 fn writeTuiError(io: std.Io, text: []const u8, colored: bool) !void {
     const stderr = std.Io.File.stderr();
@@ -104,7 +104,7 @@ test {
     _ = mouse;
     _ = mouse_interaction;
     _ = components.text_selection;
-    _ = @import("tui/transcript_copy.zig");
+    _ = @import("transcript_copy.zig");
 }
 
 const fullscreenChromeLayout = fullscreen_render.fullscreenChromeLayout;
@@ -115,7 +115,7 @@ const appendPinnedUserRow = fullscreen_render.appendPinnedUserRow;
 const appendFullscreenRow = fullscreen_render.appendFullscreenRow;
 const appendToolPanelRow = fullscreen_render.appendToolPanelRow;
 
-const mouse_interaction = @import("tui/mouse_interaction.zig");
+const mouse_interaction = @import("mouse_interaction.zig");
 const TranscriptMouse = mouse_interaction.TranscriptMouse;
 const mouseMatchesFrame = mouse_interaction.mouseMatchesFrame;
 const placePromptCursor = mouse_interaction.placePromptCursor;
@@ -1881,7 +1881,7 @@ const selectModel = pickers.selectModel;
 const selectSession = pickers.selectSession;
 const summary_confirmation = pickers.summary_confirmation;
 
-const editor_module = @import("tui/editor.zig");
+const editor_module = @import("editor.zig");
 const PasteFold = editor_module.PasteFold;
 const PromptDisplay = editor_module.PromptDisplay;
 const EditorState = editor_module.EditorState;
@@ -3024,7 +3024,7 @@ test "clicking a fullscreen prompt positions the caret in the painted row" {
     defer editor.deinit();
     try editor.insertSlice("abc界\nnext");
     const size: terminal.Size = .{ .row = 24, .col = 7 };
-    const prompt_layout = @import("tui/prompt_layout.zig");
+    const prompt_layout = @import("prompt_layout.zig");
     var layout = try prompt_layout.build(a, editor.buf.items, editor.cursor, size.col - 1);
     defer layout.deinit(a);
     var view = ConversationView.init(a);

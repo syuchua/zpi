@@ -8,7 +8,7 @@ const config = @import("config");
 const oauth = @import("oauth");
 const settings_mod = @import("settings");
 const tool_selection = @import("tool_selection");
-const system_prompt = @import("cli/system_prompt.zig");
+const system_prompt = @import("system_prompt");
 
 fn activeDefaultPrompt() []const u8 {
     if (comptime @import("builtin").target.os.tag == .windows) {
@@ -22,14 +22,14 @@ fn activeDefaultPrompt() []const u8 {
     }
     return system_prompt.default_prompt;
 }
-const recent_session = @import("cli/recent_session.zig");
+const recent_session = @import("recent_session");
 const skills = @import("skills");
 const prompt_templates = @import("prompt_templates");
 const agent = zpi.agent;
 const subagent = @import("subagent.zig");
 pub const goal = @import("goal.zig");
 pub const checkpoint = @import("checkpoint.zig");
-pub const plan_tools = @import("plan_tools.zig");
+pub const plan_tools = @import("plan_tools");
 const harness_security = @import("harness_security.zig");
 const harness_hooks = @import("harness_hooks.zig");
 const harness_tree = @import("harness_tree.zig");
@@ -4360,8 +4360,9 @@ test "phase 1: target rules, one-time interactive approvals/denials, and headles
     , .{ws});
     defer a.free(policy_json);
     {
-        const f = try std.Io.Dir.cwd().createFile(io, policy_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        const f = try std.Io.Dir.cwd().createFile(io, policy_path, .{ .exclusive = true, .permissions = try @import("platform").filesystem.privatePermissions() });
         defer f.close(io);
+        try @import("platform").filesystem.restrictPrivate(f);
         try f.writeStreamingAll(io, policy_json);
     }
 

@@ -801,6 +801,7 @@ test "worker frame parser rejects duplicate keys and unsafe numbers" {
 }
 
 test "worker deadline drains a late response and quarantines duplicates or missing responses" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     const path = std.testing.environ.getPosix("PATH") orelse return error.SkipZigTest;
@@ -854,6 +855,7 @@ test "worker deadline drains a late response and quarantines duplicates or missi
 }
 
 test "lazy worker ensureStarted transfers handshake buffer without leaking" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     const path = std.testing.environ.getPosix("PATH") orelse return error.SkipZigTest;

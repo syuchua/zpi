@@ -44,5 +44,5 @@ zig build install test-binaries -j2 --summary all
 cp tests/integration/test-cli.py tests/integration/test-rpc.py tests/integration/test-context-budget.py zig-out/
 ldd zig-out/bin/zpi
 sh tests/e2e/test-linux-artifacts.sh "$PWD/zig-out" --allow-search-skips
-sha256sum src/pi_session.zig zig-out/test-cli.py zig-out/test-rpc.py zig-out/test-context-budget.py
+sha256sum src/runtime/pi_session.zig zig-out/test-cli.py zig-out/test-rpc.py zig-out/test-context-budget.py
 GUEST

@@ -22,13 +22,23 @@ pub fn build(b: *std.Build) void {
     const strip = b.option(bool, "strip", "Omit debug symbols from the installed executable") orelse false;
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_tui", tui_mode == .native);
+    const text_mod = b.addModule("text", .{
+        .root_source_file = b.path("src/core/text.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const json_args = b.addModule("json_args", .{
+        .root_source_file = b.path("src/core/json_args.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const http_headers = b.addModule("http_headers", .{
-        .root_source_file = b.path("src/http_headers.zig"),
+        .root_source_file = b.path("src/core/http_headers.zig"),
         .target = target,
         .optimize = optimize,
     });
     const sse = b.addModule("sse", .{
-        .root_source_file = b.path("src/sse.zig"),
+        .root_source_file = b.path("src/core/sse.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -39,172 +49,172 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     const model = b.addModule("model", .{
-        .root_source_file = b.path("src/model.zig"),
+        .root_source_file = b.path("src/core/model.zig"),
         .target = target,
         .optimize = optimize,
     });
     const http_transport = b.addModule("http_transport", .{
-        .root_source_file = b.path("src/http_transport.zig"),
+        .root_source_file = b.path("src/core/http_transport.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "sse", .module = sse }, .{ .name = "http_headers", .module = http_headers } },
     });
     const context_budget = b.addModule("context_budget", .{
-        .root_source_file = b.path("src/context_budget.zig"),
+        .root_source_file = b.path("src/core/context_budget.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "model", .module = model }},
     });
     const compaction = b.addModule("compaction", .{
-        .root_source_file = b.path("src/compaction.zig"),
+        .root_source_file = b.path("src/core/compaction.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "context_budget", .module = context_budget } },
     });
-    const security = b.addModule("security", .{ .root_source_file = b.path("src/security.zig"), .target = target, .optimize = optimize });
-    const sandbox = b.addModule("sandbox", .{ .root_source_file = b.path("src/sandbox.zig"), .target = target, .optimize = optimize });
-    const worktree = b.addModule("worktree", .{ .root_source_file = b.path("src/worktree.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "sandbox", .module = sandbox }} });
-    const audit = b.addModule("audit", .{ .root_source_file = b.path("src/audit.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "security", .module = security }} });
-    const schema_mod = b.addModule("schema", .{ .root_source_file = b.path("src/schema.zig"), .target = target, .optimize = optimize });
+    const security = b.addModule("security", .{ .root_source_file = b.path("src/security/security.zig"), .target = target, .optimize = optimize });
+    const sandbox = b.addModule("sandbox", .{ .root_source_file = b.path("src/security/sandbox.zig"), .target = target, .optimize = optimize });
+    const worktree = b.addModule("worktree", .{ .root_source_file = b.path("src/runtime/worktree.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "sandbox", .module = sandbox }} });
+    const audit = b.addModule("audit", .{ .root_source_file = b.path("src/security/audit.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "security", .module = security }} });
+    const schema_mod = b.addModule("schema", .{ .root_source_file = b.path("src/core/schema.zig"), .target = target, .optimize = optimize });
     const observation_mask_mod = b.addModule("observation_mask", .{
-        .root_source_file = b.path("src/observation_mask.zig"),
+        .root_source_file = b.path("src/core/observation_mask.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "model", .module = model }},
     });
     const agent = b.addModule("agent", .{
-        .root_source_file = b.path("src/agent.zig"),
+        .root_source_file = b.path("src/core/agent.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "security", .module = security }, .{ .name = "schema", .module = schema_mod }, .{ .name = "observation_mask", .module = observation_mask_mod } },
     });
     const context_store = b.addModule("context_store", .{
-        .root_source_file = b.path("src/context_store.zig"),
+        .root_source_file = b.path("src/core/context_store.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "context_budget", .module = context_budget } },
     });
     const code_mode = b.addModule("code_mode", .{
-        .root_source_file = b.path("src/code_mode.zig"),
+        .root_source_file = b.path("src/tools/code_mode.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "sandbox", .module = sandbox } },
     });
     const session = b.addModule("session", .{
-        .root_source_file = b.path("src/session.zig"),
+        .root_source_file = b.path("src/runtime/session.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "agent", .module = agent }, .{ .name = "compaction", .module = compaction } },
     });
     const replacements = b.addModule("replacements", .{
-        .root_source_file = b.path("src/replacements.zig"),
+        .root_source_file = b.path("src/tools/replacements.zig"),
         .target = target,
         .optimize = optimize,
     });
     const search = b.addModule("search", .{
-        .root_source_file = b.path("src/rg.zig"),
+        .root_source_file = b.path("src/tools/rg.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "sandbox", .module = sandbox }},
     });
     const web_fetch = b.addModule("web_fetch", .{
-        .root_source_file = b.path("src/web_fetch.zig"),
+        .root_source_file = b.path("src/tools/web_fetch.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "model", .module = model } },
     });
     const web_search = b.addModule("web_search", .{
-        .root_source_file = b.path("src/web_search.zig"),
+        .root_source_file = b.path("src/tools/web_search.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "model", .module = model }, .{ .name = "web_fetch", .module = web_fetch } },
     });
     const bg_tasks = b.addModule("bg_tasks", .{
-        .root_source_file = b.path("src/bg_tasks.zig"),
+        .root_source_file = b.path("src/tools/bg_tasks.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "model", .module = model }, .{ .name = "sandbox", .module = sandbox } },
     });
     const tools = b.addModule("tools", .{
-        .root_source_file = b.path("src/tools.zig"),
+        .root_source_file = b.path("src/tools/tools.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "replacements", .module = replacements }, .{ .name = "search", .module = search }, .{ .name = "web_fetch", .module = web_fetch }, .{ .name = "web_search", .module = web_search }, .{ .name = "bg_tasks", .module = bg_tasks }, .{ .name = "sandbox", .module = sandbox } },
     });
     const openai = b.addModule("openai", .{
-        .root_source_file = b.path("src/openai.zig"),
+        .root_source_file = b.path("src/providers/openai.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "sse", .module = sse }, .{ .name = "model", .module = model }, .{ .name = "http_headers", .module = http_headers }, .{ .name = "http_transport", .module = http_transport }, .{ .name = "context_budget", .module = context_budget } },
     });
     const openai_responses = b.addModule("openai_responses", .{
-        .root_source_file = b.path("src/openai_responses.zig"),
+        .root_source_file = b.path("src/providers/openai_responses.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "sse", .module = sse }, .{ .name = "model", .module = model }, .{ .name = "http_headers", .module = http_headers }, .{ .name = "http_transport", .module = http_transport }, .{ .name = "context_budget", .module = context_budget } },
     });
     const native_plugin = b.addModule("native_plugin", .{
-        .root_source_file = b.path("src/native_plugin.zig"),
+        .root_source_file = b.path("src/plugins/native_plugin.zig"),
         .target = target,
         .optimize = optimize,
     });
     const native_json = b.addModule("native_json", .{
-        .root_source_file = b.path("src/native_json.zig"),
+        .root_source_file = b.path("src/plugins/native_json.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "native_plugin", .module = native_plugin }},
     });
     const native_runtime = b.addModule("native_runtime", .{
-        .root_source_file = b.path("src/native_runtime.zig"),
+        .root_source_file = b.path("src/plugins/native_runtime.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{ .{ .name = "native_plugin", .module = native_plugin }, .{ .name = "native_json", .module = native_json }, .{ .name = "schema", .module = schema_mod } },
     });
     const native_tools = b.addModule("native_tools", .{
-        .root_source_file = b.path("src/native_tools.zig"),
+        .root_source_file = b.path("src/plugins/native_tools.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "native_runtime", .module = native_runtime }, .{ .name = "native_plugin", .module = native_plugin }, .{ .name = "native_json", .module = native_json } },
     });
     const extensions = b.addModule("extensions", .{
-        .root_source_file = b.path("src/extensions.zig"),
+        .root_source_file = b.path("src/plugins/extensions.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "sandbox", .module = sandbox } },
     });
     const extension_tools = b.addModule("extension_tools", .{
-        .root_source_file = b.path("src/extension_tools.zig"),
+        .root_source_file = b.path("src/plugins/extension_tools.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "extensions", .module = extensions }, .{ .name = "agent", .module = agent } },
     });
     const anthropic = b.addModule("anthropic", .{
-        .root_source_file = b.path("src/anthropic.zig"),
+        .root_source_file = b.path("src/providers/anthropic.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "sse", .module = sse }, .{ .name = "model", .module = model }, .{ .name = "http_headers", .module = http_headers }, .{ .name = "http_transport", .module = http_transport }, .{ .name = "context_budget", .module = context_budget } },
     });
     const gemini = b.addModule("gemini", .{
-        .root_source_file = b.path("src/gemini.zig"),
+        .root_source_file = b.path("src/providers/gemini.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "sse", .module = sse }, .{ .name = "model", .module = model }, .{ .name = "http_headers", .module = http_headers }, .{ .name = "http_transport", .module = http_transport }, .{ .name = "context_budget", .module = context_budget } },
     });
     const platform_tests = b.addTest(.{ .name = "platform-tests", .root_module = platform });
     const tui = b.addModule("tui", .{
-        .root_source_file = b.path("src/tui.zig"),
+        .root_source_file = b.path("src/tui/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "platform", .module = platform } },
     });
     const clipboard = b.createModule(.{
-        .root_source_file = b.path("src/clipboard.zig"),
+        .root_source_file = b.path("src/desktop/clipboard.zig"),
         .target = target,
         .optimize = optimize,
     });
     const clipboard_image = b.createModule(.{
-        .root_source_file = b.path("src/clipboard_image.zig"),
+        .root_source_file = b.path("src/desktop/clipboard_image.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "model", .module = model }},
@@ -214,7 +224,7 @@ pub fn build(b: *std.Build) void {
     version_options.addOption([]const u8, "VERSION", version_str);
     const version = version_options.createModule();
     const mcp = b.addModule("mcp", .{
-        .root_source_file = b.path("src/mcp.zig"),
+        .root_source_file = b.path("src/mcp/mcp.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -227,13 +237,13 @@ pub fn build(b: *std.Build) void {
         },
     });
     const mcp_tools = b.addModule("mcp_tools", .{
-        .root_source_file = b.path("src/mcp_tools.zig"),
+        .root_source_file = b.path("src/mcp/mcp_tools.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "mcp", .module = mcp } },
     });
     const skill_tools = b.addModule("skill_tools", .{
-        .root_source_file = b.path("src/skill_tools.zig"),
+        .root_source_file = b.path("src/tools/skill_tools.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "model", .module = model }, .{ .name = "sandbox", .module = sandbox } },
@@ -341,14 +351,14 @@ pub fn build(b: *std.Build) void {
     });
     const error_hint = b.createModule(.{ .root_source_file = b.path("src/cli/error_hint.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "zpi", .module = core }} });
     const plugins = b.createModule(.{
-        .root_source_file = b.path("src/plugins.zig"),
+        .root_source_file = b.path("src/plugins/plugins.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "sandbox", .module = sandbox }, .{ .name = "security", .module = security }, .{ .name = "plugin_manifest", .module = plugin_manifest } },
     });
     const harness = b.addModule("harness", .{
-        .root_source_file = b.path("src/harness.zig"),
+        .root_source_file = b.path("src/runtime/harness.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -365,6 +375,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugins", .module = plugins },
             .{ .name = "plugin_manifest", .module = plugin_manifest },
             .{ .name = "worktree", .module = worktree },
+            .{ .name = "system_prompt", .module = b.createModule(.{ .root_source_file = b.path("src/cli/system_prompt.zig"), .target = target, .optimize = optimize }) },
+            .{ .name = "recent_session", .module = b.createModule(.{ .root_source_file = b.path("src/cli/recent_session.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "platform", .module = platform }} }) },
+            .{ .name = "plan_tools", .module = b.createModule(.{ .root_source_file = b.path("src/tools/plan_tools.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "text", .module = text_mod } } }) },
         },
     });
     const doctor = b.createModule(.{
@@ -374,22 +387,26 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "config", .module = config }, .{ .name = "settings", .module = settings }, .{ .name = "context_files", .module = context_files }, .{ .name = "error_hint", .module = error_hint }, .{ .name = "skills", .module = skills }, .{ .name = "prompt_templates", .module = prompt_templates }, .{ .name = "mcp_config", .module = mcp_config } },
     });
     const pi_session = b.createModule(.{
-        .root_source_file = b.path("src/pi_session.zig"),
+        .root_source_file = b.path("src/runtime/pi_session.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "session", .module = session } },
     });
     for ([_]*std.Build.Module{ model, sandbox, session, pi_session, audit, harness, tools, bg_tasks, plugin_manifest, mcp, mcp_config, web_fetch, search, clipboard, code_mode, extensions, skill_tools, plugins, config, oauth, settings, catalog, doctor }) |mod|
         mod.addImport("platform", platform);
+    for ([_]*std.Build.Module{ model, http_transport, context_store, sandbox, web_fetch, bg_tasks, tui }) |mod|
+        mod.addImport("text", text_mod);
+    for ([_]*std.Build.Module{ web_fetch, web_search, bg_tasks, code_mode, context_store, tools }) |mod|
+        mod.addImport("json_args", json_args);
     const acp = b.createModule(.{
-        .root_source_file = b.path("src/acp.zig"),
+        .root_source_file = b.path("src/protocol/acp.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "harness", .module = harness } },
     });
     const acp_tests = b.addTest(.{ .name = "acp-tests", .root_module = acp });
     const mcp_server = b.createModule(.{
-        .root_source_file = b.path("src/mcp_server.zig"),
+        .root_source_file = b.path("src/mcp/mcp_server.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "tool_selection", .module = tool_selection }, .{ .name = "platform", .module = platform } },
@@ -455,7 +472,7 @@ pub fn build(b: *std.Build) void {
     const provider_smoke = b.addExecutable(.{
         .name = "provider-smoke",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/provider_smoke.zig"),
+            .root_source_file = b.path("src/providers/provider_smoke.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "http_headers", .module = http_headers } },
@@ -493,7 +510,7 @@ pub fn build(b: *std.Build) void {
     const http_transport_tests = b.addTest(.{
         .name = "http-transport-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/http_transport_tests.zig"),
+            .root_source_file = b.path("src/core/http_transport_tests.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{ .{ .name = "http_transport", .module = http_transport }, .{ .name = "sse", .module = sse } },
@@ -515,7 +532,7 @@ pub fn build(b: *std.Build) void {
     const session_tests = b.addTest(.{
         .name = "session-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/session_tests.zig"),
+            .root_source_file = b.path("src/runtime/session_tests.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "session", .module = session } },
@@ -524,7 +541,7 @@ pub fn build(b: *std.Build) void {
     const tool_tests = b.addTest(.{
         .name = "tool-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tools_tests.zig"),
+            .root_source_file = b.path("src/tools/tools_tests.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "tools", .module = tools } },
@@ -533,7 +550,7 @@ pub fn build(b: *std.Build) void {
     const agent_tests = b.addTest(.{
         .name = "agent-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/agent_tests.zig"),
+            .root_source_file = b.path("src/core/agent_tests.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "agent", .module = agent }, .{ .name = "security", .module = security } },
@@ -542,7 +559,7 @@ pub fn build(b: *std.Build) void {
     const openai_tests = b.addTest(.{
         .name = "openai-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/openai_tests.zig"),
+            .root_source_file = b.path("src/providers/openai_tests.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{ .{ .name = "openai", .module = openai }, .{ .name = "model", .module = model }, .{ .name = "http_headers", .module = http_headers } },
@@ -551,7 +568,7 @@ pub fn build(b: *std.Build) void {
     const openai_responses_tests = b.addTest(.{
         .name = "openai-responses-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/openai_responses_tests.zig"),
+            .root_source_file = b.path("src/providers/openai_responses_tests.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{ .{ .name = "openai_responses", .module = openai_responses }, .{ .name = "model", .module = model }, .{ .name = "http_headers", .module = http_headers } },
@@ -560,7 +577,7 @@ pub fn build(b: *std.Build) void {
     const anthropic_edge_tests = b.addTest(.{
         .name = "anthropic-edge-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/anthropic_edge_tests.zig"),
+            .root_source_file = b.path("src/providers/anthropic_edge_tests.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{ .{ .name = "anthropic", .module = anthropic }, .{ .name = "model", .module = model }, .{ .name = "sse", .module = sse }, .{ .name = "http_headers", .module = http_headers } },
@@ -569,7 +586,7 @@ pub fn build(b: *std.Build) void {
     const anthropic_tests = b.addTest(.{
         .name = "anthropic-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/anthropic_tests.zig"),
+            .root_source_file = b.path("src/providers/anthropic_tests.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{ .{ .name = "anthropic", .module = anthropic }, .{ .name = "model", .module = model }, .{ .name = "sse", .module = sse }, .{ .name = "http_headers", .module = http_headers } },
@@ -602,7 +619,7 @@ pub fn build(b: *std.Build) void {
     const extension_tests = b.addTest(.{
         .name = "extension-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/extensions_tests.zig"),
+            .root_source_file = b.path("src/plugins/extensions_tests.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "extensions", .module = extensions }},
@@ -611,7 +628,7 @@ pub fn build(b: *std.Build) void {
     const native_tests = b.addTest(.{
         .name = "native-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/native_plugin_tests.zig"),
+            .root_source_file = b.path("src/plugins/native_plugin_tests.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "native_plugin", .module = native_plugin }},
@@ -641,7 +658,7 @@ pub fn build(b: *std.Build) void {
         const fixture_options = b.addOptions();
         fixture_options.addOptionPath("path", library.getEmittedBin());
         const test_module = b.createModule(.{
-            .root_source_file = b.path("src/native_runtime_tests.zig"),
+            .root_source_file = b.path("src/plugins/native_runtime_tests.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -694,7 +711,7 @@ pub fn build(b: *std.Build) void {
         callback_error_options.addOptionPath(b.fmt("case_{d}", .{index}), library.getEmittedBin());
     }
     const callback_error_module = b.createModule(.{
-        .root_source_file = b.path("src/native_callback_error_tests.zig"),
+        .root_source_file = b.path("src/plugins/native_callback_error_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -709,7 +726,7 @@ pub fn build(b: *std.Build) void {
     test_binaries.dependOn(&b.addInstallArtifact(callback_error_tests, .{}).step);
 
     const rejection_module = b.createModule(.{
-        .root_source_file = b.path("src/native_rejection_tests.zig"),
+        .root_source_file = b.path("src/plugins/native_rejection_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -793,7 +810,7 @@ pub fn build(b: *std.Build) void {
 
     // Sans-I/O WASM Core: native unit tests + `zig build wasm` (`wasm32-freestanding`).
     const wasm_core_native = b.createModule(.{
-        .root_source_file = b.path("src/wasm_core.zig"),
+        .root_source_file = b.path("src/wasm/wasm_core.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -815,11 +832,15 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(wasm_core_tests).step);
 
     // Cross-compile the CLI and probes without requiring a target emulator.
+    const text_tests = b.addTest(.{ .name = "text-tests", .root_module = text_mod });
+    const json_args_tests = b.addTest(.{ .name = "json-args-tests", .root_module = json_args });
+    test_step.dependOn(&b.addRunArtifact(text_tests).step);
+    test_step.dependOn(&b.addRunArtifact(json_args_tests).step);
     const platform_check = b.step("platform-check", "Compile the CLI and platform probes without running them");
     platform_check.dependOn(&exe.step);
     platform_install.dependOn(&b.addInstallArtifact(exe, .{}).step);
     const platform_test = b.step("test-platform", "Run native platform and core probes");
-    for ([_]*std.Build.Step.Compile{ platform_tests, model_tests, wasm_core_tests, http_transport_tests, openai_tests, tui_tests, security_tests, audit_tests, session_tests, sandbox_tests, mcp_server_tests, web_fetch_tests, native_tests, code_mode_tests, doctor_tests, error_hint_tests, worktree_tests }) |probe| {
+    for ([_]*std.Build.Step.Compile{ text_tests, json_args_tests, platform_tests, model_tests, wasm_core_tests, http_transport_tests, openai_tests, tui_tests, security_tests, audit_tests, session_tests, sandbox_tests, mcp_server_tests, web_fetch_tests, native_tests, code_mode_tests, doctor_tests, error_hint_tests, worktree_tests }) |probe| {
         platform_check.dependOn(&probe.step);
         platform_install.dependOn(&b.addInstallArtifact(probe, .{}).step);
         platform_test.dependOn(&b.addRunArtifact(probe).step);
@@ -827,18 +848,19 @@ pub fn build(b: *std.Build) void {
 
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
     const wasm_optimize = b.option(std.builtin.Optimize, "wasm-optimize", "Optimize mode for zpi-core.wasm (default: small)") orelse .small;
-    const wasm_http_headers = b.createModule(.{ .root_source_file = b.path("src/http_headers.zig"), .target = wasm_target, .optimize = wasm_optimize });
-    const wasm_sse = b.createModule(.{ .root_source_file = b.path("src/sse.zig"), .target = wasm_target, .optimize = wasm_optimize });
-    const wasm_model = b.createModule(.{ .root_source_file = b.path("src/model.zig"), .target = wasm_target, .optimize = wasm_optimize });
-    const wasm_schema = b.createModule(.{ .root_source_file = b.path("src/schema.zig"), .target = wasm_target, .optimize = wasm_optimize });
+    const wasm_http_headers = b.createModule(.{ .root_source_file = b.path("src/core/http_headers.zig"), .target = wasm_target, .optimize = wasm_optimize });
+    const wasm_sse = b.createModule(.{ .root_source_file = b.path("src/core/sse.zig"), .target = wasm_target, .optimize = wasm_optimize });
+    const wasm_text = b.createModule(.{ .root_source_file = b.path("src/core/text.zig"), .target = wasm_target, .optimize = wasm_optimize });
+    const wasm_model = b.createModule(.{ .root_source_file = b.path("src/core/model.zig"), .target = wasm_target, .optimize = wasm_optimize, .imports = &.{.{ .name = "text", .module = wasm_text }} });
+    const wasm_schema = b.createModule(.{ .root_source_file = b.path("src/core/schema.zig"), .target = wasm_target, .optimize = wasm_optimize });
     const wasm_context_budget = b.createModule(.{
-        .root_source_file = b.path("src/context_budget.zig"),
+        .root_source_file = b.path("src/core/context_budget.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .imports = &.{.{ .name = "model", .module = wasm_model }},
     });
     const wasm_compaction = b.createModule(.{
-        .root_source_file = b.path("src/compaction.zig"),
+        .root_source_file = b.path("src/core/compaction.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .imports = &.{
@@ -847,19 +869,19 @@ pub fn build(b: *std.Build) void {
         },
     });
     const wasm_observation_mask = b.createModule(.{
-        .root_source_file = b.path("src/observation_mask.zig"),
+        .root_source_file = b.path("src/core/observation_mask.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .imports = &.{.{ .name = "model", .module = wasm_model }},
     });
     const wasm_context_store = b.createModule(.{
-        .root_source_file = b.path("src/context_store.zig"),
+        .root_source_file = b.path("src/core/context_store.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .imports = &.{.{ .name = "context_budget", .module = wasm_context_budget }},
     });
     const wasm_openai = b.createModule(.{
-        .root_source_file = b.path("src/openai.zig"),
+        .root_source_file = b.path("src/providers/openai.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .imports = &.{
@@ -870,7 +892,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const wasm_openai_responses = b.createModule(.{
-        .root_source_file = b.path("src/openai_responses.zig"),
+        .root_source_file = b.path("src/providers/openai_responses.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .imports = &.{
@@ -881,7 +903,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const wasm_anthropic = b.createModule(.{
-        .root_source_file = b.path("src/anthropic.zig"),
+        .root_source_file = b.path("src/providers/anthropic.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .imports = &.{
@@ -892,7 +914,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const wasm_gemini = b.createModule(.{
-        .root_source_file = b.path("src/gemini.zig"),
+        .root_source_file = b.path("src/providers/gemini.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
         .imports = &.{
@@ -905,7 +927,7 @@ pub fn build(b: *std.Build) void {
     const wasm_exe = b.addExecutable(.{
         .name = "zpi-core",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/wasm_core.zig"),
+            .root_source_file = b.path("src/wasm/wasm_core.zig"),
             .target = wasm_target,
             .optimize = wasm_optimize,
             .strip = true,

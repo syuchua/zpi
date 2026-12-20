@@ -465,6 +465,7 @@ fn resolveSearchExecutable(
 }
 
 test "resolveSearchExecutable falls back from fd to fdfind on PATH" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

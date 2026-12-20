@@ -2,6 +2,7 @@
 //! interactive `ask_user` clarification prompts.
 const std = @import("std");
 const zpi = @import("zpi");
+const text_util = @import("text");
 const agent = zpi.agent;
 const model = zpi.model;
 
@@ -172,27 +173,12 @@ pub const TodoStore = struct {
         }
         if (active == 0) return "";
         if (current) |label| {
-            const clip = utf8PrefixMaxBytes(label, 36);
+            const clip = text_util.utf8PrefixMaxBytes(label, 36);
             return std.fmt.bufPrint(buf, "tasks {d}/{d}: {s}", .{ done, active, clip }) catch "";
         }
         return std.fmt.bufPrint(buf, "tasks {d}/{d}", .{ done, active }) catch "";
     }
 };
-
-fn utf8PrefixMaxBytes(text: []const u8, max_bytes: usize) []const u8 {
-    if (text.len <= max_bytes) return text;
-    var i: usize = 0;
-    while (i < text.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
-            if (i + 1 > max_bytes) break;
-            i += 1;
-            continue;
-        };
-        if (i + seq_len > text.len or i + seq_len > max_bytes) break;
-        i += seq_len;
-    }
-    return text[0..i];
-}
 
 pub const AskQuestion = struct {
     question: []const u8,

@@ -374,10 +374,10 @@ test "executable worker manifests resolve platform entries and require execute b
 
     // Create executable file (0o755) and non-executable file (0o644)
     try tmp.dir.createDirPath(io, "bin");
-    const exec_path = try std.fs.path.join(a, &.{ cwd, "bin", "worker" });
+    const exec_name = if (comptime @import("builtin").target.os.tag == .windows) "worker.exe" else "worker";
+    const exec_sub = try std.fs.path.join(a, &.{ "bin", exec_name });
     {
-        const fd = try std.posix.openat(std.Io.Dir.cwd().handle, exec_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o755);
-        const f: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        const f = try tmp.dir.createFile(io, exec_sub, .{ .permissions = files.installedPermissions(true) });
         defer f.close(io);
         try f.writeStreamingAll(io, "#!/bin/sh\nexit 0\n");
     }
@@ -386,8 +386,8 @@ test "executable worker manifests resolve platform entries and require execute b
     const host_key = hostPlatformKeys()[0];
     const plat_manifest = try std.fmt.allocPrint(
         a,
-        "{{\"manifestVersion\":1,\"apiMajor\":1,\"id\":\"bin-plug\",\"version\":\"0.1.0\",\"runtime\":\"executable\",\"entries\":{{\"{s}\":\"./bin/worker\"}}}}",
-        .{host_key},
+        "{{\"manifestVersion\":1,\"apiMajor\":1,\"id\":\"bin-plug\",\"version\":\"0.1.0\",\"runtime\":\"executable\",\"entries\":{{\"{s}\":\"./bin/{s}\"}}}}",
+        .{ host_key, exec_name },
     );
     try tmp.dir.writeFile(io, .{ .sub_path = "zpi-plugin.json", .data = plat_manifest });
     const loaded = try load(a, io, cwd, ".");

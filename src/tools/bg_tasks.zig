@@ -833,16 +833,10 @@ fn boolOpt(args: std.json.Value, key: []const u8, fallback: bool) !bool {
     };
 }
 
-fn positiveInt(args: std.json.Value, key: []const u8, fallback: usize, max_val: usize) !usize {
-    const v = args.object.get(key) orelse return fallback;
-    const n: i64 = switch (v) {
-        .integer => v.integer,
-        .number_string => |text| std.fmt.parseInt(i64, text, 10) catch return error.ExpectedPositiveInteger,
-        else => return error.ExpectedPositiveInteger,
-    };
-    if (n <= 0 or n > max_val) return error.OutOfRange;
-    return @intCast(n);
-}
+const json_args = @import("json_args");
+const text_util = @import("text");
+const positiveInt = json_args.positiveInt;
+const sanitizeUtf8Lossy = text_util.sanitizeUtf8Lossy;
 
 test "background tool integer arguments preserve type and bounds" {
     const a = std.testing.allocator;
@@ -861,26 +855,6 @@ test "background tool integer arguments preserve type and bounds" {
     const too_large = try std.json.parseFromSlice(std.json.Value, a, "{\"n\":86401}", .{ .parse_numbers = false });
     defer too_large.deinit();
     try std.testing.expectError(error.OutOfRange, positiveInt(too_large.value, "n", default_timeout_seconds, max_timeout_seconds));
-}
-
-fn sanitizeUtf8Lossy(a: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < raw.len) {
-        const len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
-            try out.append(a, '?');
-            i += 1;
-            continue;
-        };
-        if (i + len <= raw.len and std.unicode.utf8ValidateSlice(raw[i .. i + len])) {
-            try out.appendSlice(a, raw[i .. i + len]);
-            i += len;
-        } else {
-            try out.append(a, '?');
-            i += 1;
-        }
-    }
-    return try out.toOwnedSlice(a);
 }
 
 test "bg_run, bg_status, bg_logs, bg_kill persist .pi/tasks files and fire wake hook" {

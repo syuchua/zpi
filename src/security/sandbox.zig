@@ -757,15 +757,7 @@ const PreparedCommand = struct {
     }
 };
 
-fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
-    if (needle.len == 0) return 0;
-    if (haystack.len < needle.len) return null;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
-    }
-    return null;
-}
+const indexOfIgnoreCase = @import("text").indexOfIgnoreCase;
 
 fn isSafeSystemTempDir(canon: []const u8) bool {
     if (comptime builtin.target.os.tag == .windows) {

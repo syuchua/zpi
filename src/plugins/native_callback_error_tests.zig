@@ -8,7 +8,7 @@ const fixtures = @import("callback_error_fixtures");
 
 fn fixturePath(comptime index: usize) ![]u8 {
     const a = std.testing.allocator;
-    const directory = std.process.Environ.getPosix(std.testing.environ, "ZPI_CALLBACK_ERROR_DIR");
+    const directory: ?[]const u8 = if (comptime @import("builtin").target.os.tag == .windows) null else std.process.Environ.getPosix(std.testing.environ, "ZPI_CALLBACK_ERROR_DIR");
     if (directory) |dir| return std.fs.path.join(a, &.{ dir, std.fmt.comptimePrint("libzpi-callback-error-{d}.so", .{index}) });
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(cwd);

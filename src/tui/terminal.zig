@@ -91,33 +91,10 @@ pub fn writeSafeText(io: std.Io, file: std.Io.File, text: []const u8) !void {
 
 /// Keep line breaks and tabs, replacing malformed UTF-8 and control codes.
 /// Use for complete untrusted output before storing it or passing it to a renderer.
-pub const Utf8Step = struct {
-    cp: u21,
-    len: usize,
-    valid: bool,
-};
-
-/// Decode one UTF-8 scalar from the start of a non-empty slice without ever
-/// triggering `std.unicode.utf8Decode` assertions on truncated or invalid bytes.
-pub fn decodeUtf8Step(text: []const u8) Utf8Step {
-    const seq_len = std.unicode.utf8ByteSequenceLength(text[0]) catch return .{ .cp = 0xFFFD, .len = 1, .valid = false };
-    if (seq_len > text.len) return .{ .cp = 0xFFFD, .len = 1, .valid = false };
-    const cp = std.unicode.utf8Decode(text[0..seq_len]) catch return .{ .cp = 0xFFFD, .len = 1, .valid = false };
-    return .{ .cp = cp, .len = seq_len, .valid = true };
-}
-
-/// Return the longest prefix of `text` whose byte length is `<= max_bytes`
-/// without splitting a valid multi-byte UTF-8 sequence.
-pub fn utf8PrefixMaxBytes(text: []const u8, max_bytes: usize) []const u8 {
-    if (text.len <= max_bytes) return text;
-    var i: usize = 0;
-    while (i < text.len) {
-        const step = decodeUtf8Step(text[i..]);
-        if (i + step.len > max_bytes) break;
-        i += step.len;
-    }
-    return text[0..i];
-}
+const text_util = @import("text");
+pub const Utf8Step = text_util.Utf8Step;
+pub const decodeUtf8Step = text_util.decodeUtf8Step;
+pub const utf8PrefixMaxBytes = text_util.utf8PrefixMaxBytes;
 
 pub fn safeUtf8Alloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;

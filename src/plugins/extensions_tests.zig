@@ -2,8 +2,13 @@ const std = @import("std");
 const extensions = @import("extensions");
 const a = std.testing.allocator;
 
+fn testEnvVar(key: []const u8) ?[]const u8 {
+    if (comptime @import("builtin").target.os.tag == .windows) return null;
+    return std.process.Environ.getPosix(std.testing.environ, key);
+}
+
 test "Zig extension bridge invokes the real SDK and keeps result ownership across requests" {
-    const sdk = std.process.Environ.getPosix(std.testing.environ, "ZPI_PI_SDK") orelse return error.SkipZigTest;
+    const sdk = testEnvVar("ZPI_PI_SDK") orelse return error.SkipZigTest;
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(cwd);
     const script = try std.fs.path.join(a, &.{ cwd, "runtime", "js", "ts-host.mjs" });
@@ -34,7 +39,7 @@ test "Zig extension bridge invokes the real SDK and keeps result ownership acros
 }
 
 test "tool runtime errors keep the TypeScript host available for later hooks" {
-    const sdk = std.process.Environ.getPosix(std.testing.environ, "ZPI_PI_SDK") orelse return error.SkipZigTest;
+    const sdk = testEnvVar("ZPI_PI_SDK") orelse return error.SkipZigTest;
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(cwd);
     const script = try std.fs.path.join(a, &.{ cwd, "runtime", "js", "ts-host.mjs" });
@@ -53,7 +58,7 @@ test "tool runtime errors keep the TypeScript host available for later hooks" {
 }
 
 test "extension gate errors reject execution while preserving host availability" {
-    const sdk = std.process.Environ.getPosix(std.testing.environ, "ZPI_PI_SDK") orelse return error.SkipZigTest;
+    const sdk = testEnvVar("ZPI_PI_SDK") orelse return error.SkipZigTest;
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(cwd);
     const script = try std.fs.path.join(a, &.{ cwd, "runtime", "js", "ts-host.mjs" });

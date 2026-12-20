@@ -747,6 +747,13 @@ fn trimBrackets(host: []const u8) []const u8 {
     return host;
 }
 
+const text_util = @import("text");
+const json_args = @import("json_args");
+const endsWithIgnoreCase = text_util.endsWithIgnoreCase;
+const sanitizeUtf8Lossy = text_util.sanitizeUtf8Lossy;
+const nonnegativeInt = json_args.nonnegativeInt;
+const positiveInt = json_args.positiveInt;
+
 pub fn isBlockedHostname(raw: []const u8, allow_loopback: bool) bool {
     const host = trimBrackets(std.mem.trimEnd(u8, raw, "."));
     if (host.len == 0) return true;
@@ -762,11 +769,6 @@ pub fn isBlockedHostname(raw: []const u8, allow_loopback: bool) bool {
         return true;
     }
     return false;
-}
-
-fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
-    if (haystack.len < suffix.len) return false;
-    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
 }
 
 pub fn isAllowedIp(addr: std.Io.net.IpAddress, allow_loopback: bool) bool {
@@ -1052,26 +1054,6 @@ fn decodeHtmlEntity(slice: []const u8) ?DecodedEntity {
     return null;
 }
 
-fn sanitizeUtf8Lossy(a: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < raw.len) {
-        const len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
-            try out.append(a, '?');
-            i += 1;
-            continue;
-        };
-        if (i + len <= raw.len and std.unicode.utf8ValidateSlice(raw[i .. i + len])) {
-            try out.appendSlice(a, raw[i .. i + len]);
-            i += len;
-        } else {
-            try out.append(a, '?');
-            i += 1;
-        }
-    }
-    return try out.toOwnedSlice(a);
-}
-
 fn alignUtf8Forward(text: []const u8, pos: usize) usize {
     var p = @min(pos, text.len);
     while (p < text.len and (text[p] & 0xc0) == 0x80) : (p += 1) {}
@@ -1094,28 +1076,6 @@ fn validateKeys(args: std.json.Value, allowed: []const []const u8) !void {
         };
         if (!ok) return error.UnknownArgument;
     }
-}
-
-fn nonnegativeInt(args: std.json.Value, key: []const u8, fallback: usize, max_val: usize) !usize {
-    const val = args.object.get(key) orelse return fallback;
-    const n = switch (val) {
-        .integer => val.integer,
-        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return error.ExpectedNonnegativeInteger,
-        else => return error.ExpectedNonnegativeInteger,
-    };
-    if (n < 0 or n > max_val) return error.OutOfRange;
-    return @intCast(n);
-}
-
-fn positiveInt(args: std.json.Value, key: []const u8, fallback: usize, max_val: usize) !usize {
-    const val = args.object.get(key) orelse return fallback;
-    const n = switch (val) {
-        .integer => val.integer,
-        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return error.ExpectedPositiveInteger,
-        else => return error.ExpectedPositiveInteger,
-    };
-    if (n <= 0 or n > max_val) return error.OutOfRange;
-    return @intCast(n);
 }
 
 fn appendUniqueStr(list: *std.ArrayList([]const u8), a: std.mem.Allocator, value: []const u8) !void {
