@@ -44,7 +44,7 @@ test "tool runtime errors keep the TypeScript host available for later hooks" {
     defer a.free(cwd);
     const script = try std.fs.path.join(a, &.{ cwd, "runtime", "js", "ts-host.mjs" });
     defer a.free(script);
-    const fixture = try std.fs.path.join(a, &.{ cwd, "scripts", "fixtures", "ts-extension.ts" });
+    const fixture = try std.fs.path.join(a, &.{ cwd, "tests", "fixtures", "ts-extension.ts" });
     defer a.free(fixture);
     var host = try extensions.Host.start(a, std.testing.io, .{ .host_script = script, .sdk_directory = sdk, .cwd = cwd, .timeout_ms = 10000 });
     defer host.deinit();
@@ -63,7 +63,7 @@ test "extension gate errors reject execution while preserving host availability"
     defer a.free(cwd);
     const script = try std.fs.path.join(a, &.{ cwd, "runtime", "js", "ts-host.mjs" });
     defer a.free(script);
-    const fixture = try std.fs.path.join(a, &.{ cwd, "scripts", "fixtures", "ts-extension.ts" });
+    const fixture = try std.fs.path.join(a, &.{ cwd, "tests", "fixtures", "ts-extension.ts" });
     defer a.free(fixture);
     var host = try extensions.Host.start(a, std.testing.io, .{ .host_script = script, .sdk_directory = sdk, .cwd = cwd, .timeout_ms = 10000 });
     defer host.deinit();
