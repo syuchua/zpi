@@ -134,11 +134,10 @@ const Cells = struct {
             self.offset = terminal.skipEscapeSequence(self.text, start);
             return .{ .bytes = self.text[start..self.offset], .start = self.col, .end = self.col, .escape = true };
         }
-        const len = std.unicode.utf8ByteSequenceLength(self.text[start]) catch 1;
-        self.offset = @min(self.text.len, start + len);
+        const step = terminal.decodeUtf8Step(self.text[start..]);
+        self.offset = start + step.len;
         const bytes = self.text[start..self.offset];
-        const cp = std.unicode.utf8Decode(bytes) catch 0xfffd;
-        const width: usize = if (cp == '\t') 4 else terminal.codepointWidth(cp);
+        const width: usize = if (step.cp == '\t') 4 else terminal.codepointWidth(step.cp);
         if (width > 0) self.glyph_start = self.col;
         self.col += width;
         return .{ .bytes = bytes, .start = self.glyph_start, .end = self.col };

@@ -591,10 +591,9 @@ fn appendPlainColumnSlice(
     var emitted: usize = 0;
     var i: usize = 0;
     while (i < plain.len and col < end_col) {
-        const len = std.unicode.utf8ByteSequenceLength(plain[i]) catch 1;
-        const next_i = @min(i + len, plain.len);
-        const cp = std.unicode.utf8Decode(plain[i..next_i]) catch 0xFFFD;
-        const w = terminal.codepointWidth(cp);
+        const step = terminal.decodeUtf8Step(plain[i..]);
+        const next_i = i + step.len;
+        const w = terminal.codepointWidth(step.cp);
         const next_col = col + w;
         if (w == 0) {
             if (col > start_col and col <= end_col) try out.appendSlice(a, plain[i..next_i]);
@@ -609,7 +608,7 @@ fn appendPlainColumnSlice(
             // A wide character straddles end_col: stop and let caller pad if needed.
             break;
         } else {
-            try out.appendSlice(a, plain[i..next_i]);
+            if (step.valid) try out.appendSlice(a, plain[i..next_i]) else try out.appendSlice(a, "\xef\xbf\xbd");
             emitted += w;
         }
         col = next_col;

@@ -171,9 +171,9 @@ pub const FooterInfo = struct {
     }
 
     pub fn setTodoSummary(self: *FooterInfo, summary: []const u8) void {
-        const take = @min(summary.len, self.todo_buf.len);
-        @memcpy(self.todo_buf[0..take], summary[0..take]);
-        self.todo_len = take;
+        const clipped = terminal.utf8PrefixMaxBytes(summary, self.todo_buf.len);
+        @memcpy(self.todo_buf[0..clipped.len], clipped);
+        self.todo_len = clipped.len;
     }
 
     pub fn branch(self: *const FooterInfo) []const u8 {
@@ -182,9 +182,9 @@ pub const FooterInfo = struct {
     }
 
     pub fn setGitBranch(self: *FooterInfo, name: []const u8) void {
-        const take = @min(name.len, self.git_branch_buf.len);
-        @memcpy(self.git_branch_buf[0..take], name[0..take]);
-        self.git_branch_len = take;
+        const clipped = terminal.utf8PrefixMaxBytes(name, self.git_branch_buf.len);
+        @memcpy(self.git_branch_buf[0..clipped.len], clipped);
+        self.git_branch_len = clipped.len;
     }
 };
 

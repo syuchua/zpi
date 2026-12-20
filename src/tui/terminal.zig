@@ -91,20 +91,48 @@ pub fn writeSafeText(io: std.Io, file: std.Io.File, text: []const u8) !void {
 
 /// Keep line breaks and tabs, replacing malformed UTF-8 and control codes.
 /// Use for complete untrusted output before storing it or passing it to a renderer.
+pub const Utf8Step = struct {
+    cp: u21,
+    len: usize,
+    valid: bool,
+};
+
+/// Decode one UTF-8 scalar from the start of a non-empty slice without ever
+/// triggering `std.unicode.utf8Decode` assertions on truncated or invalid bytes.
+pub fn decodeUtf8Step(text: []const u8) Utf8Step {
+    const seq_len = std.unicode.utf8ByteSequenceLength(text[0]) catch return .{ .cp = 0xFFFD, .len = 1, .valid = false };
+    if (seq_len > text.len) return .{ .cp = 0xFFFD, .len = 1, .valid = false };
+    const cp = std.unicode.utf8Decode(text[0..seq_len]) catch return .{ .cp = 0xFFFD, .len = 1, .valid = false };
+    return .{ .cp = cp, .len = seq_len, .valid = true };
+}
+
+/// Return the longest prefix of `text` whose byte length is `<= max_bytes`
+/// without splitting a valid multi-byte UTF-8 sequence.
+pub fn utf8PrefixMaxBytes(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var i: usize = 0;
+    while (i < text.len) {
+        const step = decodeUtf8Step(text[i..]);
+        if (i + step.len > max_bytes) break;
+        i += step.len;
+    }
+    return text[0..i];
+}
+
 pub fn safeUtf8Alloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var index: usize = 0;
     while (index < text.len) {
-        const len = std.unicode.utf8ByteSequenceLength(text[index]) catch 1;
-        const bytes = text[index..@min(index + len, text.len)];
-        const cp = std.unicode.utf8Decode(bytes) catch {
-            try out.appendSlice(allocator, "�");
-            index += 1;
+        const step = decodeUtf8Step(text[index..]);
+        if (!step.valid) {
+            try out.appendSlice(allocator, "\xef\xbf\xbd");
+            index += step.len;
             continue;
-        };
-        index += bytes.len;
-        if ((cp < 0x20 and cp != '\n' and cp != '\t') or (cp >= 0x7f and cp <= 0x9f)) {
+        }
+        const bytes = text[index .. index + step.len];
+        index += step.len;
+        if ((step.cp < 0x20 and step.cp != '\n' and step.cp != '\t') or (step.cp >= 0x7f and step.cp <= 0x9f)) {
             try out.append(allocator, '?');
         } else {
             try out.appendSlice(allocator, bytes);
@@ -168,11 +196,9 @@ pub fn utf8Columns(text: []const u8) usize {
     var cols: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
-        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        const step = @min(len, text.len - i);
-        const cp = std.unicode.utf8Decode(text[i .. i + step]) catch 0xFFFD;
-        cols += codepointWidth(cp);
-        i += step;
+        const step = decodeUtf8Step(text[i..]);
+        cols += codepointWidth(step.cp);
+        i += step.len;
     }
     return cols;
 }
@@ -217,11 +243,9 @@ pub fn visibleWidth(text: []const u8) usize {
             i += 1;
             continue;
         }
-        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        const step = @min(len, text.len - i);
-        const cp = std.unicode.utf8Decode(text[i .. i + step]) catch 0xFFFD;
-        if (cp >= 0x20 and cp != 0x7f) cols += codepointWidth(cp);
-        i += step;
+        const step = decodeUtf8Step(text[i..]);
+        if (step.cp >= 0x20 and step.cp != 0x7f) cols += codepointWidth(step.cp);
+        i += step.len;
     }
     return cols;
 }
@@ -248,19 +272,20 @@ pub fn appendClippedText(out: *std.ArrayList(u8), allocator: std.mem.Allocator, 
     var columns: usize = 0;
     while (index < text.len and columns < max_cols) {
         if (text[index] == '\r' or text[index] == '\n' or text[index] == '\t') break;
-        const length = std.unicode.utf8ByteSequenceLength(text[index]) catch 1;
-        const step = @min(length, text.len - index);
-        const decoded = std.unicode.utf8Decode(text[index .. index + step]) catch 0xfffd;
+        const step = decodeUtf8Step(text[index..]);
+        const decoded = step.cp;
         const cp = if (decoded < 0x20 or (decoded >= 0x7f and decoded <= 0x9f)) '?' else decoded;
         const width = codepointWidth(cp);
         if (columns + width > max_cols) break;
-        if (cp == '?' and decoded != '?') {
+        if (!step.valid) {
+            try out.appendSlice(allocator, "\xef\xbf\xbd");
+        } else if (cp == '?' and decoded != '?') {
             try out.append(allocator, '?');
         } else {
-            try out.appendSlice(allocator, text[index .. index + step]);
+            try out.appendSlice(allocator, text[index .. index + step.len]);
         }
         columns += width;
-        index += step;
+        index += step.len;
     }
     return columns;
 }
@@ -291,10 +316,13 @@ pub fn appendTruncatedAnsi(
                 try out.append(allocator, '?');
                 i += 1;
             } else {
-                const length = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-                const step = @min(length, text.len - i);
-                try out.appendSlice(allocator, text[i .. i + step]);
-                i += step;
+                const step = decodeUtf8Step(text[i..]);
+                if (!step.valid) {
+                    try out.appendSlice(allocator, "\xef\xbf\xbd");
+                } else {
+                    try out.appendSlice(allocator, text[i .. i + step.len]);
+                }
+                i += step.len;
             }
         }
         return total;
@@ -323,19 +351,20 @@ pub fn appendTruncatedAnsi(
             i += 1;
             continue;
         }
-        const length = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        const step = @min(length, text.len - i);
-        const decoded = std.unicode.utf8Decode(text[i .. i + step]) catch 0xfffd;
+        const step = decodeUtf8Step(text[i..]);
+        const decoded = step.cp;
         const cp = if (decoded < 0x20 or (decoded >= 0x7f and decoded <= 0x9f)) '?' else decoded;
         const w = codepointWidth(cp);
         if (cols + w > budget) break;
-        if (cp == '?' and decoded != '?') {
+        if (!step.valid) {
+            try out.appendSlice(allocator, "\xef\xbf\xbd");
+        } else if (cp == '?' and decoded != '?') {
             try out.append(allocator, '?');
         } else {
-            try out.appendSlice(allocator, text[i .. i + step]);
+            try out.appendSlice(allocator, text[i .. i + step.len]);
         }
         cols += w;
-        i += step;
+        i += step.len;
     }
     if (max_cols >= ell_cols and ellipsis.len > 0) {
         try out.appendSlice(allocator, ellipsis);
@@ -358,7 +387,7 @@ pub fn wrapAnsiColumnsAlloc(allocator: std.mem.Allocator, text: []const u8, max_
 
 fn wrapAnsi(allocator: std.mem.Allocator, text: []const u8, max_cols_raw: usize, word_breaks: bool) ![]u8 {
     const max_cols = @max(1, max_cols_raw);
-    if (visibleWidth(text) <= max_cols) return try allocator.dupe(u8, text);
+    if (visibleWidth(text) <= max_cols and std.unicode.utf8ValidateSlice(text)) return try allocator.dupe(u8, text);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -404,9 +433,9 @@ fn wrapAnsi(allocator: std.mem.Allocator, text: []const u8, max_cols_raw: usize,
             i += 1;
             continue;
         }
-        const length = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        const step = @min(length, text.len - i);
-        const decoded = std.unicode.utf8Decode(text[i .. i + step]) catch 0xfffd;
+        const utf8 = decodeUtf8Step(text[i..]);
+        const step = utf8.len;
+        const decoded = utf8.cp;
         const cp = if (decoded < 0x20 or (decoded >= 0x7f and decoded <= 0x9f)) '?' else decoded;
         const w: usize = if (text[i] == '\t') 4 else codepointWidth(cp);
 
@@ -446,6 +475,8 @@ fn wrapAnsi(allocator: std.mem.Allocator, text: []const u8, max_cols_raw: usize,
 
         if (text[i] == '\t') {
             try out.appendSlice(allocator, "    ");
+        } else if (!utf8.valid) {
+            try out.appendSlice(allocator, "\xef\xbf\xbd");
         } else if (cp == '?' and decoded != '?') {
             try out.append(allocator, '?');
         } else {
@@ -462,13 +493,11 @@ pub fn advanceByColumns(line: []const u8, target_cols: usize) usize {
     var cols: usize = 0;
     var i: usize = 0;
     while (i < line.len and cols < target_cols) {
-        const len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
-        const step = @min(len, line.len - i);
-        const cp = std.unicode.utf8Decode(line[i .. i + step]) catch 0xFFFD;
-        const w = codepointWidth(cp);
+        const step = decodeUtf8Step(line[i..]);
+        const w = codepointWidth(step.cp);
         if (cols + w > target_cols) break;
         cols += w;
-        i += step;
+        i += step.len;
     }
     return i;
 }
@@ -499,10 +528,8 @@ pub fn computeLayout(text: []const u8, cursor: usize, cols_raw: usize, prompt_co
             i += 1;
             continue;
         }
-        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        const step = @min(len, text.len - i);
-        const cp = std.unicode.utf8Decode(text[i .. i + step]) catch 0xFFFD;
-        const w: usize = if (text[i] == '\t') 4 else codepointWidth(cp);
+        const step = decodeUtf8Step(text[i..]);
+        const w: usize = if (text[i] == '\t') 4 else codepointWidth(step.cp);
         if (col + w > cols) {
             row += 1;
             col = 0;
@@ -512,7 +539,7 @@ pub fn computeLayout(text: []const u8, cursor: usize, cols_raw: usize, prompt_co
             row += 1;
             col = 0;
         }
-        i += step;
+        i += step.len;
     }
     return .{ .cursor_row = cursor_row, .cursor_col = cursor_col, .end_row = row, .end_col = col };
 }
@@ -532,17 +559,15 @@ pub fn pendingLineRows(line: []const u8, cols_raw: usize) usize {
             i += 1;
             continue;
         }
-        const len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
-        const step = @min(len, line.len - i);
-        const cp = std.unicode.utf8Decode(line[i .. i + step]) catch 0xFFFD;
-        const w: usize = if (line[i] == '\t') 4 else codepointWidth(cp);
+        const step = decodeUtf8Step(line[i..]);
+        const w: usize = if (line[i] == '\t') 4 else codepointWidth(step.cp);
         if (col + w > cols) {
             row += 1;
             col = w;
         } else {
             col += w;
         }
-        i += step;
+        i += step.len;
     }
     return row;
 }
@@ -597,4 +622,51 @@ test "wrapAnsiAlloc wraps on word boundaries and preserves active SGR across lin
     const cjk = try wrapAnsiAlloc(a, "中文日本語", 4);
     defer a.free(cjk);
     try std.testing.expectEqualStrings("中文\n日本\n語", cjk);
+}
+
+test "truncated multi-byte UTF-8 sequences never panic in terminal helpers" {
+    const a = std.testing.allocator;
+    // Truncated 3-byte CJK (2 bytes of U+68B3) and 4-byte emoji (2 & 3 bytes of U+1F680).
+    const samples = [_][]const u8{
+        "tasks 0/2: 实验A：全部完成后观察\xe5\xb1",
+        "prefix\xf0\x9f",
+        "prefix\xf0\x9f\x9a",
+        "\xc3",
+        "\x80tail",
+    };
+    for (samples) |sample| {
+        _ = utf8Columns(sample);
+        _ = visibleWidth(sample);
+        _ = advanceByColumns(sample, 100);
+        _ = computeLayout(sample, sample.len, 20, 2);
+        _ = pendingLineRows(sample, 20);
+
+        const safe = try safeUtf8Alloc(a, sample);
+        defer a.free(safe);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(safe));
+
+        var clipped: std.ArrayList(u8) = .empty;
+        defer clipped.deinit(a);
+        _ = try appendClippedText(&clipped, a, sample, 40);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(clipped.items));
+
+        var trunc: std.ArrayList(u8) = .empty;
+        defer trunc.deinit(a);
+        _ = try appendTruncatedAnsi(&trunc, a, sample, 40, "...");
+        try std.testing.expect(std.unicode.utf8ValidateSlice(trunc.items));
+
+        var trunc_short: std.ArrayList(u8) = .empty;
+        defer trunc_short.deinit(a);
+        _ = try appendTruncatedAnsi(&trunc_short, a, sample, 8, "...");
+        try std.testing.expect(std.unicode.utf8ValidateSlice(trunc_short.items));
+
+        const wrapped = try wrapAnsiAlloc(a, sample, 12);
+        defer a.free(wrapped);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(wrapped));
+    }
+
+    const cjk_title = "实验A：全部完成后观察抽屉是否自动收起";
+    const prefix = utf8PrefixMaxBytes(cjk_title, 36);
+    try std.testing.expect(prefix.len <= 36);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(prefix));
 }

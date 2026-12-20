@@ -172,12 +172,27 @@ pub const TodoStore = struct {
         }
         if (active == 0) return "";
         if (current) |label| {
-            const clip = label[0..@min(label.len, 36)];
+            const clip = utf8PrefixMaxBytes(label, 36);
             return std.fmt.bufPrint(buf, "tasks {d}/{d}: {s}", .{ done, active, clip }) catch "";
         }
         return std.fmt.bufPrint(buf, "tasks {d}/{d}", .{ done, active }) catch "";
     }
 };
+
+fn utf8PrefixMaxBytes(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var i: usize = 0;
+    while (i < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
+            if (i + 1 > max_bytes) break;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > text.len or i + seq_len > max_bytes) break;
+        i += seq_len;
+    }
+    return text[0..i];
+}
 
 pub const AskQuestion = struct {
     question: []const u8,
@@ -300,4 +315,25 @@ test "TodoStore updates, formats list and footer summary cleanly" {
     try store.replaceFromValue(std.testing.io, a, cleared.value);
     try std.testing.expectEqual(@as(usize, 0), store.count(std.testing.io));
     try std.testing.expectEqualStrings("", store.formatFooterSummary(std.testing.io, &buf));
+}
+
+test "TodoStore footer summary truncates CJK labels on valid UTF-8 boundaries" {
+    const a = std.testing.allocator;
+    var store: TodoStore = .{};
+    defer store.deinit(a);
+    const payloads = [_][]const u8{
+        \\[{"id":"a1","content":"实验A：全部完成后观察抽屉是否自动收起","status":"in_progress"}]
+        ,
+        \\[{"id":"1","content":"获取官网文档 zpi.yuchu.me，梳理声明的功能清单","status":"in_progress"}]
+        ,
+    };
+    var buf: [96]u8 = undefined;
+    for (payloads) |json| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        try store.replaceFromValue(std.testing.io, a, parsed.value);
+        const summary = store.formatFooterSummary(std.testing.io, &buf);
+        try std.testing.expect(summary.len > 0);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(summary));
+    }
 }

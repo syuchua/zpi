@@ -380,6 +380,7 @@ pub fn executeGetContent(context: ?*anyopaque, ctx: agent.ToolContext, args: std
     const url_index: ?usize = if (args.object.get("urlIndex")) |v| blk: {
         const n = switch (v) {
             .integer => v.integer,
+            .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return error.ExpectedNonnegativeInteger,
             else => return error.ExpectedNonnegativeInteger,
         };
         if (n < 0 or n > std.math.maxInt(u32)) return error.ExpectedNonnegativeInteger;
@@ -1099,6 +1100,7 @@ fn nonnegativeInt(args: std.json.Value, key: []const u8, fallback: usize, max_va
     const val = args.object.get(key) orelse return fallback;
     const n = switch (val) {
         .integer => val.integer,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return error.ExpectedNonnegativeInteger,
         else => return error.ExpectedNonnegativeInteger,
     };
     if (n < 0 or n > max_val) return error.OutOfRange;
@@ -1109,6 +1111,7 @@ fn positiveInt(args: std.json.Value, key: []const u8, fallback: usize, max_val: 
     const val = args.object.get(key) orelse return fallback;
     const n = switch (val) {
         .integer => val.integer,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return error.ExpectedPositiveInteger,
         else => return error.ExpectedPositiveInteger,
     };
     if (n <= 0 or n > max_val) return error.OutOfRange;
@@ -1152,6 +1155,15 @@ test "SSRF blocks private, loopback, metadata, local hostnames, and embedded cre
     const uri_loop = try std.Uri.parse("http://127.0.0.1:8080/test");
     try std.testing.expectError(error.SsrfBlocked, validateUrlSsrf(std.testing.io, uri_loop, false));
     try validateUrlSsrf(std.testing.io, uri_loop, true);
+}
+
+test "web_fetch and get_content parse integer arguments with parse_numbers=false" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"timeout\":15,\"offset\":0,\"limit\":2048}", .{ .parse_numbers = false });
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 15), try positiveInt(parsed.value, "timeout", default_timeout_sec, 120));
+    try std.testing.expectEqual(@as(usize, 0), try nonnegativeInt(parsed.value, "offset", 0, std.math.maxInt(u32)));
+    try std.testing.expectEqual(@as(usize, 2048), try positiveInt(parsed.value, "limit", max_preview_bytes, max_get_limit_bytes));
 }
 
 test "extractReadableHtml strips scripts, converts headings/lists, and decodes entities" {
