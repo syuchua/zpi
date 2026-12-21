@@ -408,12 +408,59 @@ pub const McpServer = struct {
             try jw.write(t.definition.description);
             try jw.objectField("inputSchema");
             try jw.write(t.definition.parameters);
+            try writeToolAnnotations(&jw, t.definition.name);
             try jw.endObject();
         }
         try jw.endArray();
         try jw.endObject();
         try jw.endObject();
         return out.toOwnedSlice();
+    }
+
+    fn writeToolAnnotations(jw: *std.json.Stringify, name: []const u8) !void {
+        const ToolHints = struct {
+            title: []const u8,
+            read_only: bool,
+            destructive: bool,
+            idempotent: bool,
+            open_world: bool,
+        };
+        const hints: ToolHints = if (std.mem.eql(u8, name, "read"))
+            .{ .title = "Read File", .read_only = true, .destructive = false, .idempotent = true, .open_world = false }
+        else if (std.mem.eql(u8, name, "write"))
+            .{ .title = "Write File", .read_only = false, .destructive = true, .idempotent = true, .open_world = false }
+        else if (std.mem.eql(u8, name, "edit"))
+            .{ .title = "Edit File", .read_only = false, .destructive = false, .idempotent = false, .open_world = false }
+        else if (std.mem.eql(u8, name, "bash"))
+            .{ .title = "Run Shell Command", .read_only = false, .destructive = true, .idempotent = false, .open_world = true }
+        else if (std.mem.eql(u8, name, "grep"))
+            .{ .title = "Search File Contents", .read_only = true, .destructive = false, .idempotent = true, .open_world = false }
+        else if (std.mem.eql(u8, name, "find"))
+            .{ .title = "Find Files", .read_only = true, .destructive = false, .idempotent = true, .open_world = false }
+        else if (std.mem.eql(u8, name, "ls"))
+            .{ .title = "List Directory", .read_only = true, .destructive = false, .idempotent = true, .open_world = false }
+        else if (std.mem.eql(u8, name, "web_fetch"))
+            .{ .title = "Fetch Web Page", .read_only = true, .destructive = false, .idempotent = true, .open_world = true }
+        else if (std.mem.eql(u8, name, "get_content"))
+            .{ .title = "Read Cached Web Content", .read_only = true, .destructive = false, .idempotent = true, .open_world = false }
+        else if (std.mem.eql(u8, name, "web_search"))
+            .{ .title = "Search Web", .read_only = true, .destructive = false, .idempotent = true, .open_world = true }
+        else
+            return;
+
+        try jw.objectField("annotations");
+        try jw.beginObject();
+        try jw.objectField("title");
+        try jw.write(hints.title);
+        try jw.objectField("readOnlyHint");
+        try jw.write(hints.read_only);
+        try jw.objectField("destructiveHint");
+        try jw.write(hints.destructive);
+        try jw.objectField("idempotentHint");
+        try jw.write(hints.idempotent);
+        try jw.objectField("openWorldHint");
+        try jw.write(hints.open_world);
+        try jw.endObject();
     }
 
     fn handleToolsCall(self: *McpServer, a: std.mem.Allocator, id_val: ?std.json.Value, params: std.json.Value) ![]u8 {
