@@ -91,6 +91,24 @@ zpi -p "Explain this project"
 zpi
 ```
 
+#### Custom Endpoints / API Relays (Skip First-Run Wizard)
+
+If you use a custom OpenAI/Anthropic/Gemini-compatible relay or already have a `pi` config, you can skip `zpi init` completely by copying `~/.pi/agent/models.json` into `~/.zpi/agent/models.json` (or setting `PI_CODING_AGENT_DIR=~/.pi/agent`) and creating a minimal `~/.zpi/agent/settings.json`:
+
+```sh
+mkdir -p ~/.zpi/agent
+cp ~/.pi/agent/models.json ~/.zpi/agent/models.json   # reuse existing pi relay/provider definitions
+cat <<'EOF' > ~/.zpi/agent/settings.json
+{
+  "defaultProvider": "your-relay-provider",
+  "defaultModel": "your-model-id"
+}
+EOF
+zpi   # launches straight into the TUI without the first-run wizard
+```
+
+See [docs/settings.md](docs/settings.md) for full `settings.json` and `models.json` options.
+
 ### Build from Source
 
 Requires **Zig 0.17.0** on macOS, Linux, or Windows x64 (`rg` and `fd`/`fdfind` are optional for `grep`/`find`).
