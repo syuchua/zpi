@@ -56,8 +56,20 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.6.0 — Windows x64 Preview &amp; Modular Runtime</h2>
+          <h2>v0.6.1 — ACP v1 Completeness &amp; WSL2 / TUI Hardening</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li>Completed ACP v1 integration fixes (#1): JSON-RPC <code>id</code> and client result routing on <code>session/request_permission</code> (fixing <code>--security secure</code> hangs), standard non-auth error codes, <code>agentInfo</code> and <code>mcpCapabilities</code> in <code>initialize</code>, session modes (<code>default</code> / <code>plan</code>), <code>usage_update</code> + <code>session/prompt</code> usage reporting, and client-supplied session <code>mcpServers</code> (<code>stdio</code> with env, <code>http</code>/<code>sse</code>).</li>
+          <li>Resolved WSL2 &amp; TUI/CLI usability issues (#2): mouse sequences no longer cancel <code>!</code> commands, OSC 52 clipboard fallback with once-per-session status notices, draft-preserving <code>Esc</code> and safe idle empty-prompt <code>Esc</code>, visual-row scrolling, body-aware Markdown table widths, <code>/resume</code> top-hit history loading, <code>Shift+Enter</code> newlines via Kitty / xterm enhanced keys, prompt mouse selection + copy/cut, and live-turn slash command handling.</li>
+          <li>Added default credential/<code>models.json</code> filtering for <code>/model</code> (plus <code>hideBuiltinModels</code> and <code>--all</code>), a Custom provider branch in <code>zpi init</code>, clearer <code>/rewind</code> guidance, and <code>NO_PROXY</code> wildcard / CIDR / <code>&lt;local&gt;</code> + plain-HTTP loopback bypass.</li>
+          <li>Also includes MCP tool schema annotations, Glama MCP directory metadata, and raised WASM <code>CoreSession</code> default <code>max_tokens</code> to 16384. See the <a href="https://github.com/syuchua/zpi/blob/main/docs/releases/v0.6.1.md">release notes</a>.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.6.0 — Windows x64 Preview &amp; Modular Runtime</h2>
         </div>
         <ul>
           <li>Added a native Windows x64 preview with a PowerShell installer, verified ZIP archives, running-executable updates, PowerShell 7 / Git Bash selection, Job Object cleanup, private-file DACLs, session locks, VT/UTF-8 terminal support, and native C/Zig DLL loading.</li>
