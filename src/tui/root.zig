@@ -3163,7 +3163,8 @@ fn runBusyCommand(submit: Submit, screen: *LiveScreen, text: []const u8) !bool {
     }
     if (commands_util.matchSlashCommand(text, "/exit") != null or
         commands_util.matchSlashCommand(text, "/quit") != null or
-        commands_util.matchSlashCommand(text, "/compact") != null)
+        commands_util.matchSlashCommand(text, "/compact") != null or
+        commands_util.matchSlashCommand(text, "/new") != null)
     {
         // Executed locally by the outer prompt loop right after the active turn finishes.
         return false;
