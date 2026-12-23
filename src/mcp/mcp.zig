@@ -60,6 +60,7 @@ pub const Config = struct {
     /// Used when `transport == .stdio`.
     argv: []const []const u8 = &.{},
     cwd: []const u8 = "",
+    extra_env: []const sandbox_mod.EnvEntry = &.{},
     /// Used when `transport == .http` or `.sse`.
     url: []const u8 = "",
     headers: []const std.http.Header = &.{},
@@ -382,6 +383,7 @@ pub const Client = struct {
             .stdout = .pipe,
             .stderr = .ignore,
             .extra_read_paths = extra_reads[0..extra_read_count],
+            .extra_env = config.extra_env,
         });
         return .{
             .allocator = a,

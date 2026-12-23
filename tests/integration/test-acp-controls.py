@@ -109,7 +109,8 @@ def main():
             assert "result" in created, created
             session_id = created["result"]["sessionId"]
             config = {option["id"]: option for option in created["result"]["configOptions"]}
-            assert set(config) == {"model", "thought_level"}, config
+            assert set(config) == {"model", "thought_level", "mode"}, config
+            assert config["mode"]["category"] == "mode" and config["mode"]["currentValue"] == "default", config
             thought = config["thought_level"]
             assert thought["category"] == "thought_level" and thought["type"] == "select", thought
             thinking_values = [option["value"] for option in thought["options"]]

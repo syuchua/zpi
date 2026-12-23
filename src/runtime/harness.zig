@@ -274,10 +274,16 @@ pub const Harness = struct {
     store: zpi.session.Store,
     mcp_clients: []zpi.mcp.Client,
     mcp_started: usize,
+    session_mcp_arena: ?std.heap.ArenaAllocator = null,
+    session_mcp_clients: []zpi.mcp.Client = &.{},
+    session_mcp_started: usize = 0,
+    session_mcp_cancel: ?zpi.model.Cancel = null,
+    allow_loopback_web_fetch: bool = false,
     discovered_skills: []Skill,
     skills_prompt: []const u8,
     discovered_templates: []const Template,
     discovered_mcp_prompts: []const zpi.mcp_tools.DiscoveredPrompt = &.{},
+    base_discovered_mcp_prompts: []const zpi.mcp_tools.DiscoveredPrompt = &.{},
     tool_set: zpi.tools.ToolSet,
     native_modules: []zpi.native_runtime.Module,
     native_loaded: usize,
@@ -294,8 +300,10 @@ pub const Harness = struct {
     plugin_tools: []const agent.Tool = &.{},
     plugin_hook_mutex: std.Io.Mutex = .init,
     enabled_tools: []agent.Tool,
+    base_enabled_tools: []agent.Tool = &.{},
     all_enabled_tools: []agent.Tool = &.{},
     plan_tools_slice: []agent.Tool = &.{},
+    base_plan_tools_slice: []agent.Tool = &.{},
     plan_mode: bool = false,
     todo_store: plan_tools.TodoStore = .{},
     todo_ctx: plan_tools.TodoToolContext = undefined,
@@ -915,6 +923,9 @@ pub const Harness = struct {
         }
         self.mcp_server_names = mcp_names;
         self.discovered_mcp_prompts = try mcp_prompts_list.toOwnedSlice(a);
+        self.base_discovered_mcp_prompts = self.discovered_mcp_prompts;
+        self.session_mcp_cancel = options.cancel_token;
+        self.allow_loopback_web_fetch = options.allow_loopback_web_fetch;
 
         if (self.discovered_skills.len > 0) {
             const skill_refs = try a.alloc(zpi.skill_tools.SkillRef, self.discovered_skills.len);
@@ -1097,12 +1108,14 @@ pub const Harness = struct {
         });
         self.enabled_tools = try a.alloc(agent.Tool, selected.len);
         for (selected, self.enabled_tools) |index, *tool| tool.* = registered_tools[index];
+        self.base_enabled_tools = self.enabled_tools;
         self.all_enabled_tools = self.enabled_tools;
         var plan_list: std.ArrayList(agent.Tool) = .empty;
         for (self.enabled_tools) |t| {
             if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
         }
         self.plan_tools_slice = try plan_list.toOwnedSlice(a);
+        self.base_plan_tools_slice = self.plan_tools_slice;
 
         self.runtime = agent.Agent.init(gpa, io, self.provider, self.enabled_tools, cwd);
         self.configureSecurity(&self.runtime);
@@ -1187,6 +1200,7 @@ pub const Harness = struct {
         self.tool_set.deinit();
         self.bg_wake_interrupt.deinit(self.io);
         skills.freeSkills(self.arena.allocator(), self.discovered_skills);
+        self.clearSessionMcpServers();
         for (self.mcp_clients[0..self.mcp_started]) |*client| client.deinit();
         perf_trace.report(self.io, self.trace_perf, "quit.mcp", phase_started);
         phase_started = perf_trace.now(self.io);
@@ -3171,6 +3185,169 @@ pub const Harness = struct {
         self.plan_mode = enabled;
         self.enabled_tools = if (enabled) self.plan_tools_slice else self.all_enabled_tools;
         self.runtime.tools = self.enabled_tools;
+    }
+
+    pub const SessionMcpSpec = struct {
+        name: []const u8,
+        transport: zpi.mcp.TransportKind = .stdio,
+        argv: []const []const u8 = &.{},
+        env: []const zpi.sandbox.EnvEntry = &.{},
+        url: []const u8 = "",
+        headers: []const std.http.Header = &.{},
+    };
+
+    pub fn clearSessionMcpServers(self: *Harness) void {
+        for (self.session_mcp_clients[0..self.session_mcp_started]) |*client| client.deinit();
+        self.session_mcp_clients = &.{};
+        self.session_mcp_started = 0;
+        if (self.session_mcp_arena) |*arena| {
+            arena.deinit();
+            self.session_mcp_arena = null;
+        }
+        self.all_enabled_tools = self.base_enabled_tools;
+        self.plan_tools_slice = self.base_plan_tools_slice;
+        self.discovered_mcp_prompts = self.base_discovered_mcp_prompts;
+        self.enabled_tools = if (self.plan_mode) self.plan_tools_slice else self.all_enabled_tools;
+        self.runtime.tools = self.enabled_tools;
+    }
+
+    /// Best-effort attach session-scoped MCP servers (e.g., from ACP `session/new`
+    /// or `session/load`). Failing individual servers are audited and skipped so a
+    /// non-working client entry does not block the session.
+    pub fn setSessionMcpServers(self: *Harness, specs: []const SessionMcpSpec) !void {
+        self.clearSessionMcpServers();
+        if (specs.len == 0) return;
+
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        const clients = try a.alloc(zpi.mcp.Client, specs.len);
+        var started: usize = 0;
+        errdefer for (clients[0..started]) |*client| client.deinit();
+
+        var combined_tools: []const agent.Tool = self.base_enabled_tools;
+        var prompts_list: std.ArrayList(zpi.mcp_tools.DiscoveredPrompt) = .empty;
+        try prompts_list.appendSlice(a, self.base_discovered_mcp_prompts);
+
+        for (specs) |spec| {
+            if (spec.name.len == 0) continue;
+            const server_auth = self.authorizeTarget(.mcp_start, .mcp, .server, spec.name, null) catch continue;
+            if (!server_auth.result.allowed()) continue;
+
+            var client: zpi.mcp.Client = undefined;
+            switch (spec.transport) {
+                .stdio => {
+                    if (spec.argv.len == 0 or spec.argv[0].len == 0) {
+                        self.auditOutcome(.failed, server_auth) catch {};
+                        continue;
+                    }
+                    const process_auth = self.authorizeTarget(.process_exec, .mcp, .command, spec.argv[0], server_auth.event_id) catch {
+                        self.auditOutcome(.failed, server_auth) catch {};
+                        continue;
+                    };
+                    if (!process_auth.result.allowed()) continue;
+                    const command = try a.alloc([]const u8, spec.argv.len);
+                    for (spec.argv, command) |arg, *dst| dst.* = try a.dupe(u8, arg);
+                    const env_entries = try a.alloc(zpi.sandbox.EnvEntry, spec.env.len);
+                    for (spec.env, env_entries) |entry, *dst| {
+                        dst.* = .{
+                            .name = try a.dupe(u8, entry.name),
+                            .value = try a.dupe(u8, entry.value),
+                        };
+                    }
+                    client = zpi.mcp.Client.start(self.gpa, self.io, .{
+                        .transport = .stdio,
+                        .argv = command,
+                        .cwd = self.cwd,
+                        .extra_env = env_entries,
+                        .sandbox = self.sandbox,
+                    }) catch {
+                        self.auditOutcome(.failed, process_auth) catch {};
+                        self.auditOutcome(.failed, server_auth) catch {};
+                        continue;
+                    };
+                    self.auditOutcome(.allowed, process_auth) catch {};
+                },
+                .http, .sse => {
+                    if (spec.url.len == 0) {
+                        self.auditOutcome(.failed, server_auth) catch {};
+                        continue;
+                    }
+                    const net_auth = self.authorizeTarget(.network_connect, .mcp, .url, spec.url, server_auth.event_id) catch {
+                        self.auditOutcome(.failed, server_auth) catch {};
+                        continue;
+                    };
+                    if (!net_auth.result.allowed()) continue;
+                    const url_copy = try a.dupe(u8, spec.url);
+                    const hdrs = try a.alloc(std.http.Header, spec.headers.len);
+                    for (spec.headers, hdrs) |h, *dst| {
+                        dst.* = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
+                    }
+                    client = zpi.mcp.Client.start(self.gpa, self.io, .{
+                        .transport = spec.transport,
+                        .url = url_copy,
+                        .headers = hdrs,
+                        .environ = self.environ,
+                        .allow_loopback = self.allow_loopback_web_fetch,
+                    }) catch {
+                        self.auditOutcome(.failed, net_auth) catch {};
+                        self.auditOutcome(.failed, server_auth) catch {};
+                        continue;
+                    };
+                    self.auditOutcome(.allowed, net_auth) catch {};
+                },
+            }
+
+            client.cancel = self.session_mcp_cancel;
+            clients[started] = client;
+            const slot = &clients[started];
+            slot.initialize() catch {
+                slot.deinit();
+                self.auditOutcome(.failed, server_auth) catch {};
+                continue;
+            };
+            started += 1;
+            self.auditOutcome(.allowed, server_auth) catch {};
+
+            const server_name = try a.dupe(u8, spec.name);
+            if (slot.supportsTools()) {
+                if (slot.listToolsAll(a)) |paged| {
+                    defer paged.deinit();
+                    combined_tools = zpi.mcp_tools.combinePages(a, slot, server_name, combined_tools, paged.pages) catch combined_tools;
+                } else |_| {}
+            }
+            if (slot.supportsResources()) {
+                combined_tools = zpi.mcp_tools.combineResources(a, slot, server_name, combined_tools) catch combined_tools;
+            }
+            if (slot.supportsPrompts()) {
+                if (slot.listPromptsAll(a)) |prompt_pages| {
+                    defer prompt_pages.deinit();
+                    zpi.mcp_tools.collectPrompts(a, slot, server_name, prompt_pages.pages, &prompts_list) catch {};
+                } else |_| {}
+            }
+        }
+
+        if (started == 0) {
+            arena.deinit();
+            return;
+        }
+
+        const all_tools_mut = try a.alloc(agent.Tool, combined_tools.len);
+        @memcpy(all_tools_mut, combined_tools);
+        var plan_list: std.ArrayList(agent.Tool) = .empty;
+        for (all_tools_mut) |t| {
+            if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
+        }
+        const plan_tools_mut = try plan_list.toOwnedSlice(a);
+
+        self.session_mcp_arena = arena;
+        self.session_mcp_clients = clients;
+        self.session_mcp_started = started;
+        self.all_enabled_tools = all_tools_mut;
+        self.plan_tools_slice = plan_tools_mut;
+        self.discovered_mcp_prompts = try prompts_list.toOwnedSlice(a);
+        self.setPlanMode(self.plan_mode);
     }
 
     pub fn formatTodoList(self: *Harness, allocator: std.mem.Allocator) ![]u8 {

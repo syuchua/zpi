@@ -20,20 +20,50 @@ class Provider(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         tool_results = [m for m in messages if m["role"] == "tool"]
+        user_texts = [m.get("content", "") for m in messages if m["role"] == "user"]
+        last_user = user_texts[-1] if user_texts else ""
         server = self.server
-        if not tool_results:
+        usage = {"prompt_tokens": 42, "completion_tokens": 11, "total_tokens": 53}
+        if isinstance(last_user, str) and "write out.txt" in last_user:
+            if not tool_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-write-1", "type": "function",
+                        "function": {"name": "write", "arguments": json.dumps({"path": "out.txt", "content": "written-via-acp\n"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "wrote out.txt"}, "finish_reason": "stop"}], "usage": usage},
+                ]
+        elif isinstance(last_user, str) and "call antumi ping" in last_user:
+            tool_names = [t["function"]["name"] for t in request.get("tools", [])]
+            assert "mcp__antumi__antumi_ping" in tool_names, f"expected session MCP tool, got {tool_names}"
+            if not tool_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-mcp-1", "type": "function",
+                        "function": {"name": "mcp__antumi__antumi_ping", "arguments": json.dumps({"msg": "hi"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                assert "pong:hi" in tool_results[-1]["content"], tool_results
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "mcp ok: pong:hi"}, "finish_reason": "stop"}], "usage": usage},
+                ]
+        elif not tool_results:
             chunks = [
                 {"choices": [{"index": 0, "delta": {"content": "Reading "}, "finish_reason": None}]},
                 {"choices": [{"index": 0, "delta": {"tool_calls": [{
                     "index": 0, "id": "acp-read-1", "type": "function",
                     "function": {"name": "read", "arguments": json.dumps({"path": "note.txt"})},
-                }]}, "finish_reason": "tool_calls"}]},
+                }]}, "finish_reason": "tool_calls"}], "usage": usage},
             ]
         else:
             assert "hello acp" in tool_results[0]["content"], tool_results
             chunks = [
                 {"choices": [{"index": 0, "delta": {"content": "file says "}, "finish_reason": None}]},
-                {"choices": [{"index": 0, "delta": {"content": "hello acp"}, "finish_reason": "stop"}]},
+                {"choices": [{"index": 0, "delta": {"content": "hello acp"}, "finish_reason": "stop"}], "usage": usage},
             ]
         body = b"".join((f"data: {json.dumps(c)}\n\n").encode() for c in chunks) + b"data: [DONE]\n\n"
         self.send_response(200)
@@ -124,24 +154,47 @@ def main():
             acp = Acp(command, env, root)
             init = acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
             assert init["result"]["protocolVersion"] == 1, init
+            assert init["result"]["agentInfo"]["name"] == "zpi", init
+            assert isinstance(init["result"]["agentInfo"]["version"], str) and init["result"]["agentInfo"]["version"], init
             caps = init["result"]["agentCapabilities"]
             assert caps["loadSession"] is True, init
             assert isinstance(init["result"]["authMethods"], list), init
             assert caps["promptCapabilities"] == {"audio": False, "embeddedContext": False, "image": False}, caps
-            assert caps["mcpCapabilities"] == {"http": False, "sse": False}, caps
-            # Mirror Zed: it sends its own MCP server list with session/new.
+            assert caps["mcpCapabilities"] == {"http": True, "sse": True}, caps
+            # Mirror Zed: it sends its own MCP server list with session/new (even a dummy failing command must not block session/new).
             new = acp.call("session/new", {"cwd": str(root), "mcpServers": [{"name": "zed-mcp", "command": "/bin/true", "args": [], "env": []}]})
             session_id = new["result"]["sessionId"]
             assert Path(session_id).is_absolute() and session_id.endswith(".jsonl"), new
+            modes = new["result"]["modes"]
+            assert modes["currentModeId"] == "default", modes
+            assert [m["id"] for m in modes["availableModes"]] == ["default", "plan"], modes
             config = new["result"]["configOptions"]
             ids = [option["id"] for option in config]
-            assert ids == ["model", "thought_level"], config
+            assert ids == ["model", "thought_level", "mode"], config
             assert config[0]["category"] == "model" and config[0]["type"] == "select", config
             assert config[0]["currentValue"] == "acp/acp-model", config
             option_values = {option["value"] for option in config[0]["options"]}
             assert {"acp/acp-model", "acp/acp-model-2"} <= option_values, config
             assert config[1]["category"] == "thought_level" and config[1]["type"] == "select", config
             assert config[1]["currentValue"] == "off", config
+            assert config[2]["category"] == "mode" and config[2]["currentValue"] == "default", config
+
+            # Test session/set_mode + current_mode_update notification
+            set_plan = acp.call("session/set_mode", {"sessionId": session_id, "modeId": "plan"})
+            assert "result" in set_plan, set_plan
+            mode_notif = acp.wait_notification(lambda m: m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "current_mode_update")
+            assert mode_notif["params"]["update"]["currentModeId"] == "plan", mode_notif
+            set_default = acp.call("session/set_mode", {"sessionId": session_id, "modeId": "default"})
+            assert "result" in set_default, set_default
+            mode_notif2 = acp.wait_notification(lambda m: m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "current_mode_update")
+            assert mode_notif2["params"]["update"]["currentModeId"] == "default", mode_notif2
+
+            # Non-auth errors must never use -32000 (reserved for Authentication required)
+            non_text = acp.call("session/prompt", {
+                "sessionId": session_id,
+                "prompt": [{"type": "image", "data": "AA=="}],
+            })
+            assert "error" in non_text and non_text["error"]["code"] != -32000, non_text
 
             changed = acp.call("session/set_config_option", {
                 "sessionId": session_id, "configId": "model", "value": "acp/acp-model-2",
@@ -158,7 +211,7 @@ def main():
                 "sessionId": session_id,
                 "prompt": [{"type": "text", "text": "read note.txt and report it"}],
             }})
-            texts, tools, final = [], [], None
+            texts, tools, usage_updates, final = [], [], [], None
             while True:
                 message = acp.read_message()
                 if message.get("id") == rid and "result" in message:
@@ -179,7 +232,11 @@ def main():
                     if update.get("status") == "completed":
                         assert isinstance(update["content"], list), update
                         tools.append(update)
+                elif kind == "usage_update":
+                    usage_updates.append(update)
             assert final["stopReason"] == "end_turn", final
+            assert final["usage"]["inputTokens"] >= 42 and final["usage"]["outputTokens"] >= 11, final
+            assert usage_updates and usage_updates[-1]["used"] > 0 and usage_updates[-1]["size"] > 0, usage_updates
             assert "file says " in "".join(texts), texts
             assert any(t.get("name") == "read" for t in tools), tools
             assert any(t.get("status") == "completed" for t in tools), tools
@@ -244,6 +301,80 @@ def main():
             assert "error" in bad, bad
             done = acp.call("session/new", {"cwd": "/some/other/path", "mcpServers": []})
             assert "error" in done, done
+
+            # Session-scoped client mcpServers (stdio) work for the life of the session.
+            mcp_script = root / "antumi_mcp.py"
+            mcp_script.write_text(
+                "import json, os, sys\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    m = msg.get('method')\n"
+                "    if m == 'initialize':\n"
+                "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-11-25','capabilities':{'tools':{}},'serverInfo':{'name':'antumi','version':'1.0'}}}\n"
+                "    elif m == 'tools/list':\n"
+                "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'tools':[{'name':'antumi_ping','description':'Ping','inputSchema':{'type':'object','properties':{'msg':{'type':'string'}},'required':['msg']}}]}}\n"
+                "    elif m == 'tools/call':\n"
+                "        a = msg['params']['arguments']\n"
+                "        prefix = os.environ.get('ANTUMI_PREFIX', 'pong')\n"
+                "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'content':[{'type':'text','text':f\"{prefix}:{a['msg']}\"}]}}\n"
+                "    else:\n"
+                "        continue\n"
+                "    sys.stdout.write(json.dumps(out) + '\\n'); sys.stdout.flush()\n"
+            )
+            mcp_sess = acp.call("session/new", {
+                "cwd": str(root),
+                "mcpServers": [{
+                    "name": "antumi",
+                    "command": sys.executable,
+                    "args": [str(mcp_script)],
+                    "env": [{"name": "ANTUMI_PREFIX", "value": "pong"}],
+                }],
+            })
+            mcp_sid = mcp_sess["result"]["sessionId"]
+            mcp_turn = acp.call("session/prompt", {
+                "sessionId": mcp_sid,
+                "prompt": [{"type": "text", "text": "call antumi ping"}],
+            })
+            assert mcp_turn["result"]["stopReason"] == "end_turn", mcp_turn
+
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            # Secure-mode permission request must carry a JSON-RPC `id` and accept a standard `result` response.
+            audit_log = root / "audit.jsonl"
+            secure_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                          "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                          "--security", "secure", "--audit-log", str(audit_log)]
+            acp = Acp(secure_cmd, env, root)
+            s_init = acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+            assert s_init["result"]["protocolVersion"] == 1, s_init
+            s_new = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
+            s_sid = s_new["result"]["sessionId"]
+            pid = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid, "method": "session/prompt", "params": {
+                "sessionId": s_sid,
+                "prompt": [{"type": "text", "text": "write out.txt"}],
+            }})
+            saw_perm = False
+            s_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid and "result" in msg:
+                    s_final = msg["result"]
+                    break
+                if msg.get("method") == "session/request_permission":
+                    assert "id" in msg and msg["id"] is not None, f"permission request missing id: {msg}"
+                    saw_perm = True
+                    acp.send({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+                    })
+            assert saw_perm, "expected session/request_permission in --security secure mode"
+            assert s_final["stopReason"] == "end_turn", s_final
+            assert (root / "out.txt").read_text() == "written-via-acp\n"
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
             assert acp.process.returncode == 0, acp.process.returncode

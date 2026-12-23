@@ -724,6 +724,11 @@ fn discoverExecutableRuntimeRoot(
     return try a.dupe(u8, root_dir);
 }
 
+pub const EnvEntry = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
 pub const SpawnRequest = struct {
     argv: []const []const u8,
     cwd: []const u8,
@@ -734,6 +739,8 @@ pub const SpawnRequest = struct {
     extra_read_paths: []const []const u8 = &.{},
     /// Per-call extra writable canonical paths.
     extra_write_paths: []const []const u8 = &.{},
+    /// Per-call extra environment variables layered on top of the child environment.
+    extra_env: []const EnvEntry = &.{},
 };
 
 pub const RunRequest = struct {
@@ -920,6 +927,23 @@ fn prepareCommand(
 pub fn spawn(gpa: std.mem.Allocator, io: std.Io, config: Config, req: SpawnRequest) !std.process.Child {
     var prepared = try prepareCommand(gpa, io, config, req.argv, req.cwd, req.extra_read_paths, req.extra_write_paths);
     defer prepared.deinit();
+    if (req.extra_env.len > 0) {
+        const a = prepared.arena.allocator();
+        if (prepared.env == null) {
+            var map = std.process.Environ.Map.init(a);
+            if (config.parent_environ) |parent| {
+                var it = parent.iterator();
+                while (it.next()) |entry| {
+                    try map.put(entry.key_ptr.*, entry.value_ptr.*);
+                }
+            }
+            prepared.env = map;
+        }
+        for (req.extra_env) |entry| {
+            if (entry.name.len == 0) continue;
+            try prepared.env.?.put(entry.name, entry.value);
+        }
+    }
     return child_process.spawnGroup(io, .{
         .argv = prepared.argv,
         .cwd = .{ .path = prepared.cwd },
