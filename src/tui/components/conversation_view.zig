@@ -24,6 +24,7 @@ pub const ConversationView = struct {
     scrollbar_grab: ?usize = null,
     scroll_rows: std.ArrayList(ScrollRow) = .empty,
     copy_notice_until_ms: ?i64 = null,
+    clipboard_warned: bool = false,
     notice_text: [96]u8 = undefined,
     notice_len: usize = 0,
     transient_output_start: ?usize = null,
@@ -940,8 +941,35 @@ pub const ConversationView = struct {
         return self.lines.items[(self.first + id - self.first_id) % self.max_lines_cap].tool_id;
     }
 
+    pub fn isAtTop(self: *const ConversationView) bool {
+        if (self.scroll_rows.items.len > 0) {
+            const last_end = self.scroll_rows.items[self.scroll_rows.items.len - 1].end;
+            const total = @max(self.visual_end, last_end);
+            const current_end = if (self.isFollowing()) total else self.visual_end;
+            return current_end <= @max(@as(usize, 1), self.body_height);
+        }
+        var oldest = self.first_id;
+        var visible: usize = 0;
+        while (oldest < self.end() and visible < self.body_height) : (oldest += 1) {
+            if (self.lineAt(oldest) != null) visible += 1;
+        }
+        return self.pageEnd() <= oldest;
+    }
+
     pub fn scrollUp(self: *ConversationView, amount: usize) void {
         self.clearMouseGesture();
+        if (self.scroll_rows.items.len > 0) {
+            const last_end = self.scroll_rows.items[self.scroll_rows.items.len - 1].end;
+            const total = @max(self.visual_end, last_end);
+            const current_end = if (self.isFollowing()) total else self.visual_end;
+            const min_end = @min(total, @max(@as(usize, 1), self.body_height));
+            const target = @max(min_end, current_end -| amount);
+            if (target < current_end) {
+                self.seekVisualEnd(target);
+                self.visual_end = target;
+            }
+            return;
+        }
         var oldest = self.first_id;
         var visible: usize = 0;
         while (oldest < self.end() and visible < self.body_height) : (oldest += 1) {
@@ -962,6 +990,20 @@ pub const ConversationView = struct {
     pub fn scrollDown(self: *ConversationView, amount: usize) void {
         self.clearMouseGesture();
         if (self.anchor == null) return;
+        if (self.scroll_rows.items.len > 0) {
+            const last_end = self.scroll_rows.items[self.scroll_rows.items.len - 1].end;
+            const total = @max(self.visual_end, last_end);
+            const target = self.visual_end +| amount;
+            if (target >= total) {
+                self.anchor = null;
+                self.anchor_skip = 0;
+                self.visual_end = total;
+            } else {
+                self.seekVisualEnd(target);
+                self.visual_end = target;
+            }
+            return;
+        }
         var next = self.pageEnd();
         var remaining = amount;
         while (next < self.end() and remaining > 0) : (next += 1) {
@@ -1292,4 +1334,38 @@ test "edge drag waits, scrolls both ways and never scrolls a horizontal selectio
     try std.testing.expect(view.scrollSelection(1850));
     try std.testing.expectEqual(7, view.anchor.?);
     try std.testing.expectEqual(4, view.mouse_gesture.?.anchor_visual);
+}
+
+test "visual-row scroll steps smoothly inside tall single logical rows" {
+    var view = ConversationView.init(std.testing.allocator);
+    defer view.deinit();
+    view.body_height = 5;
+    try view.appendText("header\n");
+    try view.appendText("tall-table-block\n");
+    try view.appendText("footer\n");
+    try view.scroll_rows.appendSlice(std.testing.allocator, &.{
+        .{ .id = 0, .end = 1 },
+        .{ .id = 1, .end = 21 },
+        .{ .id = 2, .end = 22 },
+    });
+    view.visual_end = 22;
+
+    view.scrollUp(3);
+    try std.testing.expectEqual(@as(usize, 19), view.visual_end);
+    try std.testing.expectEqual(@as(?usize, 2), view.anchor);
+    try std.testing.expectEqual(@as(usize, 2), view.anchor_skip);
+    try std.testing.expect(!view.isAtTop());
+
+    view.scrollUp(3);
+    try std.testing.expectEqual(@as(usize, 16), view.visual_end);
+    try std.testing.expectEqual(@as(?usize, 2), view.anchor);
+    try std.testing.expectEqual(@as(usize, 5), view.anchor_skip);
+
+    view.scrollDown(3);
+    try std.testing.expectEqual(@as(usize, 19), view.visual_end);
+    view.scrollDown(10);
+    try std.testing.expect(view.isFollowing());
+
+    view.scrollUp(100);
+    try std.testing.expect(view.isAtTop());
 }

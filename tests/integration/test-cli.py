@@ -2438,8 +2438,9 @@ def check_queued_followup_editing(root, environment, server):
         os.write(master, b'\x1b[1;3A')
         expect(prompt_marker + b'first follow\r\n  \r\n  second follow', start)
 
-        # Bare Esc clears draft; re-queue two items and leave an unsubmitted draft.
-        os.write(master, b'\x1b')
+        # Clear recalled multi-line draft explicitly with Ctrl-U + Backspace
+        # (bare Esc cancels turns without silently wiping drafts).
+        os.write(master, b'\x15\x7f\x7f\x15')
         time.sleep(0.05)
         start = len(transcript)
         os.write(master, b'queued-edited\r')
@@ -2451,7 +2452,8 @@ def check_queued_followup_editing(root, environment, server):
         os.write(master, b'/thi')
         expect(b'Choose a thinking level', start)
         os.write(master, b'\tlow\r')
-        expect(b'[queued 3] /thinking low', start)
+        # Local status/setting slash commands execute immediately while busy instead of queuing.
+        expect(b'[thinking: low]', start)
         assert server.queue_requests == ['queue-slow'], server.queue_requests
         start = len(transcript)
         os.write(master, b'unsubmitted draft')
@@ -2463,7 +2465,6 @@ def check_queued_followup_editing(root, environment, server):
         expect(b'done', start)
         expect(b'queued-edited complete', start)
         expect(b'queued-beta complete', start)
-        expect(b'[thinking: low]', start)
         expect(prompt_marker + b'unsubmitted draft', start)
         assert server.queue_requests == ['queue-slow', 'queued-edited', 'queued-beta'], server.queue_requests
 
@@ -4317,10 +4318,11 @@ def check_markdown_rendering(root, environment, server):
             text = clear_sgr.sub(b'', transcript).decode()
             assert '┌' in text and '┼' in text and '└' in text, text
             assert re.search(r'│ 中文 +│ +7 │', text), text
-            assert '│ longwordlongwo │' in text and '│ rdlongword     │' in text, text
             if mode == 'regular':
+                assert '│ longwordlongwo │' in text and '│ rdlongword     │' in text, text
                 assert '42 │' in text and text.count('┌') == 1 and text.count('└') == 1, text
             else:
+                assert '│ longwordlongwordlongwor │' in text and '│ d                       │' in text, text
                 assert '42 │' in text and text.count('┌') >= 1 and text.count('┌') == text.count('└'), text
             assert '╭─ diff ' in text and '╰' in text and '╯' in text, text
             assert '│ +1234567890123456789012345678 │' in text, text
@@ -5215,9 +5217,12 @@ def check_fullscreen_viewport(root, environment, server):
             clipboard_capture.unlink()
             if b'fullscreen-new-output' in frame:
                 selected_row = next(row for row, line in enumerate(frame.split(b'\n'), 1) if b'fullscreen-new-output' in line)
-                os.write(master, mouse_report(0, 12, selected_row) + mouse_report(32, 14, selected_row) + mouse_report(0, 14, selected_row, final='m'))
-                failed = expect(b'zpi: failed to copy selection to clipboard', pos)
-                frame, pos = frame_with(b'fullscreen-new-output', failed)
+                os.write(master, mouse_report(0, 12, selected_row) + mouse_report(32, 14, selected_row))
+                _, pos = frame_with(b'\x1b[7mnew', pos)
+                os.write(master, mouse_report(0, 14, selected_row, final='m'))
+                # When the platform helper fails, fullscreen selection falls back to OSC 52 (`bmV3` == base64("new")).
+                osc52 = expect(b'\x1b]52;c;bmV3\x07', pos)
+                frame, pos = frame_with(b'Copied', osc52)
                 assert not clipboard_capture.exists() and session.read_bytes() == saved
             os.write(master, b'/copy\r')
             failed = expect(b'zpi: copy failed.', pos)

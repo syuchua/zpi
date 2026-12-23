@@ -82,6 +82,85 @@ const Table = struct {
     // Keep an over-wide table literal through its last row, rather than dropping columns.
     fits: bool,
 
+    fn initWithBody(a: std.mem.Allocator, header: Cells, separator: Cells, body_rows: []const Cells, width: usize) !?Table {
+        if (header.len != separator.len) return null;
+        var table = Table{ .len = header.len, .fits = width >= 5 * header.len + 1 };
+        var header_widths: [max_table_cols]usize = @splat(2);
+        var preferred: [max_table_cols]usize = @splat(2);
+        for (separator.items[0..table.len], 0..) |cell, i| {
+            table.alignment_by_column[i] = alignment(cell) orelse return null;
+            if (table.fits) {
+                const label = try styleCell(a, .init(.none), header.items[i]);
+                defer a.free(label);
+                const w = @max(2, terminal.visibleWidth(label));
+                header_widths[i] = w;
+                preferred[i] = w;
+            }
+        }
+        if (!table.fits) return table;
+        for (body_rows) |row_cells| {
+            for (0..table.len) |i| {
+                const raw_cell = if (i < row_cells.len) row_cells.items[i] else "";
+                const label = try styleCell(a, .init(.none), raw_cell);
+                defer a.free(label);
+                const w = @max(2, terminal.visibleWidth(label));
+                if (w > preferred[i]) preferred[i] = @min(w, width);
+            }
+        }
+        var room = width - (5 * table.len + 1);
+        @memset(table.widths[0..table.len], 2);
+        // Pass 1: satisfy natural header / compact column widths first so narrow
+        // ID/key columns do not get starved by one very long description column.
+        while (room > 0) {
+            var grew = false;
+            for (table.widths[0..table.len], header_widths[0..table.len], preferred[0..table.len]) |*w, hw, want| {
+                const floor_want = @min(want, @max(hw, 12));
+                if (w.* >= floor_want) continue;
+                w.* += 1;
+                room -= 1;
+                grew = true;
+                if (room == 0) break;
+            }
+            if (!grew) break;
+        }
+        // Pass 2: distribute remaining space proportionally to body demand so
+        // wide content columns expand instead of wrapping into narrow vertical strips.
+        if (room > 0) {
+            var total_deficit: usize = 0;
+            for (table.widths[0..table.len], preferred[0..table.len]) |w, want| {
+                total_deficit += want -| w;
+            }
+            if (total_deficit > 0) {
+                const budget = @min(room, total_deficit);
+                var used: usize = 0;
+                for (table.widths[0..table.len], preferred[0..table.len]) |*w, want| {
+                    const deficit = want -| w.*;
+                    if (deficit == 0) continue;
+                    const share = @min(deficit, (budget * deficit) / total_deficit);
+                    w.* += share;
+                    used += share;
+                }
+                room -= used;
+                while (room > 0) {
+                    var grew = false;
+                    for (table.widths[0..table.len], preferred[0..table.len]) |*w, want| {
+                        if (w.* >= want) continue;
+                        w.* += 1;
+                        room -= 1;
+                        grew = true;
+                        if (room == 0) break;
+                    }
+                    if (!grew) break;
+                }
+            }
+        }
+        // Pass 3: if all columns already fit their content, share extra room evenly.
+        for (table.widths[0..table.len], 0..) |*w, i| {
+            w.* += room / table.len + @intFromBool(i < room % table.len);
+        }
+        return table;
+    }
+
     fn init(a: std.mem.Allocator, header: Cells, separator: Cells, width: usize) !?Table {
         if (header.len != separator.len) return null;
         var table = Table{ .len = header.len, .fits = width >= 5 * header.len + 1 };
@@ -329,8 +408,58 @@ pub const MarkdownStyler = struct {
         return true;
     }
 
-    /// Re-render a captured raw Markdown pipe table block at an arbitrary column width.
+    /// Re-render a captured raw Markdown pipe table block at an arbitrary column width,
+    /// allocating column widths across both header and body rows.
     pub fn renderTableAlloc(a: std.mem.Allocator, th: theme.Theme, raw_source: []const u8, cols: usize) ![]u8 {
+        const width = @min(@max(1, cols), max_block_width);
+        if (th.mode != .none) {
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
+
+            var raw_lines: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.splitScalar(u8, raw_source, '\n');
+            while (it.next()) |line| {
+                if (line.len == 0 and it.index == null) break;
+                try raw_lines.append(tmp, try terminal.safeUtf8Alloc(tmp, std.mem.trimEnd(u8, line, "\r")));
+            }
+            if (raw_lines.items.len >= 2) {
+                if (Cells.parse(raw_lines.items[0])) |header_cells| {
+                    if (Cells.parse(raw_lines.items[1])) |sep_cells| {
+                        var body_cells: std.ArrayList(Cells) = .empty;
+                        var all_rows_valid = true;
+                        for (raw_lines.items[2..]) |row_line| {
+                            if (Cells.parse(row_line)) |cells| {
+                                try body_cells.append(tmp, cells);
+                            } else {
+                                all_rows_valid = false;
+                                break;
+                            }
+                        }
+                        if (all_rows_valid) {
+                            if (try Table.initWithBody(tmp, header_cells, sep_cells, body_cells.items, width)) |tbl| {
+                                if (tbl.fits) {
+                                    var out: std.ArrayList(u8) = .empty;
+                                    errdefer out.deinit(a);
+                                    try tbl.border(&out, a, th, .{ "┌", "┬", "┐" });
+                                    try out.append(a, '\n');
+                                    try tbl.row(&out, a, th, header_cells, true);
+                                    try out.append(a, '\n');
+                                    try tbl.border(&out, a, th, .{ "├", "┼", "┤" });
+                                    for (body_cells.items) |cells| {
+                                        try out.append(a, '\n');
+                                        try tbl.row(&out, a, th, cells, false);
+                                    }
+                                    try out.append(a, '\n');
+                                    try tbl.border(&out, a, th, .{ "└", "┴", "┘" });
+                                    return out.toOwnedSlice(a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         var styler: MarkdownStyler = .{};
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
@@ -1417,4 +1546,18 @@ test "PluginBlockFilter delegates mermaid, display latex, and code blocks with s
     try std.testing.expect(std.mem.indexOf(u8, fell_back, "fallback") != null);
     try std.testing.expect(std.mem.indexOf(u8, fell_back, "plain body") != null);
     try std.testing.expectEqual(@as(usize, 4), mock.calls);
+}
+
+test "renderTableAlloc sizes columns from both header and body cells" {
+    const a = std.testing.allocator;
+    const th = theme.Theme.init(.ansi16);
+    const src =
+        \\| ID | Description |
+        \\| --- | --- |
+        \\| 1 | A much longer body description that should not wrap into tiny strips |
+    ;
+    const rendered = try MarkdownStyler.renderTableAlloc(a, th, src, 80);
+    defer a.free(rendered);
+    const lines = std.mem.countScalar(u8, rendered, '\n') + 1;
+    try std.testing.expectEqual(@as(usize, 5), lines);
 }

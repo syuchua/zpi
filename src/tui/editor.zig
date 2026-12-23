@@ -74,6 +74,8 @@ pub const EditorState = struct {
     paste_start: ?usize = null,
     buf: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
+    selection_anchor: ?usize = null,
+    mouse_selecting: bool = false,
     history_idx: ?usize = null,
     draft: ?[]u8 = null,
     rendered_cursor_row: usize = 0,
@@ -160,8 +162,43 @@ pub const EditorState = struct {
         }
     }
 
+    pub const Selection = struct { start: usize, end: usize };
+
+    pub fn selectedRange(self: *const EditorState) ?Selection {
+        const anchor = self.selection_anchor orelse return null;
+        const a = @min(anchor, self.buf.items.len);
+        const b = @min(self.cursor, self.buf.items.len);
+        if (a == b) return null;
+        return .{ .start = @min(a, b), .end = @max(a, b) };
+    }
+
+    pub fn selectedText(self: *const EditorState) ?[]const u8 {
+        const sel = self.selectedRange() orelse return null;
+        return self.buf.items[sel.start..sel.end];
+    }
+
+    pub fn clearSelection(self: *EditorState) void {
+        self.selection_anchor = null;
+        self.mouse_selecting = false;
+    }
+
+    pub fn deleteSelection(self: *EditorState) bool {
+        const sel = self.selectedRange() orelse {
+            self.clearSelection();
+            return false;
+        };
+        self.revealPasteOnEdit();
+        self.detachHistory();
+        self.resetCompletionTrack();
+        self.buf.replaceRange(self.allocator, sel.start, sel.end - sel.start, &.{}) catch unreachable;
+        self.cursor = sel.start;
+        self.clearSelection();
+        return true;
+    }
+
     pub fn insertSlice(self: *EditorState, bytes: []const u8) !void {
         if (bytes.len == 0) return;
+        _ = self.deleteSelection();
         if (self.buf.items.len + bytes.len > max_prompt_bytes) return error.StreamTooLong;
         try self.buf.insertSlice(self.allocator, self.cursor, bytes);
         var index: usize = 0;
@@ -183,6 +220,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveLeft(self: *EditorState) void {
+        self.clearSelection();
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (self.cursor == 0) return;
@@ -191,6 +229,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveRight(self: *EditorState) void {
+        self.clearSelection();
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (self.cursor >= self.buf.items.len) return;
@@ -199,6 +238,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveHome(self: *EditorState) void {
+        self.clearSelection();
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         const line_start = if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |nl| nl + 1 else 0;
@@ -206,6 +246,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveEnd(self: *EditorState) void {
+        self.clearSelection();
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         const line_end = if (std.mem.indexOfScalarPos(u8, self.buf.items, self.cursor, '\n')) |nl| nl else self.buf.items.len;
@@ -213,6 +254,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveWordLeft(self: *EditorState) void {
+        self.clearSelection();
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         while (self.cursor > 0 and std.ascii.isWhitespace(self.buf.items[self.cursor - 1])) : (self.cursor -= 1) {}
@@ -223,6 +265,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveWordRight(self: *EditorState) void {
+        self.clearSelection();
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         while (self.cursor < self.buf.items.len and std.ascii.isWhitespace(self.buf.items[self.cursor])) : (self.cursor += 1) {}
@@ -232,6 +275,7 @@ pub const EditorState = struct {
     }
 
     pub fn backspace(self: *EditorState) void {
+        if (self.deleteSelection()) return;
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (self.cursor == 0) return;
@@ -243,6 +287,7 @@ pub const EditorState = struct {
     }
 
     pub fn deleteAtCursor(self: *EditorState) void {
+        if (self.deleteSelection()) return;
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (self.cursor >= self.buf.items.len) return;
@@ -252,6 +297,7 @@ pub const EditorState = struct {
     }
 
     pub fn killToLineStart(self: *EditorState) void {
+        self.clearSelection();
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         const line_start = if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |nl| nl + 1 else 0;
@@ -263,6 +309,7 @@ pub const EditorState = struct {
     }
 
     pub fn killToLineEnd(self: *EditorState) void {
+        self.clearSelection();
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         const line_end = if (std.mem.indexOfScalarPos(u8, self.buf.items, self.cursor, '\n')) |nl| nl else self.buf.items.len;
@@ -273,6 +320,7 @@ pub const EditorState = struct {
     }
 
     pub fn killWordBack(self: *EditorState) void {
+        self.clearSelection();
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         const orig = self.cursor;
@@ -286,6 +334,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveUpLineOrHistory(self: *EditorState, history: anytype) !void {
+        self.clearSelection();
         self.revealPasteOnEdit();
         self.resetCompletionTrack();
         if (std.mem.lastIndexOfScalar(u8, self.buf.items[0..self.cursor], '\n')) |cur_nl| {

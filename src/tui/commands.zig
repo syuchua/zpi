@@ -24,11 +24,11 @@ pub const plain_hotkeys_text =
     "Ctrl-W/U/K Delete word / to start / to end\n" ++
     "Type /    Browse slash commands; Enter accepts suggestion, then runs it\n" ++
     "Tab       Complete command or @path (@git:diff, @git:staged)\n" ++
-    "Alt+Enter Insert newline (or trailing \\)\n" ++
+    "Shift+Enter / Alt+Enter  Insert newline (or trailing \\)\n" ++
     "Alt+Up    Edit queued follow-up messages\n" ++
-    "Ctrl-F    Search transcript (/search, or Esc on an empty prompt)\n" ++
+    "Ctrl-F    Search transcript (/search)\n" ++
     "Ctrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\n" ++
-    "Esc       Clear draft while busy / cancel selector / open search when empty\n" ++
+    "Esc       Cancel active turn / dismiss popup (keeps draft intact)\n" ++
     "/model    Fuzzy model picker (or /model [provider/id] | --list)\n" ++
     "/login    Interactive OAuth/provider login (/login [provider])\n" ++
     "/logout   Remove stored OAuth login (/logout [provider])\n" ++
@@ -62,6 +62,34 @@ pub fn matchSlashCommand(text: []const u8, cmd: []const u8) ?[]const u8 {
         return std.mem.trim(u8, text[cmd.len + 1 ..], " \t");
     }
     return null;
+}
+
+/// Built-in local TUI slash commands that must never be queued as plain text
+/// follow-ups to the LLM while a turn is active.
+pub fn isBuiltinLocalSlashCommand(text: []const u8) bool {
+    if (text.len == 0 or text[0] != '/') return false;
+    const command = text[0 .. std.mem.indexOfAny(u8, text, " \t\r\n") orelse text.len];
+    inline for (.{
+        "/help",      "/hotkeys",  "/exit",        "/quit",    "/new",      "/resume",   "/compact",
+        "/tree",      "/rewind",   "/search",      "/copy",    "/model",    "/login",    "/logout",
+        "/auth",      "/security", "/full-access", "/sandbox", "/settings", "/plugins",  "/mcp",
+        "/jobs",      "/session",  "/cost",        "/stats",   "/context",  "/todo",     "/plan",
+        "/diff",      "/export",   "/history",     "/rename",  "/theme",    "/thinking", "/goal",
+        "/changelog", "/whatsnew", "/clear",
+    }) |builtin_cmd| {
+        if (std.mem.eql(u8, command, builtin_cmd)) return true;
+    }
+    return false;
+}
+
+test "isBuiltinLocalSlashCommand identifies built-in slash commands without matching skill/template prompts" {
+    try std.testing.expect(isBuiltinLocalSlashCommand("/full-access"));
+    try std.testing.expect(isBuiltinLocalSlashCommand("/goal status"));
+    try std.testing.expect(isBuiltinLocalSlashCommand("/rename my-session"));
+    try std.testing.expect(isBuiltinLocalSlashCommand("/thinking high"));
+    try std.testing.expect(!isBuiltinLocalSlashCommand("/skill:review"));
+    try std.testing.expect(!isBuiltinLocalSlashCommand("/custom-template"));
+    try std.testing.expect(!isBuiltinLocalSlashCommand("regular prompt"));
 }
 
 test "matchSlashCommand parses bare commands and arguments without prefix collision" {

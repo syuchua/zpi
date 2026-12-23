@@ -59,10 +59,30 @@ pub const Row = struct {
     }
 
     pub fn appendText(self: Row, out: *std.ArrayList(u8), a: std.mem.Allocator, text: []const u8, width: usize) !void {
+        return self.appendTextSelected(out, a, text, width, 0, 0, false);
+    }
+
+    pub fn appendTextSelected(
+        self: Row,
+        out: *std.ArrayList(u8),
+        a: std.mem.Allocator,
+        text: []const u8,
+        width: usize,
+        sel_start: usize,
+        sel_end: usize,
+        use_sgr: bool,
+    ) !void {
         const available = width - prefixWidth(width);
         if (available == 0) return;
+        const has_sel = use_sgr and sel_end > sel_start;
+        var in_sel = false;
         var offset = self.start;
         while (offset < self.end) {
+            const want_sel = has_sel and offset >= sel_start and offset < sel_end;
+            if (want_sel != in_sel) {
+                try out.appendSlice(a, if (want_sel) "\x1b[7m" else "\x1b[27m");
+                in_sel = want_sel;
+            }
             const cell = Cell.read(text[offset..self.end], available);
             if (cell.replacement) {
                 try out.append(a, '?');
@@ -73,6 +93,7 @@ pub const Row = struct {
             }
             offset += cell.len;
         }
+        if (in_sel) try out.appendSlice(a, "\x1b[27m");
     }
 };
 

@@ -16,18 +16,60 @@ pub fn mouseMatchesFrame(view: *const ConversationView, current: terminal.Size, 
 }
 
 pub fn placePromptCursor(editor: *EditorState, view: *ConversationView, size: terminal.Size, event: mouse.Event) !bool {
-    if (event.kind != .left or !mouseMatchesFrame(view, size, event)) return false;
-    const row = view.prompt_frame.rowAt(event.row) orelse return false;
+    if (!mouseMatchesFrame(view, size, event)) {
+        if (event.kind == .left_release) editor.mouse_selecting = false;
+        return false;
+    }
     const width = @as(usize, size.col) -| 1;
-    const display = try editor.displayText(width);
-    defer display.deinit(editor.allocator);
-    if (!std.mem.eql(u8, display.text, view.prompt_frame.text.items)) return false;
-    const offset = row.offsetAt(display.text, width, event.col -| 1);
-    editor.cursor = display.sourceOffset(offset);
-    editor.resetCompletionTrack();
-    view.clearMouseGesture();
-    view.clearCopiedNotice();
-    return true;
+    switch (event.kind) {
+        .left => {
+            const row = view.prompt_frame.rowAt(event.row) orelse {
+                editor.clearSelection();
+                return false;
+            };
+            const display = try editor.displayText(width);
+            defer display.deinit(editor.allocator);
+            if (!std.mem.eql(u8, display.text, view.prompt_frame.text.items)) return false;
+            const offset = row.offsetAt(display.text, width, event.col -| 1);
+            const src_off = display.sourceOffset(offset);
+            editor.revealPasteOnEdit();
+            editor.cursor = @min(src_off, editor.buf.items.len);
+            editor.selection_anchor = editor.cursor;
+            editor.mouse_selecting = true;
+            editor.resetCompletionTrack();
+            view.clearMouseGesture();
+            view.clearCopiedNotice();
+            return true;
+        },
+        .left_motion => {
+            if (!editor.mouse_selecting or view.prompt_frame.rows.items.len == 0) return false;
+            const clamped_row = if (event.row < view.prompt_frame.screen_row)
+                view.prompt_frame.rows.items[0]
+            else if (view.prompt_frame.rowAt(event.row)) |r|
+                r
+            else
+                view.prompt_frame.rows.items[view.prompt_frame.rows.items.len - 1];
+            const display = try editor.displayText(width);
+            defer display.deinit(editor.allocator);
+            if (!std.mem.eql(u8, display.text, view.prompt_frame.text.items)) return true;
+            const col_for_row: usize = if (event.row < view.prompt_frame.screen_row)
+                0
+            else if (event.row >= view.prompt_frame.screen_row + view.prompt_frame.rows.items.len)
+                width
+            else
+                event.col -| 1;
+            const offset = clamped_row.offsetAt(display.text, width, col_for_row);
+            editor.cursor = @min(display.sourceOffset(offset), editor.buf.items.len);
+            return true;
+        },
+        .left_release => {
+            if (!editor.mouse_selecting) return false;
+            editor.mouse_selecting = false;
+            if (editor.selection_anchor == editor.cursor) editor.selection_anchor = null;
+            return true;
+        },
+        else => return false,
+    }
 }
 
 pub fn handleDrawerMouse(view: *ConversationView, painter: *const FullscreenRenderer, size: terminal.Size, event: mouse.Event) bool {

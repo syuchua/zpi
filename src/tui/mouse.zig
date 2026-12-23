@@ -3,6 +3,11 @@ const std = @import("std");
 
 pub const enable = "\x1b[?1006h\x1b[?1002h";
 pub const disable = "\x1b[?1002l\x1b[?1006l";
+/// Negotiate Kitty keyboard protocol (disambiguate) + xterm modifyOtherKeys
+/// level 2 so terminals (Windows Terminal, Ghostty, Kitty, WezTerm, WSL2)
+/// report Shift+Enter and Alt+Enter distinctly from plain Enter.
+pub const enhanced_keys_enable = "\x1b[>1u\x1b[>4;2m";
+pub const enhanced_keys_disable = "\x1b[<u\x1b[>4;0m";
 
 pub const Kind = enum { left, left_motion, left_release, wheel_up, wheel_down, ignored };
 

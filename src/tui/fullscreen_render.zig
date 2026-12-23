@@ -459,7 +459,15 @@ pub fn renderFullscreenConversation(
                 try th.paint(&line, a, theme.Theme.accent, "> ");
             }
         }
-        try row.appendText(&line, a, editor_text, width);
+        if (editor.paste_folds.items.len == 0) {
+            if (editor.selectedRange()) |sel| {
+                try row.appendTextSelected(&line, a, editor_text, width, sel.start, sel.end, th.mode != .none);
+            } else {
+                try row.appendText(&line, a, editor_text, width);
+            }
+        } else {
+            try row.appendText(&line, a, editor_text, width);
+        }
         try appendFullscreenRow(&rows_out, a, if (index == 0 and notice_on_editor)
             try copiedNoticeRow(a, th, line.items, width, notice_label)
         else

@@ -130,13 +130,53 @@ const handleTranscriptMouse = mouse_interaction.handleTranscriptMouse;
 const cancelTranscriptGesture = mouse_interaction.cancelTranscriptGesture;
 const navigateWithMouse = mouse_interaction.navigateWithMouse;
 
+pub const max_osc52_bytes: usize = 100 * 1024;
+
+/// Fallback clipboard write via OSC 52 (`ESC ] 52 ; c ; <base64> BEL`), which
+/// works natively over WSLg / Windows Terminal, Ghostty, iTerm2, Kitty, WezTerm,
+/// and SSH without requiring `wl-copy` or `xclip`.
+pub fn writeOsc52Clipboard(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, text: []const u8) !bool {
+    if (text.len == 0 or text.len > max_osc52_bytes) return false;
+    if (!std.unicode.utf8ValidateSlice(text)) return false;
+    if (!(file.isTty(io) catch false)) return false;
+    const encoded_len = std.base64.standard.Encoder.calcSize(text.len);
+    const buf = try allocator.alloc(u8, 7 + encoded_len + 1);
+    defer allocator.free(buf);
+    @memcpy(buf[0..7], "\x1b]52;c;");
+    _ = std.base64.standard.Encoder.encode(buf[7 .. 7 + encoded_len], text);
+    buf[7 + encoded_len] = 0x07;
+    file.writeStreamingAll(io, buf) catch return false;
+    return true;
+}
+
 pub fn copyTextSelection(submit: Submit, screen: ScreenIo, text: []u8) !bool {
     defer submit.allocator.free(text);
-    const copy = submit.copy_selection orelse {
-        try screen.writeStderr("zpi: clipboard is unavailable\n");
-        return false;
+    const failed_err: ?anyerror = blk: {
+        if (submit.copy_selection) |copy| {
+            copy(submit.context, text) catch |err| break :blk err;
+            return true;
+        }
+        break :blk error.ClipboardUnavailable;
     };
-    copy(submit.context, text) catch |err| {
+    if (failed_err) |err| {
+        if (err != error.InvalidClipboardPayload) {
+            if (writeOsc52Clipboard(submit.allocator, screen.io, screen.file, text) catch false) {
+                return true;
+            }
+        }
+        if (submit.conversation_view) |view| {
+            if (!view.clipboard_warned) {
+                view.clipboard_warned = true;
+                const msg = switch (err) {
+                    error.ClipboardUnavailable => "Clipboard unavailable (install wl-copy / xclip)",
+                    error.ClipboardTimeout => "Clipboard helper timed out",
+                    error.InvalidClipboardPayload => "Selection too large or invalid UTF-8",
+                    else => "Failed to copy selection to clipboard",
+                };
+                view.showNotice(msg, std.Io.Timestamp.now(screen.io, .awake).toMilliseconds());
+            }
+            return false;
+        }
         try screen.writeStderr(switch (err) {
             error.ClipboardUnavailable => "zpi: clipboard unavailable. Check Win32 clipboard (Windows), pbcopy (macOS), or wl-copy / xclip (Linux).\n",
             error.ClipboardTimeout => "zpi: clipboard helper timed out\n",
@@ -144,7 +184,7 @@ pub fn copyTextSelection(submit: Submit, screen: ScreenIo, text: []u8) !bool {
             else => "zpi: failed to copy selection to clipboard\n",
         });
         return false;
-    };
+    }
     return true;
 }
 
@@ -405,9 +445,13 @@ fn copyLastReply(submit: Submit, screen: ScreenIo) !void {
     try screen.writeStderr("Copied last assistant reply to clipboard.\n");
 }
 
-fn runLocalCommand(io: std.Io, input_fd: std.Io.File.Handle, queue: *InputQueue, submit: Submit, allocator: std.mem.Allocator, plugin_name: ?[]const u8, command: []const u8) !agent.ToolResult {
+fn runLocalCommand(io: std.Io, input_fd: std.Io.File.Handle, output: std.Io.File, queue: *InputQueue, submit: Submit, allocator: std.mem.Allocator, plugin_name: ?[]const u8, command: []const u8) !agent.ToolResult {
     const original = try enterRawMode(input_fd);
     defer terminal.restore(input_fd, original) catch {};
+    // Disable SGR mouse reporting while a local `!` or plugin command runs so
+    // mouse motion/wheel sequences never send `0x1b` into the cancel watcher.
+    if (submit.fullscreen) output.writeStreamingAll(io, mouse.disable) catch {};
+    defer if (submit.fullscreen) output.writeStreamingAll(io, mouse.enable) catch {};
     var done = try agent.model.Interrupt.init();
     defer done.deinit(io);
     const Worker = struct {
@@ -436,8 +480,25 @@ fn runLocalCommand(io: std.Io, input_fd: std.Io.File.Handle, queue: *InputQueue,
     while (!done.isCanceled()) {
         const key = try queue.readByteWithWake(input_fd, wake, 100);
         if (done.isCanceled()) break;
-        if (queue.eof or key == 0x03 or key == 0x1b) {
+        if (queue.eof or key == 0x03) {
             if (submit.trigger_cancel) |trigger| trigger(submit.context);
+        } else if (key == 0x1b) {
+            // Only treat a standalone Esc (no trailing escape-sequence bytes
+            // within 25 ms) as cancel; discard any in-flight CSI/SS3/mouse
+            // sequence completely so trailing bytes never pollute the prompt.
+            if (try queue.readByteTimeout(input_fd, wake, 25)) |next| {
+                if (next == '[') {
+                    var consumed: usize = 0;
+                    while (consumed < 64) : (consumed += 1) {
+                        const c = try queue.readByteTimeout(input_fd, wake, 25) orelse break;
+                        if (c >= 0x40 and c <= 0x7e) break;
+                    }
+                } else if (next == 'O') {
+                    _ = try queue.readByteTimeout(input_fd, wake, 25);
+                }
+            } else if (!done.isCanceled()) {
+                if (submit.trigger_cancel) |trigger| trigger(submit.context);
+            }
         }
     }
     thread.join();
@@ -458,7 +519,7 @@ pub fn run(io: std.Io, options: Submit) !void {
     fullscreen_view.setMaxLines(submit.transcript_max_lines);
     if (submit.fullscreen) submit.conversation_view = &fullscreen_view;
     var alternate_screen = false;
-    defer if (alternate_screen) output.writeStreamingAll(io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l") catch {};
+    defer if (alternate_screen) output.writeStreamingAll(io, mouse.enhanced_keys_disable ++ mouse.disable ++ "\x1b[?2004l\x1b[?1049l") catch {};
     submit.status_transport.report(io, output, .idle);
     defer submit.status_transport.report(io, output, .clear);
     const project_name = titleProjectName(submit.cwd);
@@ -677,7 +738,7 @@ pub fn run(io: std.Io, options: Submit) !void {
             } else {
                 var scratch = std.heap.ArenaAllocator.init(submit.allocator);
                 defer scratch.deinit();
-                const result = runLocalCommand(io, input.handle, &queue, submit, scratch.allocator(), command.name, command.arguments) catch |err| {
+                const result = runLocalCommand(io, input.handle, output, &queue, submit, scratch.allocator(), command.name, command.arguments) catch |err| {
                     try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
                     continue;
                 };
@@ -698,7 +759,7 @@ pub fn run(io: std.Io, options: Submit) !void {
             if (std.mem.eql(u8, text, "/exit") or std.mem.eql(u8, text, "/quit")) {
                 const saved_output = alternate_screen and submit.render_saved_session_on_exit != null;
                 if (saved_output) {
-                    try tc.write(mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
+                    try tc.write(mouse.enhanced_keys_disable ++ mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
                     alternate_screen = false;
                 }
                 if (submit.render_saved_session_on_exit) |render| try render(submit.context);
@@ -733,7 +794,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 try writeConversationText(tc.io, tc.file, view, "\n");
 
                 if (alternate_screen) {
-                    try output.writeStreamingAll(io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
+                    try output.writeStreamingAll(io, mouse.enhanced_keys_disable ++ mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
                     painter.invalidate();
                 }
                 const header = try std.fmt.allocPrint(submit.allocator, "\r\n[zpi interactive shell] $ {s}\r\n", .{tty_check.exec_cmd});
@@ -819,7 +880,7 @@ pub fn run(io: std.Io, options: Submit) !void {
             try writeConversationText(tc.io, tc.file, view, "\n");
             var scratch = std.heap.ArenaAllocator.init(submit.allocator);
             defer scratch.deinit();
-            const result = runLocalCommand(io, input.handle, &queue, submit, scratch.allocator(), null, command) catch |err| {
+            const result = runLocalCommand(io, input.handle, output, &queue, submit, scratch.allocator(), null, command) catch |err| {
                 var error_buf: [160]u8 = undefined;
                 const line = std.fmt.bufPrint(&error_buf, "Shell command failed: {s}\n", .{@errorName(err)}) catch "Shell command failed.\n";
                 try writeConversationText(io, .stderr(), view, line);
@@ -875,6 +936,8 @@ pub fn run(io: std.Io, options: Submit) !void {
                 defer if (model_arg) |a| submit.allocator.free(a);
                 const arg = if (std.mem.eql(u8, raw_arg, "--list"))
                     ""
+                else if (std.mem.eql(u8, raw_arg, "--all"))
+                    "--all"
                 else if (raw_arg.len == 0 and color and submit.model_source != null) blk: {
                     tc.invalidate();
                     try tc.eraseSubmittedPromptLine();
@@ -1862,8 +1925,8 @@ fn readPromptLine(
     const orig_term = try enterRawMode(input_fd);
     defer terminal.restore(input_fd, orig_term) catch {};
 
-    defer output.writeStreamingAll(io, if (submit.fullscreen) mouse.disable ++ "\x1b[?2004l" else "\x1b[?2004l") catch {};
-    try output.writeStreamingAll(io, if (submit.fullscreen) "\x1b[?2004h" ++ mouse.enable else "\x1b[?2004h");
+    defer output.writeStreamingAll(io, if (submit.fullscreen) mouse.enhanced_keys_disable ++ mouse.disable ++ "\x1b[?2004l" else mouse.enhanced_keys_disable ++ "\x1b[?2004l") catch {};
+    try output.writeStreamingAll(io, if (submit.fullscreen) "\x1b[?2004h" ++ mouse.enable ++ mouse.enhanced_keys_enable else "\x1b[?2004h" ++ mouse.enhanced_keys_enable);
 
     var editor = EditorState{ .allocator = allocator };
     defer editor.deinit();
@@ -2073,6 +2136,15 @@ fn readPromptLine(
 
         switch (b) {
             0x03 => {
+                if (editor.selectedText()) |sel| {
+                    const owned = try submit.allocator.dupe(u8, sel);
+                    if (try copyTextSelection(submit, .{ .io = io, .file = output, .painter = painter }, owned)) {
+                        if (submit.conversation_view) |view| view.showCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds());
+                    }
+                    editor.clearSelection();
+                    dirty = true;
+                    continue;
+                }
                 popup.clear();
                 if (!submit.fullscreen and (dialog_on_screen or editor.completion_hint != null or th.mode != .none)) {
                     editor.resetCompletionTrack();
@@ -2176,8 +2248,17 @@ fn readPromptLine(
             },
             0x18 => {
                 if (!in_paste) {
-                    try copyLastReply(submit, .{ .io = io, .file = output, .painter = painter });
-                    dirty = true;
+                    if (editor.selectedText()) |sel| {
+                        const owned = try submit.allocator.dupe(u8, sel);
+                        if (try copyTextSelection(submit, .{ .io = io, .file = output, .painter = painter }, owned)) {
+                            _ = editor.deleteSelection();
+                            if (submit.conversation_view) |view| view.showNotice("Cut", std.Io.Timestamp.now(io, .awake).toMilliseconds());
+                        }
+                        dirty = true;
+                    } else {
+                        try copyLastReply(submit, .{ .io = io, .file = output, .painter = painter });
+                        dirty = true;
+                    }
                 }
             },
             0x06 => {
@@ -2265,16 +2346,8 @@ fn readPromptLine(
             0x1b => {
                 const next = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse {
                     dirty = cancelTranscriptGesture(submit.conversation_view) or dirty;
-                    // Esc opens search on an empty prompt. A draft, dialog,
-                    // popup or completion hint keeps its usual Escape behavior.
-                    if (submit.fullscreen and submit.conversation_view != null and !in_paste and
-                        editor.buf.items.len == 0 and dialog == null and !popup.isOpen() and
-                        editor.completion_hint == null)
-                    {
-                        if (submit.render_all_history) |render_all| _ = try render_all(submit.context, submit.conversation_view.?);
-                        search.begin(submit.conversation_view.?);
-                        popup.clear();
-                        search_active = true;
+                    if (editor.selectedRange() != null) {
+                        editor.clearSelection();
                         dirty = true;
                         continue;
                     }
@@ -2381,15 +2454,36 @@ fn readPromptLine(
                                     dirty = true;
                                     continue;
                                 }
+                                const was_scrollbar_grab = view.scrollbar_grab != null;
+                                const on_scrollbar = view.scrollbar != null and view.scrollbar.?.contains(event.row, event.col);
                                 switch (try handleTranscriptMouse(view, painter.?, size, event, submit.allocator)) {
-                                    .handled => {},
+                                    .handled => {
+                                        if ((was_scrollbar_grab or on_scrollbar) and view.isAtTop()) {
+                                            if (submit.load_older_history) |load_older| {
+                                                _ = load_older(submit.context, view) catch {};
+                                            }
+                                        }
+                                    },
                                     .copy => |text| if (try copyTextSelection(submit, .{ .io = io, .file = output, .painter = painter }, text)) view.showCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds()),
-                                    .other => if (!navigateWithMouse(view, event) and event.kind == .left and !dirty) {
-                                        const index = event.row -| view.popup_row;
-                                        if (event.row >= view.popup_row and index < view.popup_rows and popup.isOpen() and popup.kind == .command) {
-                                            const item = popup.scroll + index;
-                                            if (index < components.autocomplete.Popup.max_visible and item < popup.items.items.len) {
-                                                try applyAutocomplete(&editor, &popup, io, completionContext(submit), popup.items.items[item]);
+                                    .other => {
+                                        const nav_handled = navigateWithMouse(view, event);
+                                        if (nav_handled) {
+                                            if (event.kind == .wheel_up and view.isAtTop()) {
+                                                if (submit.load_older_history) |load_older| {
+                                                    _ = load_older(submit.context, view) catch {};
+                                                }
+                                            } else if (event.kind == .wheel_down and view.isFollowing()) {
+                                                if (submit.load_newer_history) |load_newer| {
+                                                    _ = load_newer(submit.context, view) catch {};
+                                                }
+                                            }
+                                        } else if (event.kind == .left and !dirty) {
+                                            const index = event.row -| view.popup_row;
+                                            if (event.row >= view.popup_row and index < view.popup_rows and popup.isOpen() and popup.kind == .command) {
+                                                const item = popup.scroll + index;
+                                                if (index < components.autocomplete.Popup.max_visible and item < popup.items.items.len) {
+                                                    try applyAutocomplete(&editor, &popup, io, completionContext(submit), popup.items.items[item]);
+                                                }
                                             }
                                         }
                                     },
@@ -2467,11 +2561,13 @@ fn readPromptLine(
                                 }
                             },
                             'u' => {
-                                // Kitty CSI-u encodes Shift+Enter and Alt+Enter separately.
-                                if (std.mem.eql(u8, params, "13;2") or std.mem.eql(u8, params, "13;3")) {
+                                // Kitty CSI-u encodes Shift+Enter (13;2) and Alt+Enter (13;3) separately.
+                                if (std.mem.eql(u8, params, "13;2") or std.mem.startsWith(u8, params, "13;2:") or
+                                    std.mem.eql(u8, params, "13;3") or std.mem.startsWith(u8, params, "13;3:"))
+                                {
                                     try editor.insertSlice("\n");
                                     dirty = true;
-                                } else if (std.mem.eql(u8, params, "9;2")) {
+                                } else if (std.mem.eql(u8, params, "9;2") or std.mem.startsWith(u8, params, "9;2:")) {
                                     if (submit.cycle_thinking) |cycle| {
                                         cycle(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
                                         dirty = true;
@@ -2479,7 +2575,11 @@ fn readPromptLine(
                                 }
                             },
                             '~' => {
-                                if (std.mem.eql(u8, params, "200")) {
+                                if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) {
+                                    // xterm modifyOtherKeys Shift+Enter / Alt+Enter
+                                    try editor.insertSlice("\n");
+                                    dirty = true;
+                                } else if (std.mem.eql(u8, params, "200")) {
                                     in_paste = true;
                                     editor.paste_start = editor.cursor;
                                 } else if (std.mem.eql(u8, params, "201")) {
@@ -2665,7 +2765,8 @@ const LiveScreen = live_screen.LiveScreen;
 fn handleIdleScrollKey(view: *ConversationView, final: u8, params: []const u8, submit: Submit, io: std.Io) bool {
     const previous_page_end = view.pageEnd();
     if (!view.handleScrollKey(final, params)) return false;
-    const load = if (shouldLoadOlderHistory(final, params, previous_page_end, view.pageEnd(), view.first_id, view.body_height))
+    const is_pgup = final == '~' and std.mem.eql(u8, params, "5");
+    const load = if (is_pgup and (view.isAtTop() or shouldLoadOlderHistory(final, params, previous_page_end, view.pageEnd(), view.first_id, view.body_height)))
         submit.load_older_history
     else if (shouldLoadNewerHistory(final, params, view.isFollowing()))
         submit.load_newer_history
@@ -2921,6 +3022,7 @@ fn buildCarriedDraft(allocator: std.mem.Allocator, followups: *Followups, draft:
 }
 
 fn runBusyCommand(submit: Submit, screen: *LiveScreen, text: []const u8) !bool {
+    if (text.len == 0 or text[0] != '/') return false;
     if (std.mem.eql(u8, text, "/help") or std.mem.eql(u8, text, "/hotkeys")) {
         const lines: []const []const u8 = if (std.mem.eql(u8, text, "/help")) &components.dialog.help_lines else &components.dialog.hotkeys_lines;
         var block: std.ArrayList(u8) = .empty;
@@ -2929,14 +3031,156 @@ fn runBusyCommand(submit: Submit, screen: *LiveScreen, text: []const u8) !bool {
         try screen.writeSegment("", block.items, "");
         return true;
     }
-    if (std.mem.eql(u8, text, "/todo")) {
-        const show = submit.todo_cmd orelse return false;
-        try show(submit.context);
+    if (commands_util.matchSlashCommand(text, "/todo")) |_| {
+        if (submit.todo_cmd) |show| try show(submit.context) else try LiveScreen.writeNoticeErased(screen, "zpi: /todo unavailable");
         return true;
     }
-    if (std.mem.eql(u8, text, "/model") or std.mem.startsWith(u8, text, "/model ")) {
-        const switch_model = submit.switch_model orelse return false;
-        try switch_model(submit.context, std.mem.trim(u8, text["/model".len..], " \t"));
+    if (commands_util.matchSlashCommand(text, "/session")) |_| {
+        if (submit.session_info) |show| try show(submit.context) else try LiveScreen.writeNoticeErased(screen, "zpi: /session unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/cost") != null or commands_util.matchSlashCommand(text, "/stats") != null) {
+        if (submit.cost_info) |show| try show(submit.context) else try LiveScreen.writeNoticeErased(screen, "zpi: /cost unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/context")) |arg| {
+        if (submit.context_info) |show| try show(submit.context, arg) else try LiveScreen.writeNoticeErased(screen, "zpi: /context unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/settings")) |arg| {
+        const action = if (arg.len > 0) arg else "general";
+        const cb = if (std.mem.eql(u8, action, "general")) submit.settings_info else if (std.mem.eql(u8, action, "auth")) submit.auth_info else if (std.mem.eql(u8, action, "plugins")) submit.plugins_info else if (std.mem.eql(u8, action, "security")) submit.security_info else null;
+        if (cb) |show| try show(submit.context) else try LiveScreen.writeNoticeErased(screen, "Usage: /settings [general|auth|plugins|security]");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/auth")) |_| {
+        if (submit.auth_info) |show| try show(submit.context) else try LiveScreen.writeNoticeErased(screen, "zpi: /auth unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/security")) |_| {
+        if (submit.security_info) |show| try show(submit.context) else try LiveScreen.writeNoticeErased(screen, "zpi: /security unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/plugins")) |_| {
+        if (submit.plugins_info) |show| try show(submit.context) else try LiveScreen.writeNoticeErased(screen, "zpi: /plugins unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/mcp")) |arg| {
+        if (submit.mcp_info) |show| try show(submit.context, arg) else try LiveScreen.writeNoticeErased(screen, "zpi: /mcp unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/jobs")) |arg| {
+        if (submit.jobs_info) |show| try show(submit.context, arg) else try LiveScreen.writeNoticeErased(screen, "zpi: /jobs unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/diff")) |arg| {
+        if (submit.diff_cmd) |show| try show(submit.context, arg) else try LiveScreen.writeNoticeErased(screen, "zpi: /diff unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/export")) |arg| {
+        if (submit.export_cmd) |run_export| try run_export(submit.context, arg) else try LiveScreen.writeNoticeErased(screen, "zpi: /export unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/history")) |arg| {
+        if (submit.history_cmd) |show| try show(submit.context, arg) else try LiveScreen.writeNoticeErased(screen, "zpi: /history unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/rename")) |arg| {
+        if (arg.len == 0) {
+            try LiveScreen.writeNoticeErased(screen, "Usage: /rename <new session name>");
+        } else if (submit.rename_session) |rename| {
+            try rename(submit.context, arg);
+            try LiveScreen.writeNoticeErased(screen, "Session renamed");
+        } else {
+            try LiveScreen.writeNoticeErased(screen, "zpi: /rename unavailable");
+        }
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/plan")) |arg| {
+        if (submit.plan_cmd) |run_plan| {
+            try run_plan(submit.context, if (arg.len > 0) arg else "toggle");
+        } else {
+            try LiveScreen.writeNoticeErased(screen, "zpi: /plan unavailable");
+        }
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/sandbox")) |arg| {
+        if (submit.sandbox_cmd) |run_sandbox| {
+            try run_sandbox(submit.context, if (arg.len > 0) arg else "status");
+        } else {
+            try LiveScreen.writeNoticeErased(screen, "zpi: /sandbox unavailable");
+        }
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/thinking")) |arg| {
+        if (arg.len == 0) {
+            const msg = try std.fmt.allocPrint(submit.allocator, "Thinking level: {s} (use /thinking <off|minimal|low|medium|high|xhigh|max>)", .{submit.thinking_level});
+            defer submit.allocator.free(msg);
+            try LiveScreen.writeNoticeErased(screen, msg);
+        } else if (submit.set_thinking) |set_t| {
+            try set_t(submit.context, arg);
+        } else {
+            try LiveScreen.writeNoticeErased(screen, "zpi: /thinking unavailable");
+        }
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/theme")) |arg| {
+        if (arg.len == 0) {
+            try LiveScreen.writeNoticeErased(screen, "Usage while running: /theme <amber|nord|mono|ocean|rose|forest> [--save] (or wait for turn to finish for picker)");
+        } else if (submit.set_theme) |set_t| {
+            var it = std.mem.tokenizeAny(u8, arg, " \t");
+            const name = it.next() orelse "";
+            const save = if (it.next()) |flag| std.mem.eql(u8, flag, "--save") else false;
+            if (theme.Preset.parse(name)) |preset| {
+                const notice = try set_t(submit.context, preset, save);
+                defer if (notice) |n| submit.allocator.free(n);
+                try LiveScreen.writeNoticeErased(screen, notice orelse "Theme updated");
+            } else {
+                try LiveScreen.writeNoticeErased(screen, "Unknown theme preset");
+            }
+        } else {
+            try LiveScreen.writeNoticeErased(screen, "zpi: /theme unavailable");
+        }
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/goal")) |arg| {
+        if (arg.len == 0 or std.mem.eql(u8, arg, "help") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try screen.writeSegment("", "Usage: /goal [--max-iterations N] [--verify \"<cmd>\"] <objective>\n       /goal status\n", "");
+        } else if (std.mem.eql(u8, arg, "status") or std.mem.eql(u8, arg, "--status")) {
+            if (submit.goal_info) |show| try show(submit.context) else try LiveScreen.writeNoticeErased(screen, "zpi: /goal unavailable");
+        } else {
+            try LiveScreen.writeNoticeErased(screen, "Finish or Esc-cancel the current turn before starting a new /goal loop");
+        }
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/model")) |arg| {
+        if (arg.len == 0) {
+            try LiveScreen.writeNoticeErased(screen, "Finish or Esc-cancel the current turn to open the /model picker (or use /model <provider/id>)");
+            return true;
+        }
+        if (submit.switch_model) |switch_model| try switch_model(submit.context, arg) else try LiveScreen.writeNoticeErased(screen, "zpi: /model unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/exit") != null or
+        commands_util.matchSlashCommand(text, "/quit") != null or
+        commands_util.matchSlashCommand(text, "/compact") != null)
+    {
+        // Executed locally by the outer prompt loop right after the active turn finishes.
+        return false;
+    }
+    if (commands_util.matchSlashCommand(text, "/resume")) |arg| {
+        if (arg.len > 0) return false;
+    }
+    if (commands_util.matchSlashCommand(text, "/rewind")) |arg| {
+        if (arg.len > 0) return false;
+    }
+    if (commands_util.isBuiltinLocalSlashCommand(text)) {
+        const still_active = if (submit.turn_active) |is_active| is_active(submit.context) else true;
+        if (!still_active) return false;
+        const cmd = text[0 .. std.mem.indexOfAny(u8, text, " \t\r\n") orelse text.len];
+        const msg = try std.fmt.allocPrint(submit.allocator, "Cannot run {s} while a turn is active; wait for it to finish or press Esc to cancel", .{cmd});
+        defer submit.allocator.free(msg);
+        try LiveScreen.writeNoticeErased(screen, msg);
         return true;
     }
     return false;
@@ -2965,8 +3209,8 @@ fn runTurnWithLiveEditor(
     defer terminal.restore(input_fd, orig_term) catch {};
 
     if (painter) |p| p.invalidate();
-    defer output.writeStreamingAll(io, if (submit.fullscreen) mouse.disable ++ "\x1b[?2004l" else "\x1b[?2004l") catch {};
-    try output.writeStreamingAll(io, if (submit.fullscreen) "\x1b[?2004h" ++ mouse.enable else "\x1b[?2004h");
+    defer output.writeStreamingAll(io, if (submit.fullscreen) mouse.enhanced_keys_disable ++ mouse.disable ++ "\x1b[?2004l" else mouse.enhanced_keys_disable ++ "\x1b[?2004l") catch {};
+    try output.writeStreamingAll(io, if (submit.fullscreen) "\x1b[?2004h" ++ mouse.enable ++ mouse.enhanced_keys_enable else "\x1b[?2004h" ++ mouse.enhanced_keys_enable);
 
     var done = try agent.model.Interrupt.init();
     defer done.deinit(io);
@@ -3377,7 +3621,26 @@ fn runTurnWithLiveEditor(
 
         switch (b) {
             0x03 => {
+                if (editor.selectedText()) |sel| {
+                    const owned = try submit.allocator.dupe(u8, sel);
+                    if (try copyTextSelection(submit, .{ .io = io, .file = output, .painter = painter }, owned)) {
+                        if (submit.conversation_view) |view| view.showCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds());
+                    }
+                    editor.clearSelection();
+                    dirty = true;
+                    continue;
+                }
                 if (submit.trigger_cancel) |trig| trig(submit.context);
+            },
+            0x18 => {
+                if (editor.selectedText()) |sel| {
+                    const owned = try submit.allocator.dupe(u8, sel);
+                    if (try copyTextSelection(submit, .{ .io = io, .file = output, .painter = painter }, owned)) {
+                        _ = editor.deleteSelection();
+                        if (submit.conversation_view) |view| view.showNotice("Cut", std.Io.Timestamp.now(io, .awake).toMilliseconds());
+                    }
+                    dirty = true;
+                }
             },
             0x16 => {
                 if (!in_paste and submit.paste_image != null) {
@@ -3510,6 +3773,11 @@ fn runTurnWithLiveEditor(
                     dirty = true;
                     continue;
                 }
+                if (commands_util.isBuiltinLocalSlashCommand(trimmed)) {
+                    try LiveScreen.writeNoticeErased(&screen, "Use Enter (not Ctrl-S steer) for local slash commands");
+                    dirty = true;
+                    continue;
+                }
                 if (pasted_images.containsAttachment(trimmed)) {
                     try LiveScreen.writeNoticeErased(&screen, "Use Enter to queue the prompt with images");
                     dirty = true;
@@ -3571,15 +3839,17 @@ fn runTurnWithLiveEditor(
                 const next = try queue.readByteWithWake(input_fd, wake, 25) orelse {
                     if (submit.conversation_view) |view| view.clearMouseGesture();
                     if (done.isCanceled()) break;
+                    if (editor.selectedRange() != null) {
+                        editor.clearSelection();
+                        dirty = true;
+                        continue;
+                    }
                     if (th.mode != .none and dirty and !in_paste) try editor.refreshAutocomplete(&popup, io, completionContext(submit));
                     if (popup.isOpen()) {
                         popup.dismiss();
                         dirty = true;
-                    } else if (editor.buf.items.len > 0) {
-                        try editor.replaceBuffer("");
-                        editor.history_idx = null;
-                        dirty = true;
                     } else if (submit.trigger_cancel) |trigger| {
+                        // Cancel active turn without wiping the user's draft.
                         trigger(submit.context);
                     }
                     continue;
@@ -3721,13 +3991,18 @@ fn runTurnWithLiveEditor(
                                 dirty = true;
                             },
                             'u' => {
-                                if (std.mem.eql(u8, params, "13;2") or std.mem.eql(u8, params, "13;3")) {
+                                if (std.mem.eql(u8, params, "13;2") or std.mem.startsWith(u8, params, "13;2:") or
+                                    std.mem.eql(u8, params, "13;3") or std.mem.startsWith(u8, params, "13;3:"))
+                                {
                                     try editor.insertSlice("\n");
                                     dirty = true;
                                 }
                             },
                             '~' => {
-                                if (std.mem.eql(u8, params, "200")) {
+                                if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) {
+                                    try editor.insertSlice("\n");
+                                    dirty = true;
+                                } else if (std.mem.eql(u8, params, "200")) {
                                     in_paste = true;
                                     editor.paste_start = editor.cursor;
                                     popup.clear();
