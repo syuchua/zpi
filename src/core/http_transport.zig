@@ -255,7 +255,8 @@ pub fn postSseWithFlags(
 
     if (req_opts.proxy_policy == .system) {
         if (req_opts.environ) |env| {
-            if (!shouldBypassProxy(env, origin_host.bytes, origin_port)) {
+            const bypass_loopback_http = !is_https and isLoopbackHost(origin_host.bytes);
+            if (!bypass_loopback_http and !shouldBypassProxy(env, origin_host.bytes, origin_port)) {
                 try probe_client.initDefaultProxies(proxy_arena.allocator(), env);
             }
         }
@@ -693,6 +694,19 @@ fn writeAuthorityHeader(w: *std.Io.Writer, prefix: []const u8, host: []const u8,
     }
 }
 
+pub fn isLoopbackHost(raw_host: []const u8) bool {
+    const host = trimBrackets(raw_host);
+    if (host.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (host.len > ".localhost".len and std.ascii.endsWithIgnoreCase(host, ".localhost")) return true;
+    if (parseIpv4(host)) |v4| return v4[0] == 127;
+    if (parseIpv6(host)) |v6| {
+        for (v6[0..15]) |b| if (b != 0) return false;
+        return v6[15] == 1;
+    }
+    return false;
+}
+
 pub fn shouldBypassProxy(env: *const std.process.Environ.Map, raw_host: []const u8, port: u16) bool {
     const raw_list = blk: {
         if (env.get("NO_PROXY")) |v| {
@@ -709,6 +723,12 @@ pub fn shouldBypassProxy(env: *const std.process.Environ.Map, raw_host: []const 
         const entry = std.mem.trim(u8, raw_entry, " \t\r\n");
         if (entry.len == 0) continue;
         if (std.mem.eql(u8, entry, "*")) return true;
+        if (std.ascii.eqlIgnoreCase(entry, "<local>")) {
+            if (std.mem.indexOfScalar(u8, host, '.') == null and std.mem.indexOfScalar(u8, host, ':') == null) {
+                return true;
+            }
+            continue;
+        }
 
         var rule_host = entry;
         if (std.mem.startsWith(u8, entry, "[")) {
@@ -720,13 +740,25 @@ pub fn shouldBypassProxy(env: *const std.process.Environ.Map, raw_host: []const 
                 const rule_port = std.fmt.parseInt(u16, rest[1..], 10) catch continue;
                 if (rule_port != port) continue;
             }
-        } else if (std.mem.indexOfScalar(u8, entry, ':')) |colon| {
-            // Only treat as host:port when there is a single colon (not bare IPv6 literal).
-            if (std.mem.lastIndexOfScalar(u8, entry, ':') == colon) {
-                const rule_port = std.fmt.parseInt(u16, entry[colon + 1 ..], 10) catch continue;
-                if (rule_port != port) continue;
-                rule_host = entry[0..colon];
+        } else if (std.mem.indexOfScalar(u8, entry, '/') == null) {
+            if (std.mem.indexOfScalar(u8, entry, ':')) |colon| {
+                // Only treat as host:port when there is a single colon (not bare IPv6 literal).
+                if (std.mem.lastIndexOfScalar(u8, entry, ':') == colon) {
+                    const rule_port = std.fmt.parseInt(u16, entry[colon + 1 ..], 10) catch continue;
+                    if (rule_port != port) continue;
+                    rule_host = entry[0..colon];
+                }
             }
+        }
+
+        if (std.mem.indexOfScalar(u8, rule_host, '/')) |slash| {
+            if (matchCidr(host, rule_host[0..slash], rule_host[slash + 1 ..])) return true;
+            continue;
+        }
+
+        if (std.mem.indexOfScalar(u8, rule_host, '*') != null) {
+            if (matchGlobCaseInsensitive(rule_host, host)) return true;
+            continue;
         }
 
         const norm_rule = std.mem.trimStart(u8, rule_host, ".");
@@ -737,6 +769,72 @@ pub fn shouldBypassProxy(env: *const std.process.Environ.Map, raw_host: []const 
         {
             return true;
         }
+    }
+    return false;
+}
+
+fn matchGlobCaseInsensitive(pattern: []const u8, text: []const u8) bool {
+    var p: usize = 0;
+    var t: usize = 0;
+    var star_p: ?usize = null;
+    var star_t: usize = 0;
+    while (t < text.len) {
+        if (p < pattern.len and std.ascii.toLower(pattern[p]) == std.ascii.toLower(text[t])) {
+            p += 1;
+            t += 1;
+        } else if (p < pattern.len and pattern[p] == '*') {
+            star_p = p;
+            star_t = t;
+            p += 1;
+        } else if (star_p) |sp| {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.len and pattern[p] == '*') : (p += 1) {}
+    return p == pattern.len;
+}
+
+fn parseIpv4(text: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var it = std.mem.splitScalar(u8, text, '.');
+    var idx: usize = 0;
+    while (it.next()) |part| : (idx += 1) {
+        if (idx >= 4 or part.len == 0 or part.len > 3) return null;
+        out[idx] = std.fmt.parseInt(u8, part, 10) catch return null;
+    }
+    return if (idx == 4) out else null;
+}
+
+fn parseIpv6(text: []const u8) ?[16]u8 {
+    const addr = std.Io.net.Ip6Address.parse(text, 0) catch return null;
+    return addr.bytes;
+}
+
+fn matchCidr(host: []const u8, net_str: []const u8, prefix_str: []const u8) bool {
+    const prefix = std.fmt.parseInt(u8, prefix_str, 10) catch return false;
+    if (parseIpv4(net_str)) |net_v4| {
+        if (prefix > 32) return false;
+        const host_v4 = parseIpv4(host) orelse return false;
+        const host_u32 = std.mem.readInt(u32, &host_v4, .big);
+        const net_u32 = std.mem.readInt(u32, &net_v4, .big);
+        if (prefix == 0) return true;
+        const shift: u5 = @intCast(32 - prefix);
+        const mask: u32 = (~@as(u32, 0)) << shift;
+        return (host_u32 & mask) == (net_u32 & mask);
+    }
+    if (parseIpv6(trimBrackets(net_str))) |net_v6| {
+        if (prefix > 128) return false;
+        const host_v6 = parseIpv6(host) orelse return false;
+        const full_bytes = prefix / 8;
+        const rem_bits: u3 = @intCast(prefix % 8);
+        if (!std.mem.eql(u8, host_v6[0..full_bytes], net_v6[0..full_bytes])) return false;
+        if (rem_bits == 0) return true;
+        const mask: u8 = @as(u8, 0xff) << @intCast(8 - @as(u4, rem_bits));
+        return (host_v6[full_bytes] & mask) == (net_v6[full_bytes] & mask);
     }
     return false;
 }

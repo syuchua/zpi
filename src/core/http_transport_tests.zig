@@ -87,6 +87,25 @@ test "NO_PROXY matching supports wildcards, subdomains, ports, and IPv6 literals
 
     try env.put("NO_PROXY", "*");
     try std.testing.expect(http_transport.shouldBypassProxy(&env, "api.openai.com", 443));
+
+    // Wildcards, CIDR ranges, <local>, and loopback detection
+    try env.put("NO_PROXY", "127.*, 192.168.*, 10.0.0.0/8, fd00::/8, <local>");
+    try std.testing.expect(http_transport.shouldBypassProxy(&env, "127.0.0.1", 3425));
+    try std.testing.expect(http_transport.shouldBypassProxy(&env, "192.168.1.50", 8080));
+    try std.testing.expect(http_transport.shouldBypassProxy(&env, "10.24.0.9", 443));
+    try std.testing.expect(!http_transport.shouldBypassProxy(&env, "11.0.0.1", 443));
+    try std.testing.expect(http_transport.shouldBypassProxy(&env, "fd12::1", 443));
+    try std.testing.expect(!http_transport.shouldBypassProxy(&env, "fe80::1", 443));
+    try std.testing.expect(http_transport.shouldBypassProxy(&env, "intranet", 80));
+    try std.testing.expect(!http_transport.shouldBypassProxy(&env, "api.openai.com", 443));
+
+    try std.testing.expect(http_transport.isLoopbackHost("127.0.0.1"));
+    try std.testing.expect(http_transport.isLoopbackHost("127.0.1.5"));
+    try std.testing.expect(http_transport.isLoopbackHost("localhost"));
+    try std.testing.expect(http_transport.isLoopbackHost("sub.localhost"));
+    try std.testing.expect(http_transport.isLoopbackHost("[::1]"));
+    try std.testing.expect(!http_transport.isLoopbackHost("192.168.1.1"));
+    try std.testing.expect(!http_transport.isLoopbackHost("api.openai.com"));
 }
 
 test "HTTPS proxy CONNECT reports retry hints for rejections and negotiates origin TLS on success" {
