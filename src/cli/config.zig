@@ -356,11 +356,57 @@ fn loadProvidersObject(allocator: std.mem.Allocator, io: std.Io, env: *const std
     } else null;
 }
 
+pub const ListModelsOptions = struct {
+    hide_builtin_models: bool = false,
+    include_all_builtin: bool = false,
+    active_provider: ?[]const u8 = null,
+    active_model: ?[]const u8 = null,
+};
+
 pub fn listModels(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, models_file_override: ?[]const u8) ![]ModelChoice {
+    return listModelsFiltered(allocator, io, env, models_file_override, .{ .include_all_builtin = true });
+}
+
+fn providerHasConfiguredCredential(
+    env: *const std.process.Environ.Map,
+    stored_creds: []const oauth.NamedCredential,
+    provider: []const u8,
+) bool {
+    const norm = oauth.normalizeAuthKey(provider);
+    for (stored_creds) |cred| {
+        if (std.ascii.eqlIgnoreCase(cred.provider, provider) or
+            std.ascii.eqlIgnoreCase(oauth.normalizeAuthKey(cred.provider), norm))
+        {
+            return true;
+        }
+    }
+    if (catalog.findProvider(provider)) |bp| {
+        for (bp.env_keys) |k| {
+            if (env.get(k)) |v| {
+                if (v.len > 0) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn providerInModelsJson(providers: ?std.json.Value, provider: []const u8) bool {
+    const configured = providers orelse return false;
+    if (configured != .object) return false;
+    return configured.object.get(provider) != null;
+}
+
+pub fn listModelsFiltered(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    models_file_override: ?[]const u8,
+    opts: ListModelsOptions,
+) ![]ModelChoice {
     const providers = try loadProvidersObject(allocator, io, env, models_file_override);
     var choices: std.ArrayList(ModelChoice) = .empty;
 
-    // Layer 3 first: user-configured models.json entries appear at the top of pickers.
+    // Layer 3 first: user-configured models.json entries always appear at the top.
     if (providers) |configured| {
         var it = configured.object.iterator();
         while (it.next()) |entry| {
@@ -388,9 +434,22 @@ pub fn listModels(allocator: std.mem.Allocator, io: std.Io, env: *const std.proc
         }
     }
 
+    const stored_creds: []const oauth.NamedCredential = if (opts.include_all_builtin or opts.hide_builtin_models)
+        &.{}
+    else
+        oauth.loadAll(allocator, io, env) catch &.{};
+
+    const show_non_custom = opts.include_all_builtin or !opts.hide_builtin_models;
+
     // Layer 2: Cached online sync catalog (~/.zpi/agent/models-cache.json).
     const cached = catalog.loadCache(allocator, io, env);
     for (cached) |cm| {
+        const is_active = opts.active_provider != null and opts.active_model != null and
+            std.mem.eql(u8, cm.provider, opts.active_provider.?) and std.mem.eql(u8, cm.id, opts.active_model.?);
+        const include = show_non_custom and (is_active or opts.include_all_builtin or
+            providerInModelsJson(providers, cm.provider) or
+            providerHasConfiguredCredential(env, stored_creds, cm.provider));
+        if (!include) continue;
         try appendOrBackfillChoice(allocator, &choices, .{
             .provider = cm.provider,
             .id = cm.id,
@@ -403,6 +462,12 @@ pub fn listModels(allocator: std.mem.Allocator, io: std.Io, env: *const std.proc
 
     // Layer 1: Built-in curated catalog.
     for (catalog.builtin_models) |bm| {
+        const is_active = opts.active_provider != null and opts.active_model != null and
+            std.mem.eql(u8, bm.provider, opts.active_provider.?) and std.mem.eql(u8, bm.id, opts.active_model.?);
+        const include = show_non_custom and (is_active or opts.include_all_builtin or
+            providerInModelsJson(providers, bm.provider) or
+            providerHasConfiguredCredential(env, stored_creds, bm.provider));
+        if (!include) continue;
         try appendOrBackfillChoice(allocator, &choices, .{
             .provider = bm.provider,
             .id = bm.id,
@@ -411,6 +476,21 @@ pub fn listModels(allocator: std.mem.Allocator, io: std.Io, env: *const std.proc
             .cost = bm.cost,
             .source = .builtin,
         });
+    }
+
+    // Fallback: if no custom models and no configured credentials exist (and built-ins
+    // were not explicitly hidden), surface the built-in catalog so `/model` is not empty.
+    if (choices.items.len == 0 and !opts.hide_builtin_models) {
+        for (catalog.builtin_models) |bm| {
+            try appendOrBackfillChoice(allocator, &choices, .{
+                .provider = bm.provider,
+                .id = bm.id,
+                .api = bm.api,
+                .context_window = bm.context_window,
+                .cost = bm.cost,
+                .source = .builtin,
+            });
+        }
     }
 
     return choices.toOwnedSlice(allocator);
@@ -1382,4 +1462,41 @@ test "local preflight rejects invalid model IDs, unknown provider prefixes, and 
     const custom_ep = try load(a, std.testing.io, &env, .{ .provider = "anthropic", .model = "claude-sonnet-4-5" });
     try std.testing.expect(custom_ep.has_custom_endpoint);
     try validateCredentialPresence(custom_ep);
+}
+
+test "listModelsFiltered hides unconfigured built-in providers by default and respects hideBuiltinModels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "models.json",
+        .data = "{\"providers\":{\"myrelay\":{\"baseUrl\":\"http://127.0.0.1:3425/v1\",\"api\":\"openai-completions\",\"apiKey\":\"k\",\"models\":[{\"id\":\"relay-1\"}]}}}",
+    });
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", path);
+    try env.put("OPENAI_API_KEY", "sk-test");
+
+    const filtered = try listModelsFiltered(a, std.testing.io, &env, path, .{});
+    var saw_relay = false;
+    var saw_openai = false;
+    var saw_anthropic = false;
+    for (filtered) |m| {
+        if (std.mem.eql(u8, m.provider, "myrelay")) saw_relay = true;
+        if (std.mem.eql(u8, m.provider, "openai")) saw_openai = true;
+        if (std.mem.eql(u8, m.provider, "anthropic")) saw_anthropic = true;
+    }
+    try std.testing.expect(saw_relay);
+    try std.testing.expect(saw_openai);
+    try std.testing.expect(!saw_anthropic);
+
+    const hidden = try listModelsFiltered(a, std.testing.io, &env, path, .{
+        .hide_builtin_models = true,
+        .active_provider = "openai",
+        .active_model = "gpt-4o-mini",
+    });
+    try std.testing.expectEqual(@as(usize, 1), hidden.len);
+    try std.testing.expectEqualStrings("myrelay", hidden[0].provider);
 }

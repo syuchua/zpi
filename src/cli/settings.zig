@@ -69,6 +69,7 @@ pub const Settings = struct {
     max_turns: ?usize = null,
     session_dir: ?[]const u8 = null,
     hide_thinking_block: bool = false,
+    hide_builtin_models: bool = false,
     tool_outputs_expanded: bool = false,
     quiet_startup: bool = false,
     theme: []const u8 = "amber",
@@ -391,6 +392,10 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
     if (obj.get("hideThinkingBlock")) |v| {
         if (v != .bool) return error.InvalidSettings;
         out.hide_thinking_block = v.bool;
+    }
+    if (obj.get("hideBuiltinModels")) |v| {
+        if (v != .bool) return error.InvalidSettings;
+        out.hide_builtin_models = v.bool;
     }
     if (obj.get("toolOutputsExpanded")) |v| {
         if (v != .bool) return error.InvalidSettings;

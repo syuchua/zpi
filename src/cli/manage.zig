@@ -277,6 +277,7 @@ pub fn runModels(
     if (args.len == 0 or std.mem.eql(u8, args[0], "list")) {
         var models_file: ?[]const u8 = null;
         var provider_filter: ?[]const u8 = null;
+        var show_all = false;
         var i: usize = if (args.len > 0) 1 else 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--models-file")) {
@@ -291,6 +292,8 @@ pub fn runModels(
                 provider_filter = args[i];
             } else if (std.mem.startsWith(u8, args[i], "--provider=")) {
                 provider_filter = args[i]["--provider=".len..];
+            } else if (std.mem.eql(u8, args[i], "--all")) {
+                show_all = true;
             } else return error.InvalidModelsArguments;
         }
 
@@ -299,7 +302,12 @@ pub fn runModels(
         const def_model = user_settings.default_model orelse if (catalog.findProvider(def_prov)) |bp| bp.default_model else "gpt-4o-mini";
         const canonical_filter = if (provider_filter) |f| catalog.normalizeProviderAlias(f) else null;
 
-        const choices = try config.listModels(a, io, env, models_file);
+        const choices = try config.listModelsFiltered(a, io, env, models_file, .{
+            .hide_builtin_models = user_settings.hide_builtin_models and !show_all,
+            .include_all_builtin = show_all or !user_settings.hide_builtin_models,
+            .active_provider = user_settings.default_provider,
+            .active_model = user_settings.default_model,
+        });
         try writer.writeAll("Available models (* = default):\n");
         for (choices) |choice| {
             if (canonical_filter) |f| {
@@ -1199,12 +1207,17 @@ fn runFirstRunOnboardingImpl(
     for (choices) |c| {
         try writer.print("  {s}) {s}\n", .{ c.key, c.label });
     }
-    try writer.writeAll("  q) Cancel\n\nSelection [1-6/q]: ");
+    try writer.writeAll("  7) Custom provider (OpenAI / Anthropic / Gemini compatible relay)\n");
+    try writer.writeAll("  q) Cancel\n\nSelection [1-7/q]: ");
     try writer.flush();
 
     const sel_raw = (try readOnboardingLine(a, io, input_file)) orelse return false;
     const sel = std.mem.trim(u8, sel_raw, " \t\r\n");
     if (sel.len == 0 or std.ascii.eqlIgnoreCase(sel, "q") or std.ascii.eqlIgnoreCase(sel, "quit")) return false;
+
+    if (std.mem.eql(u8, sel, "7") or std.ascii.eqlIgnoreCase(sel, "custom")) {
+        return runCustomProviderOnboarding(io, a, launch_cwd, env, input_file, writer, explicit_init);
+    }
 
     const chosen: Choice = for (choices) |c| {
         if (std.mem.eql(u8, sel, c.key) or std.ascii.eqlIgnoreCase(sel, c.provider)) break c;
@@ -1247,6 +1260,142 @@ fn runFirstRunOnboardingImpl(
     }
 
     const default_spec = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ chosen.provider, chosen.default_model }, 0);
+    defer a.free(default_spec);
+    const set_default_args = [_][:0]const u8{ "set-default", default_spec };
+    runModels(io, a, launch_cwd, env, &set_default_args, writer) catch {};
+    if (sandbox.detectBackend(io, .auto)) |backend| {
+        try writer.print("OS sandbox: {s} (default: workspace-write + /tmp).\n", .{@tagName(backend)});
+    } else |_| {
+        try writer.writeAll("Warning: OS sandbox unavailable on this host (install bwrap on Linux or pass --require-sandbox to fail closed).\n");
+    }
+    if (explicit_init) {
+        try writer.writeAll("Setup complete — run `zpi` to start or `zpi doctor` to verify.\n");
+    } else {
+        try writer.writeAll("Setup complete — starting Zpi...\n\n");
+    }
+    try writer.flush();
+    return true;
+}
+
+fn runCustomProviderOnboarding(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    input_file: std.Io.File,
+    writer: *std.Io.Writer,
+    explicit_init: bool,
+) !bool {
+    try writer.writeAll("\nConfigure Custom Provider:\n");
+    try writer.writeAll("Provider ID (e.g. my-relay) [custom]: ");
+    try writer.flush();
+    const raw_pid = (try readOnboardingLine(a, io, input_file)) orelse return false;
+    const trimmed_pid = std.mem.trim(u8, raw_pid, " \t\r\n");
+    const provider_id = if (trimmed_pid.len > 0) trimmed_pid else "custom";
+    if (!validProviderName(provider_id)) {
+        try writer.writeAll("Invalid provider ID (use letters, digits, '_', '-', '.').\n");
+        try writer.flush();
+        return false;
+    }
+
+    try writer.writeAll("Base URL (e.g. http://127.0.0.1:3425/v1): ");
+    try writer.flush();
+    const raw_url = (try readOnboardingLine(a, io, input_file)) orelse return false;
+    const base_url = std.mem.trim(u8, raw_url, " \t\r\n");
+    if (base_url.len == 0 or (!std.mem.startsWith(u8, base_url, "http://") and !std.mem.startsWith(u8, base_url, "https://"))) {
+        try writer.writeAll("Invalid Base URL (must start with http:// or https://).\n");
+        try writer.flush();
+        return false;
+    }
+
+    try writer.writeAll("API protocol:\n  1) openai-completions (default)\n  2) openai-responses\n  3) anthropic-messages\n  4) google-generative-ai\nSelection [1]: ");
+    try writer.flush();
+    const raw_api = (try readOnboardingLine(a, io, input_file)) orelse return false;
+    const trimmed_api = std.mem.trim(u8, raw_api, " \t\r\n");
+    const api_name: []const u8 = if (trimmed_api.len == 0 or std.mem.eql(u8, trimmed_api, "1") or std.mem.eql(u8, trimmed_api, "openai-completions"))
+        "openai-completions"
+    else if (std.mem.eql(u8, trimmed_api, "2") or std.mem.eql(u8, trimmed_api, "openai-responses"))
+        "openai-responses"
+    else if (std.mem.eql(u8, trimmed_api, "3") or std.mem.eql(u8, trimmed_api, "anthropic-messages"))
+        "anthropic-messages"
+    else if (std.mem.eql(u8, trimmed_api, "4") or std.mem.eql(u8, trimmed_api, "google-generative-ai") or std.mem.eql(u8, trimmed_api, "gemini-generate-content") or std.mem.eql(u8, trimmed_api, "gemini"))
+        "google-generative-ai"
+    else {
+        try writer.writeAll("Invalid API protocol selection.\n");
+        try writer.flush();
+        return false;
+    };
+
+    try writer.writeAll("Model ID (e.g. gpt-4o / claude-sonnet-4-6): ");
+    try writer.flush();
+    const raw_model = (try readOnboardingLine(a, io, input_file)) orelse return false;
+    const model_id = std.mem.trim(u8, raw_model, " \t\r\n");
+    if (model_id.len == 0) {
+        try writer.writeAll("Model ID cannot be empty.\n");
+        try writer.flush();
+        return false;
+    }
+
+    const secret = blk: {
+        const saved = if (try input_file.isTty(io)) try terminal.hideEcho(input_file.handle) else null;
+        defer if (saved) |mode| terminal.restore(input_file.handle, mode) catch {};
+        try writer.writeAll("API key (input hidden; press Enter if relay needs none): ");
+        try writer.flush();
+        const raw_key = (try readOnboardingLine(a, io, input_file)) orelse return false;
+        try writer.writeByte('\n');
+        break :blk std.mem.trim(u8, raw_key, " \t\r\n");
+    };
+
+    const models_path = try resolveModelsFilePath(a, launch_cwd, env, null);
+    var root = try readJsonObjectOrEmpty(a, io, models_path);
+    const provs_gop = try root.getOrPut(a, "providers");
+    if (!provs_gop.found_existing or provs_gop.value_ptr.* != .object) {
+        provs_gop.value_ptr.* = .{ .object = .empty };
+    }
+    const entry_gop = try provs_gop.value_ptr.object.getOrPut(a, provider_id);
+    if (!entry_gop.found_existing or entry_gop.value_ptr.* != .object) {
+        entry_gop.value_ptr.* = .{ .object = .empty };
+    }
+    try entry_gop.value_ptr.object.put(a, "baseUrl", .{ .string = base_url });
+    try entry_gop.value_ptr.object.put(a, "api", .{ .string = api_name });
+    if (secret.len == 0) {
+        if (entry_gop.value_ptr.object.get("apiKey") == null) {
+            try entry_gop.value_ptr.object.put(a, "apiKey", .{ .string = "local" });
+        }
+    }
+    const models_gop = try entry_gop.value_ptr.object.getOrPut(a, "models");
+    if (!models_gop.found_existing or models_gop.value_ptr.* != .array) {
+        models_gop.value_ptr.* = .{ .array = std.json.Array.init(a) };
+    }
+    var model_exists = false;
+    for (models_gop.value_ptr.array.items) |item| {
+        if (item == .object) {
+            if (item.object.get("id")) |id_v| {
+                if (id_v == .string and std.mem.eql(u8, id_v.string, model_id)) {
+                    model_exists = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!model_exists) {
+        var model_obj: std.json.ObjectMap = .empty;
+        try model_obj.put(a, "id", .{ .string = model_id });
+        try models_gop.value_ptr.array.append(.{ .object = model_obj });
+    }
+    try mcp_config.writeJsonPrivateAtomic(a, io, models_path, .{ .object = root });
+    try writer.print("Saved custom provider '{s}' ({s}) to {s}\n", .{ provider_id, base_url, models_path });
+
+    if (secret.len > 0) {
+        const saved_path = try oauth.save(a, io, env, provider_id, .{
+            .kind = .api_key,
+            .access = secret,
+        });
+        defer a.free(saved_path);
+        try writer.print("Saved {s} API key to {s} (mode 0600).\n", .{ provider_id, saved_path });
+    }
+
+    const default_spec = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ provider_id, model_id }, 0);
     defer a.free(default_spec);
     const set_default_args = [_][:0]const u8{ "set-default", default_spec };
     runModels(io, a, launch_cwd, env, &set_default_args, writer) catch {};
@@ -1624,7 +1773,7 @@ const auth_help =
 
 const models_help =
     \\Usage:
-    \\  zpi models list [--provider NAME] [--models-file PATH]
+    \\  zpi models list [--provider NAME] [--models-file PATH] [--all]
     \\  zpi models sync [--provider NAME] [--no-models-dev] [--models-dev-url URL] [--models-file PATH]
     \\  zpi models set-default <provider>/<model>
     \\

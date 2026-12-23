@@ -183,7 +183,7 @@ pub const Store = struct {
 
     pub fn formatListAlloc(self: *const Store, a: std.mem.Allocator) ![]u8 {
         if (self.checkpoints.items.len == 0) {
-            return a.dupe(u8, "No file checkpoints recorded in this session.\nUse `/rewind [last|N]` after any turn that edits or creates files.\n");
+            return a.dupe(u8, "No file checkpoints recorded in this process.\nNote: checkpoints only track in-process write/edit tool edits and are not persisted across /resume.\nAfter any turn that edits files, run `/rewind list`, then `/rewind last` or `/rewind <N>` (add `--branch` to also switch conversation branch).\n");
         }
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);

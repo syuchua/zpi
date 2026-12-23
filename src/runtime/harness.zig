@@ -1601,10 +1601,16 @@ pub const Harness = struct {
     pub fn switchModel(self: *Harness, arg: []const u8) !SwitchModelResult {
         self.model_mutex.lockUncancelable(self.io);
         defer self.model_mutex.unlock(self.io);
-        if (arg.len == 0) {
+        const list_all = std.mem.eql(u8, arg, "--all");
+        if (arg.len == 0 or list_all or std.mem.eql(u8, arg, "--list")) {
             var list_arena = std.heap.ArenaAllocator.init(self.gpa);
             errdefer list_arena.deinit();
-            const choices = try config.listModels(list_arena.allocator(), self.io, self.environ, self.models_file);
+            const choices = try config.listModelsFiltered(list_arena.allocator(), self.io, self.environ, self.models_file, .{
+                .hide_builtin_models = self.settings.hide_builtin_models,
+                .include_all_builtin = list_all,
+                .active_provider = self.selection.provider,
+                .active_model = self.selection.model,
+            });
             return .{ .listed = .{
                 .active_provider = self.selection.provider,
                 .active_model = self.selection.model,
