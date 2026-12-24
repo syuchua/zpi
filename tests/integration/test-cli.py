@@ -3770,8 +3770,9 @@ def check_v044_modal_and_external_path(root, environment, server):
 
             # /sandbox lists the granted directory; /sandbox remove --save removes it.
             s1 = len(transcript)
-            os.write(master, b'/sandbox\n')
+            os.write(master, b'/sandbox')
             expect(b'Show sandbox status', s1)
+            os.write(master, b'\n')
             os.write(master, b'status\r')
             expect(outside_canon.encode(), s1)
 

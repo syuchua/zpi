@@ -56,8 +56,19 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.6.1 — ACP v1 Completeness &amp; WSL2 / TUI Hardening</h2>
+          <h2>v0.6.2 — Enhanced-Keys Ctrl Fix &amp; Secure Session MCP</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li>Fixed the v0.6.1 enhanced-keys regression: Kitty CSI-u / xterm <code>modifyOtherKeys</code> encodings of Ctrl/Alt/Esc are now normalized across the editor, modals, dialogs, select lists, and <code>!</code> commands, restoring <code>Ctrl+S</code> steer, <code>Ctrl+C</code> cancel, <code>Ctrl+B</code> detach, and editor shortcuts in supporting terminals.</li>
+          <li>Fixed ACP secure-mode session <code>mcpServers</code> being silently dropped (#3, #4): attachment defers to the first prompt and goes through <code>session/request_permission</code>, with session-switch isolation, refreshed command lists, cancellation propagation, and harness tool-selection preserved for attached tools.</li>
+          <li>See the <a href="https://github.com/syuchua/zpi/blob/main/docs/releases/v0.6.2.md">release notes</a>.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.6.1 — ACP v1 Completeness &amp; WSL2 / TUI Hardening</h2>
         </div>
         <ul>
           <li>Completed ACP v1 integration fixes (#1): JSON-RPC <code>id</code> and client result routing on <code>session/request_permission</code> (fixing <code>--security secure</code> hangs), standard non-auth error codes, <code>agentInfo</code> and <code>mcpCapabilities</code> in <code>initialize</code>, session modes (<code>default</code> / <code>plan</code>), <code>usage_update</code> + <code>session/prompt</code> usage reporting, and client-supplied session <code>mcpServers</code> (<code>stdio</code> with env, <code>http</code>/<code>sse</code>).</li>
