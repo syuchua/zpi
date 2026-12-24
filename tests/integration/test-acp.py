@@ -378,6 +378,46 @@ def main():
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
             assert acp.process.returncode == 0, acp.process.returncode
+
+            # Secure mode: client mcpServers from session/new still reach the session. Their
+            # mcp.start / process.exec grants are asked for over session/request_permission once
+            # the first prompt runs (not at session/new, where no approval callback exists yet).
+            acp = Acp(secure_cmd, env, root)
+            s_init = acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+            assert s_init["result"]["protocolVersion"] == 1, s_init
+            s_new = acp.call("session/new", {"cwd": str(root), "mcpServers": [{
+                "name": "antumi",
+                "command": sys.executable,
+                "args": [str(mcp_script)],
+                "env": [{"name": "ANTUMI_PREFIX", "value": "pong"}],
+            }]})
+            s_mcp_sid = s_new["result"]["sessionId"]
+            pid = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid, "method": "session/prompt", "params": {
+                "sessionId": s_mcp_sid,
+                "prompt": [{"type": "text", "text": "call antumi ping"}],
+            }})
+            granted_titles = []
+            mcp_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid and "result" in msg:
+                    mcp_final = msg["result"]
+                    break
+                if msg.get("method") == "session/request_permission":
+                    assert "id" in msg and msg["id"] is not None, f"permission request missing id: {msg}"
+                    granted_titles.append(msg["params"]["toolCall"].get("title"))
+                    acp.send({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"outcome": {"outcome": "selected", "optionId": "allow_always"}},
+                    })
+            assert "mcp_start" in granted_titles, granted_titles
+            assert mcp_final["stopReason"] == "end_turn", mcp_final
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
         finally:
             if "acp" in locals() and acp.process.poll() is None:
                 acp.process.kill()
