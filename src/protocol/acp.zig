@@ -47,6 +47,12 @@ const Server = struct {
     initialized: bool = false,
     eof: bool = false,
     session_id: ?[]u8 = null,
+    // The client's session/new or session/load `mcpServers` (a JSON array, "[]" when omitted),
+    // kept until the session's first prompt: in secure mode attaching a server asks for
+    // mcp.start / process.exec grants through the approval callback, which only runPrompt
+    // installs. session_mcp_pending clears once the staged list has been handed to the harness.
+    pending_mcp_servers: ?[]u8 = null,
+    session_mcp_pending: bool = false,
     session_seq: u64 = 0,
     request_seq: u64 = 0,
     stop_reason: ?zpi.model.StopReason = null,
@@ -293,6 +299,43 @@ const Server = struct {
         });
     }
 
+    /// Takes the `mcpServers` a client sent on session/new or session/load. In compatibility mode
+    /// they attach right away. In secure mode the harness authorizes every server it starts
+    /// (mcp.start, then process.exec or network.connect), and the callback that asks the client for
+    /// missing grants is only installed while a prompt runs, so attaching waits for the first
+    /// prompt: attaching from session/new would drop each server as an unauthorized `catch continue`.
+    fn receiveSessionMcpServers(self: *Server, servers_val: ?std.json.Value) !void {
+        if (self.pending_mcp_servers) |old| {
+            self.h.gpa.free(old);
+            self.pending_mcp_servers = null;
+        }
+        self.session_mcp_pending = false;
+        if (self.h.security_policy.mode != .secure) {
+            try self.attachSessionMcpServers(servers_val);
+            return;
+        }
+        const value = servers_val orelse {
+            self.h.clearSessionMcpServers();
+            return;
+        };
+        if (value != .array) return error.InvalidMcpServers;
+        self.pending_mcp_servers = try std.json.Stringify.valueAlloc(self.h.gpa, value, .{});
+        self.session_mcp_pending = true;
+    }
+
+    fn attachPendingSessionMcpServers(self: *Server) !void {
+        if (!self.session_mcp_pending) return;
+        self.session_mcp_pending = false;
+        const json = self.pending_mcp_servers orelse return;
+        defer {
+            self.h.gpa.free(json);
+            self.pending_mcp_servers = null;
+        }
+        const parsed = std.json.parseFromSlice(std.json.Value, self.h.gpa, json, .{ .parse_numbers = false }) catch return error.InvalidMcpServers;
+        defer parsed.deinit();
+        try self.attachSessionMcpServers(parsed.value);
+    }
+
     fn attachSessionMcpServers(self: *Server, servers_val: ?std.json.Value) !void {
         const value = servers_val orelse {
             self.h.clearSessionMcpServers();
@@ -394,7 +437,7 @@ const Server = struct {
             return self.rpcError(id, -32602, message);
         }
         _ = self.h.newSession() catch |err| return self.rpcError(id, -32603, @errorName(err));
-        self.attachSessionMcpServers(params.get("mcpServers")) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        self.receiveSessionMcpServers(params.get("mcpServers")) catch |err| return self.rpcError(id, -32603, @errorName(err));
         const next_id = if (self.h.store.file_path) |path| blk: {
             self.h.store.ensureMaterialized() catch |err| {
                 if (self.session_id) |old| self.h.gpa.free(old);
@@ -457,7 +500,7 @@ const Server = struct {
             self.h.gpa.free(next_id);
             return self.rpcError(id, -32002, @errorName(err));
         };
-        self.attachSessionMcpServers(params.get("mcpServers")) catch |err| {
+        self.receiveSessionMcpServers(params.get("mcpServers")) catch |err| {
             self.h.gpa.free(next_id);
             return self.rpcError(id, -32603, @errorName(err));
         };
@@ -844,6 +887,11 @@ const Server = struct {
             self.h.approval = null;
             self.h.approval_context = null;
         }
+        // Secure mode: the client's mcpServers waited for the approval callback above.
+        self.attachPendingSessionMcpServers() catch |err| {
+            self.finishPrompt(job, err);
+            return;
+        };
         const result = if (prepared) |effective| self.h.submitPrepared(effective) else harness.SubmitResult{ .handled = true };
         self.finishPrompt(job, result);
     }
@@ -1066,6 +1114,7 @@ pub fn run(h: *harness.Harness, interrupt: *zpi.model.Interrupt) !void {
         server.mutex.unlock(h.io);
         server.joinWorker();
         if (server.session_id) |session_id| h.gpa.free(session_id);
+        if (server.pending_mcp_servers) |pending| h.gpa.free(pending);
     }
     const buffer = try h.gpa.alloc(u8, max_frame_bytes + 2);
     defer h.gpa.free(buffer);
