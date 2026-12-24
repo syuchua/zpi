@@ -1022,6 +1022,7 @@ class Handler(BaseHTTPRequestHandler):
                     'queued-edited': 'queued-edited complete',
                     'queued-beta': 'queued-beta complete',
                     'unsubmitted draft': 'draft complete',
+                    'XabcZ\nL2': 'enhanced-keys complete',
                 }[user]
                 data = ('data: ' + json.dumps(self.text(reply)) + '\n\ndata: [DONE]\n\n').encode()
                 self.send_response(200)
@@ -2530,7 +2531,55 @@ def check_queued_followup_editing(root, environment, server):
         expect(b'FULL ACCESS enabled', start)
         expect(b'Full access', start)
 
-        os.write(master, b'/exit\n')
+        # Regression check for v0.6.1 enhanced keys (Kitty CSI-u & xterm modifyOtherKeys):
+        # verify Ctrl+A/E/L/D (idle), Shift+Enter (idle), and Ctrl+B/S/C (busy).
+        assert b'\x1b[>1u\x1b[>4;2m' in transcript
+        start = len(transcript)
+        os.write(master, b'abc\x1b[97;5u\x1b[97;5:3uX\x1b[27;5;101~Z\x1b[13;2u\x1b[13;2:3uL2\r')
+        done_pos = expect(b'enhanced-keys complete', start)
+        idle_pos = expect(b'state=idle:app=zpi', done_pos)
+        expect(prompt_ready, idle_pos)
+        assert server.queue_requests[-1] == 'XabcZ\nL2', server.queue_requests
+
+        start = len(transcript)
+        os.write(master, b'\x1b[108;5u')  # Kitty Ctrl+L clear screen
+        expect(b'\x1b[2J', start)
+
+        server.queue_cancel_release.clear()
+        start = len(transcript)
+        os.write(master, b'queue-cancel-stream\n')
+        expect(b'cancel-partial-', start)
+        os.write(master, b'\x1b[98;5u')  # Kitty Ctrl+B detach check on empty busy prompt
+        expect(b'No foreground bash running', start)
+        steer_mark = len(transcript)
+        os.write(master, b'csiu-steer\x1b[115;5u\x1b[115;5:3u')  # Kitty Ctrl+S steer + release
+        expect(b'Steer queued', steer_mark)
+        mok_mark = len(transcript)
+        os.write(master, b'mok-steer\x1b[27;5;115~')  # modifyOtherKeys Ctrl+S steer
+        expect(b'Steer queued', mok_mark)
+        cancel_mark = len(transcript)
+        os.write(master, b'\x1b[99;5u')  # Kitty Ctrl+C cancel
+        idle_pos = expect(b'state=idle:app=zpi', cancel_mark)
+        expect(prompt_ready, idle_pos)
+        server.queue_cancel_release.set()
+
+        # Kitty Ctrl+C on idle prompt clears the restored steering draft.
+        clear_mark = len(transcript)
+        os.write(master, b'\x1b[99;5u')
+        expect(prompt_ready, clear_mark)
+
+        server.queue_cancel_release.clear()
+        start = len(transcript)
+        os.write(master, b'queue-cancel-stream\n')
+        expect(b'cancel-partial-', start)
+        cancel_mark = len(transcript)
+        os.write(master, b'\x1b[27;5;99~')  # modifyOtherKeys Ctrl+C cancel
+        idle_pos = expect(b'state=idle:app=zpi', cancel_mark)
+        expect(prompt_ready, idle_pos)
+        server.queue_cancel_release.set()
+
+        # Kitty Ctrl+D on empty idle prompt exits cleanly with rc=0.
+        os.write(master, b'\x1b[100;5u')
         while True:
             if not select.select([master], [], [], 5)[0]:
                 break

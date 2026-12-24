@@ -4,6 +4,7 @@ const std = @import("std");
 const agent = @import("agent");
 const renderer_mod = @import("../renderer.zig");
 const terminal = @import("../terminal.zig");
+const mouse = @import("../mouse.zig");
 const theme = @import("../theme.zig");
 
 const program_status = @import("../program_status.zig");
@@ -310,198 +311,231 @@ pub fn run(
             continue;
         };
 
-        if (key == 0x1b) {
-            const next = (try queue.readByteTimeout(input_fd, cancel, 35)) orelse {
-                if (in_paste) continue;
-                if (confirm_summary) {
-                    confirm_summary = false;
-                    dirty = true;
-                    continue;
-                }
-                if (list.filter.items.len > 0) {
-                    list.filter.clearRetainingCapacity();
-                    if (options.mode == .tree) filtering = false;
-                    try list.rebuild(source, true);
-                    dirty = true;
-                    continue;
-                }
-                if (options.mode == .tree and filtering) {
-                    filtering = false;
-                    dirty = true;
-                    continue;
-                }
-                return null;
-            };
-            if (next == 0x1b) {
-                if (in_paste) continue;
-                if (confirm_summary) {
-                    confirm_summary = false;
-                    dirty = true;
-                    queue.start -= 1;
-                    continue;
-                }
-                if (list.filter.items.len > 0) {
-                    list.filter.clearRetainingCapacity();
-                    if (options.mode == .tree) filtering = false;
-                    try list.rebuild(source, true);
-                    dirty = true;
-                    queue.start -= 1;
-                    continue;
-                }
-                if (options.mode == .tree and filtering) {
-                    filtering = false;
-                    dirty = true;
-                    queue.start -= 1;
-                    continue;
-                }
-                return null;
-            }
-            if (next != '[' and next != 'O') {
-                if (in_paste) continue;
-                queue.start -= 1;
-                return null;
-            }
-            var params: [32]u8 = undefined;
-            var count: usize = 0;
-            const final_byte: ?u8 = while (true) {
-                const byte = (try queue.readByteTimeout(input_fd, cancel, 35)) orelse break null;
-                if (byte >= 0x40 and byte <= 0x7e) break byte;
-                if (count < params.len) params[count] = byte;
-                count +|= 1;
-            };
-            const final = final_byte orelse continue;
-            if (count > params.len) continue;
-            const prefix = params[0..count];
-            if (next == '[' and final == '~' and std.mem.eql(u8, prefix, "200")) {
-                in_paste = true;
-                continue;
-            }
-            if (next == '[' and final == '~' and std.mem.eql(u8, prefix, "201")) {
-                in_paste = false;
-                continue;
-            }
-            if (in_paste or confirm_summary) continue;
-            if (list.indices.items.len == 0) continue;
-            const previous = list.selected_pos;
-            switch (final) {
-                'A' => list.selected_pos -|= 1,
-                'B' => list.selected_pos = @min(list.selected_pos + 1, list.indices.items.len - 1),
-                'H' => list.selected_pos = 0,
-                'F' => list.selected_pos = list.indices.items.len - 1,
-                '~' => {
-                    if (std.mem.eql(u8, prefix, "5")) list.selected_pos -|= visible;
-                    if (std.mem.eql(u8, prefix, "6")) list.selected_pos = @min(list.selected_pos + visible, list.indices.items.len - 1);
-                    if (std.mem.eql(u8, prefix, "1") or std.mem.eql(u8, prefix, "7")) list.selected_pos = 0;
-                    if (std.mem.eql(u8, prefix, "4") or std.mem.eql(u8, prefix, "8")) list.selected_pos = list.indices.items.len - 1;
-                },
-                else => {},
-            }
-            dirty = list.selected_pos != previous;
-        } else if (key == 0x03) {
-            return error.Canceled;
-        } else if (!in_paste) {
-            switch (key) {
-                0x04 => return null,
-                '\r', '\n' => {
-                    if (!confirm_summary) {
-                        if (list.currentItemIndex()) |idx| {
-                            return .{ .index = idx, .item = source.item(source.context, idx), .action = .select };
-                        }
-                    }
-                },
-                0x7f, 0x08 => {
-                    if (!confirm_summary and (filtering or list.filter.items.len > 0)) {
-                        list.backspace();
-                        try list.rebuild(source, false);
-                        dirty = true;
-                    }
-                },
-                0x15 => {
-                    if (!confirm_summary and list.filter.items.len > 0) {
-                        list.filter.clearRetainingCapacity();
-                        try list.rebuild(source, false);
-                        dirty = true;
-                    }
-                },
-                else => {
+        var active_key = key;
+        key_loop: while (true) {
+            if (active_key == 0x1b) {
+                const next = (try queue.readByteTimeout(input_fd, cancel, 35)) orelse {
+                    if (in_paste) break :key_loop;
                     if (confirm_summary) {
-                        switch (key) {
-                            'n', 'N' => {
+                        confirm_summary = false;
+                        dirty = true;
+                        break :key_loop;
+                    }
+                    if (list.filter.items.len > 0) {
+                        list.filter.clearRetainingCapacity();
+                        if (options.mode == .tree) filtering = false;
+                        try list.rebuild(source, true);
+                        dirty = true;
+                        break :key_loop;
+                    }
+                    if (options.mode == .tree and filtering) {
+                        filtering = false;
+                        dirty = true;
+                        break :key_loop;
+                    }
+                    return null;
+                };
+                if (next == 0x1b) {
+                    if (in_paste) break :key_loop;
+                    if (confirm_summary) {
+                        confirm_summary = false;
+                        dirty = true;
+                        queue.start -= 1;
+                        break :key_loop;
+                    }
+                    if (list.filter.items.len > 0) {
+                        list.filter.clearRetainingCapacity();
+                        if (options.mode == .tree) filtering = false;
+                        try list.rebuild(source, true);
+                        dirty = true;
+                        queue.start -= 1;
+                        break :key_loop;
+                    }
+                    if (options.mode == .tree and filtering) {
+                        filtering = false;
+                        dirty = true;
+                        queue.start -= 1;
+                        break :key_loop;
+                    }
+                    return null;
+                }
+                if (next != '[' and next != 'O') {
+                    if (in_paste) break :key_loop;
+                    queue.start -= 1;
+                    return null;
+                }
+                var params: [32]u8 = undefined;
+                var count: usize = 0;
+                const final_byte: ?u8 = while (true) {
+                    const byte = (try queue.readByteTimeout(input_fd, cancel, 35)) orelse break null;
+                    if (byte >= 0x40 and byte <= 0x7e) break byte;
+                    if (count < params.len) params[count] = byte;
+                    count +|= 1;
+                };
+                const final = final_byte orelse break :key_loop;
+                if (count > params.len) break :key_loop;
+                const prefix = params[0..count];
+                if (next == '[' and final == '~' and std.mem.eql(u8, prefix, "200")) {
+                    in_paste = true;
+                    break :key_loop;
+                }
+                if (next == '[' and final == '~' and std.mem.eql(u8, prefix, "201")) {
+                    in_paste = false;
+                    break :key_loop;
+                }
+                if (!in_paste and next == '[') if (mouse.EnhancedKey.parse(final, prefix)) |ek| {
+                    switch (ek) {
+                        .byte => |mapped| {
+                            active_key = mapped;
+                            continue :key_loop;
+                        },
+                        .escape => {
+                            if (confirm_summary) {
                                 confirm_summary = false;
                                 dirty = true;
-                            },
-                            'y', 'Y' => {
-                                const current_size = terminal.terminalSize(output);
-                                if (options.confirm_prompt) |cp| {
-                                    if (current_size.row >= 2 and current_size.col > cp.len) {
-                                        if (list.currentItemIndex()) |idx| {
-                                            return .{ .index = idx, .item = source.item(source.context, idx), .action = .summarize };
-                                        }
-                                    }
-                                }
-                            },
-                            else => {},
-                        }
-                        continue;
-                    }
-                    if (options.mode == .tree and !filtering) {
-                        switch (key) {
-                            '/' => {
-                                filtering = true;
-                                dirty = true;
-                            },
-                            's', 'S' => {
-                                if (options.confirm_prompt != null and can_confirm) {
-                                    if (list.currentItemIndex()) |idx| {
-                                        if (source.active != idx) {
-                                            confirm_summary = true;
-                                            dirty = true;
-                                        }
-                                    }
-                                }
-                            },
-                            'p', 'P' => {
-                                if (list.currentItemIndex()) |idx| {
-                                    const item = source.item(source.context, idx);
-                                    if (item.is_user_message) {
-                                        return .{ .index = idx, .item = item, .action = .prefill };
-                                    }
-                                }
-                            },
-                            else => {},
-                        }
-                        continue;
-                    }
-                    if (key >= 0x20 and key < 0x7f) {
-                        if (list.filter.items.len < 128) {
-                            try list.filter.append(allocator, key);
-                            try list.rebuild(source, false);
-                            dirty = true;
-                        }
-                    } else if (key >= 0xc2 and key <= 0xf4) {
-                        const expected_len = std.unicode.utf8ByteSequenceLength(key) catch continue;
-                        var utf8_buf: [4]u8 = undefined;
-                        utf8_buf[0] = key;
-                        var ok = true;
-                        for (1..expected_len) |idx| {
-                            const cb = try queue.readByteTimeout(input_fd, cancel, 25) orelse {
-                                ok = false;
-                                break;
-                            };
-                            if ((cb & 0xc0) != 0x80) {
-                                ok = false;
-                                break;
+                                break :key_loop;
                             }
-                            utf8_buf[idx] = cb;
+                            if (list.filter.items.len > 0) {
+                                list.filter.clearRetainingCapacity();
+                                if (options.mode == .tree) filtering = false;
+                                try list.rebuild(source, true);
+                                dirty = true;
+                                break :key_loop;
+                            }
+                            if (options.mode == .tree and filtering) {
+                                filtering = false;
+                                dirty = true;
+                                break :key_loop;
+                            }
+                            return null;
+                        },
+                        .ignore, .alt_byte, .newline, .shift_tab => break :key_loop,
+                    }
+                };
+                if (in_paste or confirm_summary) break :key_loop;
+                if (list.indices.items.len == 0) break :key_loop;
+                const previous = list.selected_pos;
+                switch (final) {
+                    'A' => list.selected_pos -|= 1,
+                    'B' => list.selected_pos = @min(list.selected_pos + 1, list.indices.items.len - 1),
+                    'H' => list.selected_pos = 0,
+                    'F' => list.selected_pos = list.indices.items.len - 1,
+                    '~' => {
+                        if (std.mem.eql(u8, prefix, "5")) list.selected_pos -|= visible;
+                        if (std.mem.eql(u8, prefix, "6")) list.selected_pos = @min(list.selected_pos + visible, list.indices.items.len - 1);
+                        if (std.mem.eql(u8, prefix, "1") or std.mem.eql(u8, prefix, "7")) list.selected_pos = 0;
+                        if (std.mem.eql(u8, prefix, "4") or std.mem.eql(u8, prefix, "8")) list.selected_pos = list.indices.items.len - 1;
+                    },
+                    else => {},
+                }
+                dirty = list.selected_pos != previous;
+            } else if (active_key == 0x03) {
+                return error.Canceled;
+            } else if (!in_paste) {
+                switch (active_key) {
+                    0x04 => return null,
+                    '\r', '\n' => {
+                        if (!confirm_summary) {
+                            if (list.currentItemIndex()) |idx| {
+                                return .{ .index = idx, .item = source.item(source.context, idx), .action = .select };
+                            }
                         }
-                        if (ok and std.unicode.utf8ValidateSlice(utf8_buf[0..expected_len]) and list.filter.items.len + expected_len <= 128) {
-                            try list.filter.appendSlice(allocator, utf8_buf[0..expected_len]);
+                    },
+                    0x7f, 0x08 => {
+                        if (!confirm_summary and (filtering or list.filter.items.len > 0)) {
+                            list.backspace();
                             try list.rebuild(source, false);
                             dirty = true;
                         }
-                    }
-                },
+                    },
+                    0x15 => {
+                        if (!confirm_summary and list.filter.items.len > 0) {
+                            list.filter.clearRetainingCapacity();
+                            try list.rebuild(source, false);
+                            dirty = true;
+                        }
+                    },
+                    else => {
+                        if (confirm_summary) {
+                            switch (active_key) {
+                                'n', 'N' => {
+                                    confirm_summary = false;
+                                    dirty = true;
+                                },
+                                'y', 'Y' => {
+                                    const current_size = terminal.terminalSize(output);
+                                    if (options.confirm_prompt) |cp| {
+                                        if (current_size.row >= 2 and current_size.col > cp.len) {
+                                            if (list.currentItemIndex()) |idx| {
+                                                return .{ .index = idx, .item = source.item(source.context, idx), .action = .summarize };
+                                            }
+                                        }
+                                    }
+                                },
+                                else => {},
+                            }
+                            break :key_loop;
+                        }
+                        if (options.mode == .tree and !filtering) {
+                            switch (active_key) {
+                                '/' => {
+                                    filtering = true;
+                                    dirty = true;
+                                },
+                                's', 'S' => {
+                                    if (options.confirm_prompt != null and can_confirm) {
+                                        if (list.currentItemIndex()) |idx| {
+                                            if (source.active != idx) {
+                                                confirm_summary = true;
+                                                dirty = true;
+                                            }
+                                        }
+                                    }
+                                },
+                                'p', 'P' => {
+                                    if (list.currentItemIndex()) |idx| {
+                                        const item = source.item(source.context, idx);
+                                        if (item.is_user_message) {
+                                            return .{ .index = idx, .item = item, .action = .prefill };
+                                        }
+                                    }
+                                },
+                                else => {},
+                            }
+                            break :key_loop;
+                        }
+                        if (active_key >= 0x20 and active_key < 0x7f) {
+                            if (list.filter.items.len < 128) {
+                                try list.filter.append(allocator, active_key);
+                                try list.rebuild(source, false);
+                                dirty = true;
+                            }
+                        } else if (active_key >= 0xc2 and active_key <= 0xf4) {
+                            const expected_len = std.unicode.utf8ByteSequenceLength(active_key) catch break :key_loop;
+                            var utf8_buf: [4]u8 = undefined;
+                            utf8_buf[0] = active_key;
+                            var ok = true;
+                            for (1..expected_len) |idx| {
+                                const cb = try queue.readByteTimeout(input_fd, cancel, 25) orelse {
+                                    ok = false;
+                                    break;
+                                };
+                                if ((cb & 0xc0) != 0x80) {
+                                    ok = false;
+                                    break;
+                                }
+                                utf8_buf[idx] = cb;
+                            }
+                            if (ok and std.unicode.utf8ValidateSlice(utf8_buf[0..expected_len]) and list.filter.items.len + expected_len <= 128) {
+                                try list.filter.appendSlice(allocator, utf8_buf[0..expected_len]);
+                                try list.rebuild(source, false);
+                                dirty = true;
+                            }
+                        }
+                    },
+                }
             }
+            break :key_loop;
         }
     }
 }

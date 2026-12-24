@@ -3,6 +3,7 @@
 const std = @import("std");
 const agent = @import("agent");
 const InputQueue = @import("../terminal.zig").InputQueue;
+const mouse = @import("../mouse.zig");
 const terminal = @import("../terminal.zig");
 const theme = @import("../theme.zig");
 
@@ -59,24 +60,61 @@ pub fn handleInput(
 ) !InputAction {
     if (key == 0x1b) {
         const introducer = try queue.readByteTimeout(input_fd, cancel, 25) orelse return .dismiss;
-        const scroll_key: ?u8 = if (introducer == '[' or introducer == 'O') blk: {
-            const first = try queue.readByteTimeout(input_fd, cancel, 25) orelse break :blk null;
-            var sequence: [3]u8 = undefined;
-            sequence[0] = introducer;
-            sequence[1] = first;
-            var sequence_len: usize = 2;
-            if (introducer == '[' and (first == '5' or first == '6')) {
-                const final = try queue.readByteTimeout(input_fd, cancel, 25) orelse break :blk null;
-                sequence[2] = final;
-                sequence_len = 3;
+        if (introducer == '[') {
+            var params: [32]u8 = undefined;
+            var plen: usize = 0;
+            var overflow = false;
+            var final_byte: ?u8 = null;
+            var consumed: usize = 0;
+            while (consumed < 64) : (consumed += 1) {
+                const c = try queue.readByteTimeout(input_fd, cancel, 25) orelse break;
+                if (c >= 0x40 and c <= 0x7e) {
+                    final_byte = c;
+                    break;
+                }
+                if (plen < params.len) {
+                    params[plen] = c;
+                    plen += 1;
+                } else {
+                    overflow = true;
+                }
             }
-            break :blk scrollKeyForEscape(sequence[0..sequence_len]);
-        } else null;
-        if (scroll_key) |scroll_key_value| {
-            offset.* = scrollOffset(offset.*, total, page_size, scroll_key_value);
-            return .stay_open;
+            if (overflow) return .stay_open;
+            const fin = final_byte orelse return .dismiss;
+            const p = params[0..plen];
+            if (mouse.EnhancedKey.parse(fin, p)) |ek| {
+                return switch (ek) {
+                    .escape => .dismiss,
+                    .byte => |mapped| if (isScrollKey(mapped)) blk: {
+                        offset.* = scrollOffset(offset.*, total, page_size, mapped);
+                        break :blk .stay_open;
+                    } else .dismiss,
+                    .ignore => .stay_open,
+                    .alt_byte, .newline, .shift_tab => .dismiss,
+                };
+            }
+            const scroll_key: ?u8 = switch (fin) {
+                'A' => 'k',
+                'B' => 'j',
+                '~' => if (std.mem.eql(u8, p, "5")) '[' else if (std.mem.eql(u8, p, "6")) ']' else null,
+                else => null,
+            };
+            if (scroll_key) |scroll_key_value| {
+                offset.* = scrollOffset(offset.*, total, page_size, scroll_key_value);
+                return .stay_open;
+            }
+            return .dismiss;
         }
-        if (introducer != '[' and introducer != 'O' and queue.start > 0) queue.start -= 1;
+        if (introducer == 'O') {
+            const first = try queue.readByteTimeout(input_fd, cancel, 25) orelse return .dismiss;
+            const sequence = [_]u8{ 'O', first };
+            if (scrollKeyForEscape(&sequence)) |scroll_key_value| {
+                offset.* = scrollOffset(offset.*, total, page_size, scroll_key_value);
+                return .stay_open;
+            }
+            return .dismiss;
+        }
+        if (queue.start > 0) queue.start -= 1;
         return .dismiss;
     }
     if (isScrollKey(key)) {

@@ -488,10 +488,27 @@ fn runLocalCommand(io: std.Io, input_fd: std.Io.File.Handle, output: std.Io.File
             // sequence completely so trailing bytes never pollute the prompt.
             if (try queue.readByteTimeout(input_fd, wake, 25)) |next| {
                 if (next == '[') {
+                    var seq: [32]u8 = undefined;
+                    var slen: usize = 0;
+                    var final_byte: ?u8 = null;
                     var consumed: usize = 0;
                     while (consumed < 64) : (consumed += 1) {
                         const c = try queue.readByteTimeout(input_fd, wake, 25) orelse break;
-                        if (c >= 0x40 and c <= 0x7e) break;
+                        if (c >= 0x40 and c <= 0x7e) {
+                            final_byte = c;
+                            break;
+                        }
+                        if (slen < seq.len) {
+                            seq[slen] = c;
+                            slen += 1;
+                        }
+                    }
+                    if (final_byte) |fin| {
+                        if (mouse.EnhancedKey.parse(fin, seq[0..slen])) |ek| {
+                            if (ek == .escape or (ek == .byte and ek.byte == 0x03)) {
+                                if (submit.trigger_cancel) |trigger| trigger(submit.context);
+                            }
+                        }
                     }
                 } else if (next == 'O') {
                     _ = try queue.readByteTimeout(input_fd, wake, 25);
@@ -1762,90 +1779,103 @@ fn handleSearchKey(
 ) !SearchKeyResult {
     var bytes: [4]u8 = undefined;
     var len: usize = 1;
-    bytes[0] = first;
-    switch (first) {
-        0x03 => return .cancel,
-        0x07 => return .cancel,
-        '\r', '\n' => return .submit,
-        0x7f, 0x08 => {
-            if (state.popByte()) try state.refresh(view);
-            return .refresh;
-        },
-        0x0e => { // Ctrl-N and Down: next match
-            state.step(view, true);
-            return .refresh;
-        },
-        0x10 => { // Ctrl-P and Up: previous match
-            state.step(view, false);
-            return .refresh;
-        },
-        0x1b => {},
-        else => {},
-    }
-    if (first == 0x1b) {
-        const next = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse return .cancel;
-        if (next != '[') view.clearMouseGesture();
-        switch (next) {
-            // Esc Esc also cancels; the first Esc already restored the page.
-            '\x1b' => return .cancel,
-            'A' => {
-                state.step(view, false);
+    var cur = first;
+    while (true) {
+        bytes[0] = cur;
+        switch (cur) {
+            0x03 => return .cancel,
+            0x07 => return .cancel,
+            '\r', '\n' => return .submit,
+            0x7f, 0x08 => {
+                if (state.popByte()) try state.refresh(view);
                 return .refresh;
             },
-            'B' => {
+            0x0e => { // Ctrl-N and Down: next match
                 state.step(view, true);
                 return .refresh;
             },
-            'O' => {
-                const code = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse return .none;
-                switch (code) {
-                    'A' => state.step(view, false),
-                    'B' => state.step(view, true),
-                    else => return .none,
-                }
+            0x10 => { // Ctrl-P and Up: previous match
+                state.step(view, false);
                 return .refresh;
             },
-            '[' => {
-                var seq: [32]u8 = undefined;
-                var slen: usize = 0;
-                var final_byte: ?u8 = null;
-                while (slen < seq.len) {
-                    const c = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse break;
-                    if (c >= 0x40 and c <= 0x7e) {
-                        final_byte = c;
-                        break;
-                    }
-                    seq[slen] = c;
-                    slen += 1;
-                }
-                if (final_byte) |fin| {
-                    if (mouse.Event.parse(fin, seq[0..slen])) |event| {
-                        const size = terminalSize(output);
-                        if (handleDrawerMouse(view, painter, size, event)) return .refresh;
-                        switch (try handleTranscriptMouse(view, painter, size, event, submit.allocator)) {
-                            .other => _ = navigateWithMouse(view, event),
-                            .handled => {},
-                            .copy => |text| if (try copyTextSelection(submit, .{ .io = io, .file = output, .painter = painter }, text)) view.showCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds()),
+            0x1b => {
+                const next = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse return .cancel;
+                if (next != '[') view.clearMouseGesture();
+                switch (next) {
+                    // Esc Esc also cancels; the first Esc already restored the page.
+                    '\x1b' => return .cancel,
+                    'A' => {
+                        state.step(view, false);
+                        return .refresh;
+                    },
+                    'B' => {
+                        state.step(view, true);
+                        return .refresh;
+                    },
+                    'O' => {
+                        const code = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse return .none;
+                        switch (code) {
+                            'A' => state.step(view, false),
+                            'B' => state.step(view, true),
+                            else => return .none,
                         }
                         return .refresh;
-                    }
-                    switch (fin) {
-                        'A' => state.step(view, false),
-                        'B' => state.step(view, true),
-                        else => {},
-                    }
+                    },
+                    '[' => {
+                        var seq: [32]u8 = undefined;
+                        var slen: usize = 0;
+                        var final_byte: ?u8 = null;
+                        while (slen < seq.len) {
+                            const c = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse break;
+                            if (c >= 0x40 and c <= 0x7e) {
+                                final_byte = c;
+                                break;
+                            }
+                            seq[slen] = c;
+                            slen += 1;
+                        }
+                        if (final_byte) |fin| {
+                            if (mouse.Event.parse(fin, seq[0..slen])) |event| {
+                                const size = terminalSize(output);
+                                if (handleDrawerMouse(view, painter, size, event)) return .refresh;
+                                switch (try handleTranscriptMouse(view, painter, size, event, submit.allocator)) {
+                                    .other => _ = navigateWithMouse(view, event),
+                                    .handled => {},
+                                    .copy => |text| if (try copyTextSelection(submit, .{ .io = io, .file = output, .painter = painter }, text)) view.showCopiedNotice(std.Io.Timestamp.now(io, .awake).toMilliseconds()),
+                                }
+                                return .refresh;
+                            }
+                            if (mouse.EnhancedKey.parse(fin, seq[0..slen])) |ek| {
+                                switch (ek) {
+                                    .escape => return .cancel,
+                                    .byte => |mapped| {
+                                        view.clearMouseGesture();
+                                        cur = mapped;
+                                        continue;
+                                    },
+                                    .ignore, .alt_byte, .newline, .shift_tab => return .none,
+                                }
+                            }
+                            switch (fin) {
+                                'A' => state.step(view, false),
+                                'B' => state.step(view, true),
+                                else => {},
+                            }
+                        }
+                        view.clearMouseGesture();
+                        return .refresh;
+                    },
+                    // Alt+<printable> and Alt+Enter are not part of the query.
+                    else => return .none,
                 }
-                view.clearMouseGesture();
-                return .refresh;
             },
-            // Alt+<printable> and Alt+Enter are not part of the query.
-            else => return .none,
+            else => break,
         }
     }
-    if (first >= 0x20 and first < 0x7f) {
-        if (!state.pushByte(first)) return .none;
-    } else if (first >= 0xc2 and first <= 0xf4) {
-        const expected_len = std.unicode.utf8ByteSequenceLength(first) catch return .none;
+    if (cur >= 0x20 and cur < 0x7f) {
+        if (!state.pushByte(cur)) return .none;
+    } else if (cur >= 0xc2 and cur <= 0xf4) {
+        const expected_len = std.unicode.utf8ByteSequenceLength(cur) catch return .none;
         for (1..expected_len) |idx| {
             const follow = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse return .none;
             if ((follow & 0xc0) != 0x80) return .none;
@@ -2134,7 +2164,7 @@ fn readPromptLine(
             if ((b == '\r' or b == '\n' or b == 'q' or b == 'Q' or b == '?') and editor.buf.items.len == 0) continue;
         }
 
-        switch (b) {
+        key_dispatch: switch (b) {
             0x03 => {
                 if (editor.selectedText()) |sel| {
                     const owned = try submit.allocator.dupe(u8, sel);
@@ -2497,6 +2527,57 @@ fn readPromptLine(
                             }
                         };
                         dirty = cancelTranscriptGesture(submit.conversation_view) or dirty;
+                        if (!in_paste) if (final_byte) |fin| if (mouse.EnhancedKey.parse(fin, params)) |ek| {
+                            switch (ek) {
+                                .byte => |mapped| continue :key_dispatch mapped,
+                                .alt_byte => |ch| switch (ch) {
+                                    'b' => {
+                                        editor.moveWordLeft();
+                                        dirty = true;
+                                    },
+                                    'f' => {
+                                        editor.moveWordRight();
+                                        dirty = true;
+                                    },
+                                    'v', 'V' => {
+                                        pasted_images.paste(io, submit, &editor) catch |err| {
+                                            try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
+                                        };
+                                        dirty = true;
+                                    },
+                                    else => {},
+                                },
+                                .escape => {
+                                    if (editor.selectedRange() != null) {
+                                        editor.clearSelection();
+                                        dirty = true;
+                                        continue;
+                                    }
+                                    if (term_ansi and !in_paste and dirty) {
+                                        try editor.refreshAutocomplete(&popup, io, completionContext(submit));
+                                    }
+                                    if (popup.isOpen()) {
+                                        popup.dismiss();
+                                        dirty = true;
+                                    } else if (editor.completion_hint != null) {
+                                        editor.resetCompletionTrack();
+                                        dirty = true;
+                                    }
+                                },
+                                .newline => {
+                                    try editor.insertSlice("\n");
+                                    dirty = true;
+                                },
+                                .shift_tab => {
+                                    if (submit.cycle_thinking) |cycle| {
+                                        cycle(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
+                                        dirty = true;
+                                    }
+                                },
+                                .ignore => {},
+                            }
+                            continue;
+                        };
                         if (final_byte) |fin| switch (fin) {
                             'A' => {
                                 // Alt+Up (CSI 1;3A / 1;5A) walks earlier user
@@ -2560,26 +2641,8 @@ fn readPromptLine(
                                     dirty = true;
                                 }
                             },
-                            'u' => {
-                                // Kitty CSI-u encodes Shift+Enter (13;2) and Alt+Enter (13;3) separately.
-                                if (std.mem.eql(u8, params, "13;2") or std.mem.startsWith(u8, params, "13;2:") or
-                                    std.mem.eql(u8, params, "13;3") or std.mem.startsWith(u8, params, "13;3:"))
-                                {
-                                    try editor.insertSlice("\n");
-                                    dirty = true;
-                                } else if (std.mem.eql(u8, params, "9;2") or std.mem.startsWith(u8, params, "9;2:")) {
-                                    if (submit.cycle_thinking) |cycle| {
-                                        cycle(submit.context) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
-                                        dirty = true;
-                                    }
-                                }
-                            },
                             '~' => {
-                                if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) {
-                                    // xterm modifyOtherKeys Shift+Enter / Alt+Enter
-                                    try editor.insertSlice("\n");
-                                    dirty = true;
-                                } else if (std.mem.eql(u8, params, "200")) {
+                                if (std.mem.eql(u8, params, "200")) {
                                     in_paste = true;
                                     editor.paste_start = editor.cursor;
                                 } else if (std.mem.eql(u8, params, "201")) {
@@ -3343,284 +3406,317 @@ fn runTurnWithLiveEditor(
             break :blk .none;
         };
         if (modal_state != .none) {
-            if (b == 0x03) {
-                if (submit.trigger_cancel) |trig| trig(submit.context);
-                continue;
-            }
-            if (b == 0x0c) {
-                if (painter) |p| p.invalidate();
-                dirty = true;
-                continue;
-            }
-            if (b == 0x1b) {
-                const next = try queue.readByteTimeout(input_fd, submit.cancel, 25);
-                if (next == null) {
-                    // Genuine lone Esc key.
-                    screen.mutex.lockUncancelable(io);
-                    defer screen.mutex.unlock(io);
-                    if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
-                        screen.authorization_decision = .denied;
-                        dirty = true;
-                        screen.authorization_condition.signal(io);
-                    } else if (modal_state == .ask and screen.ask_waiting and !screen.ask_done) {
-                        if (screen.ask_typing_other and screen.ask_options.items.len > 0) {
-                            screen.ask_typing_other = false;
-                            dirty = true;
-                        } else {
-                            screen.ask_answer = null;
-                            screen.ask_done = true;
-                            dirty = true;
-                            screen.ask_condition.signal(io);
-                        }
-                    }
-                    continue;
+            var modal_key: u8 = b;
+            modal_loop: while (true) {
+                if (modal_key == 0x03) {
+                    if (submit.trigger_cancel) |trig| trig(submit.context);
+                    break :modal_loop;
                 }
-                if (next.? == '[') {
-                    var csi_buf: [32]u8 = undefined;
-                    var csi_len: usize = 0;
-                    var final_byte: u8 = 0;
-                    while (csi_len < csi_buf.len) {
-                        const cb = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse break;
-                        if (cb >= 0x40 and cb <= 0x7e) {
-                            final_byte = cb;
-                            break;
-                        }
-                        csi_buf[csi_len] = cb;
-                        csi_len += 1;
-                    }
-                    const params = csi_buf[0..csi_len];
-                    if (final_byte == '~' and std.mem.eql(u8, params, "200")) {
-                        in_paste = true;
-                        continue;
-                    }
-                    if (final_byte == '~' and std.mem.eql(u8, params, "201")) {
-                        in_paste = false;
-                        continue;
-                    }
-                    screen.mutex.lockUncancelable(io);
-                    defer screen.mutex.unlock(io);
-                    if (mouse.Event.parse(final_byte, params)) |event| {
-                        if (!in_paste) dirty = screen.handleModalMouse(event) or dirty;
-                        continue;
-                    }
-                    if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
-                        if (final_byte == 'A') {
-                            screen.auth_selected = if (screen.auth_selected == 0) 3 else screen.auth_selected - 1;
+                if (modal_key == 0x0c) {
+                    if (painter) |p| p.invalidate();
+                    dirty = true;
+                    break :modal_loop;
+                }
+                if (modal_key == 0x1b) {
+                    const next = try queue.readByteTimeout(input_fd, submit.cancel, 25);
+                    if (next == null) {
+                        // Genuine lone Esc key.
+                        screen.mutex.lockUncancelable(io);
+                        defer screen.mutex.unlock(io);
+                        if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
+                            screen.authorization_decision = .denied;
                             dirty = true;
-                        } else if (final_byte == 'B') {
-                            screen.auth_selected = (screen.auth_selected + 1) % 4;
-                            dirty = true;
+                            screen.authorization_condition.signal(io);
+                        } else if (modal_state == .ask and screen.ask_waiting and !screen.ask_done) {
+                            if (screen.ask_typing_other and screen.ask_options.items.len > 0) {
+                                screen.ask_typing_other = false;
+                                dirty = true;
+                            } else {
+                                screen.ask_answer = null;
+                                screen.ask_done = true;
+                                dirty = true;
+                                screen.ask_condition.signal(io);
+                            }
                         }
-                    } else if (modal_state == .ask and screen.ask_waiting and !screen.ask_done) {
-                        if (!screen.ask_typing_other) {
+                        break :modal_loop;
+                    }
+                    if (next.? == '[') {
+                        var csi_buf: [32]u8 = undefined;
+                        var csi_len: usize = 0;
+                        var final_byte: u8 = 0;
+                        while (csi_len < csi_buf.len) {
+                            const cb = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse break;
+                            if (cb >= 0x40 and cb <= 0x7e) {
+                                final_byte = cb;
+                                break;
+                            }
+                            csi_buf[csi_len] = cb;
+                            csi_len += 1;
+                        }
+                        const params = csi_buf[0..csi_len];
+                        if (final_byte == '~' and std.mem.eql(u8, params, "200")) {
+                            in_paste = true;
+                            break :modal_loop;
+                        }
+                        if (final_byte == '~' and std.mem.eql(u8, params, "201")) {
+                            in_paste = false;
+                            break :modal_loop;
+                        }
+                        if (!in_paste and final_byte != 0) if (mouse.EnhancedKey.parse(final_byte, params)) |ek| {
+                            switch (ek) {
+                                .byte => |mapped| {
+                                    modal_key = mapped;
+                                    continue :modal_loop;
+                                },
+                                .escape => {
+                                    screen.mutex.lockUncancelable(io);
+                                    defer screen.mutex.unlock(io);
+                                    if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
+                                        screen.authorization_decision = .denied;
+                                        dirty = true;
+                                        screen.authorization_condition.signal(io);
+                                    } else if (modal_state == .ask and screen.ask_waiting and !screen.ask_done) {
+                                        if (screen.ask_typing_other and screen.ask_options.items.len > 0) {
+                                            screen.ask_typing_other = false;
+                                            dirty = true;
+                                        } else {
+                                            screen.ask_answer = null;
+                                            screen.ask_done = true;
+                                            dirty = true;
+                                            screen.ask_condition.signal(io);
+                                        }
+                                    }
+                                    break :modal_loop;
+                                },
+                                .ignore, .alt_byte, .newline, .shift_tab => break :modal_loop,
+                            }
+                        };
+                        screen.mutex.lockUncancelable(io);
+                        defer screen.mutex.unlock(io);
+                        if (mouse.Event.parse(final_byte, params)) |event| {
+                            if (!in_paste) dirty = screen.handleModalMouse(event) or dirty;
+                            break :modal_loop;
+                        }
+                        if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
+                            if (final_byte == 'A') {
+                                screen.auth_selected = if (screen.auth_selected == 0) 3 else screen.auth_selected - 1;
+                                dirty = true;
+                            } else if (final_byte == 'B') {
+                                screen.auth_selected = (screen.auth_selected + 1) % 4;
+                                dirty = true;
+                            }
+                        } else if (modal_state == .ask and screen.ask_waiting and !screen.ask_done) {
+                            if (!screen.ask_typing_other) {
+                                const total_choices = screen.ask_options.items.len + @intFromBool(screen.ask_allow_other and screen.ask_options.items.len > 0);
+                                if (total_choices > 0) {
+                                    if (final_byte == 'A') {
+                                        screen.ask_selected = if (screen.ask_selected == 0) total_choices - 1 else screen.ask_selected - 1;
+                                        dirty = true;
+                                    } else if (final_byte == 'B') {
+                                        screen.ask_selected = (screen.ask_selected + 1) % total_choices;
+                                        dirty = true;
+                                    }
+                                }
+                            } else {
+                                switch (final_byte) {
+                                    'D' => { // Left
+                                        if (screen.ask_cursor > 0) {
+                                            var pos = screen.ask_cursor - 1;
+                                            while (pos > 0 and (screen.ask_input.items[pos] & 0xc0) == 0x80) : (pos -= 1) {}
+                                            screen.ask_cursor = pos;
+                                            dirty = true;
+                                        }
+                                    },
+                                    'C' => { // Right
+                                        if (screen.ask_cursor < screen.ask_input.items.len) {
+                                            var pos = screen.ask_cursor + 1;
+                                            while (pos < screen.ask_input.items.len and (screen.ask_input.items[pos] & 0xc0) == 0x80) : (pos += 1) {}
+                                            screen.ask_cursor = pos;
+                                            dirty = true;
+                                        }
+                                    },
+                                    'H' => {
+                                        screen.ask_cursor = 0;
+                                        dirty = true;
+                                    },
+                                    'F' => {
+                                        screen.ask_cursor = screen.ask_input.items.len;
+                                        dirty = true;
+                                    },
+                                    '~' => if (std.mem.eql(u8, params, "3") and screen.ask_cursor < screen.ask_input.items.len) {
+                                        var end_pos = screen.ask_cursor + 1;
+                                        while (end_pos < screen.ask_input.items.len and (screen.ask_input.items[end_pos] & 0xc0) == 0x80) : (end_pos += 1) {}
+                                        const rem = screen.ask_input.items.len - end_pos;
+                                        if (rem > 0) std.mem.copyForwards(u8, screen.ask_input.items[screen.ask_cursor .. screen.ask_cursor + rem], screen.ask_input.items[end_pos..]);
+                                        screen.ask_input.items.len -= (end_pos - screen.ask_cursor);
+                                        dirty = true;
+                                    },
+                                    else => {},
+                                }
+                            }
+                        }
+                        break :modal_loop;
+                    } else if (next.? == 'O') {
+                        const ss3 = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse break :modal_loop;
+                        screen.mutex.lockUncancelable(io);
+                        defer screen.mutex.unlock(io);
+                        if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
+                            if (ss3 == 'A') {
+                                screen.auth_selected = if (screen.auth_selected == 0) 3 else screen.auth_selected - 1;
+                                dirty = true;
+                            } else if (ss3 == 'B') {
+                                screen.auth_selected = (screen.auth_selected + 1) % 4;
+                                dirty = true;
+                            }
+                        } else if (modal_state == .ask and screen.ask_waiting and !screen.ask_done and !screen.ask_typing_other) {
                             const total_choices = screen.ask_options.items.len + @intFromBool(screen.ask_allow_other and screen.ask_options.items.len > 0);
                             if (total_choices > 0) {
-                                if (final_byte == 'A') {
+                                if (ss3 == 'A') {
                                     screen.ask_selected = if (screen.ask_selected == 0) total_choices - 1 else screen.ask_selected - 1;
                                     dirty = true;
-                                } else if (final_byte == 'B') {
+                                } else if (ss3 == 'B') {
                                     screen.ask_selected = (screen.ask_selected + 1) % total_choices;
                                     dirty = true;
                                 }
                             }
-                        } else {
-                            switch (final_byte) {
-                                'D' => { // Left
-                                    if (screen.ask_cursor > 0) {
-                                        var pos = screen.ask_cursor - 1;
-                                        while (pos > 0 and (screen.ask_input.items[pos] & 0xc0) == 0x80) : (pos -= 1) {}
-                                        screen.ask_cursor = pos;
-                                        dirty = true;
-                                    }
-                                },
-                                'C' => { // Right
-                                    if (screen.ask_cursor < screen.ask_input.items.len) {
-                                        var pos = screen.ask_cursor + 1;
-                                        while (pos < screen.ask_input.items.len and (screen.ask_input.items[pos] & 0xc0) == 0x80) : (pos += 1) {}
-                                        screen.ask_cursor = pos;
-                                        dirty = true;
-                                    }
-                                },
-                                'H' => {
-                                    screen.ask_cursor = 0;
-                                    dirty = true;
-                                },
-                                'F' => {
-                                    screen.ask_cursor = screen.ask_input.items.len;
-                                    dirty = true;
-                                },
-                                '~' => if (std.mem.eql(u8, params, "3") and screen.ask_cursor < screen.ask_input.items.len) {
-                                    var end_pos = screen.ask_cursor + 1;
-                                    while (end_pos < screen.ask_input.items.len and (screen.ask_input.items[end_pos] & 0xc0) == 0x80) : (end_pos += 1) {}
-                                    const rem = screen.ask_input.items.len - end_pos;
-                                    if (rem > 0) std.mem.copyForwards(u8, screen.ask_input.items[screen.ask_cursor .. screen.ask_cursor + rem], screen.ask_input.items[end_pos..]);
-                                    screen.ask_input.items.len -= (end_pos - screen.ask_cursor);
-                                    dirty = true;
-                                },
-                                else => {},
-                            }
                         }
+                        break :modal_loop;
                     }
-                    continue;
-                } else if (next.? == 'O') {
-                    const ss3 = try queue.readByteTimeout(input_fd, submit.cancel, 25) orelse continue;
-                    screen.mutex.lockUncancelable(io);
-                    defer screen.mutex.unlock(io);
-                    if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null) {
-                        if (ss3 == 'A') {
+                    break :modal_loop;
+                }
+                screen.mutex.lockUncancelable(io);
+                defer screen.mutex.unlock(io);
+                if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null and !in_paste) {
+                    switch (modal_key) {
+                        'y', 'Y' => if (screen.authorization_visible) {
+                            screen.authorization_decision = .approved;
+                        },
+                        's', 'S' => if (screen.authorization_visible) {
+                            screen.authorization_decision = .approved_session;
+                        },
+                        'a', 'A' => if (screen.authorization_visible) {
+                            screen.authorization_decision = .approved_always;
+                        },
+                        'n', 'N' => screen.authorization_decision = .denied,
+                        'k' => {
                             screen.auth_selected = if (screen.auth_selected == 0) 3 else screen.auth_selected - 1;
                             dirty = true;
-                        } else if (ss3 == 'B') {
+                        },
+                        'j' => {
                             screen.auth_selected = (screen.auth_selected + 1) % 4;
                             dirty = true;
-                        }
-                    } else if (modal_state == .ask and screen.ask_waiting and !screen.ask_done and !screen.ask_typing_other) {
-                        const total_choices = screen.ask_options.items.len + @intFromBool(screen.ask_allow_other and screen.ask_options.items.len > 0);
-                        if (total_choices > 0) {
-                            if (ss3 == 'A') {
-                                screen.ask_selected = if (screen.ask_selected == 0) total_choices - 1 else screen.ask_selected - 1;
-                                dirty = true;
-                            } else if (ss3 == 'B') {
-                                screen.ask_selected = (screen.ask_selected + 1) % total_choices;
-                                dirty = true;
+                        },
+                        '\r', '\n' => {
+                            if (!screen.authorization_visible) {
+                                screen.authorization_decision = .denied;
+                            } else {
+                                screen.authorization_decision = approvalOption(screen.auth_selected);
                             }
-                        }
+                        },
+                        else => {},
                     }
-                    continue;
-                }
-                continue;
-            }
-            screen.mutex.lockUncancelable(io);
-            defer screen.mutex.unlock(io);
-            if (modal_state == .approval and screen.authorization_waiting and screen.authorization_decision == null and !in_paste) {
-                switch (b) {
-                    'y', 'Y' => if (screen.authorization_visible) {
-                        screen.authorization_decision = .approved;
-                    },
-                    's', 'S' => if (screen.authorization_visible) {
-                        screen.authorization_decision = .approved_session;
-                    },
-                    'a', 'A' => if (screen.authorization_visible) {
-                        screen.authorization_decision = .approved_always;
-                    },
-                    'n', 'N' => screen.authorization_decision = .denied,
-                    'k' => {
-                        screen.auth_selected = if (screen.auth_selected == 0) 3 else screen.auth_selected - 1;
+                    if (screen.authorization_decision != null) {
                         dirty = true;
-                    },
-                    'j' => {
-                        screen.auth_selected = (screen.auth_selected + 1) % 4;
-                        dirty = true;
-                    },
-                    '\r', '\n' => {
-                        if (!screen.authorization_visible) {
-                            screen.authorization_decision = .denied;
-                        } else {
-                            screen.authorization_decision = approvalOption(screen.auth_selected);
-                        }
-                    },
-                    else => {},
+                        screen.authorization_condition.signal(io);
+                    }
+                    break :modal_loop;
                 }
-                if (screen.authorization_decision != null) {
-                    dirty = true;
-                    screen.authorization_condition.signal(io);
-                }
-                continue;
-            }
-            if (modal_state == .ask and screen.ask_waiting and !screen.ask_done) {
-                if (!screen.ask_typing_other) {
-                    if (!in_paste) {
-                        const total_choices = screen.ask_options.items.len + @intFromBool(screen.ask_allow_other and screen.ask_options.items.len > 0);
-                        if (b >= '1' and b <= '9') {
-                            const idx = b - '1';
-                            if (idx < screen.ask_options.items.len) {
-                                screen.ask_answer = screen.allocator.dupe(u8, screen.ask_options.items[idx]) catch null;
-                                screen.ask_done = true;
-                                dirty = true;
-                                screen.ask_condition.signal(io);
-                            }
-                        } else if ((b == '0' or b == 'o' or b == 'O') and screen.ask_allow_other) {
-                            screen.ask_typing_other = true;
-                            screen.ask_cursor = screen.ask_input.items.len;
-                            dirty = true;
-                        } else if (b == 'k' and total_choices > 0) {
-                            screen.ask_selected = if (screen.ask_selected == 0) total_choices - 1 else screen.ask_selected - 1;
-                            dirty = true;
-                        } else if (b == 'j' and total_choices > 0) {
-                            screen.ask_selected = (screen.ask_selected + 1) % total_choices;
-                            dirty = true;
-                        } else if (b == '\r' or b == '\n') {
-                            if (screen.ask_selected < screen.ask_options.items.len) {
-                                screen.ask_answer = screen.allocator.dupe(u8, screen.ask_options.items[screen.ask_selected]) catch null;
-                                screen.ask_done = true;
-                                dirty = true;
-                                screen.ask_condition.signal(io);
-                            } else if (screen.ask_allow_other) {
+                if (modal_state == .ask and screen.ask_waiting and !screen.ask_done) {
+                    if (!screen.ask_typing_other) {
+                        if (!in_paste) {
+                            const total_choices = screen.ask_options.items.len + @intFromBool(screen.ask_allow_other and screen.ask_options.items.len > 0);
+                            if (modal_key >= '1' and modal_key <= '9') {
+                                const idx = modal_key - '1';
+                                if (idx < screen.ask_options.items.len) {
+                                    screen.ask_answer = screen.allocator.dupe(u8, screen.ask_options.items[idx]) catch null;
+                                    screen.ask_done = true;
+                                    dirty = true;
+                                    screen.ask_condition.signal(io);
+                                }
+                            } else if ((modal_key == '0' or modal_key == 'o' or modal_key == 'O') and screen.ask_allow_other) {
                                 screen.ask_typing_other = true;
                                 screen.ask_cursor = screen.ask_input.items.len;
                                 dirty = true;
+                            } else if (modal_key == 'k' and total_choices > 0) {
+                                screen.ask_selected = if (screen.ask_selected == 0) total_choices - 1 else screen.ask_selected - 1;
+                                dirty = true;
+                            } else if (modal_key == 'j' and total_choices > 0) {
+                                screen.ask_selected = (screen.ask_selected + 1) % total_choices;
+                                dirty = true;
+                            } else if (modal_key == '\r' or modal_key == '\n') {
+                                if (screen.ask_selected < screen.ask_options.items.len) {
+                                    screen.ask_answer = screen.allocator.dupe(u8, screen.ask_options.items[screen.ask_selected]) catch null;
+                                    screen.ask_done = true;
+                                    dirty = true;
+                                    screen.ask_condition.signal(io);
+                                } else if (screen.ask_allow_other) {
+                                    screen.ask_typing_other = true;
+                                    screen.ask_cursor = screen.ask_input.items.len;
+                                    dirty = true;
+                                }
                             }
                         }
-                    }
-                } else {
-                    if ((b == '\r' or b == '\n') and !in_paste) {
-                        const trimmed_ans = std.mem.trim(u8, screen.ask_input.items, " \t\r\n");
-                        if (trimmed_ans.len > 0) {
-                            screen.ask_answer = screen.allocator.dupe(u8, trimmed_ans) catch null;
-                            screen.ask_done = true;
+                    } else {
+                        if ((modal_key == '\r' or modal_key == '\n') and !in_paste) {
+                            const trimmed_ans = std.mem.trim(u8, screen.ask_input.items, " \t\r\n");
+                            if (trimmed_ans.len > 0) {
+                                screen.ask_answer = screen.allocator.dupe(u8, trimmed_ans) catch null;
+                                screen.ask_done = true;
+                                dirty = true;
+                                screen.ask_condition.signal(io);
+                            }
+                        } else if ((modal_key == '\r' or modal_key == '\n') and in_paste) {
+                            if (screen.ask_input.items.len < 1024) {
+                                screen.ask_input.insert(screen.allocator, screen.ask_cursor, ' ') catch {};
+                                screen.ask_cursor += 1;
+                                dirty = true;
+                            }
+                        } else if ((modal_key == 0x7f or modal_key == 0x08) and !in_paste) {
+                            if (screen.ask_cursor > 0) {
+                                var start_pos = screen.ask_cursor - 1;
+                                while (start_pos > 0 and (screen.ask_input.items[start_pos] & 0xc0) == 0x80) : (start_pos -= 1) {}
+                                const rem = screen.ask_input.items.len - screen.ask_cursor;
+                                if (rem > 0) std.mem.copyForwards(u8, screen.ask_input.items[start_pos .. start_pos + rem], screen.ask_input.items[screen.ask_cursor..]);
+                                screen.ask_input.items.len -= (screen.ask_cursor - start_pos);
+                                screen.ask_cursor = start_pos;
+                                dirty = true;
+                            }
+                        } else if (modal_key == 0x01 and !in_paste) { // Ctrl-A
+                            screen.ask_cursor = 0;
                             dirty = true;
-                            screen.ask_condition.signal(io);
-                        }
-                    } else if ((b == '\r' or b == '\n') and in_paste) {
-                        if (screen.ask_input.items.len < 1024) {
-                            screen.ask_input.insert(screen.allocator, screen.ask_cursor, ' ') catch {};
+                        } else if (modal_key == 0x05 and !in_paste) { // Ctrl-E
+                            screen.ask_cursor = screen.ask_input.items.len;
+                            dirty = true;
+                        } else if (modal_key == 0x15 and !in_paste) { // Ctrl-U
+                            screen.ask_input.clearRetainingCapacity();
+                            screen.ask_cursor = 0;
+                            dirty = true;
+                        } else if (modal_key == 0x17 and !in_paste) { // Ctrl-W delete prev word
+                            var pos = screen.ask_cursor;
+                            while (pos > 0 and screen.ask_input.items[pos - 1] == ' ') : (pos -= 1) {}
+                            while (pos > 0 and screen.ask_input.items[pos - 1] != ' ') : (pos -= 1) {}
+                            if (pos < screen.ask_cursor) {
+                                const rem = screen.ask_input.items.len - screen.ask_cursor;
+                                if (rem > 0) std.mem.copyForwards(u8, screen.ask_input.items[pos .. pos + rem], screen.ask_input.items[screen.ask_cursor..]);
+                                screen.ask_input.items.len -= (screen.ask_cursor - pos);
+                                screen.ask_cursor = pos;
+                                dirty = true;
+                            }
+                        } else if (modal_key >= 0x20 and screen.ask_input.items.len < 1024) {
+                            screen.ask_input.insert(screen.allocator, screen.ask_cursor, modal_key) catch {};
                             screen.ask_cursor += 1;
                             dirty = true;
                         }
-                    } else if ((b == 0x7f or b == 0x08) and !in_paste) {
-                        if (screen.ask_cursor > 0) {
-                            var start_pos = screen.ask_cursor - 1;
-                            while (start_pos > 0 and (screen.ask_input.items[start_pos] & 0xc0) == 0x80) : (start_pos -= 1) {}
-                            const rem = screen.ask_input.items.len - screen.ask_cursor;
-                            if (rem > 0) std.mem.copyForwards(u8, screen.ask_input.items[start_pos .. start_pos + rem], screen.ask_input.items[screen.ask_cursor..]);
-                            screen.ask_input.items.len -= (screen.ask_cursor - start_pos);
-                            screen.ask_cursor = start_pos;
-                            dirty = true;
-                        }
-                    } else if (b == 0x01 and !in_paste) { // Ctrl-A
-                        screen.ask_cursor = 0;
-                        dirty = true;
-                    } else if (b == 0x05 and !in_paste) { // Ctrl-E
-                        screen.ask_cursor = screen.ask_input.items.len;
-                        dirty = true;
-                    } else if (b == 0x15 and !in_paste) { // Ctrl-U
-                        screen.ask_input.clearRetainingCapacity();
-                        screen.ask_cursor = 0;
-                        dirty = true;
-                    } else if (b == 0x17 and !in_paste) { // Ctrl-W delete prev word
-                        var pos = screen.ask_cursor;
-                        while (pos > 0 and screen.ask_input.items[pos - 1] == ' ') : (pos -= 1) {}
-                        while (pos > 0 and screen.ask_input.items[pos - 1] != ' ') : (pos -= 1) {}
-                        if (pos < screen.ask_cursor) {
-                            const rem = screen.ask_input.items.len - screen.ask_cursor;
-                            if (rem > 0) std.mem.copyForwards(u8, screen.ask_input.items[pos .. pos + rem], screen.ask_input.items[screen.ask_cursor..]);
-                            screen.ask_input.items.len -= (screen.ask_cursor - pos);
-                            screen.ask_cursor = pos;
-                            dirty = true;
-                        }
-                    } else if (b >= 0x20 and screen.ask_input.items.len < 1024) {
-                        screen.ask_input.insert(screen.allocator, screen.ask_cursor, b) catch {};
-                        screen.ask_cursor += 1;
-                        dirty = true;
                     }
                 }
+                break :modal_loop;
             }
             continue;
         }
         if (b != 0x1b) if (submit.conversation_view) |view| view.clearMouseGesture();
         if (submit.conversation_view) |view| view.clearCopiedNotice();
 
-        switch (b) {
+        key_dispatch: switch (b) {
             0x03 => {
                 if (editor.selectedText()) |sel| {
                     const owned = try submit.allocator.dupe(u8, sel);
@@ -3952,6 +4048,55 @@ fn runTurnWithLiveEditor(
                             }
                         };
                         if (submit.conversation_view) |view| view.clearMouseGesture();
+                        if (!in_paste) if (final_byte) |fin| if (mouse.EnhancedKey.parse(fin, params)) |ek| {
+                            switch (ek) {
+                                .byte => |mapped| continue :key_dispatch mapped,
+                                .alt_byte => |ch| switch (ch) {
+                                    'b' => {
+                                        editor.moveWordLeft();
+                                        dirty = true;
+                                    },
+                                    'f' => {
+                                        editor.moveWordRight();
+                                        dirty = true;
+                                    },
+                                    'v', 'V' => {
+                                        if (submit.paste_image != null) {
+                                            pasted_images.paste(io, submit, &editor) catch |err| {
+                                                if (submit.write_notice) |write| {
+                                                    const message = try submit.allocator.print("zpi: paste image failed: {s}\n", .{@errorName(err)});
+                                                    defer submit.allocator.free(message);
+                                                    try write(submit.context, message);
+                                                }
+                                            };
+                                            dirty = true;
+                                        }
+                                    },
+                                    else => {},
+                                },
+                                .escape => {
+                                    if (done.isCanceled()) break;
+                                    if (editor.selectedRange() != null) {
+                                        editor.clearSelection();
+                                        dirty = true;
+                                        continue;
+                                    }
+                                    if (th.mode != .none and dirty and !in_paste) try editor.refreshAutocomplete(&popup, io, completionContext(submit));
+                                    if (popup.isOpen()) {
+                                        popup.dismiss();
+                                        dirty = true;
+                                    } else if (submit.trigger_cancel) |trigger| {
+                                        trigger(submit.context);
+                                    }
+                                },
+                                .newline => {
+                                    try editor.insertSlice("\n");
+                                    dirty = true;
+                                },
+                                .shift_tab, .ignore => {},
+                            }
+                            continue;
+                        };
                         if (final_byte) |fin| switch (fin) {
                             'A' => {
                                 if (std.mem.eql(u8, params, "1;3")) {
@@ -3991,19 +4136,8 @@ fn runTurnWithLiveEditor(
                                 editor.moveEnd();
                                 dirty = true;
                             },
-                            'u' => {
-                                if (std.mem.eql(u8, params, "13;2") or std.mem.startsWith(u8, params, "13;2:") or
-                                    std.mem.eql(u8, params, "13;3") or std.mem.startsWith(u8, params, "13;3:"))
-                                {
-                                    try editor.insertSlice("\n");
-                                    dirty = true;
-                                }
-                            },
                             '~' => {
-                                if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) {
-                                    try editor.insertSlice("\n");
-                                    dirty = true;
-                                } else if (std.mem.eql(u8, params, "200")) {
+                                if (std.mem.eql(u8, params, "200")) {
                                     in_paste = true;
                                     editor.paste_start = editor.cursor;
                                     popup.clear();
