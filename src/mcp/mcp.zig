@@ -68,6 +68,7 @@ pub const Config = struct {
     environ: ?*const std.process.Environ.Map = null,
     allow_loopback: bool = false,
     timeout_ms: u32 = 60_000,
+    cancel: ?model.Cancel = null,
     sandbox: sandbox_mod.Config = .{},
 };
 
@@ -291,11 +292,12 @@ const SseState = struct {
         parser.finish() catch {};
     }
 
-    fn waitForEndpoint(self: *SseState, timeout_ms: u32) ![]const u8 {
+    fn waitForEndpoint(self: *SseState, timeout_ms: u32, cancel: ?model.Cancel) ![]const u8 {
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromMilliseconds(timeout_ms));
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (self.endpoint_url == null and !self.closed and !self.failed) {
+            if (cancel) |c| if (c.isCanceled()) return error.Canceled;
             const now = std.Io.Clock.awake.now(self.io);
             const rem_ns = deadline.nanoseconds - now.nanoseconds;
             if (rem_ns <= 0) return error.McpTimeout;
@@ -391,6 +393,7 @@ pub const Client = struct {
             .transport = .stdio,
             .child = child,
             .timeout_ms = config.timeout_ms,
+            .cancel = config.cancel,
         };
     }
 
@@ -412,6 +415,7 @@ pub const Client = struct {
             .child = emptyChild(),
             .http_state = state,
             .timeout_ms = config.timeout_ms,
+            .cancel = config.cancel,
         };
     }
 
@@ -448,7 +452,7 @@ pub const Client = struct {
         };
         errdefer state.deinit();
         state.thread = try std.Thread.spawn(.{}, SseState.readerThread, .{state});
-        _ = try state.waitForEndpoint(config.timeout_ms);
+        _ = try state.waitForEndpoint(config.timeout_ms, config.cancel);
         return .{
             .allocator = a,
             .io = io,
@@ -456,6 +460,7 @@ pub const Client = struct {
             .child = emptyChild(),
             .sse_state = state,
             .timeout_ms = config.timeout_ms,
+            .cancel = config.cancel,
         };
     }
 

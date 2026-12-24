@@ -301,6 +301,7 @@ pub const Harness = struct {
     plugin_hook_mutex: std.Io.Mutex = .init,
     enabled_tools: []agent.Tool,
     base_enabled_tools: []agent.Tool = &.{},
+    tool_selection: tool_selection.Selection = .{},
     all_enabled_tools: []agent.Tool = &.{},
     plan_tools_slice: []agent.Tool = &.{},
     base_plan_tools_slice: []agent.Tool = &.{},
@@ -1099,13 +1100,15 @@ pub const Harness = struct {
         for (registered_tools, candidates) |tool, *candidate| {
             candidate.* = .{ .name = tool.definition.name, .builtin = tool.builtin };
         }
-        const selected = try tool_selection.select(a, candidates, .{
-            .tools = options.tools,
-            .exclude = options.exclude_tools,
+        const saved_selection: tool_selection.Selection = .{
+            .tools = if (options.tools) |t| try a.dupe(u8, t) else null,
+            .exclude = if (options.exclude_tools) |e| try a.dupe(u8, e) else null,
             .default_tools = self.settings.default_tools,
             .no_tools = options.no_tools,
             .no_builtin_tools = options.no_builtin_tools,
-        });
+        };
+        self.tool_selection = saved_selection;
+        const selected = try tool_selection.select(a, candidates, saved_selection);
         self.enabled_tools = try a.alloc(agent.Tool, selected.len);
         for (selected, self.enabled_tools) |index, *tool| tool.* = registered_tools[index];
         self.base_enabled_tools = self.enabled_tools;
@@ -3197,6 +3200,11 @@ pub const Harness = struct {
     };
 
     pub fn clearSessionMcpServers(self: *Harness) void {
+        if (self.session_mcp_started > 0) {
+            // Stop and join any background subagents that may have shallow-copied
+            // tool pointers into `session_mcp_arena` before destroying clients.
+            self.subagent_manager.stopAll(self.gpa, self.io);
+        }
         for (self.session_mcp_clients[0..self.session_mcp_started]) |*client| client.deinit();
         self.session_mcp_clients = &.{};
         self.session_mcp_started = 0;
@@ -3213,7 +3221,8 @@ pub const Harness = struct {
 
     /// Best-effort attach session-scoped MCP servers (e.g., from ACP `session/new`
     /// or `session/load`). Failing individual servers are audited and skipped so a
-    /// non-working client entry does not block the session.
+    /// non-working client entry does not block the session; cancellation propagates
+    /// immediately as `error.Canceled`.
     pub fn setSessionMcpServers(self: *Harness, specs: []const SessionMcpSpec) !void {
         self.clearSessionMcpServers();
         if (specs.len == 0) return;
@@ -3226,13 +3235,19 @@ pub const Harness = struct {
         var started: usize = 0;
         errdefer for (clients[0..started]) |*client| client.deinit();
 
+        const base_len = self.base_enabled_tools.len;
         var combined_tools: []const agent.Tool = self.base_enabled_tools;
         var prompts_list: std.ArrayList(zpi.mcp_tools.DiscoveredPrompt) = .empty;
         try prompts_list.appendSlice(a, self.base_discovered_mcp_prompts);
 
         for (specs) |spec| {
+            if (self.session_mcp_cancel) |c| if (c.isCanceled()) return error.Canceled;
             if (spec.name.len == 0) continue;
-            const server_auth = self.authorizeTarget(.mcp_start, .mcp, .server, spec.name, null) catch continue;
+            const server_auth = self.authorizeTarget(.mcp_start, .mcp, .server, spec.name, null) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                continue;
+            };
+            if (self.session_mcp_cancel) |c| if (c.isCanceled()) return error.Canceled;
             if (!server_auth.result.allowed()) continue;
 
             var client: zpi.mcp.Client = undefined;
@@ -3242,10 +3257,12 @@ pub const Harness = struct {
                         self.auditOutcome(.failed, server_auth) catch {};
                         continue;
                     }
-                    const process_auth = self.authorizeTarget(.process_exec, .mcp, .command, spec.argv[0], server_auth.event_id) catch {
+                    const process_auth = self.authorizeTarget(.process_exec, .mcp, .command, spec.argv[0], server_auth.event_id) catch |err| {
                         self.auditOutcome(.failed, server_auth) catch {};
+                        if (err == error.Canceled) return error.Canceled;
                         continue;
                     };
+                    if (self.session_mcp_cancel) |c| if (c.isCanceled()) return error.Canceled;
                     if (!process_auth.result.allowed()) continue;
                     const command = try a.alloc([]const u8, spec.argv.len);
                     for (spec.argv, command) |arg, *dst| dst.* = try a.dupe(u8, arg);
@@ -3262,9 +3279,11 @@ pub const Harness = struct {
                         .cwd = self.cwd,
                         .extra_env = env_entries,
                         .sandbox = self.sandbox,
-                    }) catch {
+                        .cancel = self.session_mcp_cancel,
+                    }) catch |err| {
                         self.auditOutcome(.failed, process_auth) catch {};
                         self.auditOutcome(.failed, server_auth) catch {};
+                        if (err == error.Canceled) return error.Canceled;
                         continue;
                     };
                     self.auditOutcome(.allowed, process_auth) catch {};
@@ -3274,10 +3293,12 @@ pub const Harness = struct {
                         self.auditOutcome(.failed, server_auth) catch {};
                         continue;
                     }
-                    const net_auth = self.authorizeTarget(.network_connect, .mcp, .url, spec.url, server_auth.event_id) catch {
+                    const net_auth = self.authorizeTarget(.network_connect, .mcp, .url, spec.url, server_auth.event_id) catch |err| {
                         self.auditOutcome(.failed, server_auth) catch {};
+                        if (err == error.Canceled) return error.Canceled;
                         continue;
                     };
+                    if (self.session_mcp_cancel) |c| if (c.isCanceled()) return error.Canceled;
                     if (!net_auth.result.allowed()) continue;
                     const url_copy = try a.dupe(u8, spec.url);
                     const hdrs = try a.alloc(std.http.Header, spec.headers.len);
@@ -3290,9 +3311,11 @@ pub const Harness = struct {
                         .headers = hdrs,
                         .environ = self.environ,
                         .allow_loopback = self.allow_loopback_web_fetch,
-                    }) catch {
+                        .cancel = self.session_mcp_cancel,
+                    }) catch |err| {
                         self.auditOutcome(.failed, net_auth) catch {};
                         self.auditOutcome(.failed, server_auth) catch {};
+                        if (err == error.Canceled) return error.Canceled;
                         continue;
                     };
                     self.auditOutcome(.allowed, net_auth) catch {};
@@ -3302,29 +3325,36 @@ pub const Harness = struct {
             client.cancel = self.session_mcp_cancel;
             clients[started] = client;
             const slot = &clients[started];
-            slot.initialize() catch {
+            slot.initialize() catch |err| {
                 slot.deinit();
                 self.auditOutcome(.failed, server_auth) catch {};
+                if (err == error.Canceled) return error.Canceled;
                 continue;
             };
             started += 1;
             self.auditOutcome(.allowed, server_auth) catch {};
 
             const server_name = try a.dupe(u8, spec.name);
-            if (slot.supportsTools()) {
-                if (slot.listToolsAll(a)) |paged| {
-                    defer paged.deinit();
-                    combined_tools = zpi.mcp_tools.combinePages(a, slot, server_name, combined_tools, paged.pages) catch combined_tools;
-                } else |_| {}
-            }
-            if (slot.supportsResources()) {
-                combined_tools = zpi.mcp_tools.combineResources(a, slot, server_name, combined_tools) catch combined_tools;
+            if (!self.tool_selection.no_tools or self.tool_selection.tools != null) {
+                if (slot.supportsTools()) {
+                    if (slot.listToolsAll(a)) |paged| {
+                        defer paged.deinit();
+                        combined_tools = zpi.mcp_tools.combinePages(a, slot, server_name, combined_tools, paged.pages) catch combined_tools;
+                    } else |err| {
+                        if (err == error.Canceled) return error.Canceled;
+                    }
+                }
+                if (slot.supportsResources()) {
+                    combined_tools = zpi.mcp_tools.combineResources(a, slot, server_name, combined_tools) catch combined_tools;
+                }
             }
             if (slot.supportsPrompts()) {
                 if (slot.listPromptsAll(a)) |prompt_pages| {
                     defer prompt_pages.deinit();
                     zpi.mcp_tools.collectPrompts(a, slot, server_name, prompt_pages.pages, &prompts_list) catch {};
-                } else |_| {}
+                } else |err| {
+                    if (err == error.Canceled) return error.Canceled;
+                }
             }
         }
 
@@ -3333,8 +3363,18 @@ pub const Harness = struct {
             return;
         }
 
-        const all_tools_mut = try a.alloc(agent.Tool, combined_tools.len);
-        @memcpy(all_tools_mut, combined_tools);
+        // Apply the harness's original tool selection (--no-tools, --tools, --exclude-tools)
+        // to newly discovered session MCP tools so dynamic attachment cannot bypass filters.
+        const new_mcp_tools = combined_tools[base_len..];
+        const new_candidates = try a.alloc(tool_selection.Candidate, new_mcp_tools.len);
+        for (new_mcp_tools, new_candidates) |tool, *cand| {
+            cand.* = .{ .name = tool.definition.name, .builtin = tool.builtin };
+        }
+        const selected_new = try tool_selection.select(a, new_candidates, self.tool_selection);
+        const all_tools_mut = try a.alloc(agent.Tool, base_len + selected_new.len);
+        @memcpy(all_tools_mut[0..base_len], self.base_enabled_tools);
+        for (selected_new, 0..) |idx, i| all_tools_mut[base_len + i] = new_mcp_tools[idx];
+
         var plan_list: std.ArrayList(agent.Tool) = .empty;
         for (all_tools_mut) |t| {
             if (isPlanModeSafeTool(t)) try plan_list.append(a, t);

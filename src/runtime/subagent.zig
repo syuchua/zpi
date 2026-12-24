@@ -280,17 +280,32 @@ pub const AsyncManager = struct {
         a.free(list);
     }
 
-    pub fn deinit(self: *AsyncManager, gpa: std.mem.Allocator, io: std.Io) void {
+    /// Cancel and join all background subagent jobs, clearing queued notifications
+    /// AFTER workers have exited while keeping the manager reusable.
+    pub fn stopAll(self: *AsyncManager, gpa: std.mem.Allocator, io: std.Io) void {
         self.mutex.lockUncancelable(io);
-        for (self.jobs.items) |job| job.cancel.trigger();
+        var drained_jobs: std.ArrayList(*BgJob) = .empty;
+        std.mem.swap(std.ArrayList(*BgJob), &drained_jobs, &self.jobs);
+        for (drained_jobs.items) |job| job.cancel.trigger();
         self.mutex.unlock(io);
-        for (self.jobs.items) |job| job.deinit();
-        self.jobs.deinit(gpa);
-        for (self.notifications.items) |n| {
+
+        for (drained_jobs.items) |job| job.deinit();
+        drained_jobs.deinit(gpa);
+
+        self.mutex.lockUncancelable(io);
+        var drained_notes: std.ArrayList(BgNotification) = .empty;
+        std.mem.swap(std.ArrayList(BgNotification), &drained_notes, &self.notifications);
+        self.mutex.unlock(io);
+
+        for (drained_notes.items) |n| {
             gpa.free(n.name);
             gpa.free(n.text);
         }
-        self.notifications.deinit(gpa);
+        drained_notes.deinit(gpa);
+    }
+
+    pub fn deinit(self: *AsyncManager, gpa: std.mem.Allocator, io: std.Io) void {
+        self.stopAll(gpa, io);
     }
 
     pub fn runningCount(self: *const AsyncManager) usize {

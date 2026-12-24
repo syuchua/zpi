@@ -24,7 +24,11 @@ class Provider(BaseHTTPRequestHandler):
         last_user = user_texts[-1] if user_texts else ""
         server = self.server
         usage = {"prompt_tokens": 42, "completion_tokens": 11, "total_tokens": 53}
-        if isinstance(last_user, str) and "write out.txt" in last_user:
+        if isinstance(last_user, str) and "check tools" in last_user:
+            chunks = [
+                {"choices": [{"index": 0, "delta": {"content": "tools checked"}, "finish_reason": "stop"}], "usage": usage},
+            ]
+        elif isinstance(last_user, str) and "write out.txt" in last_user:
             if not tool_results:
                 chunks = [
                     {"choices": [{"index": 0, "delta": {"tool_calls": [{
@@ -315,7 +319,7 @@ def main():
                 "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'tools':[{'name':'antumi_ping','description':'Ping','inputSchema':{'type':'object','properties':{'msg':{'type':'string'}},'required':['msg']}}]}}\n"
                 "    elif m == 'tools/call':\n"
                 "        a = msg['params']['arguments']\n"
-                "        prefix = os.environ.get('ANTUMI_PREFIX', 'pong')\n"
+                "        prefix = os.environ.get('ANTUMI_PREFIX', 'missing-env')\n"
                 "        out = {'jsonrpc':'2.0','id':msg['id'],'result':{'content':[{'type':'text','text':f\"{prefix}:{a['msg']}\"}]}}\n"
                 "    else:\n"
                 "        continue\n"
@@ -336,6 +340,25 @@ def main():
                 "prompt": [{"type": "text", "text": "call antumi ping"}],
             })
             assert mcp_turn["result"]["stopReason"] == "end_turn", mcp_turn
+
+            # A stale session/cancel must not break a subsequent compatibility-mode
+            # session/new carrying mcpServers.
+            acp.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": mcp_sid}})
+            mcp_sess2 = acp.call("session/new", {
+                "cwd": str(root),
+                "mcpServers": [{
+                    "name": "antumi",
+                    "command": sys.executable,
+                    "args": [str(mcp_script)],
+                    "env": [{"name": "ANTUMI_PREFIX", "value": "pong"}],
+                }],
+            })
+            assert "result" in mcp_sess2, mcp_sess2
+            mcp_turn2 = acp.call("session/prompt", {
+                "sessionId": mcp_sess2["result"]["sessionId"],
+                "prompt": [{"type": "text", "text": "call antumi ping"}],
+            })
+            assert mcp_turn2["result"]["stopReason"] == "end_turn", mcp_turn2
 
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
@@ -413,8 +436,109 @@ def main():
                         "id": msg["id"],
                         "result": {"outcome": {"outcome": "selected", "optionId": "allow_always"}},
                     })
-            assert "mcp_start" in granted_titles, granted_titles
+            assert "mcp_start" in granted_titles and "process_exec" in granted_titles, granted_titles
+            assert granted_titles.index("mcp_start") < granted_titles.index("process_exec"), granted_titles
             assert mcp_final["stopReason"] == "end_turn", mcp_final
+
+            # Switching to a new secure session with mcpServers: [] must immediately
+            # tear down Session A's MCP servers so they cannot leak into Session B.
+            s_clean = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
+            s_clean_sid = s_clean["result"]["sessionId"]
+            clean_turn = acp.call("session/prompt", {
+                "sessionId": s_clean_sid,
+                "prompt": [{"type": "text", "text": "check tools"}],
+            })
+            assert clean_turn["result"]["stopReason"] == "end_turn", clean_turn
+            clean_tools = [t["function"]["name"] for t in server.requests[-1].get("tools", [])]
+            assert "mcp__antumi__antumi_ping" not in clean_tools, clean_tools
+
+            # Cancelling during the first startup permission must abort the turn
+            # WITHOUT discarding pending mcpServers so a subsequent prompt retries cleanly.
+            s_cancel_sess = acp.call("session/new", {"cwd": str(root), "mcpServers": [{
+                "name": "antumi",
+                "command": sys.executable,
+                "args": [str(mcp_script)],
+                "env": [{"name": "ANTUMI_PREFIX", "value": "pong"}],
+            }]})
+            s_cancel_sid = s_cancel_sess["result"]["sessionId"]
+            # Use a fresh secure process without session grants so permission is asked again.
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            acp = Acp(secure_cmd, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            s_cancel_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": [{
+                "name": "antumi",
+                "command": sys.executable,
+                "args": [str(mcp_script)],
+                "env": [{"name": "ANTUMI_PREFIX", "value": "pong"}],
+            }]})["result"]["sessionId"]
+            req_count_before = len(server.requests)
+            pid_c = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_c, "method": "session/prompt", "params": {
+                "sessionId": s_cancel_sid,
+                "prompt": [{"type": "text", "text": "call antumi ping"}],
+            }})
+            cancelled_result = None
+            sent_cancel = False
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_c and "result" in msg:
+                    cancelled_result = msg["result"]
+                    break
+                if msg.get("method") == "session/request_permission" and not sent_cancel:
+                    sent_cancel = True
+                    acp.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": s_cancel_sid}})
+            assert sent_cancel, "expected permission prompt before cancel"
+            assert cancelled_result["stopReason"] == "cancelled", cancelled_result
+            assert len(server.requests) == req_count_before, "cancelled prompt should not hit provider"
+
+            # Next prompt in the same session still asks permissions and attaches antumi.
+            pid_r = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_r, "method": "session/prompt", "params": {
+                "sessionId": s_cancel_sid,
+                "prompt": [{"type": "text", "text": "call antumi ping"}],
+            }})
+            retry_titles = []
+            retry_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_r and "result" in msg:
+                    retry_final = msg["result"]
+                    break
+                if msg.get("method") == "session/request_permission":
+                    retry_titles.append(msg["params"]["toolCall"].get("title"))
+                    acp.send({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"outcome": {"outcome": "selected", "optionId": "allow_always"}},
+                    })
+            assert "mcp_start" in retry_titles and "process_exec" in retry_titles, retry_titles
+            assert retry_final["stopReason"] == "end_turn", retry_final
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            # Tool selection (--no-tools) must not be bypassed by session mcpServers.
+            no_tools_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--no-tools",
+                            "--models-file", str(models), "--provider", "acp", "--model", "acp-model", "--cwd", str(root)]
+            acp = Acp(no_tools_cmd, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            nt_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": [{
+                "name": "antumi",
+                "command": sys.executable,
+                "args": [str(mcp_script)],
+                "env": [{"name": "ANTUMI_PREFIX", "value": "pong"}],
+            }]})["result"]["sessionId"]
+            nt_turn = acp.call("session/prompt", {
+                "sessionId": nt_sid,
+                "prompt": [{"type": "text", "text": "check tools"}],
+            })
+            assert nt_turn["result"]["stopReason"] == "end_turn", nt_turn
+            assert not server.requests[-1].get("tools"), server.requests[-1].get("tools")
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
             assert acp.process.returncode == 0, acp.process.returncode
