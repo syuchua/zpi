@@ -21,6 +21,7 @@ def build_unit_suites() -> list[tuple[str, list[str]]]:
     return [
         ("unit/test-package-release.py", [py, "tests/unit/test-package-release.py"]),
         ("unit/test-install.py", [py, "tests/unit/test-install.py"]),
+        ("unit/test-bench-smoke.py", [py, "tests/unit/test-bench-smoke.py"]),
     ]
 
 
