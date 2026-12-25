@@ -102,7 +102,7 @@ pub const Theme = struct {
     pub const selection_row = ColorSpec{ .ansi16_fg = 36, .ansi256 = 81, .rgb = .{ .r = 132, .g = 224, .b = 250 }, .bg_ansi256 = 24, .bg_rgb = .{ .r = 24, .g = 48, .b = 68 }, .bold = true };
     pub const panel_title = ColorSpec{ .ansi16_fg = 36, .ansi256 = 81, .rgb = .{ .r = 103, .g = 212, .b = 242 }, .bold = true };
     pub const panel_key = ColorSpec{ .ansi16_fg = 90, .ansi256 = 246, .rgb = .{ .r = 156, .g = 163, .b = 175 } };
-    pub const panel_value = ColorSpec{ .ansi16_fg = 39, .ansi256 = 253, .rgb = .{ .r = 230, .g = 233, .b = 239 } };
+    pub const panel_value = ColorSpec{ .ansi16_fg = 37, .ansi256 = 253, .rgb = .{ .r = 230, .g = 233, .b = 239 } };
     pub const bold_only = ColorSpec{ .ansi16_fg = 39, .ansi256 = 255, .rgb = .{ .r = 255, .g = 255, .b = 255 }, .bold = true };
 
     pub fn init(mode: ColorMode) Theme {

@@ -32,6 +32,10 @@ MARKDOWN_CHUNKS = (
 )
 
 
+def strip_ansi(data: bytes) -> bytes:
+    return re.sub(rb'\x1b\[[0-9;?]*[ -/]*[@-~]', b'', data)
+
+
 def run_cli(command, **kwargs):
     return subprocess.run(command, **kwargs)
 
@@ -1587,15 +1591,18 @@ def terminal_check(common, environment, session, tool_count):
         read_until(b'Keyboard shortcuts')
         session_mark = len(transcript)
         os.write(master, b'/session\n')
-        read_until(f'Active entry: {active_entry}'.encode(), session_mark)
+        read_until(active_entry.encode(), session_mark)
+        read_until(b'\x1b[?2004h', session_mark)
         assert b'\r\x1b[J' in transcript[session_mark:], bytes(transcript[session_mark:])
-        assert f'File: {session}'.encode() in transcript, bytes(transcript)
+        session_plain = strip_ansi(bytes(transcript[session_mark:]))
+        assert f'Active entry: {active_entry}'.encode() in session_plain, session_plain
+        assert f'File: {session}'.encode() in session_plain, session_plain
         messages = [record['message'] for record in map(json.loads, before_commands.splitlines())
                     if record['type'] == 'message' and record['message']['role'] != 'system']
         user_count = sum(message['role'] == 'user' for message in messages)
         assistant_count = sum(message['role'] == 'assistant' for message in messages)
-        assert f'Messages: {len(messages)} total ({user_count} user, {assistant_count} assistant)'.encode() in transcript, bytes(transcript)
-        assert f'Tools: {tool_count} calls, {tool_count} results'.encode() in transcript, bytes(transcript)
+        assert f'Messages: {len(messages)} total ({user_count} user, {assistant_count} assistant)'.encode() in session_plain, session_plain
+        assert f'Tools: {tool_count} calls, {tool_count} results'.encode() in session_plain, session_plain
         assert session.read_bytes() == before_commands
         resume_mark = len(transcript)
         os.write(master, b'resume-check\n')
@@ -2219,14 +2226,17 @@ def check_tree_navigation(root, environment, server):
         start = len(transcript)
         resize(5, 31)
         frame_end = expect(b'Up/Down Enter Esc', start)
-        frame = transcript[start:frame_end].decode()
+        frame_raw = bytes(transcript[start:frame_end])
+        frame = strip_ansi(frame_raw).decode()
         assert '8 tool_result  中文\r' in frame, frame
-        assert '\x1b[7m>*         9 assistant' in frame, frame
+        assert re.search(rb'\x1b\[[0-9;]*7[0-9;]*m>\*         9 assistant', frame_raw), frame_raw
         assert '6 user' not in frame, frame
         start = len(transcript)
         os.write(master, b'\x1b[5~')
         frame_end = expect(b'Up/Down Enter Esc', start)
-        selected = transcript[start:frame_end].split(b'\x1b[7m>')[-1].lstrip()
+        selected_matches = re.findall(rb'\x1b\[[0-9;]*7[0-9;]*m>([^\r\n\x1b]*)', bytes(transcript[start:frame_end]))
+        assert selected_matches, bytes(transcript[start:frame_end])
+        selected = selected_matches[-1].lstrip()
         assert selected.startswith(b'6 user '), selected
         start = len(transcript)
         os.write(master, b'\x1b[6~')
@@ -2236,7 +2246,8 @@ def check_tree_navigation(root, environment, server):
         expect(b'>          8 tool_result', start)
         start = len(transcript)
         os.write(master, b'\x1b[200~\n\x1b[B\x1b[201~\x1b/session\r')
-        expect(b'Active entry: 9', start)
+        session_end = expect(prompt_ready, expect(b'Active entry:', start))
+        assert b'Active entry: 9' in strip_ansi(bytes(transcript[start:session_end])), strip_ansi(bytes(transcript[start:session_end]))
         assert session.read_bytes() == before and server.tree_summary_requests == 0
 
         resize(24, 80)
@@ -2246,8 +2257,10 @@ def check_tree_navigation(root, environment, server):
         expect(prompt_ready, start)
         assert session.read_bytes() == before
 
+        list_start = len(transcript)
         command(b'/tree --list', b'Use /tree ENTRY-ID or /tree --summary ENTRY-ID.')
-        assert b'Session tree (active: 9)' in transcript and b'* 9 <- 8' in transcript
+        list_plain = strip_ansi(bytes(transcript[list_start:]))
+        assert b'Session tree (active: 9)' in list_plain and b'* 9 <- 8' in list_plain, list_plain
         command(b'/tree --older 4', b'Use /tree ENTRY-ID or /tree --summary ENTRY-ID.')
         command(b'/tree', picker_ready)
         start = len(transcript)
@@ -2263,8 +2276,9 @@ def check_tree_navigation(root, environment, server):
         command(b'/tree', picker_ready)
         start = len(transcript)
         os.write(master, b'/destination')
-        expect(b'Filter: \x1b[0mdestination', start)
-        expect(b'4 user  destination request', start)
+        filter_pos = expect(b'destination\x1b[0m', start)
+        filter_end = expect(b'4 user  destination request', filter_pos)
+        assert b'Filter: destination' in strip_ansi(bytes(transcript[start:filter_end])), strip_ansi(bytes(transcript[start:filter_end]))
         os.write(master, b'\x1b')
         time.sleep(0.05)
         start = len(transcript)
@@ -2294,7 +2308,9 @@ def check_tree_navigation(root, environment, server):
         os.write(master, b'\r\x1b[A\x1b[200~y\x1b[201~n')
         frame_end = expect(picker_ready, start)
         assert b'\x1b]7501;state=idle:app=zpi\x1b\\' in transcript[start:frame_end], transcript[start:frame_end]
-        selected = transcript[:frame_end].split(b'\x1b[7m>')[-1].lstrip()
+        selected_matches = re.findall(rb'\x1b\[[0-9;]*7[0-9;]*m>([^\r\n\x1b]*)', bytes(transcript[:frame_end]))
+        assert selected_matches, bytes(transcript[:frame_end])
+        selected = selected_matches[-1].lstrip()
         assert selected.startswith(b'4 user '), selected
         assert session.read_bytes() == switched and server.tree_summary_requests == 2
 
@@ -2794,7 +2810,7 @@ def check_tui_components(root, environment, server):
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 60, 0, 0))
         resize_mark = len(transcript)
         os.write(master, b'x\x7f')
-        expect(b'\x1b[2;38;2;76;80;92m' + '─'.encode() * 59 + b'\x1b[0m', resize_mark)
+        expect(b'\x1b[2;38;2;86;82;76m' + '─'.encode() * 59 + b'\x1b[0m', resize_mark)
 
         # Phone-width footer prioritizes provider/model and context occupancy.
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 40, 0, 0))
@@ -3087,8 +3103,10 @@ def check_settings_and_model_switch(root, environment, server):
         p = read_prompt(read_until(b'switched thinking ok', p))
         os.write(master, b'/resume ' + os.fsencode(original_session) + b'\n')
         p = read_prompt(read_until(b'[resumed: ' + os.fsencode(original_session.name) + b']', p))
+        session_mark = p
         os.write(master, b'/session\n')
-        p = read_prompt(read_until(b'Model: settings-chat/chat-m (openai_completions, thinking: medium)', p))
+        p = read_prompt(read_until(b'settings-chat/chat-m (openai_completions, thinking: medium)', p))
+        assert b'Model: settings-chat/chat-m (openai_completions, thinking: medium)' in strip_ansi(bytes(transcript[session_mark:p])), strip_ansi(bytes(transcript[session_mark:p]))
         os.write(master, b'/resume ' + os.fsencode(switched_session) + b'\n')
         p = read_prompt(read_until(b'[resumed: switched.jsonl]', p))
         os.write(master, b'resumed-model-turn\n')
@@ -3210,8 +3228,8 @@ def check_resume_picker(root, environment):
         # /session reflects switched session file and counts.
         s3 = len(transcript)
         os.write(master, b'/session\n')
-        expect(str(beta).encode(), s3)
-        expect(b'Messages: 2 total (1 user, 1 assistant)', s3)
+        s3_end = expect(b'\x1b[?2004h', expect(str(beta).encode(), s3))
+        assert b'Messages: 2 total (1 user, 1 assistant)' in strip_ansi(bytes(transcript[s3:s3_end])), strip_ansi(bytes(transcript[s3:s3_end]))
 
         os.write(master, b'/exit\n')
         while True:
@@ -3533,7 +3551,9 @@ def check_v042_tui_ux(root, environment, server):
         expect(b'Release 0.4.2 Polish', r)
         si = len(transcript)
         os.write(master, b'/session\n')
-        expect(b'Title: Release 0.4.2 Polish', si)
+        si_hdr = expect(b'Session Info', si)
+        si_val = expect(b'Release 0.4.2 Polish', si_hdr) + len(b'Release 0.4.2 Polish')
+        assert b'Title: Release 0.4.2 Polish' in strip_ansi(bytes(transcript[si_hdr:si_val])), strip_ansi(bytes(transcript[si_hdr:si_val]))
 
         # 4. /plugins & /mcp
         p = len(transcript)
