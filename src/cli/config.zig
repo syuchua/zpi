@@ -578,16 +578,21 @@ fn modelsFilePath(allocator: std.mem.Allocator, env: *const std.process.Environ.
 
 fn splitKnownProvider(providers: ?std.json.Value, reference: []const u8) !?ModelRoute {
     var best: ?ModelRoute = null;
+    var best_prefix_len: usize = 0;
     for (catalog.builtin_providers) |bp| {
         if (providerPrefix(reference, bp.id)) |model| {
-            if (best == null or bp.id.len >= best.?.provider.len)
+            if (best == null or bp.id.len >= best_prefix_len) {
                 best = .{ .provider = bp.id, .model = model };
+                best_prefix_len = bp.id.len;
+            }
         }
     }
     for ([_][]const u8{ "claude", "codex", "copilot", "opencode", "google", "google-gemini-cli" }) |alias| {
         if (providerPrefix(reference, alias)) |model| {
-            if (best == null or alias.len >= best.?.provider.len)
+            if (best == null or alias.len >= best_prefix_len) {
                 best = .{ .provider = catalog.normalizeProviderAlias(alias), .model = model };
+                best_prefix_len = alias.len;
+            }
         }
     }
     if (providers) |configured| {
@@ -595,8 +600,10 @@ fn splitKnownProvider(providers: ?std.json.Value, reference: []const u8) !?Model
         while (iterator.next()) |entry| {
             if (entry.key_ptr.len == 0) continue;
             if (providerPrefix(reference, entry.key_ptr.*)) |model| {
-                if (best == null or entry.key_ptr.len >= best.?.provider.len)
+                if (best == null or entry.key_ptr.len >= best_prefix_len) {
                     best = .{ .provider = entry.key_ptr.*, .model = model };
+                    best_prefix_len = entry.key_ptr.len;
+                }
             }
         }
         // On the longest matching provider, prefer the stripped exact ID;
@@ -719,9 +726,10 @@ test "built-in model routes reject empty suffixes and preserve unknown prefixes"
     try std.testing.expectEqual(Api.anthropic_messages, anthropic.api);
     try std.testing.expectEqualStrings("org/model:literal", anthropic.model);
     try std.testing.expectEqualStrings("anthropic-key", anthropic.api_key);
-    const unknown = try load(arena.allocator(), std.testing.io, &env, .{ .model = "unknown/org/model" });
-    try std.testing.expectEqualStrings("openai", unknown.provider);
-    try std.testing.expectEqualStrings("unknown/org/model", unknown.model);
+    try std.testing.expectError(error.ProviderNotConfigured, load(arena.allocator(), std.testing.io, &env, .{ .model = "unknown/org/model" }));
+    const explicit = try load(arena.allocator(), std.testing.io, &env, .{ .provider = "openrouter", .model = "unknown/org/model" });
+    try std.testing.expectEqualStrings("openrouter", explicit.provider);
+    try std.testing.expectEqualStrings("unknown/org/model", explicit.model);
 }
 
 test "configured context windows select model overrides and reject invalid values" {

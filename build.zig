@@ -600,6 +600,14 @@ pub fn build(b: *std.Build) void {
         .name = "mcp-config-tests",
         .root_module = mcp_config,
     });
+    const config_tests = b.addTest(.{
+        .name = "config-tests",
+        .root_module = config,
+    });
+    const settings_tests = b.addTest(.{
+        .name = "settings-tests",
+        .root_module = settings,
+    });
     const catalog_tests = b.addTest(.{
         .name = "catalog-tests",
         .root_module = catalog,
@@ -784,6 +792,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(openai_responses_tests).step);
     test_step.dependOn(&b.addRunArtifact(gemini_tests).step);
     test_step.dependOn(&b.addRunArtifact(mcp_config_tests).step);
+    test_step.dependOn(&b.addRunArtifact(config_tests).step);
+    test_step.dependOn(&b.addRunArtifact(settings_tests).step);
     test_step.dependOn(&b.addRunArtifact(catalog_tests).step);
     test_step.dependOn(&b.addRunArtifact(oauth_tests).step);
     test_step.dependOn(&b.addRunArtifact(skill_tools_tests).step);

@@ -156,7 +156,7 @@ pub fn main(init: std.process.Init) void {
         if (shutdown_requested.load(.acquire)) std.process.exit(143);
         var buffer: [2048]u8 = undefined;
         var stderr = std.Io.File.stderr().writerStreaming(init.io, &buffer);
-        error_hint.report(&stderr.interface, err, verbose_probe(init)) catch {};
+        error_hint.report(&stderr.interface, err, verboseProbe(init)) catch {};
         stderr.interface.flush() catch {};
         std.process.exit(if (error_hint.hintFor(@errorName(err))) |hint| hint.exit_code else 1);
     };
@@ -218,7 +218,7 @@ fn runManageSubcommand(init: std.process.Init, a: std.mem.Allocator, sub: args_m
 
 const doctor_help = sessions_cli.doctor_help;
 
-fn verbose_probe(init: std.process.Init) bool {
+fn verboseProbe(init: std.process.Init) bool {
     var it = init.minimal.args.iterateAllocator(init.gpa) catch return false;
     defer it.deinit();
     while (it.next()) |arg| if (std.mem.eql(u8, arg, "--verbose")) return true;

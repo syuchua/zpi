@@ -1,7 +1,7 @@
 {
   "name": "@zpi/rpc-sdk",
   "version": "0.1.0",
-  "description": "Zero-dependency TypeScript/JavaScript client for Zpi JSONL RPC (v1.1/v1.2)",
+  "description": "Zero-dependency TypeScript/JavaScript client for Zpi JSONL RPC (v1.1)",
   "type": "module",
   "main": "./index.mjs",
   "types": "./index.d.ts",

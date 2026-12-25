@@ -3199,6 +3199,14 @@ pub const Harness = struct {
         headers: []const std.http.Header = &.{},
     };
 
+    /// Tears down all session-scoped MCP clients and frees `session_mcp_arena`,
+    /// restoring `all_enabled_tools`, `plan_tools_slice`, `enabled_tools`, and
+    /// `discovered_mcp_prompts` back to the base startup set.
+    ///
+    /// Side effects & concurrency: when any session MCP client is running, stops
+    /// and joins all background subagents first so no worker retains dangling
+    /// pointers into `session_mcp_arena`. Must be called on the owning harness
+    /// thread while no active main turn is executing tools.
     pub fn clearSessionMcpServers(self: *Harness) void {
         if (self.session_mcp_started > 0) {
             // Stop and join any background subagents that may have shallow-copied
@@ -3220,9 +3228,19 @@ pub const Harness = struct {
     }
 
     /// Best-effort attach session-scoped MCP servers (e.g., from ACP `session/new`
-    /// or `session/load`). Failing individual servers are audited and skipped so a
-    /// non-working client entry does not block the session; cancellation propagates
-    /// immediately as `error.Canceled`.
+    /// or `session/load`).
+    ///
+    /// Ownership & lifetime: clears any prior session MCP servers via
+    /// `clearSessionMcpServers` (stopping active background subagents), then
+    /// allocates clients, discovered tools, and prompt metadata inside a fresh
+    /// `session_mcp_arena` owned by `self` until the next `setSessionMcpServers`,
+    /// `clearSessionMcpServers`, or `deinit`. The caller's `specs` slices are
+    /// only borrowed for the duration of this call.
+    ///
+    /// Errors & cancellation: failing individual server entries are audited and
+    /// skipped so one broken server does not block the session; cancellation
+    /// propagates immediately as `error.Canceled` with all partially started
+    /// clients cleaned up. Must be called on the owning harness thread while idle.
     pub fn setSessionMcpServers(self: *Harness, specs: []const SessionMcpSpec) !void {
         self.clearSessionMcpServers();
         if (specs.len == 0) return;
