@@ -98,7 +98,7 @@ def test_rpc_restore_timeout_and_invalid_reply() -> None:
         else:
             raise AssertionError("Expected TimeoutError for hanging RPC binary")
 
-        # 2. Non-success RPC response fails validation.
+        # 2. Non-success RPC response fails validation (even if process exits without reading stdin).
         bad = tmp / "bad.sh"
         bad.write_text('#!/bin/sh\nprintf \'{"id":"1","type":"response","success":false}\\n\'\n', encoding="utf-8")
         bad.chmod(bad.stat().st_mode | stat.S_IXUSR)

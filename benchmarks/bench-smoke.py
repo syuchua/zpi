@@ -119,11 +119,17 @@ def bench_rpc_restore(
         )
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         try:
-            proc.stdin.write(req)
-            proc.stdin.flush()
+            try:
+                proc.stdin.write(req)
+                proc.stdin.flush()
+            except BrokenPipeError:
+                pass
             state_line = _readline_with_timeout(proc.stdout, timeout_s)
             dt_ms = (time.perf_counter() - t0) * 1000.0
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
             remaining = max(0.5, timeout_s - (time.perf_counter() - t0))
             proc.wait(timeout=remaining)
             stderr_text = proc.stderr.read().decode("utf-8", "replace")
