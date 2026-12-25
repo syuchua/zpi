@@ -450,15 +450,23 @@ fn fetchSingleUrl(
     errdefer store_alloc.free(owned_url);
 
     const res = fetchWithRedirects(scratch, io, raw_url, mode, redirect_mode, timeout_sec, allow_loopback, cancel, authorize_url, authorization_context, authorization_slot) catch |err| {
-        if (err == error.CapabilityDenied) return err;
+        if (err == error.CapabilityDenied or err == error.Canceled or err == error.OutOfMemory) return err;
         const err_msg = try store_alloc.dupe(u8, @errorName(err));
         errdefer store_alloc.free(err_msg);
+        const err_final_url = try store_alloc.dupe(u8, raw_url);
+        errdefer store_alloc.free(err_final_url);
+        const err_title = try store_alloc.dupe(u8, "");
+        errdefer store_alloc.free(err_title);
+        const err_content = try store_alloc.dupe(u8, "");
+        errdefer store_alloc.free(err_content);
+        const err_mime = try store_alloc.dupe(u8, "");
+        errdefer store_alloc.free(err_mime);
         return .{
             .url = owned_url,
-            .final_url = try store_alloc.dupe(u8, raw_url),
-            .title = try store_alloc.dupe(u8, ""),
-            .content = try store_alloc.dupe(u8, ""),
-            .mime_type = try store_alloc.dupe(u8, ""),
+            .final_url = err_final_url,
+            .title = err_title,
+            .content = err_content,
+            .mime_type = err_mime,
             .status = 0,
             .error_text = err_msg,
         };
@@ -1267,7 +1275,7 @@ test "web_fetch and get_content handle loopback HTTP, redirects, SSRF, paginatio
     try std.testing.expect(!res4.is_error);
     try std.testing.expect(std.mem.indexOf(u8, res4.text, "<html><head>") != null);
 
-    // 5. Cancellation aborts stalled slow fetch.
+    // 5. Cancellation aborts stalled slow fetch, propagates error.Canceled, and does not cache.
     var intr = try model.Interrupt.init();
     defer intr.deinit(io);
     const CancelThread = struct {
@@ -1281,10 +1289,26 @@ test "web_fetch and get_content handle loopback HTTP, redirects, SSRF, paginatio
     var ct = CancelThread{ .i = &intr, .io = io };
     const cth = try std.Thread.spawn(.{}, CancelThread.run, .{&ct});
     defer cth.join();
-    const slow_url = try std.fmt.allocPrint(arena.allocator(), "http://127.0.0.1:{d}/slow", .{port});
-    const args5 = try std.json.parseFromSlice(std.json.Value, arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{{\"url\":\"{s}\"}}", .{slow_url}), .{});
+    const slow_url = try arena.allocator().print("http://127.0.0.1:{d}/slow", .{port});
+    const args5 = try std.json.parseFromSlice(std.json.Value, arena.allocator(), try arena.allocator().print("{{\"url\":\"{s}\"}}", .{slow_url}), .{});
     const cancel_ctx = agent.ToolContext{ .allocator = arena.allocator(), .io = io, .cwd = ".", .cancel = intr.cancel() };
-    const res5 = try executeWebFetch(&test_store, cancel_ctx, args5.value);
-    try std.testing.expect(res5.is_error);
-    try std.testing.expect(std.mem.indexOf(u8, res5.text, "Canceled") != null);
+    const entries_before_cancel = test_store.entries.items.len;
+    try std.testing.expectError(error.Canceled, executeWebFetch(&test_store, cancel_ctx, args5.value));
+    try std.testing.expectEqual(entries_before_cancel, test_store.entries.items.len);
+
+    // 6. Multi-URL batch where first succeeds and second is canceled propagates Canceled without caching.
+    var intr2 = try model.Interrupt.init();
+    defer intr2.deinit(io);
+    var ct2 = CancelThread{ .i = &intr2, .io = io };
+    const cth2 = try std.Thread.spawn(.{}, CancelThread.run, .{&ct2});
+    defer cth2.join();
+    const args6 = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        try arena.allocator().print("{{\"urls\":[\"{s}\",\"{s}\"]}}", .{ raw_url, slow_url }),
+        .{},
+    );
+    const cancel_ctx2 = agent.ToolContext{ .allocator = arena.allocator(), .io = io, .cwd = ".", .cancel = intr2.cancel() };
+    try std.testing.expectError(error.Canceled, executeWebFetch(&test_store, cancel_ctx2, args6.value));
+    try std.testing.expectEqual(entries_before_cancel, test_store.entries.items.len);
 }

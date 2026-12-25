@@ -666,13 +666,38 @@ pub const Agent = struct {
             // side effect. Native plugins, MCP servers and built-ins all declare
             // schemas, but only this point sees every source uniformly.
             if (self.before_tool_gate) |gate| {
-                if (gate(self.before_tool_context, tool, context, call.arguments) catch null) |blocked| {
+                const gated = gate(self.before_tool_context, tool, context, call.arguments) catch |err| {
+                    const outcome: security.Outcome = if (err == error.Canceled)
+                        .cancelled
+                    else if (err == error.OutOfMemory)
+                        .unknown
+                    else
+                        .failed;
+                    if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, outcome);
+                    if (err == error.Canceled or err == error.OutOfMemory) return err;
+                    if (err == error.CapabilityDenied) {
+                        if (self.fail_stop_on_denial) return error.CapabilityDenied;
+                        return authorizationDenied(allocator, authorization);
+                    }
+                    if (self.fail_stop_on_denial and (err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)) {
+                        return err;
+                    }
+                    // Fail closed: never allow tool execution when a policy/security gate errors.
+                    return .{ .text = try allocator.print("Tool blocked by gate: {s}", .{@errorName(err)}), .is_error = true };
+                };
+                if (gated) |blocked| {
                     if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .failed);
                     return blocked;
                 }
             }
             if (self.before_tool_execute) |hook| {
-                hook(self.before_tool_context, tool, context, call.arguments) catch {};
+                hook(self.before_tool_context, tool, context, call.arguments) catch |err| {
+                    if (err == error.Canceled or err == error.OutOfMemory) {
+                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (err == error.Canceled) .cancelled else .unknown);
+                        return err;
+                    }
+                    // Non-fatal pre-execute checkpointing errors are best-effort.
+                };
             }
             var result = tool.execute(tool.context, context, call.arguments) catch |err| {
                 // Tool adapters use Canceled for lost transport or interrupted
@@ -694,35 +719,61 @@ pub const Agent = struct {
                     return err;
                 }
                 if (tool.format_error) |fmt_err| {
-                    if (fmt_err(tool.context, context, call.arguments, err) catch null) |custom_msg| {
+                    const formatted = fmt_err(tool.context, context, call.arguments, err) catch |fmt_fail| blk: {
+                        if (fmt_fail == error.Canceled or fmt_fail == error.OutOfMemory) return fmt_fail;
+                        break :blk null;
+                    };
+                    if (formatted) |custom_msg| {
                         return .{ .text = custom_msg, .is_error = true };
                     }
                 }
-                return .{ .text = try std.fmt.allocPrint(allocator, "Tool failed: {s}", .{@errorName(err)}), .is_error = true };
+                return .{ .text = try allocator.print("Tool failed: {s}", .{@errorName(err)}), .is_error = true };
             };
             if (update.failure) |failure| {
                 if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .unknown);
                 return failure;
             }
             if (self.after_tool_execute) |after_hook| {
-                if (after_hook(self.before_tool_context, tool, context, call.arguments, result) catch null) |extra| {
+                const extra_opt = after_hook(self.before_tool_context, tool, context, call.arguments, result) catch |err| blk: {
+                    if (err == error.Canceled or err == error.OutOfMemory) {
+                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (err == error.Canceled) .cancelled else .unknown);
+                        return err;
+                    }
+                    if (self.fail_stop_on_denial and (err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)) {
+                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .failed);
+                        return err;
+                    }
+                    break :blk null;
+                };
+                if (extra_opt) |extra| {
                     if (extra.len > 0) {
                         result.text = if (result.text.len == 0)
                             extra
                         else
-                            try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ result.text, extra });
+                            try allocator.print("{s}\n\n{s}", .{ result.text, extra });
                     }
                 }
             }
             if (self.tool_result_filter) |filter_fn| {
-                if (filter_fn(self.before_tool_context, tool, context, call.arguments, result) catch null) |filtered| {
+                const filtered_opt = filter_fn(self.before_tool_context, tool, context, call.arguments, result) catch |err| blk: {
+                    if (err == error.Canceled or err == error.OutOfMemory) {
+                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (err == error.Canceled) .cancelled else .unknown);
+                        return err;
+                    }
+                    if (self.fail_stop_on_denial and (err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)) {
+                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .failed);
+                        return err;
+                    }
+                    break :blk null;
+                };
+                if (filtered_opt) |filtered| {
                     result = filtered;
                 }
             }
             if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (result.is_error) .failed else .allowed);
             return result;
         }
-        return .{ .text = try std.fmt.allocPrint(allocator, "Unknown tool: {s}", .{call.name}), .is_error = true };
+        return .{ .text = try allocator.print("Unknown tool: {s}", .{call.name}), .is_error = true };
     }
 };
 

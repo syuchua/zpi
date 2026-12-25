@@ -196,40 +196,18 @@ pub const ContextStore = struct {
         };
     }
 
+    /// Returns a caller-owned snapshot of all indexed entry summaries.
+    /// Acquires `self.mutex` internally; safe to call concurrently with indexing
+    /// or search. The caller must release the returned slice and its strings
+    /// using `freeSummaries(allocator, items)`.
     pub fn listSummariesAlloc(self: *ContextStore, allocator: std.mem.Allocator) ![]EntrySummary {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        var list = try allocator.alloc(EntrySummary, self.entries.items.len);
-        var filled: usize = 0;
-        errdefer {
-            for (list[0..filled]) |item| {
-                allocator.free(item.id);
-                allocator.free(item.tool_name);
-                allocator.free(item.hint);
-            }
-            allocator.free(list);
-        }
-        for (self.entries.items, 0..) |entry, i| {
-            list[i] = .{
-                .id = try allocator.dupe(u8, entry.id),
-                .tool_name = try allocator.dupe(u8, entry.tool_name),
-                .hint = try allocator.dupe(u8, entry.hint),
-                .raw_bytes = entry.raw_bytes,
-                .digest_bytes = entry.digest_bytes,
-                .line_count = entry.lineCount(),
-                .is_error = entry.is_error,
-            };
-            filled += 1;
-        }
-        return list;
+        return self.cloneEntriesAlloc(EntrySummary, allocator, cloneSummaryEntry, freeSummaryFields);
     }
 
+    /// Releases a slice previously returned by `listSummariesAlloc` using the
+    /// same `allocator`.
     pub fn freeSummaries(allocator: std.mem.Allocator, items: []EntrySummary) void {
-        for (items) |item| {
-            allocator.free(item.id);
-            allocator.free(item.tool_name);
-            allocator.free(item.hint);
-        }
+        for (items) |item| freeSummaryFields(allocator, item);
         allocator.free(items);
     }
 
@@ -243,46 +221,97 @@ pub const ContextStore = struct {
         is_error: bool,
     };
 
+    /// Returns a caller-owned deep copy of all indexed entries (including full
+    /// raw content) for persistence across sessions. Acquires `self.mutex`
+    /// internally; the caller must release the returned slice using
+    /// `freeSerializedEntries(allocator, items)`.
     pub fn exportEntriesAlloc(self: *ContextStore, allocator: std.mem.Allocator) ![]SerializedEntry {
+        return self.cloneEntriesAlloc(SerializedEntry, allocator, cloneSerializedEntry, freeSerializedFields);
+    }
+
+    /// Releases a slice previously returned by `exportEntriesAlloc` using the
+    /// same `allocator`.
+    pub fn freeSerializedEntries(allocator: std.mem.Allocator, items: []SerializedEntry) void {
+        for (items) |item| freeSerializedFields(allocator, item);
+        allocator.free(items);
+    }
+
+    fn cloneEntriesAlloc(
+        self: *ContextStore,
+        comptime T: type,
+        allocator: std.mem.Allocator,
+        comptime cloneOne: fn (std.mem.Allocator, Entry) std.mem.Allocator.Error!T,
+        comptime freeOne: fn (std.mem.Allocator, T) void,
+    ) ![]T {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        var list = try allocator.alloc(SerializedEntry, self.entries.items.len);
+        var list = try allocator.alloc(T, self.entries.items.len);
         var filled: usize = 0;
         errdefer {
-            for (list[0..filled]) |item| {
-                allocator.free(item.id);
-                allocator.free(item.tool_name);
-                allocator.free(item.hint);
-                allocator.free(item.content);
-            }
+            for (list[0..filled]) |item| freeOne(allocator, item);
             allocator.free(list);
         }
         for (self.entries.items, 0..) |entry, i| {
-            list[i] = .{
-                .id = try allocator.dupe(u8, entry.id),
-                .tool_name = try allocator.dupe(u8, entry.tool_name),
-                .hint = try allocator.dupe(u8, entry.hint),
-                .content = try allocator.dupe(u8, entry.content),
-                .raw_bytes = entry.raw_bytes,
-                .digest_bytes = entry.digest_bytes,
-                .is_error = entry.is_error,
-            };
+            list[i] = try cloneOne(allocator, entry);
             filled += 1;
         }
         return list;
     }
 
-    pub fn freeSerializedEntries(allocator: std.mem.Allocator, items: []SerializedEntry) void {
-        for (items) |item| {
-            allocator.free(item.id);
-            allocator.free(item.tool_name);
-            allocator.free(item.hint);
-            allocator.free(item.content);
-        }
-        allocator.free(items);
+    fn cloneSummaryEntry(allocator: std.mem.Allocator, entry: Entry) std.mem.Allocator.Error!EntrySummary {
+        const id = try allocator.dupe(u8, entry.id);
+        errdefer allocator.free(id);
+        const tool_name = try allocator.dupe(u8, entry.tool_name);
+        errdefer allocator.free(tool_name);
+        const hint = try allocator.dupe(u8, entry.hint);
+        errdefer allocator.free(hint);
+        return .{
+            .id = id,
+            .tool_name = tool_name,
+            .hint = hint,
+            .raw_bytes = entry.raw_bytes,
+            .digest_bytes = entry.digest_bytes,
+            .line_count = entry.lineCount(),
+            .is_error = entry.is_error,
+        };
     }
 
-    /// Restores a previously exported entry (preserving its `ctx_N` ID and line index).
+    fn freeSummaryFields(allocator: std.mem.Allocator, item: EntrySummary) void {
+        allocator.free(item.id);
+        allocator.free(item.tool_name);
+        allocator.free(item.hint);
+    }
+
+    fn cloneSerializedEntry(allocator: std.mem.Allocator, entry: Entry) std.mem.Allocator.Error!SerializedEntry {
+        const id = try allocator.dupe(u8, entry.id);
+        errdefer allocator.free(id);
+        const tool_name = try allocator.dupe(u8, entry.tool_name);
+        errdefer allocator.free(tool_name);
+        const hint = try allocator.dupe(u8, entry.hint);
+        errdefer allocator.free(hint);
+        const content = try allocator.dupe(u8, entry.content);
+        errdefer allocator.free(content);
+        return .{
+            .id = id,
+            .tool_name = tool_name,
+            .hint = hint,
+            .content = content,
+            .raw_bytes = entry.raw_bytes,
+            .digest_bytes = entry.digest_bytes,
+            .is_error = entry.is_error,
+        };
+    }
+
+    fn freeSerializedFields(allocator: std.mem.Allocator, item: SerializedEntry) void {
+        allocator.free(item.id);
+        allocator.free(item.tool_name);
+        allocator.free(item.hint);
+        allocator.free(item.content);
+    }
+
+    /// Restores a previously exported entry (preserving its `ctx_N` ID and line
+    /// index). Copies all input slices into `self.allocator` under `self.mutex`
+    /// and advances `next_id` past `id` if numeric. Does not enforce FIFO caps.
     pub fn restoreEntry(
         self: *ContextStore,
         id: []const u8,
@@ -337,8 +366,11 @@ pub const ContextStore = struct {
         return false;
     }
 
-    /// Indexes `text` if policy applies and returns a caller-owned compact
-    /// digest string. Returns `null` when the output should stay verbatim.
+    /// Indexes `text` if policy applies and returns a compact digest owned by
+    /// `out_allocator`. Returns `null` when the output stays verbatim.
+    /// Acquires `self.mutex` internally; stores deep copies in `self.allocator`
+    /// and may evict older entries FIFO to stay within `policy` bounds.
+    /// Does not retain references to `tool_name`, `hint`, or `text`.
     pub fn maybeIndexAlloc(
         self: *ContextStore,
         out_allocator: std.mem.Allocator,
@@ -362,7 +394,7 @@ pub const ContextStore = struct {
         if (std.mem.startsWith(u8, text, "[Context Mode:")) return null;
 
         const id_num = self.next_id;
-        const id_str = try std.fmt.allocPrint(self.allocator, "ctx_{d}", .{id_num});
+        const id_str = try self.allocator.print("ctx_{d}", .{id_num});
         errdefer self.allocator.free(id_str);
 
         const line_offsets = try buildLineOffsets(self.allocator, text);
@@ -378,6 +410,7 @@ pub const ContextStore = struct {
             self.policy,
             is_error,
         );
+        errdefer out_allocator.free(digest);
         if (digest.len + 256 >= text.len) {
             out_allocator.free(digest);
             self.allocator.free(line_offsets);
@@ -393,6 +426,10 @@ pub const ContextStore = struct {
         const owned_content = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(owned_content);
 
+        // Reserve slot capacity before FIFO eviction so allocation failure
+        // cannot both evict live entries and fail to insert the new one.
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+
         // Enforce entry & memory caps via FIFO eviction.
         while (self.entries.items.len > 0 and
             (self.entries.items.len >= self.policy.max_entries or
@@ -403,7 +440,7 @@ pub const ContextStore = struct {
             oldest.deinit(self.allocator);
         }
 
-        try self.entries.append(self.allocator, .{
+        self.entries.appendAssumeCapacity(.{
             .id = id_str,
             .tool_name = owned_tool,
             .hint = owned_hint,
@@ -1061,4 +1098,60 @@ test "context_store off mode disables indexing and max_entries evicts FIFO" {
     const missing = try store.readAlloc(a, "ctx_1", 1, 10);
     defer a.free(missing);
     try std.testing.expect(std.mem.indexOf(u8, missing, "not found") != null);
+}
+
+test "context_store allocation failures roll back cleanly without leaking" {
+    const a = std.testing.allocator;
+    var store = ContextStore.init(a, std.testing.io, .{ .mode = .on, .threshold_bytes = 1024, .max_entries = 4 });
+    defer store.deinit();
+
+    const payload = try a.alloc(u8, 4096);
+    defer a.free(payload);
+    @memset(payload, 'z');
+    const d1 = (try store.maybeIndexAlloc(a, "bash", "cmd1", payload, false)).?;
+    a.free(d1);
+    const d2 = (try store.maybeIndexAlloc(a, "read", "src/main.zig", payload, false)).?;
+    a.free(d2);
+
+    // Exhaust every single allocation point for listSummariesAlloc.
+    var fail_idx: usize = 0;
+    while (fail_idx < 16) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        const res = store.listSummariesAlloc(fa.allocator());
+        if (res) |items| {
+            ContextStore.freeSummaries(fa.allocator(), items);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+
+    // Exhaust every single allocation point for exportEntriesAlloc.
+    fail_idx = 0;
+    while (fail_idx < 16) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        const res = store.exportEntriesAlloc(fa.allocator());
+        if (res) |items| {
+            ContextStore.freeSerializedEntries(fa.allocator(), items);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+
+    // Exhaust every store-side allocation point (including entries.ensureUnusedCapacity)
+    // while out_allocator succeeds, proving `digest` is freed on error.
+    fail_idx = 0;
+    while (fail_idx < 12) : (fail_idx += 1) {
+        var store_fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        var fresh = ContextStore.init(store_fa.allocator(), std.testing.io, .{ .mode = .on, .threshold_bytes = 1024, .max_entries = 4 });
+        defer fresh.deinit();
+        const res = fresh.maybeIndexAlloc(a, "bash", "hint", payload, false);
+        if (res) |maybe_digest| {
+            if (maybe_digest) |dg| a.free(dg);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }

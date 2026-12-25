@@ -172,14 +172,14 @@ pub fn validate(a: std.mem.Allocator, schema: std.json.Value, value: std.json.Va
         var buffer: std.ArrayList(u8) = .empty;
         errdefer buffer.deinit(a);
         var failures: usize = 0;
-        _ = append(a, &buffer, &failures, "", .type_mismatch);
+        _ = try append(a, &buffer, &failures, "", .type_mismatch);
         return .{ .invalid = try buffer.toOwnedSlice(a) };
     }
     if (schema != .object) return error.InvalidSchema;
     var buffer: std.ArrayList(u8) = .empty;
     errdefer buffer.deinit(a);
     var failures: usize = 0;
-    if (check(schema, value, "", 0, &buffer, a, &failures)) {
+    if (try check(schema, value, "", 0, &buffer, a, &failures)) {
         buffer.deinit(a);
         return .valid;
     }
@@ -187,13 +187,13 @@ pub fn validate(a: std.mem.Allocator, schema: std.json.Value, value: std.json.Va
     return .{ .invalid = try buffer.toOwnedSlice(a) };
 }
 
-fn append(a: std.mem.Allocator, buffer: *std.ArrayList(u8), failures: *usize, path: []const u8, reason: Reason) bool {
+fn append(a: std.mem.Allocator, buffer: *std.ArrayList(u8), failures: *usize, path: []const u8, reason: Reason) std.mem.Allocator.Error!bool {
     if (failures.* < max_errors and buffer.items.len < max_message_bytes) {
-        if (failures.* != 0) buffer.appendSlice(a, "; ") catch return false;
+        if (failures.* != 0) try buffer.appendSlice(a, "; ");
         const location = if (path.len == 0) "arguments" else path;
-        buffer.appendSlice(a, location) catch return false;
-        buffer.appendSlice(a, ": ") catch return false;
-        buffer.appendSlice(a, describe(reason)) catch return false;
+        try buffer.appendSlice(a, location);
+        try buffer.appendSlice(a, ": ");
+        try buffer.appendSlice(a, describe(reason));
     }
     failures.* += 1;
     return false;
@@ -222,85 +222,85 @@ fn describe(reason: Reason) []const u8 {
 
 /// Child path for diagnostics. Keys are appended verbatim; the rendered text
 /// is bounded by `max_message_bytes` regardless of key length.
-fn childPath(a: std.mem.Allocator, path: []const u8, key: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/{s}", .{ path, key });
+fn childPath(a: std.mem.Allocator, path: []const u8, key: []const u8) std.mem.Allocator.Error![]u8 {
+    return a.print("{s}/{s}", .{ path, key });
 }
 
-fn check(schema: std.json.Value, value: std.json.Value, path: []const u8, depth: usize, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) bool {
-    if (schema == .bool) return if (schema.bool) true else append(a, buffer, failures, path, .type_mismatch);
+fn check(schema: std.json.Value, value: std.json.Value, path: []const u8, depth: usize, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) std.mem.Allocator.Error!bool {
+    if (schema == .bool) return if (schema.bool) true else try append(a, buffer, failures, path, .type_mismatch);
     if (schema != .object) return true;
-    if (depth > max_depth) return append(a, buffer, failures, path, .depth_exceeded);
+    if (depth > max_depth) return try append(a, buffer, failures, path, .depth_exceeded);
     const object = schema.object;
 
     var ok = true;
-    if (object.get("type")) |type_value| ok = checkType(type_value, value, path, buffer, a, failures) and ok;
+    if (object.get("type")) |type_value| ok = (try checkType(type_value, value, path, buffer, a, failures)) and ok;
     if (!ok) return false;
 
     switch (value) {
-        .object => |map| ok = checkObject(object, map, path, depth, buffer, a, failures) and ok,
-        .array => |list| ok = checkArray(object, list.items, path, depth, buffer, a, failures) and ok,
+        .object => |map| ok = (try checkObject(object, map, path, depth, buffer, a, failures)) and ok,
+        .array => |list| ok = (try checkArray(object, list.items, path, depth, buffer, a, failures)) and ok,
         .string => |text| {
             if (object.get("minLength")) |limit| if (limit == .integer) {
-                if (text.len < @as(usize, @intCast(@max(limit.integer, 0)))) ok = append(a, buffer, failures, path, .too_short) and ok;
+                if (text.len < @as(usize, @intCast(@max(limit.integer, 0)))) ok = (try append(a, buffer, failures, path, .too_short)) and ok;
             };
             if (object.get("maxLength")) |limit| if (limit == .integer) {
-                if (text.len > @as(usize, @intCast(@max(limit.integer, 0)))) ok = append(a, buffer, failures, path, .too_long) and ok;
+                if (text.len > @as(usize, @intCast(@max(limit.integer, 0)))) ok = (try append(a, buffer, failures, path, .too_long)) and ok;
             };
         },
-        .integer, .float, .number_string => ok = checkNumber(object, value, path, buffer, a, failures) and ok,
+        .integer, .float, .number_string => ok = (try checkNumber(object, value, path, buffer, a, failures)) and ok,
         else => {},
     }
 
     if (object.get("enum")) |enum_value| {
-        if (enum_value == .array and !matchesAny(enum_value.array.items, value)) ok = append(a, buffer, failures, path, .enum_mismatch) and ok;
+        if (enum_value == .array and !matchesAny(enum_value.array.items, value)) ok = (try append(a, buffer, failures, path, .enum_mismatch)) and ok;
     }
     if (object.get("const")) |const_value| {
-        if (!eql(const_value, value)) ok = append(a, buffer, failures, path, .const_mismatch) and ok;
+        if (!eql(const_value, value)) ok = (try append(a, buffer, failures, path, .const_mismatch)) and ok;
     }
     if (!ok) return false;
 
     // Composition keywords. Variants are validated with a discarded buffer so a
     // near-miss inside oneOf does not pollute the outer diagnostic.
     if (object.get("anyOf")) |variants| if (variants == .array) {
-        if (!anyVariant(variants.array.items, value, depth)) ok = append(a, buffer, failures, path, .no_variant_matched) and ok;
+        if (!try anyVariant(a, variants.array.items, value, depth)) ok = (try append(a, buffer, failures, path, .no_variant_matched)) and ok;
     };
     if (object.get("allOf")) |variants| if (variants == .array) {
         for (variants.array.items) |variant| {
-            if (!check(variant, value, path, depth + 1, buffer, a, failures)) ok = false;
+            if (!try check(variant, value, path, depth + 1, buffer, a, failures)) ok = false;
         }
     };
     if (object.get("oneOf")) |variants| if (variants == .array) {
         var matched: usize = 0;
         for (variants.array.items) |variant| {
-            if (coerces(variant, value, depth)) matched += 1;
+            if (try coerces(a, variant, value, depth)) matched += 1;
         }
-        if (matched != 1) ok = append(a, buffer, failures, path, .no_variant_matched) and ok;
+        if (matched != 1) ok = (try append(a, buffer, failures, path, .no_variant_matched)) and ok;
     };
     return ok;
 }
 
-fn anyVariant(variants: []const std.json.Value, value: std.json.Value, depth: usize) bool {
-    for (variants) |variant| if (coerces(variant, value, depth)) return true;
+fn anyVariant(a: std.mem.Allocator, variants: []const std.json.Value, value: std.json.Value, depth: usize) std.mem.Allocator.Error!bool {
+    for (variants) |variant| if (try coerces(a, variant, value, depth)) return true;
     return false;
 }
 
 /// True when `value` satisfies `schema`, ignoring diagnostics.
-fn coerces(schema: std.json.Value, value: std.json.Value, depth: usize) bool {
+fn coerces(a: std.mem.Allocator, schema: std.json.Value, value: std.json.Value, depth: usize) std.mem.Allocator.Error!bool {
     var scratch: std.ArrayList(u8) = .empty;
-    defer scratch.deinit(std.heap.page_allocator);
+    defer scratch.deinit(a);
     var failures: usize = 0;
-    return check(schema, value, "", depth + 1, &scratch, std.heap.page_allocator, &failures);
+    return check(schema, value, "", depth + 1, &scratch, a, &failures);
 }
 
-fn checkType(type_value: std.json.Value, value: std.json.Value, path: []const u8, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) bool {
+fn checkType(type_value: std.json.Value, value: std.json.Value, path: []const u8, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) std.mem.Allocator.Error!bool {
     switch (type_value) {
-        .string => |name| return if (matchesType(name, value)) true else append(a, buffer, failures, path, .type_mismatch),
+        .string => |name| return if (matchesType(name, value)) true else try append(a, buffer, failures, path, .type_mismatch),
         .array => |names| {
             for (names.items) |entry| {
                 if (entry != .string) continue;
                 if (matchesType(entry.string, value)) return true;
             }
-            return append(a, buffer, failures, path, .type_mismatch);
+            return try append(a, buffer, failures, path, .type_mismatch);
         },
         else => return true,
     }
@@ -334,80 +334,80 @@ fn isIntegralLexeme(text: []const u8) bool {
     return true;
 }
 
-fn checkObject(schema: std.json.ObjectMap, map: std.json.ObjectMap, path: []const u8, depth: usize, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) bool {
+fn checkObject(schema: std.json.ObjectMap, map: std.json.ObjectMap, path: []const u8, depth: usize, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) std.mem.Allocator.Error!bool {
     var ok = true;
     if (schema.get("required")) |required| if (required == .array) {
         for (required.array.items) |entry| {
             if (entry != .string) continue;
             if (map.get(entry.string) == null) {
-                const child = childPath(a, path, entry.string) catch return false;
+                const child = try childPath(a, path, entry.string);
                 defer a.free(child);
-                ok = append(a, buffer, failures, child, .missing_required) and ok;
+                ok = (try append(a, buffer, failures, child, .missing_required)) and ok;
             }
         }
     };
     if (schema.get("properties")) |properties| if (properties == .object) {
         for (map.keys(), map.values()) |key, entry| {
             const property = properties.object.get(key) orelse continue;
-            const child = childPath(a, path, key) catch return false;
+            const child = try childPath(a, path, key);
             defer a.free(child);
-            if (!check(property, entry, child, depth + 1, buffer, a, failures)) ok = false;
+            if (!try check(property, entry, child, depth + 1, buffer, a, failures)) ok = false;
         }
     };
     if (schema.get("additionalProperties")) |additional| switch (additional) {
         .bool => |allowed| if (!allowed) {
             for (map.keys()) |key| {
                 if (schema.get("properties")) |properties| if (properties == .object and properties.object.get(key) != null) continue;
-                const child = childPath(a, path, key) catch return false;
+                const child = try childPath(a, path, key);
                 defer a.free(child);
-                ok = append(a, buffer, failures, child, .unexpected_property) and ok;
+                ok = (try append(a, buffer, failures, child, .unexpected_property)) and ok;
             }
         },
         .object => {
             for (map.keys(), map.values()) |key, entry| {
                 if (schema.get("properties")) |properties| if (properties == .object and properties.object.get(key) != null) continue;
-                const child = childPath(a, path, key) catch return false;
+                const child = try childPath(a, path, key);
                 defer a.free(child);
-                if (!check(additional, entry, child, depth + 1, buffer, a, failures)) ok = false;
+                if (!try check(additional, entry, child, depth + 1, buffer, a, failures)) ok = false;
             }
         },
         else => {},
     };
     if (schema.get("minProperties")) |limit| if (limit == .integer) {
-        if (map.count() < @as(usize, @intCast(@max(limit.integer, 0)))) ok = append(a, buffer, failures, path, .too_few_properties) and ok;
+        if (map.count() < @as(usize, @intCast(@max(limit.integer, 0)))) ok = (try append(a, buffer, failures, path, .too_few_properties)) and ok;
     };
     if (schema.get("maxProperties")) |limit| if (limit == .integer) {
-        if (map.count() > @as(usize, @intCast(@max(limit.integer, 0)))) ok = append(a, buffer, failures, path, .too_many_properties) and ok;
+        if (map.count() > @as(usize, @intCast(@max(limit.integer, 0)))) ok = (try append(a, buffer, failures, path, .too_many_properties)) and ok;
     };
     return ok;
 }
 
-fn checkArray(schema: std.json.ObjectMap, items: []const std.json.Value, path: []const u8, depth: usize, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) bool {
+fn checkArray(schema: std.json.ObjectMap, items: []const std.json.Value, path: []const u8, depth: usize, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) std.mem.Allocator.Error!bool {
     var ok = true;
     if (schema.get("minItems")) |limit| if (limit == .integer) {
-        if (items.len < @as(usize, @intCast(@max(limit.integer, 0)))) ok = append(a, buffer, failures, path, .too_few_items) and ok;
+        if (items.len < @as(usize, @intCast(@max(limit.integer, 0)))) ok = (try append(a, buffer, failures, path, .too_few_items)) and ok;
     };
     if (schema.get("maxItems")) |limit| if (limit == .integer) {
-        if (items.len > @as(usize, @intCast(@max(limit.integer, 0)))) ok = append(a, buffer, failures, path, .too_many_items) and ok;
+        if (items.len > @as(usize, @intCast(@max(limit.integer, 0)))) ok = (try append(a, buffer, failures, path, .too_many_items)) and ok;
     };
     if (schema.get("items")) |item_schema| if (item_schema == .object or item_schema == .bool) {
         for (items, 0..) |item, index| {
-            const child = std.fmt.allocPrint(a, "{s}[{d}]", .{ path, index }) catch return false;
+            const child = try a.print("{s}[{d}]", .{ path, index });
             defer a.free(child);
-            if (!check(item_schema, item, child, depth + 1, buffer, a, failures)) ok = false;
+            if (!try check(item_schema, item, child, depth + 1, buffer, a, failures)) ok = false;
         }
     };
     return ok;
 }
 
-fn checkNumber(schema: std.json.ObjectMap, value: std.json.Value, path: []const u8, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) bool {
+fn checkNumber(schema: std.json.ObjectMap, value: std.json.Value, path: []const u8, buffer: *std.ArrayList(u8), a: std.mem.Allocator, failures: *usize) std.mem.Allocator.Error!bool {
     const number = numericValue(value) orelse return true;
     var ok = true;
     if (schema.get("minimum")) |limit| if (numericValue(limit)) |bound| {
-        if (number < bound) ok = append(a, buffer, failures, path, .below_minimum) and ok;
+        if (number < bound) ok = (try append(a, buffer, failures, path, .below_minimum)) and ok;
     };
     if (schema.get("maximum")) |limit| if (numericValue(limit)) |bound| {
-        if (number > bound) ok = append(a, buffer, failures, path, .above_maximum) and ok;
+        if (number > bound) ok = (try append(a, buffer, failures, path, .above_maximum)) and ok;
     };
     return ok;
 }
@@ -576,4 +576,38 @@ test "diagnostics are bounded" {
     try std.testing.expect(outcome.invalid.len <= max_message_bytes);
     // At most max_errors messages are rendered.
     try std.testing.expect(std.mem.count(u8, outcome.invalid, "; ") < max_errors);
+}
+
+test "schema validation propagates OutOfMemory instead of misreporting invalid" {
+    const a = std.testing.allocator;
+    const schema_doc = try std.json.parseFromSlice(
+        std.json.Value,
+        a,
+        "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"object\",\"required\":[\"name\"]}]}}}}",
+        .{},
+    );
+    defer schema_doc.deinit();
+    const valid_doc = try std.json.parseFromSlice(
+        std.json.Value,
+        a,
+        "{\"items\":[{\"name\":\"ok\"}]}",
+        .{},
+    );
+    defer valid_doc.deinit();
+
+    var saw_oom = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 32) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        const res = validate(fa.allocator(), schema_doc.value, valid_doc.value);
+        if (res) |outcome| {
+            if (outcome == .invalid) fa.allocator().free(outcome.invalid);
+            try std.testing.expect(outcome == .valid);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }

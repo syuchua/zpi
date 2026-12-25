@@ -962,3 +962,129 @@ test "agent sanitizes non-UTF8 tool output so context stays valid UTF-8" {
     try std.testing.expectEqual(@as(usize, 2), p.calls);
     try std.testing.expect(model.isCleanUtf8(rt.messages.items[2].content[0].text));
 }
+
+test "agent propagates fatal callback errors and fails closed on gate errors" {
+    const TrackingTool = struct {
+        ran: bool = false,
+        fn exec(ctx: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.ran = true;
+            return .{ .text = "ok" };
+        }
+    };
+    const OneCallProvider = struct {
+        calls: usize = 0,
+        fn run(context: *anyopaque, a: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            try sink.emit(sink.context, .start);
+            if (self.calls == 1) {
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+                defer parsed.deinit();
+                try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "c1", .name = "track", .arguments = parsed.value } } });
+                try sink.emit(sink.context, .{ .done = .tool_use });
+            } else {
+                try sink.emit(sink.context, .{ .text_delta = "done" });
+                try sink.emit(sink.context, .{ .done = .stop });
+            }
+        }
+    };
+    const Hooks = struct {
+        gate_err: ?anyerror = null,
+        after_err: ?anyerror = null,
+        filter_err: ?anyerror = null,
+        fn gate(ctx: ?*anyopaque, _: agent.Tool, _: agent.ToolContext, _: std.json.Value) anyerror!?agent.ToolResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.gate_err) |e| return e;
+            return null;
+        }
+        fn after(ctx: ?*anyopaque, _: agent.Tool, _: agent.ToolContext, _: std.json.Value, _: agent.ToolResult) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.after_err) |e| return e;
+            return null;
+        }
+        fn filter(ctx: ?*anyopaque, _: agent.Tool, _: agent.ToolContext, _: std.json.Value, _: agent.ToolResult) anyerror!?agent.ToolResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.filter_err) |e| return e;
+            return null;
+        }
+    };
+
+    // 1. Unexpected gate error fails closed without running the tool.
+    {
+        var p = OneCallProvider{};
+        var t = TrackingTool{};
+        var hooks = Hooks{ .gate_err = error.UnexpectedPolicyFailure };
+        const tools = [_]agent.Tool{.{
+            .definition = .{ .name = "track", .description = "track", .parameters = .null },
+            .context = &t,
+            .execute = TrackingTool.exec,
+        }};
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &p, .run_fn = OneCallProvider.run }, &tools, "/tmp");
+        defer rt.deinit();
+        rt.before_tool_context = &hooks;
+        rt.before_tool_gate = Hooks.gate;
+        var ev = Events{};
+        try rt.prompt("go", .{ .context = &ev, .emit = Events.emit });
+        try std.testing.expect(!t.ran);
+        try std.testing.expect(rt.messages.items[2].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, rt.messages.items[2].content[0].text, "Tool blocked by gate") != null);
+    }
+
+    // 2. Gate Canceled propagates directly.
+    {
+        var p = OneCallProvider{};
+        var t = TrackingTool{};
+        var hooks = Hooks{ .gate_err = error.Canceled };
+        const tools = [_]agent.Tool{.{
+            .definition = .{ .name = "track", .description = "track", .parameters = .null },
+            .context = &t,
+            .execute = TrackingTool.exec,
+        }};
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &p, .run_fn = OneCallProvider.run }, &tools, "/tmp");
+        defer rt.deinit();
+        rt.before_tool_context = &hooks;
+        rt.before_tool_gate = Hooks.gate;
+        var ev = Events{};
+        try std.testing.expectError(error.Canceled, rt.prompt("go", .{ .context = &ev, .emit = Events.emit }));
+        try std.testing.expect(!t.ran);
+    }
+
+    // 3. after_tool_execute OutOfMemory propagates instead of being swallowed.
+    {
+        var p = OneCallProvider{};
+        var t = TrackingTool{};
+        var hooks = Hooks{ .after_err = error.OutOfMemory };
+        const tools = [_]agent.Tool{.{
+            .definition = .{ .name = "track", .description = "track", .parameters = .null },
+            .context = &t,
+            .execute = TrackingTool.exec,
+        }};
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &p, .run_fn = OneCallProvider.run }, &tools, "/tmp");
+        defer rt.deinit();
+        rt.before_tool_context = &hooks;
+        rt.after_tool_execute = Hooks.after;
+        var ev = Events{};
+        try std.testing.expectError(error.OutOfMemory, rt.prompt("go", .{ .context = &ev, .emit = Events.emit }));
+        try std.testing.expect(t.ran);
+    }
+
+    // 4. tool_result_filter Canceled propagates instead of being swallowed.
+    {
+        var p = OneCallProvider{};
+        var t = TrackingTool{};
+        var hooks = Hooks{ .filter_err = error.Canceled };
+        const tools = [_]agent.Tool{.{
+            .definition = .{ .name = "track", .description = "track", .parameters = .null },
+            .context = &t,
+            .execute = TrackingTool.exec,
+        }};
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &p, .run_fn = OneCallProvider.run }, &tools, "/tmp");
+        defer rt.deinit();
+        rt.before_tool_context = &hooks;
+        rt.tool_result_filter = Hooks.filter;
+        var ev = Events{};
+        try std.testing.expectError(error.Canceled, rt.prompt("go", .{ .context = &ev, .emit = Events.emit }));
+        try std.testing.expect(t.ran);
+    }
+}
