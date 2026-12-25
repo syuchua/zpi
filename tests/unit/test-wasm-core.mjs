@@ -355,7 +355,7 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
         url: urlMatch[1],
         token: tokMatch[1],
         namespace: 'local',
-        headers: { Origin: 'https://zpi.yuchu.me' },
+        headers: { Origin: 'https://zpiagent.com' },
       });
       const info = await mcp.connect();
       assert.equal(info.serverInfo?.name, 'zpi');
@@ -547,7 +547,7 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
     name: 'cf-edge-mcp',
     version: '0.5.8',
     bearerToken: 'edge-secret-999',
-    corsOrigins: ['https://zpi.yuchu.me'],
+    corsOrigins: ['https://zpiagent.com'],
     tools: [
       {
         name: 'sum',
@@ -567,7 +567,7 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
     url: 'https://edge.zpi.test/mcp',
     token: 'edge-secret-999',
     namespace: 'edge',
-    headers: { Origin: 'https://zpi.yuchu.me' },
+    headers: { Origin: 'https://zpiagent.com' },
     fetchImpl: (url, init) => edgeServer.handleFetch(new Request(url, init)),
   });
   const edgeInfo = await edgeClient.connect();

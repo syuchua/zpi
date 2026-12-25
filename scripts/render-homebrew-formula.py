@@ -6,7 +6,7 @@ from pathlib import Path
 
 TEMPLATE = '''class Zpi < Formula
   desc "Native Zig terminal coding agent"
-  homepage "https://zpi.yuchu.me"
+  homepage "https://zpiagent.com"
   version "{version}"
   license "MIT"
 

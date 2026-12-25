@@ -44,7 +44,7 @@ pub const help_text =
     \\HTTP Authentication & CORS:
     \\  --token SECRET           Explicit Bearer token for HTTP mode (default: random 32-char)
     \\  --token-env VAR          Read Bearer token from environment variable VAR
-    \\  --allow-playground       Allow CORS from https://zpi.yuchu.me and localhost dev origins
+    \\  --allow-playground       Allow CORS from https://zpiagent.com and localhost dev origins
     \\  --cors-origin ORIGIN     Allow an explicit browser Origin (repeatable)
     \\  --trust-proxy            Accept reverse-proxy / tunnel Host headers (still requires Bearer token)
     \\  --oauth                  Enable built-in single-user OAuth 2.1 (PKCE + DCR) for Gemini/Claude/ChatGPT
@@ -182,6 +182,7 @@ pub fn isAllowedCorsOrigin(origin: []const u8, allow_playground: bool, extra_ori
         if (std.mem.eql(u8, origin, allowed)) return true;
     }
     if (!allow_playground) return false;
+    if (std.mem.eql(u8, origin, "https://zpiagent.com")) return true;
     if (std.mem.eql(u8, origin, "https://zpi.yuchu.me")) return true;
     if (std.mem.startsWith(u8, origin, "http://127.0.0.1:") or std.mem.eql(u8, origin, "http://127.0.0.1")) return true;
     if (std.mem.startsWith(u8, origin, "http://localhost:") or std.mem.eql(u8, origin, "http://localhost")) return true;
@@ -1370,7 +1371,7 @@ pub fn run(
             }
             try stdout_writer.writeByte('\n');
             if (opts.allow_playground) {
-                try stdout_writer.writeAll("CORS         https://zpi.yuchu.me + localhost (Playground ready)\n");
+                try stdout_writer.writeAll("CORS         https://zpiagent.com + localhost (Playground ready)\n");
             } else if (opts.cors_origins.items.len > 0) {
                 try stdout_writer.writeAll("CORS         ");
                 for (opts.cors_origins.items, 0..) |orig, idx| {
@@ -1844,24 +1845,26 @@ test "mcp_server Streamable HTTP auth, CORS preflight, and live tool call" {
         srv_thread.join();
     }
 
-    // 1. OPTIONS preflight from https://zpi.yuchu.me succeeds with PNA header
+    // 1. OPTIONS preflight from https://zpiagent.com succeeds with PNA header (and legacy https://zpi.yuchu.me remains allowed)
+    try std.testing.expect(isAllowedCorsOrigin("https://zpiagent.com", true, &.{}));
+    try std.testing.expect(isAllowedCorsOrigin("https://zpi.yuchu.me", true, &.{}));
     const preflight_req = try std.fmt.allocPrint(
         a,
-        "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://zpi.yuchu.me\r\nAccess-Control-Request-Method: POST\r\n\r\n",
+        "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://zpiagent.com\r\nAccess-Control-Request-Method: POST\r\n\r\n",
         .{http_srv.port},
     );
     defer a.free(preflight_req);
     const preflight_resp = try sendRawLoopback(a, io, http_srv.port, preflight_req);
     defer a.free(preflight_resp);
     try std.testing.expect(std.mem.startsWith(u8, preflight_resp, "HTTP/1.1 204 "));
-    try std.testing.expect(std.mem.indexOf(u8, preflight_resp, "Access-Control-Allow-Origin: https://zpi.yuchu.me") != null);
+    try std.testing.expect(std.mem.indexOf(u8, preflight_resp, "Access-Control-Allow-Origin: https://zpiagent.com") != null);
     try std.testing.expect(std.mem.indexOf(u8, preflight_resp, "Access-Control-Allow-Private-Network: true") != null);
 
     // 2. Unauthorized POST fails with 401
     const unauth_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
     const unauth_req = try std.fmt.allocPrint(
         a,
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://zpi.yuchu.me\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://zpiagent.com\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
         .{ http_srv.port, unauth_body.len, unauth_body },
     );
     defer a.free(unauth_req);
@@ -1873,7 +1876,7 @@ test "mcp_server Streamable HTTP auth, CORS preflight, and live tool call" {
     const call_body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"path\":\"note.md\"}}}";
     const call_req = try std.fmt.allocPrint(
         a,
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://zpi.yuchu.me\r\nAuthorization: Bearer test-secret-token-1234\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://zpiagent.com\r\nAuthorization: Bearer test-secret-token-1234\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
         .{ http_srv.port, call_body.len, call_body },
     );
     defer a.free(call_req);

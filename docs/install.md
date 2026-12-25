@@ -13,7 +13,7 @@ For a browser UI, install the optional pure-Zig [Zpi Web plugin](zpi-web.md) (`z
 The release installer detects macOS or Linux and x64 or ARM64, selects the matching glibc or musl archive on Linux, verifies its SHA-256 checksum, and installs the validated tree under `~/.local/opt/zpi`. It switches `~/.local/bin/zpi` atomically and keeps previous version directories available for rollback. It refuses to replace a regular file at that link.
 
 ```sh
-curl -fsSL https://zpi.yuchu.me/install.sh | bash
+curl -fsSL https://zpiagent.com/install.sh | bash
 ```
 
 (Mirror: `https://raw.githubusercontent.com/syuchua/zpi/main/install.sh`.)
@@ -21,8 +21,8 @@ curl -fsSL https://zpi.yuchu.me/install.sh | bash
 The script is POSIX `sh`-compatible, so `| sh` works identically. It checks for `rg` and `fd` or `fdfind`. These are optional dependencies for the `grep` and `find` tools. With a terminal, it asks before using the detected package manager. Use `--without-search-tools` to skip the question or `--with-search-tools` to request installation explicitly.
 
 ```sh
-curl -fsSL https://zpi.yuchu.me/install.sh | bash -s -- --without-search-tools
-curl -fsSL https://zpi.yuchu.me/install.sh | bash -s -- --with-search-tools
+curl -fsSL https://zpiagent.com/install.sh | bash -s -- --without-search-tools
+curl -fsSL https://zpiagent.com/install.sh | bash -s -- --with-search-tools
 ```
 
 Add `~/.local/bin` to `PATH` when needed:
@@ -36,7 +36,7 @@ export PATH="$HOME/.local/bin:$PATH"
 The Windows preview provides `zpi-VERSION-windows-x64.zip` and a matching `.sha256` file. Run the installer from PowerShell.
 
 ```powershell
-irm https://zpi.yuchu.me/install.ps1 | iex
+irm https://zpiagent.com/install.ps1 | iex
 zpi doctor
 zpi --shell pwsh
 ```

@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="https://zpi.yuchu.me"><img src="https://img.shields.io/badge/Website-zpi.yuchu.me-F7A41D?style=flat-square&logoColor=09090B" alt="Website" /></a>
+  <a href="https://zpiagent.com"><img src="https://img.shields.io/badge/Website-zpiagent.com-F7A41D?style=flat-square&logoColor=09090B" alt="Website" /></a>
   <a href="https://github.com/syuchua/zpi/releases/latest"><img src="https://img.shields.io/github/v/release/syuchua/zpi?style=flat-square&color=10B981" alt="Latest Release" /></a>
   <a href="https://github.com/syuchua/zpi/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/syuchua/zpi/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
   <a href="https://github.com/syuchua/zpi-plugins"><img src="https://img.shields.io/badge/Plugins-syuchua%2Fzpi--plugins-18181B?style=flat-square" alt="Official Plugins" /></a>
@@ -20,8 +20,8 @@
 </p>
 
 <p>
-  <a href="https://zpi.yuchu.me">官网</a> ·
-  <a href="https://zpi.yuchu.me/playground/">WASM Playground</a> ·
+  <a href="https://zpiagent.com">官网</a> ·
+  <a href="https://zpiagent.com/playground/">WASM Playground</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#基准测试">基准测试</a> ·
   <a href="#官方-zig-插件">官方插件</a> ·
@@ -49,7 +49,7 @@
 
 ```sh
 # Shell 安装脚本（自动识别操作系统/架构/libc，SHA-256 校验，原子符号链接）
-curl -fsSL https://zpi.yuchu.me/install.sh | bash
+curl -fsSL https://zpiagent.com/install.sh | bash
 
 # Homebrew（macOS 与 Linux）
 brew install syuchua/tap/zpi
@@ -63,7 +63,7 @@ docker run --rm -it -e ANTHROPIC_API_KEY -v "$PWD:/workspace" ghcr.io/syuchua/zp
 在 Windows x64 上，通过 PowerShell 安装，并使用 PowerShell 7 或 Git Bash 执行 Agent 的 shell 命令。
 
 ```powershell
-irm https://zpi.yuchu.me/install.ps1 | iex
+irm https://zpiagent.com/install.ps1 | iex
 zpi doctor
 zpi --shell pwsh
 ```
@@ -123,7 +123,7 @@ zig build -Dtui=none           # 无头二进制，用于 -p、--mode json、--m
 
 ### 可选浏览器 UI（`zpi-web` 插件）与在线 WASM Playground
 
-- **在浏览器中直接体验（零安装）**：在 **[zpi.yuchu.me/playground](https://zpi.yuchu.me/playground/)** 试用 412 KiB（gzip 约 143 KiB，0 个 host import）的 freestanding Zig WASM 内核——包含一键 BM25 Context Mode、实时 DOM Agent、状态快照/压缩、Anthropic wire/cache 演示与 BYOK 模式。
+- **在浏览器中直接体验（零安装）**：在 **[zpiagent.com/playground](https://zpiagent.com/playground/)** 试用 412 KiB（gzip 约 143 KiB，0 个 host import）的 freestanding Zig WASM 内核——包含一键 BM25 Context Mode、实时 DOM Agent、状态快照/压缩、Anthropic wire/cache 演示与 BYOK 模式。
 - **本地工作区（`zpi-web`）**：[Zpi Web](docs/zpi-web.md) 是一个可选的**纯 Zig app 插件**（约 555 KB，完全不需要 Node.js），提供安全的 Markdown 渲染、可折叠的 Thinking 块、实时工具卡片与原生审批、Plan Mode / Compact / token 遥测、图片附件、会话历史、受限范围的文件编辑、Git diff，以及独立的 WASM Chromium 扩展导出器：
 
 ```sh
@@ -281,7 +281,7 @@ OpenAI Chat Completions 流失败时，运行 `ZPI_TRACE_PROVIDER=1 zpi`。该 t
 
 ## 文档
 
-- **官网**：[zpi.yuchu.me](https://zpi.yuchu.me)
+- **官网**：[zpiagent.com](https://zpiagent.com)
 - **社区**：[LINUX DO](https://linux.do) — 在 LINUX DO 社区分享与讨论
 - **指南与运维**：[安装、升级与移除](docs/install.md) · [配置（`settings.json`）](docs/settings.md) · [安全说明](docs/security.md) · [能力与审计契约](docs/spec/security-capabilities.md) · [执行边界](docs/spec/security-boundaries.md)
 - **规范与基准**：[兼容性矩阵](docs/spec/compatibility-matrix.md) · [性能基线](docs/spec/performance-baseline.md) · [平台验证](docs/spec/platform-verification.md) · [Windows 与 Web 路线图](docs/spec/windows-and-web.md) · [Zpi Web 与 RPC 桥](docs/zpi-web.md) · [实现规范](docs/spec/implementation-spec.md)

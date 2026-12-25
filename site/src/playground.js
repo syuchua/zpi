@@ -38,7 +38,7 @@ const i18nZh = {
   'byok.endpoint': '支持 CORS 的接口 URL',
   'byok.model': '模型 ID',
   'byok.key': 'API Key（仅存内存）',
-  'byok.privacy': '🔒 浏览器直连目标接口（credentials: omit, redirect: error），Key 仅留在内存，绝不发往 zpi.yuchu.me。',
+  'byok.privacy': '🔒 浏览器直连目标接口（credentials: omit, redirect: error），Key 仅留在内存，绝不发往 zpiagent.com。',
   'byok.apply': '应用并新建会话',
   'chat.title': 'WASM Agent 状态机',
   'chat.compact': '压缩上下文',

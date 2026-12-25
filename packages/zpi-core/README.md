@@ -70,7 +70,7 @@ function getServer(env) {
         name: 'edge-tools',
         version: '1.0.0',
         bearerToken: env.MCP_TOKEN,
-        corsOrigins: ['https://zpi.yuchu.me'],
+        corsOrigins: ['https://zpiagent.com'],
         tools: [
           {
             name: 'kv_get',

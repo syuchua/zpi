@@ -6,7 +6,7 @@ ARG ZPI_VERSION=dev
 
 LABEL org.opencontainers.image.title="Zpi" \
       org.opencontainers.image.description="Native Zig terminal coding agent" \
-      org.opencontainers.image.url="https://zpi.yuchu.me" \
+      org.opencontainers.image.url="https://zpiagent.com" \
       org.opencontainers.image.source="https://github.com/syuchua/zpi" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${ZPI_VERSION}"

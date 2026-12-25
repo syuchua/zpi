@@ -5,15 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Documentation — Zpi Native Zig Coding Agent</title>
   <meta name="description" content="Guide to Zpi installation, Context Mode BM25 indexing, OS-sandboxed Code Mode, prompt cache & cost analytics, settings.json, OS sandboxing, MCP, and Zig plugins." />
-  <link rel="canonical" href="https://zpi.yuchu.me/docs/" />
+  <link rel="canonical" href="https://zpiagent.com/docs/" />
   <meta property="og:site_name" content="Zpi" />
   <meta property="og:title" content="Zpi Documentation — Context Mode, Code Mode, Sandbox & Settings" />
   <meta property="og:description" content="Learn how to configure Zpi's Context Mode, OS-sandboxed Code Mode, prompt cache analytics, settings.json, MCP servers, and zero-Node Zig plugins." />
   <meta property="og:type" content="article" />
-  <meta property="og:url" content="https://zpi.yuchu.me/docs/" />
-  <meta property="og:image" content="https://zpi.yuchu.me/og-card.png" />
+  <meta property="og:url" content="https://zpiagent.com/docs/" />
+  <meta property="og:image" content="https://zpiagent.com/og-card.png" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:image" content="https://zpi.yuchu.me/og-card.png" />
+  <meta name="twitter:image" content="https://zpiagent.com/og-card.png" />
   <link rel="icon" href="/favicon.ico" sizes="any" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
@@ -71,7 +71,7 @@
           <h2>Installation &amp; First Run</h2>
           <p>Zpi provides a SHA-256 verified native executable for macOS (arm64/x64), Linux (x64/arm64, glibc &amp; musl), and a Windows x64 preview with zero Node.js runtime dependencies. Code Mode and optional extensions have their own runtime requirements.</p>
 <pre><code># Shell installer (auto-detects OS/arch &amp; verifies SHA-256)
-curl -fsSL https://zpi.yuchu.me/install.sh | bash
+curl -fsSL https://zpiagent.com/install.sh | bash
 
 # Homebrew (macOS &amp; Linux)
 brew install syuchua/tap/zpi
@@ -80,7 +80,7 @@ brew install syuchua/tap/zpi
 zpi init
 zpi doctor &amp;&amp; zpi</code></pre>
           <p>The v0.6.0 Windows x64 preview includes a PowerShell installer. Use PowerShell 7 or Git Bash for agent shell commands.</p>
-<pre><code>irm https://zpi.yuchu.me/install.ps1 | iex
+<pre><code>irm https://zpiagent.com/install.ps1 | iex
 zpi doctor
 zpi --shell pwsh</code></pre>
           <p>Windows currently runs without OS sandbox confinement and warns in compatibility mode. Required sandbox configurations fail closed. Interactive terminal and clean-profile installation/update checks remain pending. Read the <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/windows-and-web.md">Windows support limits</a> before use.</p>

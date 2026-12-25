@@ -54,7 +54,7 @@ Use one tab per bridge. Anyone with local access and the pairing code can contro
 
 ## Browser chat
 
-Export the standalone Chromium MV3 extension / static page from the installed plugin (using `zpi-core.wasm` downloaded from [GitHub Releases](https://github.com/syuchua/zpi/releases/latest) or built via `zig build wasm`), or try it directly online at **[zpi.yuchu.me/playground](https://zpi.yuchu.me/playground/)**:
+Export the standalone Chromium MV3 extension / static page from the installed plugin (using `zpi-core.wasm` downloaded from [GitHub Releases](https://github.com/syuchua/zpi/releases/latest) or built via `zig build wasm`), or try it directly online at **[zpiagent.com/playground](https://zpiagent.com/playground/)**:
 
 ```sh
 zpi web --export-extension ./zpi-web-ext --wasm ./zig-out/bin/zpi-core.wasm

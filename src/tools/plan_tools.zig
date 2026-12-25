@@ -310,7 +310,7 @@ test "TodoStore footer summary truncates CJK labels on valid UTF-8 boundaries" {
     const payloads = [_][]const u8{
         \\[{"id":"a1","content":"实验A：全部完成后观察抽屉是否自动收起","status":"in_progress"}]
         ,
-        \\[{"id":"1","content":"获取官网文档 zpi.yuchu.me，梳理声明的功能清单","status":"in_progress"}]
+        \\[{"id":"1","content":"获取官网文档 zpiagent.com，梳理声明的功能清单","status":"in_progress"}]
         ,
     };
     var buf: [96]u8 = undefined;

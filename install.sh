@@ -33,7 +33,7 @@ banner() {
     printf '\n'
     printf '  %s▀▀▀▀▀█  █████▄  ▀█▀%s   %szpi installer%s\n' "$c_amber$c_bold" "$c_reset" "$c_bold" "$c_reset"
     printf '  %s   ▄█▀  ██  ██   █ %s   %sNative Zig Terminal Coding Agent%s\n' "$c_amber$c_bold" "$c_reset" "$c_dim" "$c_reset"
-    printf '  %s ▄█▀    █████▀   █ %s   %shttps://zpi.yuchu.me%s\n' "$c_amber$c_bold" "$c_reset" "$c_dim" "$c_reset"
+    printf '  %s ▄█▀    █████▀   █ %s   %shttps://zpiagent.com%s\n' "$c_amber$c_bold" "$c_reset" "$c_dim" "$c_reset"
     printf '  %s█▄▄▄▄▄  ██      ▄█▄%s\n\n' "$c_amber$c_bold" "$c_reset"
 }
 

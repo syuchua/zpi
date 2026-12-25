@@ -8,7 +8,7 @@ export default defineConfig({
       htmlHandling: "auto-trailing-slash",
       notFoundHandling: "404-page",
     },
-    domains: ["zpi.yuchu.me"],
+    domains: ["zpiagent.com", "zpi.yuchu.me"],
     observability: {
       enabled: true,
       logs: {
