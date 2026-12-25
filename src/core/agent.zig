@@ -116,6 +116,12 @@ pub const Agent = struct {
     tool_result_filter: ?*const fn (?*anyopaque, Tool, ToolContext, std.json.Value, ToolResult) anyerror!?ToolResult = null,
     /// Optional turn-stop hook invoked when a prompt finishes without pending tool calls.
     on_turn_stop: ?*const fn (?*anyopaque) anyerror!void = null,
+    /// Optional stop-validation hook invoked on normal `.stop` after user
+    /// steering is drained and before final `on_turn_stop` / `.settled`.
+    /// Returning an owned non-null string injects one internal follow-up turn
+    /// (bypassing slash/skill/template expansion) while respecting `max_turns`
+    /// and cancellation. `attempt` is 0-indexed per top-level `runMessage`.
+    on_stop_validate: ?*const fn (?*anyopaque, std.mem.Allocator, usize) anyerror!?[]u8 = null,
     fail_stop_on_denial: bool = false,
     policy_root_override: ?[]const u8 = null,
     max_turns: ?usize = null,
@@ -204,6 +210,7 @@ pub const Agent = struct {
         const max_length_recoveries: u8 = 4;
         var pending_steering: ?[]u8 = null;
         defer if (pending_steering) |s| self.allocator.free(s);
+        var stop_validation_attempts: usize = 0;
         var turn: usize = 0;
         while (self.max_turns == null or turn < self.max_turns.?) : (turn += 1) {
             if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
@@ -340,6 +347,13 @@ pub const Agent = struct {
                     }
                 }
                 if (pending_steering != null) continue;
+                if (self.on_stop_validate) |validate_hook| {
+                    if (try validate_hook(self.before_tool_context, self.allocator, stop_validation_attempts)) |feedback| {
+                        stop_validation_attempts += 1;
+                        pending_steering = feedback;
+                        continue;
+                    }
+                }
                 if (self.on_turn_stop) |stop_hook| {
                     stop_hook(self.before_tool_context) catch {};
                 }

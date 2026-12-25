@@ -607,6 +607,8 @@ fn run(init: std.process.Init) !void {
             h.setAskUserCallback(&adapter, CliAdapter.askUserErased);
             if (!options.unattended) {
                 h.setPathAccessCallback(&adapter, CliAdapter.requestPathAccessErased);
+            }
+            if (h.canEscalateUnsandboxedBash()) {
                 h.setUnsandboxedBashCallback(&adapter, CliAdapter.requestUnsandboxedBashErased);
             }
             const untrusted_ctx_count: usize = if (h.project_context == null and !options.no_context_files) blk: {

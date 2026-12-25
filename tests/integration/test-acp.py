@@ -28,6 +28,18 @@ class Provider(BaseHTTPRequestHandler):
             chunks = [
                 {"choices": [{"index": 0, "delta": {"content": "tools checked"}, "finish_reason": "stop"}], "usage": usage},
             ]
+        elif isinstance(last_user, str) and "run unsandboxed bash" in last_user:
+            if not tool_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-unsandboxed-1", "type": "function",
+                        "function": {"name": "bash", "arguments": json.dumps({"command": "echo unsandboxed-ok", "unsandboxed": True})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "result:" + tool_results[-1]["content"]}, "finish_reason": "stop"}], "usage": usage},
+                ]
         elif isinstance(last_user, str) and "write out.txt" in last_user:
             if not tool_results:
                 chunks = [
@@ -542,6 +554,102 @@ def main():
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
             assert acp.process.returncode == 0, acp.process.returncode
+
+            # Compatibility mode + confined sandbox: bash(unsandboxed=True) sends one-shot permission
+            # offering ONLY allow_once / reject_once (never allow_always).
+            compat_sb_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                             "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                             "--sandbox", "workspace-write"]
+            acp = Acp(compat_sb_cmd, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            sb_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+
+            # 1) allow_once approves single command
+            pid_u1 = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_u1, "method": "session/prompt", "params": {
+                "sessionId": sb_sid,
+                "prompt": [{"type": "text", "text": "run unsandboxed bash"}],
+            }})
+            u1_perm = None
+            u1_text = []
+            u1_final = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_u1 and "result" in msg:
+                    u1_final = msg["result"]
+                    break
+                if msg.get("method") == "session/update":
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "agent_message_chunk":
+                        u1_text.append(upd["content"]["text"])
+                if msg.get("method") == "session/request_permission":
+                    u1_perm = msg
+                    opt_ids = [o["optionId"] for o in msg["params"]["options"]]
+                    assert opt_ids == ["allow_once", "reject_once"], opt_ids
+                    assert msg["params"]["toolCall"]["rawInput"]["unsandboxed"] is True, msg
+                    acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})
+            assert u1_final["stopReason"] == "end_turn", u1_final
+            # On hosts with an OS sandbox backend, permission was prompted and approved;
+            # on hosts without a backend (e.g. degraded to off), bash runs directly.
+            assert "unsandboxed-ok" in "".join(u1_text), u1_text
+
+            # 2) Disallowed allow_always on a one-shot prompt fails closed (denied).
+            if u1_perm is not None:
+                sb_sid2 = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+                pid_u2 = acp.next_id
+                acp.next_id += 1
+                acp.send({"jsonrpc": "2.0", "id": pid_u2, "method": "session/prompt", "params": {
+                    "sessionId": sb_sid2,
+                    "prompt": [{"type": "text", "text": "run unsandboxed bash"}],
+                }})
+                u2_text = []
+                while True:
+                    msg = acp.read_message()
+                    if msg.get("id") == pid_u2 and "result" in msg:
+                        break
+                    if msg.get("method") == "session/update":
+                        upd = msg["params"]["update"]
+                        if upd.get("sessionUpdate") == "agent_message_chunk":
+                            u2_text.append(upd["content"]["text"])
+                    if msg.get("method") == "session/request_permission":
+                        acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_always"}}})
+                assert "User denied one-shot unsandboxed execution" in "".join(u2_text), u2_text
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            # Strict mode (--require-sandbox) must NEVER prompt for unsandboxed bash escalation.
+            if u1_perm is not None:
+                req_sb_cmd = [str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
+                              "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                              "--sandbox", "workspace-write", "--require-sandbox"]
+                acp = Acp(req_sb_cmd, env, root)
+                assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+                rs_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+                pid_rs = acp.next_id
+                acp.next_id += 1
+                acp.send({"jsonrpc": "2.0", "id": pid_rs, "method": "session/prompt", "params": {
+                    "sessionId": rs_sid,
+                    "prompt": [{"type": "text", "text": "run unsandboxed bash"}],
+                }})
+                rs_perms = []
+                rs_text = []
+                while True:
+                    msg = acp.read_message()
+                    if msg.get("id") == pid_rs and "result" in msg:
+                        break
+                    if msg.get("method") == "session/update":
+                        upd = msg["params"]["update"]
+                        if upd.get("sessionUpdate") == "agent_message_chunk":
+                            rs_text.append(upd["content"]["text"])
+                    if msg.get("method") == "session/request_permission":
+                        rs_perms.append(msg)
+                assert not rs_perms, f"unexpected permission prompt under --require-sandbox: {rs_perms}"
+                assert "Unsandboxed execution is unavailable" in "".join(rs_text), rs_text
+                acp.process.stdin.close()
+                acp.process.wait(timeout=10)
+                assert acp.process.returncode == 0, acp.process.returncode
         finally:
             if "acp" in locals() and acp.process.poll() is None:
                 acp.process.kill()

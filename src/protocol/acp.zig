@@ -6,11 +6,92 @@ const zpi = @import("zpi");
 
 const max_frame_bytes = 1024 * 1024;
 const max_json_tokens = 8192;
+const max_pending_permissions = 32;
+const default_permission_timeout_ms: i64 = 5 * 60 * 1000;
+const unsandboxed_command_preview_max: usize = 4096;
 const empty_object: std.json.Value = .{ .object = .empty };
+
+const PermissionOption = enum {
+    pending,
+    allow_once,
+    allow_always,
+    reject_once,
+    reject_always,
+    cancelled,
+};
+
+const AllowedOptions = packed struct {
+    allow_once: bool = true,
+    allow_always: bool = false,
+    reject_once: bool = true,
+    reject_always: bool = false,
+
+    fn permits(self: AllowedOptions, opt: PermissionOption) bool {
+        return switch (opt) {
+            .allow_once => self.allow_once,
+            .allow_always => self.allow_always,
+            .reject_once => self.reject_once,
+            .reject_always => self.reject_always,
+            .cancelled => true,
+            .pending => false,
+        };
+    }
+};
 
 const Permission = struct {
     expected_id: []const u8 = "",
-    option: enum { pending, allow_once, allow_always, reject_once, reject_always, cancelled } = .pending,
+    session_seq: u64 = 0,
+    allowed: AllowedOptions = .{},
+    option: PermissionOption = .pending,
+};
+
+/// Bounded registry of in-flight ACP `session/request_permission` requests.
+/// Callers must hold the owning mutex for all methods.
+const PermissionRegistry = struct {
+    slots: [max_pending_permissions]?*Permission = @splat(null),
+
+    fn registerLocked(self: *PermissionRegistry, entry: *Permission) !void {
+        for (&self.slots) |*slot| {
+            if (slot.* == null) {
+                slot.* = entry;
+                return;
+            }
+        }
+        return error.TooManyPendingPermissions;
+    }
+
+    fn unregisterLocked(self: *PermissionRegistry, entry: *Permission) void {
+        for (&self.slots) |*slot| {
+            if (slot.* == entry) {
+                slot.* = null;
+                return;
+            }
+        }
+    }
+
+    /// Resolve a matching pending entry at most once.
+    /// Options not permitted by `entry.allowed` fail closed to `.reject_once`.
+    fn resolveLocked(self: *PermissionRegistry, request_id: []const u8, candidate: PermissionOption) bool {
+        if (request_id.len == 0) return false;
+        for (self.slots) |maybe_entry| {
+            const entry = maybe_entry orelse continue;
+            if (!std.mem.eql(u8, entry.expected_id, request_id)) continue;
+            if (entry.option != .pending) return false;
+            entry.option = if (entry.allowed.permits(candidate)) candidate else .reject_once;
+            return true;
+        }
+        return false;
+    }
+
+    fn cancelAllLocked(self: *PermissionRegistry, session_seq_filter: ?u64) void {
+        for (self.slots) |maybe_entry| {
+            const entry = maybe_entry orelse continue;
+            if (session_seq_filter) |seq| {
+                if (entry.session_seq != seq) continue;
+            }
+            if (entry.option == .pending) entry.option = .cancelled;
+        }
+    }
 };
 
 const JobId = union(enum) { text: []u8, number: []u8 };
@@ -42,7 +123,8 @@ const Server = struct {
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
     worker: ?std.Thread = null,
-    permission: ?*Permission = null,
+    permissions: PermissionRegistry = .{},
+    permission_timeout_ms: i64 = default_permission_timeout_ms,
     busy: bool = false,
     initialized: bool = false,
     eof: bool = false,
@@ -314,7 +396,7 @@ const Server = struct {
     fn resetSessionBoundary(self: *Server) void {
         self.interrupt.trigger();
         self.mutex.lockUncancelable(self.h.io);
-        if (self.permission) |pending| pending.option = .cancelled;
+        self.permissions.cancelAllLocked(null);
         self.condition.broadcast(self.h.io);
         self.mutex.unlock(self.h.io);
         self.h.subagent_manager.stopAll(self.h.gpa, self.h.io);
@@ -814,88 +896,72 @@ const Server = struct {
         if (session != .string or self.session_id == null or !std.mem.eql(u8, session.string, self.session_id.?)) return;
         self.interrupt.trigger();
         self.mutex.lockUncancelable(self.h.io);
-        if (self.permission) |pending| pending.option = .cancelled;
+        self.permissions.cancelAllLocked(null);
         self.condition.broadcast(self.h.io);
         self.mutex.unlock(self.h.io);
     }
 
-    fn handleClientResponse(self: *Server, id: std.json.Value, result: ?std.json.Value, rpc_err: ?std.json.Value) !void {
-        self.mutex.lockUncancelable(self.h.io);
-        defer self.mutex.unlock(self.h.io);
-        const pending = self.permission orelse return;
-        const matches_id = switch (id) {
-            .string => |s| std.mem.eql(u8, s, pending.expected_id),
-            .number_string => |s| std.mem.eql(u8, s, pending.expected_id),
-            else => false,
+    fn jsonIdSlice(value: std.json.Value) ?[]const u8 {
+        return switch (value) {
+            .string => |s| s,
+            .number_string => |s| s,
+            else => null,
         };
-        if (!matches_id) return;
-        if (rpc_err != null) {
-            pending.option = .cancelled;
-            self.condition.broadcast(self.h.io);
-            return;
-        }
-        const res = result orelse {
-            pending.option = .reject_once;
-            self.condition.broadcast(self.h.io);
-            return;
-        };
-        if (res != .object) {
-            pending.option = .reject_once;
-            self.condition.broadcast(self.h.io);
-            return;
-        }
-        applyPermissionOutcome(pending, res.object);
-        self.condition.broadcast(self.h.io);
     }
 
-    fn applyPermissionOutcome(pending: *Permission, container: std.json.ObjectMap) void {
-        const outcome = container.get("outcome") orelse {
-            pending.option = .reject_once;
-            return;
-        };
-        if (outcome != .object) {
-            pending.option = .reject_once;
-            return;
-        }
-        const kind_value = outcome.object.get("outcome") orelse {
-            pending.option = .reject_once;
-            return;
-        };
-        if (kind_value != .string) {
-            pending.option = .reject_once;
-            return;
-        }
+    fn parsePermissionOption(container: std.json.ObjectMap) PermissionOption {
+        const outcome = container.get("outcome") orelse return .reject_once;
+        if (outcome != .object) return .reject_once;
+        const kind_value = outcome.object.get("outcome") orelse return .reject_once;
+        if (kind_value != .string) return .reject_once;
         if (std.mem.eql(u8, kind_value.string, "cancelled")) {
-            pending.option = .cancelled;
-        } else if (std.mem.eql(u8, kind_value.string, "selected")) {
-            const option = outcome.object.get("optionId") orelse {
-                pending.option = .reject_once;
-                return;
-            };
-            if (option != .string)
-                pending.option = .reject_once
-            else if (std.mem.eql(u8, option.string, "allow_once"))
-                pending.option = .allow_once
-            else if (std.mem.eql(u8, option.string, "allow_always"))
-                pending.option = .allow_always
-            else if (std.mem.eql(u8, option.string, "reject_once"))
-                pending.option = .reject_once
-            else if (std.mem.eql(u8, option.string, "reject_always"))
-                pending.option = .reject_always
-            else
-                pending.option = .reject_once;
-        } else {
-            pending.option = .reject_once;
+            return .cancelled;
+        }
+        if (std.mem.eql(u8, kind_value.string, "selected")) {
+            const option = outcome.object.get("optionId") orelse return .reject_once;
+            if (option != .string) return .reject_once;
+            if (std.mem.eql(u8, option.string, "allow_once")) return .allow_once;
+            if (std.mem.eql(u8, option.string, "allow_always")) return .allow_always;
+            if (std.mem.eql(u8, option.string, "reject_once")) return .reject_once;
+            if (std.mem.eql(u8, option.string, "reject_always")) return .reject_always;
+            return .reject_once;
+        }
+        return .reject_once;
+    }
+
+    fn handleClientResponse(self: *Server, id: std.json.Value, result: ?std.json.Value, rpc_err: ?std.json.Value) !void {
+        const id_slice = jsonIdSlice(id) orelse return;
+        const parsed: PermissionOption = if (rpc_err != null)
+            .cancelled
+        else if (result) |res|
+            if (res == .object) parsePermissionOption(res.object) else .reject_once
+        else
+            .reject_once;
+
+        self.mutex.lockUncancelable(self.h.io);
+        defer self.mutex.unlock(self.h.io);
+        if (self.permissions.resolveLocked(id_slice, parsed)) {
+            self.condition.broadcast(self.h.io);
         }
     }
 
+    /// Legacy compatibility path for clients sending a `session/request_permission`
+    /// method frame as a reply. Requires an explicit correlation ID (`params.requestId`
+    /// or top-level `id`) matching an active pending request; uncorrelatable replies
+    /// are ignored and never grant permission.
     fn permissionResponse(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
-        _ = id;
+        const req_id = if (params.get("requestId")) |rid|
+            jsonIdSlice(rid)
+        else
+            jsonIdSlice(id);
+        const id_slice = req_id orelse return;
+        const parsed = parsePermissionOption(params);
+
         self.mutex.lockUncancelable(self.h.io);
         defer self.mutex.unlock(self.h.io);
-        const pending = self.permission orelse return;
-        applyPermissionOutcome(pending, params);
-        self.condition.broadcast(self.h.io);
+        if (self.permissions.resolveLocked(id_slice, parsed)) {
+            self.condition.broadcast(self.h.io);
+        }
     }
 
     fn runPrompt(self: *Server, job: *PromptJob) void {
@@ -915,9 +981,13 @@ const Server = struct {
         self.mutex.unlock(self.h.io);
         self.h.approval = approveErased;
         self.h.approval_context = self;
+        if (self.h.canEscalateUnsandboxedBash()) {
+            self.h.setUnsandboxedBashCallback(self, requestUnsandboxedBashErased);
+        }
         defer {
             self.h.approval = null;
             self.h.approval_context = null;
+            self.h.setUnsandboxedBashCallback(null, null);
         }
         // Secure mode: attach client mcpServers once approval is active. For
         // `/mcp:` prompts attach BEFORE preparePrompt() so first-turn MCP
@@ -1052,42 +1122,76 @@ const Server = struct {
         return self.approve(request);
     }
 
-    fn approve(self: *Server, request: zpi.security.Request) !zpi.security.ApprovalOutcome {
-        if (self.h.unattended) return .unavailable;
-        var pending: Permission = .{};
+    fn waitPermission(
+        self: *Server,
+        allowed: AllowedOptions,
+        cancel_token: ?zpi.model.Cancel,
+        tool_call: anytype,
+        options: anytype,
+    ) PermissionOption {
+        var pending: Permission = .{ .allowed = allowed };
         self.mutex.lockUncancelable(self.h.io);
-        if (self.eof or self.interrupt.isCanceled()) {
+        if (self.eof or self.interrupt.isCanceled() or (if (cancel_token) |c| c.isCanceled() else false)) {
             self.mutex.unlock(self.h.io);
-            return .denied;
+            return .cancelled;
         }
         self.request_seq += 1;
         const request_id = std.fmt.allocPrint(self.h.gpa, "perm-{d}", .{self.request_seq}) catch {
             self.mutex.unlock(self.h.io);
-            return .denied;
+            return .reject_once;
         };
         defer self.h.gpa.free(request_id);
+
         pending.expected_id = request_id;
-        self.permission = &pending;
-        self.writeLocked(.{ .jsonrpc = "2.0", .id = request_id, .method = "session/request_permission", .params = .{
-            .sessionId = self.session_id orelse "",
-            .toolCall = .{ .toolCallId = request_id, .title = @tagName(request.capability), .status = "in_progress" },
-            .options = .{
-                .{ .optionId = "allow_once", .name = "Allow once", .kind = "allow_once" },
-                .{ .optionId = "allow_always", .name = "Allow this capability for this session", .kind = "allow_always" },
-                .{ .optionId = "reject_once", .name = "Reject", .kind = "reject_once" },
-            },
-        } }) catch {
-            pending.option = .reject_once;
+        pending.session_seq = self.session_seq;
+        self.permissions.registerLocked(&pending) catch {
+            self.mutex.unlock(self.h.io);
+            return .reject_once;
         };
-        while (pending.option == .pending and !self.eof and !self.interrupt.isCanceled()) {
-            self.condition.waitTimeout(self.h.io, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch |err| switch (err) {
+        defer {
+            self.permissions.unregisterLocked(&pending);
+            self.mutex.unlock(self.h.io);
+        }
+
+        self.writeLocked(.{
+            .jsonrpc = "2.0",
+            .id = request_id,
+            .method = "session/request_permission",
+            .params = .{
+                .sessionId = self.session_id orelse "",
+                .toolCall = tool_call,
+                .options = options,
+            },
+        }) catch {
+            return .reject_once;
+        };
+
+        const started_ms = std.Io.Timestamp.now(self.h.io, .awake).toMilliseconds();
+        while (pending.option == .pending and !self.eof and !self.interrupt.isCanceled() and self.session_seq == pending.session_seq) {
+            if (cancel_token) |c| if (c.isCanceled()) break;
+            const elapsed_ms = std.Io.Timestamp.now(self.h.io, .awake).toMilliseconds() - started_ms;
+            if (elapsed_ms >= self.permission_timeout_ms) break;
+            const remaining_ms = @min(@as(i64, 50), self.permission_timeout_ms - elapsed_ms);
+            self.condition.waitTimeout(self.h.io, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(@max(@as(i64, 1), remaining_ms)), .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => {},
                 error.Canceled => break,
             };
         }
-        const outcome = pending.option;
-        self.permission = null;
-        self.mutex.unlock(self.h.io);
+        return pending.option;
+    }
+
+    fn approve(self: *Server, request: zpi.security.Request) !zpi.security.ApprovalOutcome {
+        if (self.h.unattended) return .unavailable;
+        const outcome = self.waitPermission(
+            .{ .allow_once = true, .allow_always = true, .reject_once = true, .reject_always = true },
+            null,
+            .{ .toolCallId = @tagName(request.capability), .title = @tagName(request.capability), .status = "in_progress" },
+            .{
+                .{ .optionId = "allow_once", .name = "Allow once", .kind = "allow_once" },
+                .{ .optionId = "allow_always", .name = "Allow this capability for this session", .kind = "allow_always" },
+                .{ .optionId = "reject_once", .name = "Reject", .kind = "reject_once" },
+            },
+        );
         return switch (outcome) {
             .allow_once => .approved,
             .allow_always => blk: {
@@ -1096,6 +1200,50 @@ const Server = struct {
             },
             else => .denied,
         };
+    }
+
+    fn requestUnsandboxedBashErased(
+        context: *anyopaque,
+        a: std.mem.Allocator,
+        io: std.Io,
+        command: []const u8,
+        cancel_token: ?zpi.model.Cancel,
+    ) anyerror!bool {
+        _ = io;
+        const self: *Server = @ptrCast(@alignCast(context));
+        if (!self.h.canEscalateUnsandboxedBash()) return false;
+        if (!self.h.sandbox.isConfined()) return true;
+
+        const truncated = command.len > unsandboxed_command_preview_max;
+        const preview = if (truncated) command[0..unsandboxed_command_preview_max] else command;
+        const title = try std.fmt.allocPrint(
+            a,
+            "Run command outside OS sandbox (one-time): {s}{s}",
+            .{ preview, if (truncated) "... [truncated]" else "" },
+        );
+        defer a.free(title);
+
+        const outcome = self.waitPermission(
+            .{ .allow_once = true, .allow_always = false, .reject_once = true, .reject_always = false },
+            cancel_token,
+            .{
+                .toolCallId = "bash_unsandboxed",
+                .title = title,
+                .kind = "execute",
+                .status = "in_progress",
+                .rawInput = .{
+                    .command = preview,
+                    .truncated = truncated,
+                    .unsandboxed = true,
+                    .scope = "one_shot",
+                },
+            },
+            .{
+                .{ .optionId = "allow_once", .name = "Allow once outside OS sandbox", .kind = "allow_once" },
+                .{ .optionId = "reject_once", .name = "Reject (keep sandboxed)", .kind = "reject_once" },
+            },
+        );
+        return outcome == .allow_once;
     }
 
     fn emitErased(context: ?*anyopaque, event: harness.Event) anyerror!void {
@@ -1178,7 +1326,7 @@ pub fn run(h: *harness.Harness, interrupt: *zpi.model.Interrupt) !void {
         server.mutex.lockUncancelable(h.io);
         server.eof = true;
         server.interrupt.trigger();
-        if (server.permission) |pending| pending.option = .cancelled;
+        server.permissions.cancelAllLocked(null);
         server.condition.broadcast(h.io);
         server.mutex.unlock(h.io);
         server.joinWorker();
@@ -1218,4 +1366,75 @@ test "ACP kinds, frames and protocol version rejection are bounded" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("1", parsed.value.object.get("id").?.number_string);
     try std.testing.expectError(error.InvalidUtf8, parseFrame(a, "\"\xff\""));
+}
+
+test "ACP PermissionRegistry resolves concurrent out-of-order requests, enforces allowed options, and isolates sessions" {
+    const io = std.testing.io;
+    var reg: PermissionRegistry = .{};
+    var mutex: std.Io.Mutex = .init;
+    var cond: std.Io.Condition = .init;
+
+    const WaiterCtx = struct {
+        io: std.Io,
+        reg: *PermissionRegistry,
+        mutex: *std.Io.Mutex,
+        cond: *std.Io.Condition,
+        entry: *Permission,
+        registered: *std.atomic.Value(u32),
+        outcome: PermissionOption = .pending,
+        fn run(ctx: *@This()) void {
+            ctx.mutex.lockUncancelable(ctx.io);
+            defer ctx.mutex.unlock(ctx.io);
+            ctx.reg.registerLocked(ctx.entry) catch unreachable;
+            defer ctx.reg.unregisterLocked(ctx.entry);
+            _ = ctx.registered.fetchAdd(1, .release);
+            ctx.cond.broadcast(ctx.io);
+            while (ctx.entry.option == .pending) {
+                ctx.cond.waitTimeout(ctx.io, ctx.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
+            }
+            ctx.outcome = ctx.entry.option;
+        }
+    };
+
+    var e1: Permission = .{ .expected_id = "perm-1", .session_seq = 1, .allowed = .{ .allow_once = true, .allow_always = true, .reject_once = true } };
+    var e2: Permission = .{ .expected_id = "perm-2", .session_seq = 1, .allowed = .{ .allow_once = true, .allow_always = false, .reject_once = true } };
+    var registered = std.atomic.Value(u32).init(0);
+    var w1: WaiterCtx = .{ .io = io, .reg = &reg, .mutex = &mutex, .cond = &cond, .entry = &e1, .registered = &registered };
+    var w2: WaiterCtx = .{ .io = io, .reg = &reg, .mutex = &mutex, .cond = &cond, .entry = &e2, .registered = &registered };
+
+    const t1 = try std.Thread.spawn(.{}, WaiterCtx.run, .{&w1});
+    const t2 = try std.Thread.spawn(.{}, WaiterCtx.run, .{&w2});
+
+    mutex.lockUncancelable(io);
+    while (registered.load(.acquire) < 2) {
+        cond.waitTimeout(io, &mutex, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch {};
+    }
+    // Unknown ID does nothing.
+    try std.testing.expect(!reg.resolveLocked("perm-999", .allow_once));
+    // Resolve out-of-order: perm-2 with disallowed allow_always -> fails closed to reject_once.
+    try std.testing.expect(reg.resolveLocked("perm-2", .allow_always));
+    // Duplicate reply to perm-2 is ignored.
+    try std.testing.expect(!reg.resolveLocked("perm-2", .allow_once));
+    // Resolve perm-1 with allow_always (allowed).
+    try std.testing.expect(reg.resolveLocked("perm-1", .allow_always));
+    cond.broadcast(io);
+    mutex.unlock(io);
+
+    t1.join();
+    t2.join();
+    try std.testing.expectEqual(PermissionOption.allow_always, w1.outcome);
+    try std.testing.expectEqual(PermissionOption.reject_once, w2.outcome);
+
+    // Session-scoped cancellation leaves newer sessions intact.
+    var s1: Permission = .{ .expected_id = "perm-s1", .session_seq = 1 };
+    var s2: Permission = .{ .expected_id = "perm-s2", .session_seq = 2 };
+    try reg.registerLocked(&s1);
+    try reg.registerLocked(&s2);
+    reg.cancelAllLocked(1);
+    try std.testing.expectEqual(PermissionOption.cancelled, s1.option);
+    try std.testing.expectEqual(PermissionOption.pending, s2.option);
+    reg.cancelAllLocked(null);
+    try std.testing.expectEqual(PermissionOption.cancelled, s2.option);
+    reg.unregisterLocked(&s1);
+    reg.unregisterLocked(&s2);
 }

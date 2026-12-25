@@ -167,6 +167,31 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
             ])
             return
 
+        if last_user == "test-stop-validator" or "<stop-validation-feedback" in last_user:
+            if "<stop-validation-feedback" not in last_user:
+                self._openai_sse([
+                    {"choices": [{"index": 0, "delta": {"content": "initial draft"}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                ])
+                return
+            if "MISSING_CHECK_FILE" in last_user and not has_result("sv_fix"):
+                self._openai_sse([{"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "id": "sv_fix", "type": "function", "function": {"name": "write", "arguments": json.dumps({"path": "validated.txt", "content": "ok\n"})}},
+                ]}, "finish_reason": "tool_calls"}]}])
+                return
+            self._openai_sse([
+                {"choices": [{"index": 0, "delta": {"content": "stop validator fixed"}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ])
+            return
+
+        if last_user == "test-stop-validator-cap":
+            self._openai_sse([
+                {"choices": [{"index": 0, "delta": {"content": "attempt-reply"}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ])
+            return
+
         if last_user == "test-hooks":
             if not has_result("hk_bash"):
                 self._openai_sse([{"choices": [{"index": 0, "delta": {"tool_calls": [
@@ -475,6 +500,47 @@ def main():
             assert r_hk.returncode == 0 and "hooks ok" in r_hk.stdout, (r_hk.returncode, r_hk.stdout, r_hk.stderr, server.failures)
             assert stop_sentinel.exists(), "stop hook did not execute"
             print("  [ok] Phase 1d: settings.json shell hooks (preToolUse/postToolUse/stop)")
+
+            # 1e. Opt-in stop validator (`validate: true`) triggers one remediation turn and respects retry cap
+            val_dir = root / "stop-val-agent-dir"
+            val_dir.mkdir()
+            notify_count = ws / "stop_notify_count.txt"
+            (val_dir / "settings.json").write_text(json.dumps({
+                "hooks": {
+                    "maxStopRetries": 1,
+                    "stop": [
+                        {"validate": True, "command": f"test -f {ws}/validated.txt || (echo MISSING_CHECK_FILE; exit 1)"},
+                        {"command": f"printf x >> {notify_count}"},
+                    ],
+                }
+            }))
+            r_val = subprocess.run([
+                str(binary), "--no-proxy", "--no-session", "--cwd", str(ws),
+                "--provider", "openai", "--model", "gpt-4o",
+                "--endpoint", f"{base_url}/v1/chat/completions", "--api-key", "fake-oai",
+                "-p", "test-stop-validator",
+            ], capture_output=True, text=True, env=dict(env, PI_CODING_AGENT_DIR=str(val_dir)), timeout=20)
+            assert r_val.returncode == 0 and "stop validator fixed" in r_val.stdout, (r_val.returncode, r_val.stdout, r_val.stderr)
+            assert (ws / "validated.txt").exists(), "validator remediation did not create validated.txt"
+            assert notify_count.read_text() == "x", f"notification stop hook should run exactly once, got {notify_count.read_text()!r}"
+
+            # Always-failing validator with empty stdout stops cleanly after maxStopRetries=1
+            cap_dir = root / "stop-cap-agent-dir"
+            cap_dir.mkdir()
+            (cap_dir / "settings.json").write_text(json.dumps({
+                "hooks": {
+                    "maxStopRetries": 1,
+                    "stop": [{"validate": True, "command": "exit 7"}],
+                }
+            }))
+            r_cap = subprocess.run([
+                str(binary), "--no-proxy", "--no-session", "--cwd", str(ws),
+                "--provider", "openai", "--model", "gpt-4o",
+                "--endpoint", f"{base_url}/v1/chat/completions", "--api-key", "fake-oai",
+                "-p", "test-stop-validator-cap",
+            ], capture_output=True, text=True, env=dict(env, PI_CODING_AGENT_DIR=str(cap_dir)), timeout=20)
+            assert r_cap.returncode == 0 and "stop validator fixed" in r_cap.stdout, (r_cap.returncode, r_cap.stdout, r_cap.stderr)
+            print("  [ok] Phase 1e: opt-in stop validator remediation & retry cap")
 
             # 2. Security Approval: Chinese UTF-8 target + [a] always rule persistence (0600)
             sec_dir = root / "sec-agent-dir"

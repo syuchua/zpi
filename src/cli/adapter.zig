@@ -129,7 +129,7 @@ pub const CliAdapter = struct {
         const h = self.harness orelse return false;
         const writer = self.live_writer orelse return false;
         const ask = writer.ask_user orelse return false;
-        if (h.security_policy.mode == .secure or h.require_sandbox or h.unattended) return false;
+        if (!h.canEscalateUnsandboxedBash()) return false;
         if (!h.sandbox.isConfined()) return true;
 
         self.path_prompt_mutex.lockUncancelable(io);

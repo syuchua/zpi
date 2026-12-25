@@ -27,12 +27,14 @@ pub const ShellHookRule = struct {
     matcher: []const u8 = "*",
     command: []const u8,
     timeout_ms: u32 = 10_000,
+    validate: bool = false,
 };
 
 pub const ShellHooks = struct {
     pre_tool_use: []const ShellHookRule = &.{},
     post_tool_use: []const ShellHookRule = &.{},
     stop: []const ShellHookRule = &.{},
+    max_stop_retries: u8 = 1,
 
     pub fn isEmpty(self: ShellHooks) bool {
         return self.pre_tool_use.len == 0 and self.post_tool_use.len == 0 and self.stop.len == 0;
@@ -297,6 +299,11 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
         if (v.object.get("preToolUse")) |arr| out.hooks.pre_tool_use = try parseHookRules(allocator, arr);
         if (v.object.get("postToolUse")) |arr| out.hooks.post_tool_use = try parseHookRules(allocator, arr);
         if (v.object.get("stop")) |arr| out.hooks.stop = try parseHookRules(allocator, arr);
+        if (v.object.get("maxStopRetries")) |r| {
+            const n = try parseNonNegativeInt(r);
+            if (n > 3) return error.InvalidSettings;
+            out.hooks.max_stop_retries = @intCast(n);
+        }
     }
     if (obj.get("observationMasking")) |v| {
         if (v != .object) return error.InvalidSettings;
@@ -482,10 +489,16 @@ fn parseHookRules(allocator: std.mem.Allocator, value: std.json.Value) ![]const 
             if (raw < 100 or raw > 60_000) return error.InvalidSettings;
             timeout_ms = @intCast(raw);
         }
+        var validate = false;
+        if (item.object.get("validate")) |val| {
+            if (val != .bool) return error.InvalidSettings;
+            validate = val.bool;
+        }
         list[i] = .{
             .matcher = matcher,
             .command = cmd_val.string,
             .timeout_ms = timeout_ms,
+            .validate = validate,
         };
     }
     return list;
