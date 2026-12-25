@@ -10,64 +10,340 @@ on:
   workflow_dispatch:
     inputs:
       refresh_release:
-        description: Existing release tag to add compatibility archives to (for example v0.1.0)
+        description: Existing release tag to rebuild/refresh archives (for example v0.6.2)
         required: false
         type: string
+      dry_run_release:
+        description: Build and cross-verify all release assets without publishing a GitHub release
+        required: false
+        default: false
+        type: boolean
+      macos_arm64_runner:
+        description: Override macOS arm64 runner pool for this manual run
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - self-hosted
+          - macos-26
+          - macos-15
 
 permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Preflight & release routing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      is_release: ${{ steps.plan.outputs.is_release }}
+      build_assets: ${{ steps.plan.outputs.build_assets }}
+      is_refresh: ${{ steps.plan.outputs.is_refresh }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      release_version: ${{ steps.plan.outputs.release_version }}
+      source_sha: ${{ steps.plan.outputs.source_sha }}
+      skip_ci: ${{ steps.plan.outputs.skip_ci }}
+      macos_arm64_runs_on: ${{ steps.plan.outputs.macos_arm64_runs_on }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute CI and release plan
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REF_SHORT: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPO_FULL: ${{ github.repository }}
+          REFRESH_RELEASE: ${{ inputs.refresh_release }}
+          DRY_RUN_RELEASE: ${{ inputs.dry_run_release }}
+          MACOS_OVERRIDE: ${{ inputs.macos_arm64_runner }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          is_release=false
+          is_refresh=false
+          build_assets=false
+          release_tag=""
+          release_version=""
+          source_sha="$(git rev-parse HEAD)"
+          skip_ci=false
+
+          if [[ "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
+            is_release=true
+            build_assets=true
+            release_tag="$GITHUB_REF_SHORT"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_SHORT" == "$DEFAULT_BRANCH" && -n "$REFRESH_RELEASE" ]]; then
+            is_release=true
+            is_refresh=true
+            build_assets=true
+            release_tag="$REFRESH_RELEASE"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$DRY_RUN_RELEASE" == "true" ]]; then
+            build_assets=true
+            zon_ver=$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon | head -n 1)
+            if [[ -z "$zon_ver" ]]; then
+              echo "Failed to extract version from build.zig.zon" >&2
+              exit 1
+            fi
+            release_tag="v${zon_ver}"
+          fi
+
+          if [[ "$build_assets" == "true" ]]; then
+            if ! printf '%s\n' "$release_tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
+              printf 'Expected a version tag, got %s\n' "$release_tag" >&2
+              exit 1
+            fi
+            release_version="${release_tag#v}"
+            if [[ "$is_release" == "true" ]]; then
+              tag_commit="$(git rev-parse "refs/tags/${release_tag}^{commit}")"
+              if [[ "$is_refresh" == "false" ]]; then
+                test "$tag_commit" = "$(git rev-parse HEAD)"
+                test -f "docs/releases/${release_tag}.md"
+                zon_ver=$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon | head -n 1)
+                test "$zon_ver" = "$release_version"
+              else
+                gh release view "$release_tag" --json tagName --jq .tagName >/dev/null
+              fi
+              git diff --exit-code "refs/tags/${release_tag}" HEAD -- \
+                src include examples packages runtime/js build.zig build.zig.zon LICENSE
+              source_sha="$tag_commit"
+            fi
+          fi
+
+          # Skip expensive native builds for docs-only branch pushes and PRs.
+          # docs/releases/*.md is embedded into the binary by build.zig, so never skip it.
+          if [[ "$build_assets" == "false" && "$EVENT_NAME" != "workflow_dispatch" ]]; then
+            diff_base=""
+            if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]]; then
+              diff_base="$PR_BASE_SHA"
+            elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+              if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+                diff_base="$PUSH_BEFORE_SHA"
+              fi
+            fi
+            if [[ -n "$diff_base" ]]; then
+              changed=$(git diff --name-only "$diff_base" HEAD || true)
+              if [[ -n "$changed" ]]; then
+                if printf '%s\n' "$changed" | python3 -c 'import re, sys; lines = [l.strip() for l in sys.stdin if l.strip()]; doc_re = re.compile(r"^(README(\.[^/]+)?\.md|docs/(?!releases/).*)$"); sys.exit(0 if lines and all(doc_re.match(l) for l in lines) else 1)'; then
+                  skip_ci=true
+                fi
+              fi
+            fi
+          fi
+
+          # Security boundary: untrusted pull_request workflows NEVER run on self-hosted runners.
+          macos_arm64_runs_on='["macos-26"]'
+          if [[ "$EVENT_NAME" != "pull_request" && "$REPO_FULL" == "syuchua/zpi" ]]; then
+            if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$MACOS_OVERRIDE" && "$MACOS_OVERRIDE" != "auto" ]]; then
+              case "$MACOS_OVERRIDE" in
+                self-hosted) macos_arm64_runs_on='["self-hosted","macOS","ARM64"]' ;;
+                macos-26) macos_arm64_runs_on='["macos-26"]' ;;
+                macos-15) macos_arm64_runs_on='["macos-15"]' ;;
+              esac
+            elif [[ "$GITHUB_REF_FULL" == refs/tags/v* || "$EVENT_NAME" == "workflow_dispatch" || "$GITHUB_REF_FULL" == "refs/heads/${DEFAULT_BRANCH}" ]]; then
+              macos_arm64_runs_on='["self-hosted","macOS","ARM64"]'
+            fi
+          fi
+
+          {
+            echo "is_release=$is_release"
+            echo "build_assets=$build_assets"
+            echo "is_refresh=$is_refresh"
+            echo "release_tag=$release_tag"
+            echo "release_version=$release_version"
+            echo "source_sha=$source_sha"
+            echo "skip_ci=$skip_ci"
+            echo "macos_arm64_runs_on=$macos_arm64_runs_on"
+          } >> "$GITHUB_OUTPUT"
+
+  build-release-assets:
+    name: Cross-build all release assets (Linux x64)
+    needs: [preflight]
+    if: needs.preflight.outputs.build_assets == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: build-release-assets-${{ needs.preflight.outputs.release_tag }}-${{ github.run_id }}
+      cancel-in-progress: false
+    outputs:
+      artifact_name: ${{ steps.bundle.outputs.artifact_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Zig 0.17.0
+        run: |
+          archive="$RUNNER_TEMP/zig-x86_64-linux-0.17.0.tar.xz"
+          if ! curl -fsSL --connect-timeout 15 --max-time 180 "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" -o "$archive"; then
+            rm -f "$archive"
+            curl -fsSL --connect-timeout 15 --max-time 180 "https://pkg.hexops.org/zig/zig-x86_64-linux-0.17.0.tar.xz" -o "$archive"
+          fi
+          printf '%s  %s\n' "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026" "$archive" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xf "$archive" --strip-components=1 -C "$RUNNER_TEMP/zig"
+          test "$("$RUNNER_TEMP/zig/zig" version)" = 0.17.0
+          printf '%s\n' "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - name: Restore Zig build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            .zig-cache
+            ~/.cache/zig
+          key: zig-0.17.0-v2-release-cross-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'include/**/*.h') }}
+          restore-keys: |
+            zig-0.17.0-v2-release-cross-
+
+      - name: Cross-build all 7 release targets + zpi-core.wasm
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.release_version }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          zig fmt --check build.zig build.zig.zon src
+          python3 tests/unit/test-package-release.py
+
+          out="$RUNNER_TEMP/release-assets"
+          rm -rf "$out"
+          mkdir -p "$out"
+
+          build_one() {
+            local platform="$1"
+            local zig_target="$2"
+            local ext="$3"
+            local archive="zpi-${RELEASE_VERSION}-${platform}.${ext}"
+            echo "::group::Building ${archive} (${zig_target})"
+            ZPI_RELEASE_VERSION="$RELEASE_VERSION" \
+            ZPI_RELEASE_TARGET="$zig_target" \
+            ZPI_RELEASE_BUILD_ONLY=1 \
+            ZPI_RELEASE_SKIP_PRECHECKS=1 \
+            sh scripts/build-release.sh "$archive" "$out"
+            echo "::endgroup::"
+          }
+
+          build_one linux-x64-gnu   x86_64-linux-gnu.2.17  tar.gz
+          build_one linux-arm64-gnu aarch64-linux-gnu.2.17 tar.gz
+          build_one linux-x64-musl  x86_64-linux-musl      tar.gz
+          build_one linux-arm64-musl aarch64-linux-musl    tar.gz
+          build_one macos-x64       x86_64-macos.10.15     tar.gz
+          build_one macos-arm64     aarch64-macos.11.0     tar.gz
+          build_one windows-x64     x86_64-windows-gnu     zip
+
+          echo "::group::Building zpi-core.wasm"
+          zig build wasm --summary all
+          cp zig-out/bin/zpi-core.wasm "$out/zpi-core.wasm"
+          (cd "$out" && sha256sum zpi-core.wasm > zpi-core.wasm.sha256)
+          echo "::endgroup::"
+
+          python3 scripts/check-release-artifacts.py build-manifest \
+            --dir "$out" \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --source-sha "$SOURCE_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --max-binary-mb 8.0
+
+      - name: Set bundle artifact name
+        id: bundle
+        run: echo "artifact_name=release-assets-${{ needs.preflight.outputs.release_tag }}-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload candidate release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.bundle.outputs.artifact_name }}
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
   native:
     name: ${{ matrix.platform }} with Zig 0.17.0
-    runs-on: ${{ matrix.os }}
+    needs: [preflight, build-release-assets]
+    if: >-
+      always() &&
+      needs.preflight.result == 'success' &&
+      needs.preflight.outputs.skip_ci != 'true' &&
+      (needs.build-release-assets.result == 'success' || needs.build-release-assets.result == 'skipped')
+    runs-on: ${{ fromJSON(matrix.platform == 'macos-arm64' && needs.preflight.outputs.macos_arm64_runs_on || matrix.os) }}
     timeout-minutes: ${{ startsWith(matrix.platform, 'macos-') && 50 || 35 }}
     concurrency:
       group: native-${{ github.ref }}-${{ matrix.platform }}
-      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: '["ubuntu-24.04"]'
             platform: linux-x64
             machine: x86_64
             zig_archive: zig-x86_64-linux-0.17.0.tar.xz
             zig_sha256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
-          - os: ubuntu-24.04-arm
+            gnu_container_image: quay.io/pypa/manylinux2014_x86_64@sha256:8a79ff36ce155d8f242dc8013d73c5e8bbe937defb15de7d7afb342c1ab537f4
+            musl_container_image: alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+            container_platform: linux/amd64
+            verify_targets: linux-x64-gnu,linux-x64-musl
+          - os: '["ubuntu-24.04-arm"]'
             platform: linux-arm64
             machine: aarch64
             zig_archive: zig-aarch64-linux-0.17.0.tar.xz
             zig_sha256: 9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
-          - os: macos-15-intel
+            gnu_container_image: quay.io/pypa/manylinux2014_aarch64@sha256:382236bfd11d86894d9792a6fa5286190b8dd3d075a7032284e123c288711e4f
+            musl_container_image: alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+            container_platform: linux/arm64
+            verify_targets: linux-arm64-gnu,linux-arm64-musl
+          - os: '["macos-15-intel"]'
             platform: macos-x64
             machine: x86_64
             zig_archive: zig-x86_64-macos-0.17.0.tar.xz
             zig_sha256: 4f9a1c5269aa17ebda5e6d3c2b89d6cbf36f7d2b22a0306e9ab98f25f95529c6
-          - os: macos-15
+            macos_min: '10.15'
+            verify_targets: macos-x64
+          - os: '["macos-26"]'
             platform: macos-arm64
             machine: arm64
             zig_archive: zig-aarch64-macos-0.17.0.tar.xz
             zig_sha256: b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a
+            macos_min: '11.0'
+            verify_targets: macos-arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
           persist-credentials: false
 
-      - name: Install pinned Zig
+      - name: Install pinned Zig 0.17.0
         env:
           ZIG_ARCHIVE: ${{ matrix.zig_archive }}
           ZIG_SHA256: ${{ matrix.zig_sha256 }}
           EXPECTED_MACHINE: ${{ matrix.machine }}
         run: |
           test "$(uname -m)" = "$EXPECTED_MACHINE"
+          if command -v zig >/dev/null 2>&1 && [ "$(zig version)" = "0.17.0" ]; then
+            echo "Using pre-installed Zig 0.17.0 at $(command -v zig)"
+            exit 0
+          fi
           archive="$RUNNER_TEMP/$ZIG_ARCHIVE"
           if ! curl -fsSL --connect-timeout 15 --max-time 180 "https://ziglang.org/download/0.17.0/$ZIG_ARCHIVE" -o "$archive"; then
             rm -f "$archive"
             curl -fsSL --connect-timeout 15 --max-time 180 "https://pkg.hexops.org/zig/$ZIG_ARCHIVE" -o "$archive"
           fi
           printf '%s  %s\n' "$ZIG_SHA256" "$archive" | shasum -a 256 -c
-          mkdir "$RUNNER_TEMP/zig"
+          rm -rf "$RUNNER_TEMP/zig"
+          mkdir -p "$RUNNER_TEMP/zig"
           tar -xf "$archive" --strip-components=1 -C "$RUNNER_TEMP/zig"
           test "$("$RUNNER_TEMP/zig/zig" version)" = 0.17.0
           printf '%s\n' "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
@@ -112,7 +388,8 @@ jobs:
       - name: Prepare real pi SDK fixtures
         run: |
           sdk="$RUNNER_TEMP/pi-sdk"
-          mkdir "$sdk"
+          rm -rf "$sdk"
+          mkdir -p "$sdk"
           printf '%s\n' '{"private":true,"dependencies":{"@earendil-works/pi-coding-agent":"1.6.0"}}' > "$sdk/package.json"
           npm --prefix "$sdk" install --ignore-scripts --no-audit --no-fund
           revision=c815ddaa3736bd0b009ce6a997ee5003f8a3a532
@@ -157,6 +434,7 @@ jobs:
           if command -v fd >/dev/null; then fd --version; else fdfind --version; fi
 
       - name: Restore Zig build cache
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -165,6 +443,63 @@ jobs:
           key: zig-0.17.0-v2-${{ matrix.platform }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'include/**/*.h', 'tests/fixtures/**') }}
           restore-keys: |
             zig-0.17.0-v2-${{ matrix.platform }}-
+
+      - name: Download candidate release bundle
+        if: needs.preflight.outputs.build_assets == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.build-release-assets.outputs.artifact_name }}
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Verify candidate release archives on target platform
+        if: needs.preflight.outputs.build_assets == 'true'
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.release_version }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
+          VERIFY_TARGETS: ${{ matrix.verify_targets }}
+          PLATFORM: ${{ matrix.platform }}
+          GNU_CONTAINER_IMAGE: ${{ matrix.gnu_container_image }}
+          MUSL_CONTAINER_IMAGE: ${{ matrix.musl_container_image }}
+          CONTAINER_PLATFORM: ${{ matrix.container_platform }}
+          MACOS_MIN: ${{ matrix.macos_min }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/release-assets"
+          python3 scripts/check-release-artifacts.py verify-manifest \
+            --dir "$dist" \
+            --expect-tag "$RELEASE_TAG" \
+            --expect-source-sha "$SOURCE_SHA" \
+            --targets "$VERIFY_TARGETS"
+
+          unpack="$RUNNER_TEMP/release-unpacked"
+          rm -rf "$unpack"
+          mkdir -p "$unpack"
+
+          if [[ "$PLATFORM" == linux-* ]]; then
+            gnu_archive="$dist/zpi-${RELEASE_VERSION}-${PLATFORM}-gnu.tar.gz"
+            musl_archive="$dist/zpi-${RELEASE_VERSION}-${PLATFORM}-musl.tar.gz"
+            ZPI_RELEASE_CONTAINER_IMAGE="$GNU_CONTAINER_IMAGE" \
+            ZPI_RELEASE_CONTAINER_PLATFORM="$CONTAINER_PLATFORM" \
+            ZPI_RELEASE_TEST_PLUGIN_EXAMPLES=1 \
+            sh scripts/verify-release-archive.sh "$gnu_archive" "$RELEASE_VERSION"
+
+            ZPI_RELEASE_CONTAINER_IMAGE="$MUSL_CONTAINER_IMAGE" \
+            ZPI_RELEASE_CONTAINER_PLATFORM="$CONTAINER_PLATFORM" \
+            ZPI_RELEASE_TEST_PLUGIN_EXAMPLES=1 \
+            sh scripts/verify-release-archive.sh "$musl_archive" "$RELEASE_VERSION"
+
+            tar -xzf "$gnu_archive" -C "$unpack"
+            printf 'ZPI_E2E_BINARY=%s\n' "$unpack/zpi-${RELEASE_VERSION}-${PLATFORM}-gnu/bin/zpi" >> "$GITHUB_ENV"
+          else
+            mac_archive="$dist/zpi-${RELEASE_VERSION}-${PLATFORM}.tar.gz"
+            ZPI_RELEASE_MACOS_MIN="$MACOS_MIN" \
+            ZPI_RELEASE_TEST_PLUGIN_EXAMPLES=1 \
+            sh scripts/verify-release-archive.sh "$mac_archive" "$RELEASE_VERSION"
+
+            tar -xzf "$mac_archive" -C "$unpack"
+            printf 'ZPI_E2E_BINARY=%s\n' "$unpack/zpi-${RELEASE_VERSION}-${PLATFORM}/bin/zpi" >> "$GITHUB_ENV"
+          fi
 
       - name: Build and run Zig suites
         run: |
@@ -180,23 +515,32 @@ jobs:
         if: matrix.platform == 'linux-x64'
         run: zig build platform-check -Dtarget=x86_64-windows-gnu -Ddebug --summary all
 
-      - name: Run offline CLI, SDK and context-budget fixtures
+      - name: Run offline CLI, SDK, context-budget fixtures and bench smoke
         run: |
           if [ "$RUNNER_OS" = macOS ]; then extension=dylib; else extension=so; fi
           export ZPI_TEST_NATIVE_PLUGINS="$PWD/zig-out/lib/libzpi-native-c-fixture.$extension:$PWD/zig-out/lib/libzpi-native-zig-fixture.$extension"
-          python3 tests/e2e/run-all.py --zpi "$(pwd)/zig-out/bin/zpi" --pi-sdk "$ZPI_PI_SDK"
-          python3 benchmarks/bench-smoke.py --zpi "$(pwd)/zig-out/bin/zpi"
+          zpi_bin="${ZPI_E2E_BINARY:-$(pwd)/zig-out/bin/zpi}"
+          echo "Testing zpi binary: $zpi_bin"
+          python3 tests/e2e/run-all.py --zpi "$zpi_bin" --pi-sdk "$ZPI_PI_SDK"
+          python3 benchmarks/bench-smoke.py --zpi "$zpi_bin"
 
   windows:
     name: windows-x64 with Zig 0.17.0
+    needs: [preflight, build-release-assets]
+    if: >-
+      always() &&
+      needs.preflight.result == 'success' &&
+      needs.preflight.outputs.skip_ci != 'true' &&
+      (needs.build-release-assets.result == 'success' || needs.build-release-assets.result == 'skipped')
     runs-on: windows-latest
     timeout-minutes: 35
     concurrency:
       group: windows-${{ github.ref }}
-      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
           persist-credentials: false
 
       - name: Install pinned Zig 0.17.0
@@ -229,7 +573,14 @@ jobs:
           restore-keys: |
             zig-0.17.0-v2-windows-x64-
 
-      - name: Build and run Windows test suites
+      - name: Download candidate release bundle
+        if: needs.preflight.outputs.build_assets == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.build-release-assets.outputs.artifact_name }}
+          path: ${{ runner.temp }}\release-assets
+
+      - name: Build and run Windows native probes & DLL tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -242,6 +593,58 @@ jobs:
           $env:ZPI_NATIVE_FIXTURE = (Resolve-Path 'zig-out\win-probes\bin\zpi-native-zig-fixture.dll').Path
           & .\zig-out\win-probes\bin\native-runtime-zig-tests.exe
           if ($LASTEXITCODE -ne 0) { throw "native-runtime-zig-tests failed" }
+
+      - name: Verify cross-built Windows release ZIP and install.ps1
+        if: needs.preflight.outputs.build_assets == 'true'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.release_version }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:RUNNER_TEMP 'release-assets'
+          python scripts/check-release-artifacts.py verify-manifest `
+            --dir $dist `
+            --expect-tag $env:RELEASE_TAG `
+            --expect-source-sha $env:SOURCE_SHA `
+            --targets windows-x64
+          if ($LASTEXITCODE -ne 0) { throw "Manifest verification failed" }
+
+          $releaseName = "zpi-$($env:RELEASE_VERSION)-windows-x64"
+          $zipPath = Join-Path $dist "$releaseName.zip"
+          $extract = Join-Path $env:RUNNER_TEMP 'win-release-unpacked'
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          Expand-Archive -Path $zipPath -DestinationPath $extract -Force
+
+          $exe = Join-Path $extract "$releaseName\bin\zpi.exe"
+          $builtVer = (& $exe --version).Trim()
+          Write-Host "Verified release binary: $builtVer"
+          if ($builtVer -ne "zpi $($env:RELEASE_VERSION)") {
+            throw "Expected 'zpi $($env:RELEASE_VERSION)', got '$builtVer'"
+          }
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "zpi --help failed" }
+          & $exe doctor
+          if ($LASTEXITCODE -ne 0) { throw "zpi doctor failed" }
+
+          # Exercise install.ps1 against the local candidate ZIP and checksum.
+          $installRoot = Join-Path $env:RUNNER_TEMP 'win-install-test'
+          if (Test-Path $installRoot) { Remove-Item -Recurse -Force $installRoot }
+          $env:ZPI_VERSION = $env:RELEASE_VERSION
+          $env:ZPI_BASE_URL = "file:///" + ($dist -replace '\\', '/')
+          $env:ZPI_INSTALL_ROOT = $installRoot
+          & .\install.ps1
+          $installedVer = (& (Join-Path $installRoot 'bin\zpi.exe') --version).Trim()
+          if ($installedVer -ne "zpi $($env:RELEASE_VERSION)") {
+            throw "install.ps1 version mismatch: $installedVer"
+          }
+
+      - name: Build and smoke Windows CLI (non-release CI)
+        if: needs.preflight.outputs.build_assets != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           zig build install -Dstrip --summary all
           $ver = (& .\zig-out\bin\zpi.exe --version).Trim()
           Write-Host "Built: $ver"
@@ -249,302 +652,133 @@ jobs:
           & .\zig-out\bin\zpi.exe --help | Out-Null
           & .\zig-out\bin\zpi.exe doctor
 
-  release-init:
-    name: Prepare GitHub release
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch && inputs.refresh_release != '')
-    needs: [native, windows]
-    concurrency:
-      group: release-init-${{ inputs.refresh_release || github.ref_name }}
+  verify-wasm:
+    name: Verify candidate zpi-core.wasm
+    needs: [preflight, build-release-assets]
+    if: needs.preflight.outputs.build_assets == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.1'
+
+      - name: Download candidate release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.build-release-assets.outputs.artifact_name }}
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Verify zpi-core.wasm with candidate Linux x64 CLI
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.release_version }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/release-assets"
+          python3 scripts/check-release-artifacts.py verify-manifest \
+            --dir "$dist" \
+            --expect-tag "$RELEASE_TAG" \
+            --expect-source-sha "$SOURCE_SHA" \
+            --targets wasm,linux-x64-gnu
+
+          mkdir -p zig-out/bin "$RUNNER_TEMP/wasm-cli"
+          tar -xzf "$dist/zpi-${RELEASE_VERSION}-linux-x64-gnu.tar.gz" -C "$RUNNER_TEMP/wasm-cli"
+          cp "$RUNNER_TEMP/wasm-cli/zpi-${RELEASE_VERSION}-linux-x64-gnu/bin/zpi" zig-out/bin/zpi
+          cp "$dist/zpi-core.wasm" zig-out/bin/zpi-core.wasm
+          node tests/unit/test-wasm-core.mjs
+
+  publish:
+    name: Publish GitHub Release (atomic)
+    needs: [preflight, build-release-assets, native, windows, verify-wasm]
+    if: needs.preflight.outputs.is_release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: publish-release-${{ needs.preflight.outputs.release_tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Create or verify release
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.build-release-assets.outputs.artifact_name }}
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Verify full 16-file manifest and publish release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.refresh_release || github.ref_name }}
-          IS_REFRESH: ${{ inputs.refresh_release != '' }}
-        run: |
-          if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
-            printf 'Expected a version tag, got %s\n' "$RELEASE_TAG" >&2
-            exit 1
-          fi
-          if [ "$IS_REFRESH" = false ]; then
-            test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
-          fi
-          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- src include examples packages runtime/js build.zig build.zig.zon LICENSE
-          if [ "$IS_REFRESH" = true ]; then
-            gh release view "$RELEASE_TAG" --json tagName --jq .tagName
-          elif ! gh release view "$RELEASE_TAG" --json tagName >/dev/null 2>&1; then
-            flags=()
-            case "$RELEASE_TAG" in *-*) flags+=(--prerelease) ;; esac
-            gh release create "$RELEASE_TAG" --verify-tag --title "Zpi $RELEASE_TAG" --notes-file "docs/releases/$RELEASE_TAG.md" "${flags[@]}"
-          fi
-
-  release-build:
-    name: ${{ matrix.platform }} release archive
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.refresh_release != '')
-    needs: [release-init]
-    concurrency:
-      group: release-${{ inputs.refresh_release || github.ref_name }}-${{ matrix.platform }}
-    permissions:
-      contents: write
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux-x64-gnu
-            machine: x86_64
-            zig_archive: zig-x86_64-linux-0.17.0.tar.xz
-            zig_sha256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
-            zig_target: x86_64-linux-gnu.2.17
-            container_image: quay.io/pypa/manylinux2014_x86_64@sha256:8a79ff36ce155d8f242dc8013d73c5e8bbe937defb15de7d7afb342c1ab537f4
-            container_platform: linux/amd64
-          - os: ubuntu-24.04-arm
-            platform: linux-arm64-gnu
-            machine: aarch64
-            zig_archive: zig-aarch64-linux-0.17.0.tar.xz
-            zig_sha256: 9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
-            zig_target: aarch64-linux-gnu.2.17
-            container_image: quay.io/pypa/manylinux2014_aarch64@sha256:382236bfd11d86894d9792a6fa5286190b8dd3d075a7032284e123c288711e4f
-            container_platform: linux/arm64
-          - os: ubuntu-24.04
-            platform: linux-x64-musl
-            machine: x86_64
-            zig_archive: zig-x86_64-linux-0.17.0.tar.xz
-            zig_sha256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
-            zig_target: x86_64-linux-musl
-            container_image: alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
-            container_platform: linux/amd64
-          - os: ubuntu-24.04-arm
-            platform: linux-arm64-musl
-            machine: aarch64
-            zig_archive: zig-aarch64-linux-0.17.0.tar.xz
-            zig_sha256: 9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
-            zig_target: aarch64-linux-musl
-            container_image: alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
-            container_platform: linux/arm64
-          - os: macos-15-intel
-            platform: macos-x64
-            machine: x86_64
-            zig_archive: zig-x86_64-macos-0.17.0.tar.xz
-            zig_sha256: 4f9a1c5269aa17ebda5e6d3c2b89d6cbf36f7d2b22a0306e9ab98f25f95529c6
-            zig_target: x86_64-macos.10.15
-            macos_min: '10.15'
-          - os: macos-15
-            platform: macos-arm64
-            machine: arm64
-            zig_archive: zig-aarch64-macos-0.17.0.tar.xz
-            zig_sha256: b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a
-            zig_target: aarch64-macos.11.0
-            macos_min: '11.0'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install pinned Zig
-        env:
-          ZIG_ARCHIVE: ${{ matrix.zig_archive }}
-          ZIG_SHA256: ${{ matrix.zig_sha256 }}
-          EXPECTED_MACHINE: ${{ matrix.machine }}
-        run: |
-          test "$(uname -m)" = "$EXPECTED_MACHINE"
-          archive="$RUNNER_TEMP/$ZIG_ARCHIVE"
-          if ! curl -fsSL --connect-timeout 15 --max-time 180 "https://ziglang.org/download/0.17.0/$ZIG_ARCHIVE" -o "$archive"; then
-            rm -f "$archive"
-            curl -fsSL --connect-timeout 15 --max-time 180 "https://pkg.hexops.org/zig/$ZIG_ARCHIVE" -o "$archive"
-          fi
-          printf '%s  %s\n' "$ZIG_SHA256" "$archive" | shasum -a 256 -c
-          mkdir "$RUNNER_TEMP/zig"
-          tar -xf "$archive" --strip-components=1 -C "$RUNNER_TEMP/zig"
-          test "$("$RUNNER_TEMP/zig/zig" version)" = 0.17.0
-          printf '%s\n' "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: ${{ !endsWith(matrix.platform, '-musl') }}
-        with:
-          node-version: '24.22.1'
-
-      - name: Build target archive
-        env:
-          RELEASE_PLATFORM: ${{ matrix.platform }}
-          RELEASE_TAG: ${{ inputs.refresh_release || github.ref_name }}
-          RELEASE_OUTPUT: ${{ runner.temp }}/zpi-release
-          ZPI_RELEASE_TARGET: ${{ matrix.zig_target }}
-          ZPI_RELEASE_CONTAINER_IMAGE: ${{ matrix.container_image }}
-          ZPI_RELEASE_CONTAINER_PLATFORM: ${{ matrix.container_platform }}
-          ZPI_RELEASE_MACOS_MIN: ${{ matrix.macos_min }}
-          ZPI_RELEASE_TEST_PLUGIN_EXAMPLES: '1'
-        run: |
-          if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
-            printf 'Expected a version tag, got %s\n' "$RELEASE_TAG" >&2
-            exit 1
-          fi
-          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- src include examples packages runtime/js build.zig build.zig.zon LICENSE
-          export ZPI_RELEASE_VERSION="${RELEASE_TAG#v}"
-          archive="zpi-$ZPI_RELEASE_VERSION-$RELEASE_PLATFORM.tar.gz"
-          sh scripts/build-release.sh "$archive" "$RELEASE_OUTPUT"
-
-      - name: Verify release archive
-        working-directory: ${{ runner.temp }}/zpi-release
-        env:
-          RELEASE_TAG: ${{ inputs.refresh_release || github.ref_name }}
-          RELEASE_PLATFORM: ${{ matrix.platform }}
-        run: |
-          archive="zpi-${RELEASE_TAG#v}-$RELEASE_PLATFORM.tar.gz"
-          test "$(awk '{ print $2 }' "$archive.sha256")" = "$archive"
-          shasum -a 256 -c "$archive.sha256"
-
-      - name: Keep release archive workflow artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-${{ matrix.platform }}
-          path: |
-            ${{ runner.temp }}/zpi-release/zpi-*.tar.gz
-            ${{ runner.temp }}/zpi-release/zpi-*.tar.gz.sha256
-          if-no-files-found: error
-          retention-days: 14
-          overwrite: true
-
-      - name: Upload release archive to GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.refresh_release || github.ref_name }}
-          RELEASE_PLATFORM: ${{ matrix.platform }}
-        working-directory: ${{ runner.temp }}/zpi-release
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
+          IS_REFRESH: ${{ needs.preflight.outputs.is_refresh }}
         run: |
-          archive="zpi-${RELEASE_TAG#v}-$RELEASE_PLATFORM.tar.gz"
-          gh release upload "$RELEASE_TAG" "$archive" "$archive.sha256" --clobber
+          set -euo pipefail
+          dist="$RUNNER_TEMP/release-assets"
+          python3 scripts/check-release-artifacts.py verify-manifest \
+            --dir "$dist" \
+            --expect-tag "$RELEASE_TAG" \
+            --expect-source-sha "$SOURCE_SHA"
 
-  release-wasm:
-    name: Build & upload zpi-core.wasm
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.refresh_release != '')
-    needs: [release-init]
-    concurrency:
-      group: release-${{ inputs.refresh_release || github.ref_name }}-wasm
-    permissions:
-      contents: write
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+          # Re-verify tag did not move between preflight and publish.
+          test "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" = "$SOURCE_SHA"
 
-      - name: Install pinned Zig
-        run: |
-          archive="$RUNNER_TEMP/zig-x86_64-linux-0.17.0.tar.xz"
-          if ! curl -fsSL --connect-timeout 15 --max-time 180 "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" -o "$archive"; then
-            rm -f "$archive"
-            curl -fsSL --connect-timeout 15 --max-time 180 "https://pkg.hexops.org/zig/zig-x86_64-linux-0.17.0.tar.xz" -o "$archive"
+          mapfile -t assets < <(python3 -c '
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          for a in m["artifacts"]:
+              print(a["filename"])
+              print(a["checksum_filename"])
+          ' "$dist/manifest.json")
+          test "${#assets[@]}" -eq 16
+
+          if [[ "$IS_REFRESH" == "true" ]]; then
+            gh release view "$RELEASE_TAG" --json tagName --jq .tagName >/dev/null
+            (
+              cd "$dist"
+              gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            )
+          else
+            if ! gh release view "$RELEASE_TAG" --json tagName >/dev/null 2>&1; then
+              flags=(--draft)
+              case "$RELEASE_TAG" in *-*) flags+=(--prerelease) ;; esac
+              gh release create "$RELEASE_TAG" --verify-tag \
+                --title "Zpi $RELEASE_TAG" \
+                --notes-file "docs/releases/${RELEASE_TAG}.md" \
+                "${flags[@]}"
+            fi
+            (
+              cd "$dist"
+              gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            )
+            uploaded=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | sort)
+            expected=$(printf '%s\n' "${assets[@]}" | sort)
+            test "$uploaded" = "$expected"
+            gh release edit "$RELEASE_TAG" --draft=false
           fi
-          printf '%s  %s\n' "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026" "$archive" | shasum -a 256 -c
-          mkdir "$RUNNER_TEMP/zig"
-          tar -xf "$archive" --strip-components=1 -C "$RUNNER_TEMP/zig"
-          printf '%s\n' "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '24.22.1'
-
-      - name: Build, verify, and upload zpi-core.wasm
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.refresh_release || github.ref_name }}
-        run: |
-          zig build wasm --summary all
-          node tests/unit/test-wasm-core.mjs
-          mkdir -p "$RUNNER_TEMP/zpi-wasm"
-          cp zig-out/bin/zpi-core.wasm "$RUNNER_TEMP/zpi-wasm/zpi-core.wasm"
-          cd "$RUNNER_TEMP/zpi-wasm"
-          shasum -a 256 zpi-core.wasm > zpi-core.wasm.sha256
-          shasum -a 256 -c zpi-core.wasm.sha256
-          gh release upload "$RELEASE_TAG" zpi-core.wasm zpi-core.wasm.sha256 --clobber
-
-  release-build-windows:
-    name: windows-x64 release archive
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch && inputs.refresh_release != '')
-    needs: [release-init]
-    concurrency:
-      group: release-${{ inputs.refresh_release || github.ref_name }}-windows-x64
-    permissions:
-      contents: write
-    runs-on: windows-latest
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install pinned Zig 0.17.0
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $archive = Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.17.0.zip'
-          $expected = 'b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428'
-          try {
-            Invoke-WebRequest -Uri 'https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip' -OutFile $archive
-          } catch {
-            Invoke-WebRequest -Uri 'https://pkg.hexops.org/zig/zig-x86_64-windows-0.17.0.zip' -OutFile $archive
-          }
-          $actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "Zig SHA-256 mismatch" }
-          $extract = Join-Path $env:RUNNER_TEMP 'zig-extract'
-          Expand-Archive -Path $archive -DestinationPath $extract -Force
-          $zigDir = (Get-ChildItem -Path $extract -Directory | Select-Object -First 1).FullName
-          Add-Content -Path $env:GITHUB_PATH -Value $zigDir
-
-      - name: Build, verify, and upload windows-x64 zip
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.refresh_release || github.ref_name }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $ver = $env:RELEASE_TAG.TrimStart('v')
-          $releaseName = "zpi-$ver-windows-x64"
-          $outRoot = Join-Path $env:RUNNER_TEMP 'zpi-release-win'
-          $stage = Join-Path $outRoot $releaseName
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-
-          zig build install -Doptimize=ReleaseSafe -Dstrip --prefix $stage --summary all
-          Copy-Item -Path LICENSE, README.md -Destination $stage -Force
-
-          $builtVer = (& (Join-Path $stage 'bin\zpi.exe') --version).Trim()
-          if ($builtVer -ne "zpi $ver") { throw "Expected 'zpi $ver', got '$builtVer'" }
-
-          $zipPath = Join-Path $outRoot "$releaseName.zip"
-          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $shaPath = "$zipPath.sha256"
-          Set-Content -Path $shaPath -Value "$hash  $releaseName.zip" -NoNewline
-
-          gh release upload $env:RELEASE_TAG $zipPath $shaPath --clobber
 
   release-packages:
     name: Publish GHCR & Homebrew packages
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.refresh_release != '')
-    needs: [release-build, release-build-windows, release-wasm]
+    needs: [preflight, publish]
+    if: needs.preflight.outputs.is_release == 'true'
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/publish-packages.yml
     with:
-      tag: ${{ inputs.refresh_release || github.ref_name }}
+      tag: ${{ needs.preflight.outputs.release_tag }}
     secrets: inherit

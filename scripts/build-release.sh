@@ -11,8 +11,8 @@ case "$name" in
     -*|*[!A-Za-z0-9._-]*|'') printf '%s\n' 'Archive basename contains unsupported characters.' >&2; exit 2 ;;
 esac
 case "$name" in
-    *.tar.gz) ;;
-    *) printf '%s\n' 'Archive basename must end in .tar.gz.' >&2; exit 2 ;;
+    *.tar.gz|*.zip) ;;
+    *) printf '%s\n' 'Archive basename must end in .tar.gz or .zip.' >&2; exit 2 ;;
 esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 mkdir -p "$out"
@@ -35,64 +35,35 @@ set -- -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip --prefix "$stage/prefix" --
 if [ -n "${ZPI_RELEASE_TARGET:-}" ]; then
     set -- "$@" "-Dtarget=$ZPI_RELEASE_TARGET"
 fi
-zig fmt --check build.zig build.zig.zon src
-python3 tests/unit/test-package-release.py
+if [ "${ZPI_RELEASE_SKIP_PRECHECKS:-0}" != 1 ]; then
+    zig fmt --check build.zig build.zig.zon src
+    python3 tests/unit/test-package-release.py
+fi
 zig build "$@"
 cp LICENSE "$stage/prefix/LICENSE"
-root_name=zpi
-if [ -n "${ZPI_RELEASE_VERSION:-}" ]; then root_name=${name%.tar.gz}; fi
+case "$name" in
+    *.zip)
+        cp README.md "$stage/prefix/README.md"
+        root_name=zpi
+        if [ -n "${ZPI_RELEASE_VERSION:-}" ]; then root_name=${name%.zip}; fi
+        ;;
+    *.tar.gz)
+        root_name=zpi
+        if [ -n "${ZPI_RELEASE_VERSION:-}" ]; then root_name=${name%.tar.gz}; fi
+        ;;
+esac
 python3 scripts/package-release.py "$stage/prefix" "$stage/$name" --root-name "$root_name" > "$stage/$name.sha256"
-mkdir "$stage/unpacked"
-tar -xzf "$stage/$name" -C "$stage/unpacked"
-binary="$stage/unpacked/$root_name/bin/zpi"
 
-if [ -n "${ZPI_RELEASE_MACOS_MIN:-}" ]; then
-    xcrun vtool -show-build "$binary" | awk -v expected="$ZPI_RELEASE_MACOS_MIN" '
-        $1 == "minos" && $2 == expected { print; found = 1 } END { exit !found }'
-    sw_vers -productVersion
-fi
-if [ -n "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ]; then
-    platform=${ZPI_RELEASE_CONTAINER_PLATFORM:?Set the container platform}
-    case "$ZPI_RELEASE_CONTAINER_IMAGE" in
-        quay.io/pypa/manylinux2014_*) runtime_kind=gnu ;;
-        alpine:*) runtime_kind=musl ;;
-        *) printf 'Unsupported release runtime image.\n' >&2; exit 1 ;;
+if [ "${ZPI_RELEASE_BUILD_ONLY:-0}" != 1 ]; then
+    case "$name" in
+        *.tar.gz)
+            sh scripts/verify-release-archive.sh "$stage/$name" "${ZPI_RELEASE_VERSION:-}"
+            ;;
+        *.zip)
+            printf '%s\n' 'Set ZPI_RELEASE_BUILD_ONLY=1 when cross-building Windows .zip archives on Unix.' >&2
+            exit 2
+            ;;
     esac
-    docker_args="--rm --platform $platform"
-    node_mount=
-    if [ "$runtime_kind" = gnu ] && [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ]; then
-        host_node=$(command -v node) || { printf '%s\n' 'Node 24 is required for release plugin-example tests.' >&2; exit 1; }
-        node_mount="-v $host_node:/opt/zpi/node:ro"
-    fi
-    # Deliberately split the fixed Docker options and the trusted executable path.
-    # The runner-provisioned Node binary is mounted only for the GNU smoke container.
-    # shellcheck disable=SC2086
-    docker run $docker_args -e ZPI_RELEASE_TEST_PLUGIN_EXAMPLES $node_mount \
-        -v "$stage/unpacked:/release:ro" -v "$root:/source:ro" -w /source \
-        "$ZPI_RELEASE_CONTAINER_IMAGE" sh -ec '
-            case "$1" in
-                gnu)
-                    getconf GNU_LIBC_VERSION
-                    test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
-                    export PATH=/opt/python/cp312-cp312/bin:/opt/zpi:$PATH
-                    ;;
-                musl)
-                    apk add --no-cache python3 ripgrep fd bash ca-certificates openssl nodejs
-                    node --version
-                    ;;
-                *) exit 2 ;;
-            esac
-            sh /source/tests/e2e/smoke-release.sh "$2" "$3"
-            if [ "$1" = musl ] && [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ]; then
-                ZPI_TEST_BINARY="$2" python3 /source/tests/integration/test-zpi-plugin-cli.py --examples-only
-            fi
-        ' sh "$runtime_kind" "/release/$root_name/bin/zpi" "${ZPI_RELEASE_VERSION:-}"
-else
-    sh tests/e2e/smoke-release.sh "$binary" "${ZPI_RELEASE_VERSION:-}"
-fi
-if [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ] &&
-    { [ -z "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ] || [ "$runtime_kind" = gnu ]; }; then
-    ZPI_TEST_BINARY="$binary" python3 tests/integration/test-zpi-plugin-cli.py --examples-only
 fi
 
 python3 - "$stage/$name" "$out/$name" <<'PY'

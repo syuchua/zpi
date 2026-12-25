@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGER = ROOT / 'scripts/package-release.py'
@@ -91,7 +92,35 @@ def main():
             assert refusal.returncode == 1 and not missing.exists(), refusal
             if kind != 'missing':
                 executable.unlink()
-        print('Release package fixture passed (stable bytes and modes, no overwrite, invalid inputs rejected)')
+        # Exercise deterministic Windows .zip packaging as well.
+        win_prefix = root / 'win-prefix'
+        win_files = [('bin/zpi.exe', b'MZfake windows exe\n'), ('README.md', b'# zpi\n')]
+        win_files.extend((rel, data) for rel, data in fixture_files if rel != 'bin/zpi')
+        for relative, data in win_files:
+            path = win_prefix / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        win_root = 'zpi-0.6.2-windows-x64'
+        win_zip = root / f'{win_root}.zip'
+        win_first = subprocess.run([sys.executable, str(PACKAGER), str(win_prefix), str(win_zip), '--root-name', win_root],
+                                   check=True, text=True, capture_output=True)
+        win_bytes = win_zip.read_bytes()
+        for relative, _ in win_files:
+            os.utime(win_prefix / relative, (4321, 4321))
+        win_zip_2 = root / 'second-win.zip'
+        win_second = subprocess.run([sys.executable, str(PACKAGER), str(win_prefix), str(win_zip_2), '--root-name', win_root],
+                                    check=True, text=True, capture_output=True)
+        assert win_bytes == win_zip_2.read_bytes()
+        assert win_first.stdout.split()[0] == hashlib.sha256(win_bytes).hexdigest()
+        assert win_second.stdout.split()[0] == win_first.stdout.split()[0]
+        with zipfile.ZipFile(win_zip, 'r') as zf:
+            assert zf.namelist() == [f'{win_root}/{rel}' for rel, _ in win_files]
+            assert zf.read(f'{win_root}/bin/zpi.exe') == b'MZfake windows exe\n'
+            assert zf.read(f'{win_root}/README.md') == b'# zpi\n'
+        win_refusal = subprocess.run([sys.executable, str(PACKAGER), str(win_prefix), str(win_zip), '--root-name', win_root],
+                                     text=True, capture_output=True)
+        assert win_refusal.returncode == 1 and win_zip.read_bytes() == win_bytes, win_refusal
+        print('Release package fixture passed (stable bytes and modes, tar.gz + zip, no overwrite, invalid inputs rejected)')
 
 
 if __name__ == '__main__':
