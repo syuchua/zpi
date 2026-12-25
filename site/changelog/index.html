@@ -56,8 +56,21 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.6.2 — Enhanced-Keys Ctrl Fix &amp; Secure Session MCP</h2>
+          <h2>v0.6.3 — Unified TUI Theme, Concurrent ACP Approvals &amp; Stop Validators</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li>Unified TUI theme styling across local command reports (<code>/session</code>, <code>/cost</code>, <code>/context</code>, <code>/sandbox</code>, <code>/model --list</code>, etc.), floating <code>select_list</code> drawers, <code>/hotkeys</code> dialogs, and <code>/</code> autocomplete, plus a <code>panel_value</code> SGR emission fix and tree-mode drawer controls.</li>
+          <li>Hardened ACP and RPC approval lifecycles (#5): bounded 32-slot concurrent <code>PermissionRegistry</code> with strict request-ID correlation, per-request <code>toolCallId</code>, UTF-8-safe command previews, option allowlists, total deadlines, and compatibility-mode one-shot <code>bash(unsandboxed: true)</code> approval (strictly keeping <code>secure</code> / <code>--require-sandbox</code> / <code>unattended</code> confined), alongside RPC single-transition <code>ApprovalRegistry</code>.</li>
+          <li>Added opt-in user-level <code>hooks.stop</code> validation feedback (<code>"validate": true</code>, bounded by <code>hooks.maxStopRetries</code>) with untrusted-data framing and non-deadlocking bounded stdout draining + timeout/cancel enforcement in <code>runSandboxedShell</code>.</li>
+          <li>Hardened core OOM rollback, cancellation/error propagation across <code>ContextStore</code>, <code>Agent</code> callbacks, <code>web_fetch</code>, and <code>schema</code>; fixed <code>splitKnownProvider</code> alias prefix routing; tightened CI performance &amp; 8 MiB release size guards; and migrated primary site &amp; Playground CORS to <a href="https://zpiagent.com">zpiagent.com</a> (retaining <code>zpi.yuchu.me</code> compatibility).</li>
+          <li>See the <a href="https://github.com/syuchua/zpi/blob/main/docs/releases/v0.6.3.md">release notes</a>.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.6.2 — Enhanced-Keys Ctrl Fix &amp; Secure Session MCP</h2>
         </div>
         <ul>
           <li>Fixed the v0.6.1 enhanced-keys regression: Kitty CSI-u / xterm <code>modifyOtherKeys</code> encodings of Ctrl/Alt/Esc are now normalized across the editor, modals, dialogs, select lists, and <code>!</code> commands, restoring <code>Ctrl+S</code> steer, <code>Ctrl+C</code> cancel, <code>Ctrl+B</code> detach, and editor shortcuts in supporting terminals.</li>
