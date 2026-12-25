@@ -25,7 +25,9 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#official-zig-plugins">Official Plugins</a> ·
-  <a href="#documentation">Docs</a>
+  <a href="#documentation">Docs</a> ·
+  <strong>English</strong> ·
+  <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p>
