@@ -208,7 +208,7 @@ pub fn renderLinesAlloc(
         var row: std.ArrayList(u8) = .empty;
         errdefer row.deinit(allocator);
         try th.paint(&row, allocator, theme.Theme.border, "╭─ ");
-        try th.appendOpen(&row, allocator, theme.Theme.accent);
+        try th.appendOpen(&row, allocator, theme.Theme.panel_title);
         const title_w = try terminal.appendClippedText(&row, allocator, spec.title, inner_w);
         try th.appendClose(&row, allocator);
         const rem = box_w -| (3 + title_w + 1);
@@ -228,7 +228,26 @@ pub fn renderLinesAlloc(
         var row: std.ArrayList(u8) = .empty;
         errdefer row.deinit(allocator);
         try th.paint(&row, allocator, theme.Theme.border, "│ ");
-        const used = try terminal.appendClippedText(&row, allocator, line, inner_w);
+        const used: usize = if (th.mode != .none) blk: {
+            if (std.mem.indexOf(u8, line, "  ")) |gap_idx| {
+                if (gap_idx > 0 and gap_idx <= 16) {
+                    var desc_start = gap_idx;
+                    while (desc_start < line.len and line[desc_start] == ' ') : (desc_start += 1) {}
+                    try th.appendOpen(&row, allocator, theme.Theme.accent);
+                    const key_w = try terminal.appendClippedText(&row, allocator, line[0..gap_idx], inner_w);
+                    try th.appendClose(&row, allocator);
+                    const gap_w = try terminal.appendClippedText(&row, allocator, line[gap_idx..desc_start], inner_w -| key_w);
+                    try th.appendOpen(&row, allocator, theme.Theme.panel_value);
+                    const desc_w = try terminal.appendClippedText(&row, allocator, line[desc_start..], inner_w -| (key_w + gap_w));
+                    try th.appendClose(&row, allocator);
+                    break :blk key_w + gap_w + desc_w;
+                }
+            }
+            try th.appendOpen(&row, allocator, theme.Theme.panel_value);
+            const w = try terminal.appendClippedText(&row, allocator, line, inner_w);
+            try th.appendClose(&row, allocator);
+            break :blk w;
+        } else try terminal.appendClippedText(&row, allocator, line, inner_w);
         if (used < inner_w) {
             for (0..inner_w - used) |_| try row.append(allocator, ' ');
         }
@@ -299,6 +318,26 @@ test "PopupDialog renders width-bounded bordered cards and honors NO_COLOR" {
     }
     for (narrow) |l| {
         try std.testing.expect(terminal.visibleWidth(l) <= 23);
+    }
+
+    for ([_]theme.Preset{ .default, .amber, .nord, .catppuccin }) |preset| {
+        const th = theme.Theme.initWithPreset(.truecolor, preset);
+        const themed = try renderLinesAlloc(
+            a,
+            th,
+            .{ .title = "Keyboard shortcuts", .lines = &hotkeys_lines },
+            60,
+        );
+        defer {
+            for (themed) |l| a.free(l);
+            a.free(themed);
+        }
+        const expected_w = terminal.visibleWidth(themed[0]);
+        try std.testing.expect(expected_w <= 59);
+        for (themed) |l| {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(l));
+            try std.testing.expectEqual(expected_w, terminal.visibleWidth(l));
+        }
     }
 }
 

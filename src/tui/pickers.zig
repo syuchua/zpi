@@ -18,6 +18,11 @@ pub const auth_provider_choices = [_]struct { id: []const u8, summary: []const u
     .{ .id = "gemini", .summary = "Google Cloud OAuth PKCE" },
 };
 
+/// Opens an interactive branch picker over `source`.
+/// Uses a centered floating drawer when `submit.fullscreen` is true and the
+/// terminal is at least 40×12; otherwise falls back to an inline list.
+/// Any returned slices (`id`, `prefill`) borrow directly from `source` and stay
+/// valid only for the lifetime of `source`.
 pub fn selectTree(
     io: std.Io,
     input_fd: std.Io.File.Handle,
@@ -69,7 +74,10 @@ pub fn selectTree(
             .footer_narrow = "Up/Down Enter Esc",
             .confirm_prompt = summary_confirmation,
             .status_transport = submit.status_transport,
-            .max_visible = 20,
+            .presentation = if (submit.fullscreen) .drawer else .list,
+            .primary_field = .id_first,
+            .max_width = 84,
+            .max_visible = 16,
         },
         th,
     );
@@ -85,6 +93,11 @@ pub fn selectTree(
     };
 }
 
+/// Opens an interactive OAuth provider picker.
+/// When `card_drawer` is true (and the terminal is at least 40×12), renders as
+/// a centered floating card; otherwise renders an inline list.
+/// Returns a static provider ID slice from `auth_provider_choices`, or `null`
+/// when canceled.
 pub fn selectAuthProvider(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -94,6 +107,7 @@ pub fn selectAuthProvider(
     cancel: ?agent.model.Cancel,
     title: []const u8,
     th: theme.Theme,
+    card_drawer: bool,
 ) !?[]const u8 {
     const Adapter = struct {
         fn item(_: *const anyopaque, idx: usize) select_list.Item {
@@ -121,6 +135,9 @@ pub fn selectAuthProvider(
             .footer_full = "Type to filter  Up/Down move  Enter select  Esc cancel",
             .footer_medium = "Filter Up/Down Enter Esc",
             .footer_narrow = "Up/Down Enter Esc",
+            .presentation = if (card_drawer) .drawer else .list,
+            .primary_field = .id_first,
+            .max_width = 76,
             .max_visible = 8,
         },
         th,
@@ -129,6 +146,11 @@ pub fn selectAuthProvider(
     return chosen.item.id;
 }
 
+/// Opens a fuzzy-filterable model picker over `source`.
+/// When `card_drawer` is true (and the terminal is at least 40×12), renders as
+/// a centered floating card capped at 84 terminal columns; otherwise renders an
+/// inline list. Returns a model ref slice borrowed from `source`, or `null`
+/// when canceled or when `source` is empty.
 pub fn selectModel(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -138,6 +160,7 @@ pub fn selectModel(
     cancel: ?agent.model.Cancel,
     source: anytype,
     th: theme.Theme,
+    card_drawer: bool,
 ) !?[]const u8 {
     if (source.len == 0) {
         try output.writeStreamingAll(io, "No configured models.\n");
@@ -173,6 +196,9 @@ pub fn selectModel(
             .footer_full = "Type to filter  Up/Down move  Enter switch  Esc cancel",
             .footer_medium = "Filter Up/Down Enter Esc",
             .footer_narrow = "Up/Down Enter Esc",
+            .presentation = if (card_drawer) .drawer else .list,
+            .primary_field = .id_first,
+            .max_width = 84,
             .max_visible = 16,
         },
         th,
@@ -181,6 +207,11 @@ pub fn selectModel(
     return chosen.item.id;
 }
 
+/// Opens a fuzzy-filterable session picker over `source`.
+/// When `card_drawer` is true (and the terminal is at least 40×12), renders as
+/// a centered floating card capped at 84 terminal columns; otherwise renders an
+/// inline list. Returns a session path slice borrowed from `source`, or `null`
+/// when canceled or when `source` is empty.
 pub fn selectSession(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -190,6 +221,7 @@ pub fn selectSession(
     cancel: ?agent.model.Cancel,
     source: anytype,
     th: theme.Theme,
+    card_drawer: bool,
 ) !?[]const u8 {
     if (source.len == 0) {
         try output.writeStreamingAll(io, "No matching sessions found.\n");
@@ -226,6 +258,9 @@ pub fn selectSession(
             .footer_full = "Type to filter  Up/Down move  Enter resume  Esc cancel",
             .footer_medium = "Filter Up/Down Enter Esc",
             .footer_narrow = "Up/Down Enter Esc",
+            .presentation = if (card_drawer) .drawer else .list,
+            .primary_field = .id_first,
+            .max_width = 84,
             .max_visible = 16,
         },
         th,

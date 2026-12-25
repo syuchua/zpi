@@ -448,19 +448,26 @@ pub const Popup = struct {
             defer raw.deinit(allocator);
             const is_sel = idx == self.selected;
             if (is_sel) {
-                try th.paint(&raw, allocator, theme.Theme.accent, "▸ ");
-                try th.appendOpen(&raw, allocator, theme.Theme.accent);
+                try th.appendOpen(&raw, allocator, theme.Theme.selection_row);
+                try raw.appendSlice(allocator, "▸ ");
                 try raw.appendSlice(allocator, item.label);
+                if (item.description.len > 0) {
+                    const lw = terminal.visibleWidth(item.label);
+                    const pad = if (lw < 18) 18 - lw else 2;
+                    try raw.appendNTimes(allocator, ' ', pad);
+                    try raw.appendSlice(allocator, item.description);
+                }
+                try raw.append(allocator, ' ');
                 try th.appendClose(&raw, allocator);
             } else {
                 try raw.appendSlice(allocator, "  ");
-                try raw.appendSlice(allocator, item.label);
-            }
-            if (item.description.len > 0) {
-                const lw = terminal.visibleWidth(item.label);
-                const pad = if (lw < 18) 18 - lw else 2;
-                try raw.appendNTimes(allocator, ' ', pad);
-                try th.paint(&raw, allocator, theme.Theme.muted, item.description);
+                try th.paint(&raw, allocator, theme.Theme.panel_value, item.label);
+                if (item.description.len > 0) {
+                    const lw = terminal.visibleWidth(item.label);
+                    const pad = if (lw < 18) 18 - lw else 2;
+                    try raw.appendNTimes(allocator, ' ', pad);
+                    try th.paint(&raw, allocator, theme.Theme.muted, item.description);
+                }
             }
             var clipped: std.ArrayList(u8) = .empty;
             errdefer clipped.deinit(allocator);
@@ -518,6 +525,19 @@ test "AutocompletePopup filters /commands and @paths with fuzzy match and Up/Dow
 
     // `/` shows all commands + extras.
     try popup.refresh(std.testing.io, "/", 1, &.{"/skill:zig"}, cwd);
+    for ([_]theme.Preset{ .default, .amber, .nord, .catppuccin }) |preset| {
+        const th = theme.Theme.initWithPreset(.truecolor, preset);
+        const rows = try popup.renderLinesAlloc(a, th, 44);
+        defer {
+            for (rows) |row| a.free(row);
+            a.free(rows);
+        }
+        try std.testing.expect(rows.len >= 2);
+        for (rows) |row| {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(row));
+            try std.testing.expect(terminal.visibleWidth(row) <= 43);
+        }
+    }
     try std.testing.expect(popup.isOpen());
     try std.testing.expect(popup.items.items.len >= 11);
 

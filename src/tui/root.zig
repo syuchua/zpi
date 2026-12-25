@@ -20,6 +20,7 @@ pub const components = struct {
     pub const diff_view = @import("components/diff_view.zig");
     pub const message = @import("components/message.zig");
     pub const tool_card = @import("components/tool_card.zig");
+    pub const command_card = @import("components/command_card.zig");
     pub const chrome = @import("components/chrome.zig");
     pub const select_list = @import("components/select_list.zig");
     pub const dialog = @import("components/dialog.zig");
@@ -79,6 +80,20 @@ fn writeTuiError(io: std.Io, text: []const u8, colored: bool) !void {
 fn writeConversationText(io: std.Io, output: std.Io.File, view: ?*ConversationView, text: []const u8) !void {
     if (view) |conversation| return conversation.appendText(text);
     try output.writeStreamingAll(io, text);
+}
+
+fn writeThemedCommandText(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    output: std.Io.File,
+    view: ?*ConversationView,
+    th: theme.Theme,
+    text: []const u8,
+) !void {
+    if (th.mode == .none) return writeConversationText(io, output, view, text);
+    const styled = try components.command_card.formatStructuredOutputAlloc(allocator, th, text);
+    defer allocator.free(styled);
+    try writeConversationText(io, output, view, styled);
 }
 
 fn reportTurnError(io: std.Io, view: ?*ConversationView, colored: bool, err: anyerror, hint: ?[]const u8) !void {
@@ -870,7 +885,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                     std.fmt.bufPrint(&summary_buf, "[interactive shell exited with code {d}]\n", .{code}) catch "[interactive shell finished]\n"
                 else
                     "[interactive shell finished]\n";
-                try writeConversationText(tc.io, tc.file, view, summary);
+                try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, summary);
                 if (!excluded) {
                     const context_text = if (exit_code) |code|
                         try submit.allocator.print("User ran interactive host shell command: {s}\nExit code: {d} (interactive TTY output was shown directly to the user).", .{ tty_check.exec_cmd, code })
@@ -878,9 +893,9 @@ pub fn run(io: std.Io, options: Submit) !void {
                         try submit.allocator.print("User ran interactive host shell command: {s}\n(completed on host TTY).", .{tty_check.exec_cmd});
                     defer submit.allocator.free(context_text);
                     if (submit.record_user_shell) |record| try record(submit.context, context_text);
-                    try writeConversationText(tc.io, tc.file, view, "[command summary added to conversation context]\n");
+                    try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, "[command summary added to conversation context]\n");
                 } else {
-                    try writeConversationText(tc.io, tc.file, view, "[command excluded from agent context]\n");
+                    try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, "[command excluded from agent context]\n");
                 }
                 continue;
             }
@@ -900,23 +915,30 @@ pub fn run(io: std.Io, options: Submit) !void {
             const result = runLocalCommand(io, input.handle, output, &queue, submit, scratch.allocator(), null, command) catch |err| {
                 var error_buf: [160]u8 = undefined;
                 const line = std.fmt.bufPrint(&error_buf, "Shell command failed: {s}\n", .{@errorName(err)}) catch "Shell command failed.\n";
-                try writeConversationText(io, .stderr(), view, line);
+                try writeThemedCommandText(submit.allocator, io, .stderr(), view, th, line);
                 continue;
             };
             const safe_output = try terminal.safeUtf8Alloc(scratch.allocator(), result.text);
             const preview = try components.tool_card.formatBodyPreviewAlloc(submit.allocator, th, safe_output, ConversationView.compact_tool_rows, terminalColumns(tc.file));
             defer submit.allocator.free(preview.text);
             try writeConversationText(tc.io, tc.file, view, preview.text);
-            if (preview.truncated) try writeConversationText(tc.io, tc.file, view, "│ ... (local preview truncated)\n");
-            try writeConversationText(tc.io, tc.file, view, if (result.is_error) "[command failed]\n" else "[command complete]\n");
+            if (preview.truncated) {
+                var trunc_line: std.ArrayList(u8) = .empty;
+                defer trunc_line.deinit(submit.allocator);
+                try th.paint(&trunc_line, submit.allocator, theme.Theme.border, "│ ");
+                try th.paint(&trunc_line, submit.allocator, theme.Theme.muted, "... (local preview truncated)");
+                try trunc_line.append(submit.allocator, '\n');
+                try writeConversationText(tc.io, tc.file, view, trunc_line.items);
+            }
+            try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, if (result.is_error) "[command failed]\n" else "[command complete]\n");
             if (excluded) {
-                try writeConversationText(tc.io, tc.file, view, "[command output excluded from agent context]\n");
+                try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, "[command output excluded from agent context]\n");
                 continue;
             }
             const context_text = try submit.allocator.print("User ran shell command: {s}\nExit outcome and output:\n{s}", .{ command, safe_output });
             defer submit.allocator.free(context_text);
             if (submit.record_user_shell) |record| try record(submit.context, context_text);
-            try writeConversationText(tc.io, tc.file, view, "[output added to conversation context]\n");
+            try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, "[output added to conversation context]\n");
             continue;
         }
         if (std.mem.eql(u8, text, "/search")) {
@@ -965,7 +987,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                         continue;
                     }) orelse break :blk "";
                     defer src.deinit(src.context);
-                    const picked = selectModel(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, src, th) catch |err| switch (err) {
+                    const picked = selectModel(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, src, th, submit.fullscreen) catch |err| switch (err) {
                         error.Canceled => {
                             queue.start = queue.end;
                             continue;
@@ -1278,7 +1300,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                     const title = if (login) "Login Provider" else "Logout Provider";
                     if (login) submit.status_transport.report(io, output, .auth);
                     defer if (login) submit.status_transport.report(io, output, .idle);
-                    const provider = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, title, th) catch |err| switch (err) {
+                    const provider = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, title, th, submit.fullscreen) catch |err| switch (err) {
                         error.Canceled => {
                             queue.start = queue.end;
                             continue;
@@ -1331,7 +1353,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                     try tc.eraseSubmittedPromptLine();
                     submit.status_transport.report(io, output, .auth);
                     defer submit.status_transport.report(io, output, .idle);
-                    const picked = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Login Provider", th) catch |err| switch (err) {
+                    const picked = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Login Provider", th, submit.fullscreen) catch |err| switch (err) {
                         error.Canceled => {
                             queue.start = queue.end;
                             continue;
@@ -1386,7 +1408,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                     try tc.eraseSubmittedPromptLine();
                     submit.status_transport.report(io, output, .auth);
                     defer submit.status_transport.report(io, output, .idle);
-                    const picked = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Logout Provider", th) catch |err| switch (err) {
+                    const picked = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Logout Provider", th, submit.fullscreen) catch |err| switch (err) {
                         error.Canceled => {
                             queue.start = queue.end;
                             continue;
@@ -1457,7 +1479,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                     try buf.print(submit.allocator, "  {s} {s:<12} {s}\n", .{ mark, item.p.name(), item.desc });
                 }
                 try buf.appendSlice(submit.allocator, "Usage: /theme <amber|default|nord|catppuccin> [--save]\n");
-                try writeConversationText(io, output, submit.conversation_view, buf.items);
+                try writeThemedCommandText(submit.allocator, io, output, submit.conversation_view, th, buf.items);
                 continue;
             }
             var tok = std.mem.tokenizeAny(u8, raw_arg, " \t");
@@ -1475,7 +1497,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 }
             }
             if (invalid or target_preset == null) {
-                try writeConversationText(io, output, submit.conversation_view, "Usage: /theme <amber|default|nord|catppuccin> [--save]\n");
+                try writeThemedCommandText(submit.allocator, io, output, submit.conversation_view, th, "Usage: /theme <amber|default|nord|catppuccin> [--save]\n");
                 continue;
             }
             const next_preset = target_preset.?;
@@ -1505,7 +1527,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 try std.fmt.bufPrint(&notice_buf, "[theme: {s} (saved to {s})]\n", .{ next_preset.name(), sp })
             else
                 try std.fmt.bufPrint(&notice_buf, "[theme: {s}]\n", .{next_preset.name()});
-            try writeConversationText(io, output, submit.conversation_view, msg);
+            try writeThemedCommandText(submit.allocator, io, output, submit.conversation_view, th, msg);
             continue;
         }
         if (std.mem.eql(u8, text, "/rename") or std.mem.startsWith(u8, text, "/rename ")) {
@@ -1692,7 +1714,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                         continue;
                     }) orelse break :blk "";
                     defer src.deinit(src.context);
-                    const picked = selectSession(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, src, th) catch |err| switch (err) {
+                    const picked = selectSession(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, src, th, submit.fullscreen) catch |err| switch (err) {
                         error.Canceled => {
                             queue.start = queue.end;
                             continue;

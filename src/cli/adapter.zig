@@ -797,18 +797,18 @@ pub const CliAdapter = struct {
                     const active = std.mem.eql(u8, choice.provider, listed.active_provider) and std.mem.eql(u8, choice.id, listed.active_model);
                     try out.print(self.allocator, "{s} {s}/{s} ({s})\n", .{ if (active) "*" else " ", choice.provider, choice.id, @tagName(choice.api) });
                 }
-                try self.historyTextOrLive(out.items);
+                try self.commandReportOrLive(out.items);
             },
             .switched => |status| {
                 self.refreshCachedStats();
-                const notice = try std.fmt.allocPrint(self.allocator, "[model: {s}/{s} ({s}), thinking: {s}]\n", .{
+                const notice = try self.allocator.print("[model: {s}/{s} ({s}), thinking: {s}]\n", .{
                     status.provider,
                     status.model,
                     @tagName(status.api),
                     @tagName(status.thinking_level),
                 });
                 defer self.allocator.free(notice);
-                try self.historyTextOrLive(notice);
+                try self.commandReportOrLive(notice);
             },
         }
     }
@@ -818,11 +818,11 @@ pub const CliAdapter = struct {
         const level = try self.harness.?.setThinking(arg);
         self.refreshCachedStats();
         const msg = if (arg.len == 0)
-            try std.fmt.allocPrint(self.allocator, "Thinking: {s} (off, minimal, low, medium, high, xhigh, max)\n", .{@tagName(level)})
+            try self.allocator.print("Thinking: {s} (off, minimal, low, medium, high, xhigh, max)\n", .{@tagName(level)})
         else
-            try std.fmt.allocPrint(self.allocator, "[thinking: {s}]\n", .{@tagName(level)});
+            try self.allocator.print("[thinking: {s}]\n", .{@tagName(level)});
         defer self.allocator.free(msg);
-        try self.historyText(msg, false);
+        try self.commandReportText(msg);
     }
 
     pub fn compactErased(context: *anyopaque, focus: []const u8) anyerror!void {
@@ -877,16 +877,16 @@ pub const CliAdapter = struct {
                 }
                 if (page.earlier_id) |id| try output.print(self.allocator, "Earlier entries: /tree --older {s}\n", .{id});
                 try output.appendSlice(self.allocator, "Use /tree ENTRY-ID or /tree --summary ENTRY-ID.\n");
-                try self.historyText(output.items, false);
+                try self.commandReportText(output.items);
             },
-            .already_active => try self.historyText("[already at this entry]\n", false),
+            .already_active => try self.commandReportText("[already at this entry]\n"),
             .branched => |b| {
                 self.resetLiveUsageAndRefresh();
                 self.resetHistoryPagination();
                 if (self.fullscreen_view != null) _ = try self.renderSessionHistory();
-                const line = try std.fmt.allocPrint(self.allocator, "[branched to {s}{s}]\n", .{ b.target, if (b.summarized) " with summary" else "" });
+                const line = try self.allocator.print("[branched to {s}{s}]\n", .{ b.target, if (b.summarized) " with summary" else "" });
                 defer self.allocator.free(line);
-                try self.historyText(line, false);
+                try self.commandReportText(line);
             },
         }
     }
@@ -907,9 +907,9 @@ pub const CliAdapter = struct {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness orelse return;
         const saved = try h.renameSession(title);
-        const msg = try std.fmt.allocPrint(self.allocator, "[session renamed: {s}]\n", .{saved});
+        const msg = try self.allocator.print("[session renamed: {s}]\n", .{saved});
         defer self.allocator.free(msg);
-        try self.historyText(msg, false);
+        try self.commandReportText(msg);
     }
 
     pub fn pluginsInfoErased(context: *anyopaque) anyerror!void {
@@ -917,7 +917,7 @@ pub const CliAdapter = struct {
         const h = self.harness orelse return;
         const text = try h.formatPluginsStatusAlloc(self.allocator);
         defer self.allocator.free(text);
-        try self.historyText(text, false);
+        try self.commandReportText(text);
         if (!std.mem.endsWith(u8, text, "\n")) try self.historyText("\n", false);
     }
 
@@ -927,7 +927,7 @@ pub const CliAdapter = struct {
         const probe = std.mem.eql(u8, arg, "ping") or std.mem.eql(u8, arg, "probe") or std.mem.eql(u8, arg, "reconnect");
         const text = try h.formatMcpStatusAlloc(self.allocator, probe);
         defer self.allocator.free(text);
-        try self.historyText(text, false);
+        try self.commandReportText(text);
         if (!std.mem.endsWith(u8, text, "\n")) try self.historyText("\n", false);
     }
 
@@ -936,7 +936,7 @@ pub const CliAdapter = struct {
         const h = self.harness orelse return;
         const text = try h.formatSettingsStatusAlloc(self.allocator);
         defer self.allocator.free(text);
-        try self.historyText(text, false);
+        try self.commandReportText(text);
         if (!std.mem.endsWith(u8, text, "\n")) try self.historyText("\n", false);
     }
 
@@ -947,13 +947,13 @@ pub const CliAdapter = struct {
         if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "status") or std.mem.eql(u8, trimmed, "list")) {
             const text = try h.formatSandboxStatusAlloc(self.allocator);
             defer self.allocator.free(text);
-            try self.historyText(text, false);
+            try self.commandReportText(text);
             return;
         }
         if (std.mem.startsWith(u8, trimmed, "allow ")) {
             const rest = std.mem.trim(u8, trimmed["allow ".len..], " \t");
             const sp = std.mem.indexOfAny(u8, rest, " \t") orelse {
-                try self.historyText("Usage: /sandbox allow <read|write> <path> [--save]\n", false);
+                try self.commandReportText("Usage: /sandbox allow <read|write> <path> [--save]\n");
                 return;
             };
             const mode_tok = rest[0..sp];
@@ -962,7 +962,7 @@ pub const CliAdapter = struct {
             else if (std.mem.eql(u8, mode_tok, "read") or std.mem.eql(u8, mode_tok, "ro"))
                 false
             else {
-                try self.historyText("Usage: /sandbox allow <read|write> <path> [--save]\n", false);
+                try self.commandReportText("Usage: /sandbox allow <read|write> <path> [--save]\n");
                 return;
             };
             var path_part = std.mem.trim(u8, rest[sp + 1 ..], " \t");
@@ -975,24 +975,24 @@ pub const CliAdapter = struct {
                 path_part = std.mem.trimStart(u8, path_part["--save ".len..], " \t");
             }
             if (path_part.len == 0) {
-                try self.historyText("Usage: /sandbox allow <read|write> <path> [--save]\n", false);
+                try self.commandReportText("Usage: /sandbox allow <read|write> <path> [--save]\n");
                 return;
             }
             const canonical_dir = h.resolveGrantDirectory(self.allocator, path_part, write_access) catch |err| {
-                const msg = try std.fmt.allocPrint(self.allocator, "zpi: cannot resolve path `{s}`: {s}\n", .{ path_part, @errorName(err) });
+                const msg = try self.allocator.print("zpi: cannot resolve path `{s}`: {s}\n", .{ path_part, @errorName(err) });
                 defer self.allocator.free(msg);
-                try self.historyText(msg, false);
+                try self.commandReportText(msg);
                 return;
             };
             defer self.allocator.free(canonical_dir);
             if (std.mem.eql(u8, canonical_dir, "/")) {
-                try self.historyText("zpi: refusing to grant `/` (too broad).\n", false);
+                try self.commandReportText("zpi: refusing to grant `/` (too broad).\n");
                 return;
             }
             if (save and !zpi.sandbox.isSafeUserGrantDir(canonical_dir, @import("platform").env.homeDir(h.environ))) {
-                const msg = try std.fmt.allocPrint(self.allocator, "zpi: refusing to persist sensitive or broad root `{s}` to settings.json (use without --save for session-only access).\n", .{canonical_dir});
+                const msg = try self.allocator.print("zpi: refusing to persist sensitive or broad root `{s}` to settings.json (use without --save for session-only access).\n", .{canonical_dir});
                 defer self.allocator.free(msg);
-                try self.historyText(msg, false);
+                try self.commandReportText(msg);
                 return;
             }
             const granted = try h.grantSandboxPath(self.allocator, canonical_dir, write_access);
@@ -1000,20 +1000,20 @@ pub const CliAdapter = struct {
             if (save) {
                 const saved_path = try manage.saveSandboxExtraPath(self.allocator, self.io, h.host_cwd, h.environ, write_access, granted);
                 defer self.allocator.free(saved_path);
-                const msg = try std.fmt.allocPrint(self.allocator, "Granted {s} access to `{s}` and saved to {s}.\n", .{
+                const msg = try self.allocator.print("Granted {s} access to `{s}` and saved to {s}.\n", .{
                     if (write_access) "read+write" else "read",
                     granted,
                     saved_path,
                 });
                 defer self.allocator.free(msg);
-                try self.historyText(msg, false);
+                try self.commandReportText(msg);
             } else {
-                const msg = try std.fmt.allocPrint(self.allocator, "Granted {s} access to `{s}` for this session.\n", .{
+                const msg = try self.allocator.print("Granted {s} access to `{s}` for this session.\n", .{
                     if (write_access) "read+write" else "read",
                     granted,
                 });
                 defer self.allocator.free(msg);
-                try self.historyText(msg, false);
+                try self.commandReportText(msg);
             }
             return;
         }
@@ -1028,7 +1028,7 @@ pub const CliAdapter = struct {
                 path_part = std.mem.trimStart(u8, path_part["--save ".len..], " \t");
             }
             if (path_part.len == 0) {
-                try self.historyText("Usage: /sandbox remove <path> [--save]\n", false);
+                try self.commandReportText("Usage: /sandbox remove <path> [--save]\n");
                 return;
             }
             const canonical_dir = h.resolveGrantDirectory(self.allocator, path_part, true) catch try self.allocator.dupe(u8, path_part);
@@ -1038,18 +1038,18 @@ pub const CliAdapter = struct {
                 const res = try manage.removeSandboxExtraPath(self.allocator, self.io, h.host_cwd, h.environ, canonical_dir);
                 defer self.allocator.free(res.settings_path);
                 const msg = if (removed_live or res.removed)
-                    try std.fmt.allocPrint(self.allocator, "Removed `{s}` from sandbox paths (updated {s}).\n", .{ canonical_dir, res.settings_path })
+                    try self.allocator.print("Removed `{s}` from sandbox paths (updated {s}).\n", .{ canonical_dir, res.settings_path })
                 else
-                    try std.fmt.allocPrint(self.allocator, "Path `{s}` was not in extra sandbox paths.\n", .{canonical_dir});
+                    try self.allocator.print("Path `{s}` was not in extra sandbox paths.\n", .{canonical_dir});
                 defer self.allocator.free(msg);
-                try self.historyText(msg, false);
+                try self.commandReportText(msg);
             } else {
                 const msg = if (removed_live)
-                    try std.fmt.allocPrint(self.allocator, "Removed `{s}` from this session's extra sandbox paths.\n", .{canonical_dir})
+                    try self.allocator.print("Removed `{s}` from this session's extra sandbox paths.\n", .{canonical_dir})
                 else
-                    try std.fmt.allocPrint(self.allocator, "Path `{s}` was not in this session's extra sandbox paths.\n", .{canonical_dir});
+                    try self.allocator.print("Path `{s}` was not in this session's extra sandbox paths.\n", .{canonical_dir});
                 defer self.allocator.free(msg);
-                try self.historyText(msg, false);
+                try self.commandReportText(msg);
             }
             return;
         }
@@ -1065,7 +1065,7 @@ pub const CliAdapter = struct {
                 if (std.mem.eql(u8, rest, "--save")) {
                     save = true;
                 } else if (rest.len > 0) {
-                    try self.historyText("Usage: /sandbox off [--save]\n", false);
+                    try self.commandReportText("Usage: /sandbox off [--save]\n");
                     return;
                 }
             } else if (std.mem.eql(u8, trimmed, "on") or std.mem.startsWith(u8, trimmed, "on ")) {
@@ -1074,7 +1074,7 @@ pub const CliAdapter = struct {
                 if (std.mem.eql(u8, rest, "--save")) {
                     save = true;
                 } else if (rest.len > 0) {
-                    try self.historyText("Usage: /sandbox on [--save]\n", false);
+                    try self.commandReportText("Usage: /sandbox on [--save]\n");
                     return;
                 }
             } else {
@@ -1089,16 +1089,16 @@ pub const CliAdapter = struct {
                 mode_str = rest;
             }
             const target_mode = zpi.sandbox.Mode.parse(mode_str) orelse {
-                try self.historyText("Usage: /sandbox mode <off|workspace-write|read-only> [--save]\n", false);
+                try self.commandReportText("Usage: /sandbox mode <off|workspace-write|read-only> [--save]\n");
                 return;
             };
             h.setSandboxMode(target_mode) catch |err| switch (err) {
                 error.SandboxRequired => {
-                    try self.historyText("zpi: cannot disable sandbox while --require-sandbox, --security secure, or --unattended is active.\n", false);
+                    try self.commandReportText("zpi: cannot disable sandbox while --require-sandbox, --security secure, or --unattended is active.\n");
                     return;
                 },
                 error.SandboxUnavailable => {
-                    try self.historyText("zpi: no OS sandbox backend (Seatbelt/Landlock/bwrap) is available on this host.\n", false);
+                    try self.commandReportText("zpi: no OS sandbox backend (Seatbelt/Landlock/bwrap) is available on this host.\n");
                     return;
                 },
                 else => return err,
@@ -1106,24 +1106,24 @@ pub const CliAdapter = struct {
             if (save) {
                 const saved_path = try manage.saveSandboxMode(self.allocator, self.io, h.host_cwd, h.environ, target_mode);
                 defer self.allocator.free(saved_path);
-                const msg = try std.fmt.allocPrint(self.allocator, "Sandbox mode set to `{s}` ({s}) and saved to {s}.\n", .{
+                const msg = try self.allocator.print("Sandbox mode set to `{s}` ({s}) and saved to {s}.\n", .{
                     target_mode.name(),
                     h.sandbox_summary,
                     saved_path,
                 });
                 defer self.allocator.free(msg);
-                try self.historyText(msg, false);
+                try self.commandReportText(msg);
             } else {
-                const msg = try std.fmt.allocPrint(self.allocator, "Sandbox mode set to `{s}` ({s}) for this session.\n", .{
+                const msg = try self.allocator.print("Sandbox mode set to `{s}` ({s}) for this session.\n", .{
                     target_mode.name(),
                     h.sandbox_summary,
                 });
                 defer self.allocator.free(msg);
-                try self.historyText(msg, false);
+                try self.commandReportText(msg);
             }
             return;
         }
-        try self.historyText("Usage: /sandbox [status|off|on|mode <off|workspace-write|read-only>] [--save]\n       /sandbox allow <read|write> <path> [--save]\n       /sandbox remove <path> [--save]\n", false);
+        try self.commandReportText("Usage: /sandbox [status|off|on|mode <off|workspace-write|read-only>] [--save]\n       /sandbox allow <read|write> <path> [--save]\n       /sandbox remove <path> [--save]\n");
     }
 
     pub fn detachBashErased(context: *anyopaque) bool {
@@ -1137,7 +1137,7 @@ pub const CliAdapter = struct {
         const h = self.harness orelse return;
         const text = try h.runJobsCommand(self.allocator, arg);
         defer self.allocator.free(text);
-        try self.historyText(text, false);
+        try self.commandReportText(text);
         try self.historyText("\n", false);
     }
 
@@ -1146,7 +1146,7 @@ pub const CliAdapter = struct {
         const h = self.harness orelse return;
         const text = try h.goalStatusText(self.allocator);
         defer self.allocator.free(text);
-        try self.historyText(text, false);
+        try self.commandReportText(text);
     }
 
     pub fn rewindErased(context: *anyopaque, arg: []const u8) anyerror!void {
@@ -1159,7 +1159,7 @@ pub const CliAdapter = struct {
             self.resetHistoryPagination();
             if (self.fullscreen_view != null) _ = try self.renderSessionHistory();
         }
-        try self.historyText(text, false);
+        try self.commandReportText(text);
     }
 
     pub fn planErased(context: *anyopaque, arg: []const u8) anyerror!void {
@@ -1167,7 +1167,7 @@ pub const CliAdapter = struct {
         const h = self.harness orelse return;
         const trimmed = std.mem.trim(u8, arg, " \t\r\n");
         if (std.mem.eql(u8, trimmed, "status")) {
-            try self.historyText(if (h.plan_mode) "[plan: active (read-only mode) — run `/plan off` to resume editing]\n" else "[plan: inactive — run `/plan` or `/plan on` to enter read-only planning mode]\n", false);
+            try self.commandReportText(if (h.plan_mode) "[plan: active (read-only mode) — run `/plan off` to resume editing]\n" else "[plan: inactive — run `/plan` or `/plan on` to enter read-only planning mode]\n");
             return;
         }
         const next_state = if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "toggle"))
@@ -1177,14 +1177,14 @@ pub const CliAdapter = struct {
         else if (std.mem.eql(u8, trimmed, "off") or std.mem.eql(u8, trimmed, "disable"))
             false
         else {
-            try self.historyText("Usage: /plan [on|off|toggle|status]\n", false);
+            try self.commandReportText("Usage: /plan [on|off|toggle|status]\n");
             return;
         };
         h.setPlanMode(next_state);
-        try self.historyText(if (next_state)
+        try self.commandReportText(if (next_state)
             "[plan: enabled (read-only tools only: read/grep/find/ls/web/todo/ask_user). Run `/plan off` when ready to execute.]\n"
         else
-            "[plan: disabled — full tool set restored.]\n", false);
+            "[plan: disabled — full tool set restored.]\n");
     }
 
     pub fn taskItemsErased(context: *anyopaque, a: std.mem.Allocator) anyerror![]const tui.TaskItem {
@@ -1206,7 +1206,7 @@ pub const CliAdapter = struct {
         const h = self.harness orelse return;
         const list = try h.formatTodoList(self.allocator);
         defer self.allocator.free(list);
-        try self.historyTextOrLive(list);
+        try self.commandReportOrLive(list);
         if (!std.mem.endsWith(u8, list, "\n")) try self.historyTextOrLive("\n");
     }
 
@@ -1261,9 +1261,9 @@ pub const CliAdapter = struct {
         const h = self.harness orelse return;
         const written = try h.exportMarkdown(self.allocator, arg);
         defer self.allocator.free(written);
-        const msg = try std.fmt.allocPrint(self.allocator, "[export: saved full active branch to {s}]\n", .{written});
+        const msg = try self.allocator.print("[export: saved full active branch to {s}]\n", .{written});
         defer self.allocator.free(msg);
-        try self.historyText(msg, false);
+        try self.commandReportText(msg);
     }
 
     pub fn historyErased(context: *anyopaque, arg: []const u8) anyerror!void {
@@ -1273,18 +1273,18 @@ pub const CliAdapter = struct {
         if (std.mem.eql(u8, trimmed, "full")) {
             self.show_full_history = true;
             _ = try self.renderSessionHistory();
-            try self.historyText("[history: showing full active branch including pre-compaction turns]\n", false);
+            try self.commandReportText("[history: showing full active branch including pre-compaction turns]\n");
             return;
         }
         if (std.mem.eql(u8, trimmed, "compact")) {
             self.show_full_history = false;
             _ = try self.renderSessionHistory();
-            try self.historyText("[history: showing compacted active context only]\n", false);
+            try self.commandReportText("[history: showing compacted active context only]\n");
             return;
         }
         const summary = try h.formatHistorySummary(self.allocator, trimmed);
         defer self.allocator.free(summary);
-        try self.historyText(summary, false);
+        try self.commandReportText(summary);
     }
 
     pub fn resetBgWakeErased(context: *anyopaque) void {
@@ -1336,7 +1336,7 @@ pub const CliAdapter = struct {
             .{ title_line, stats.file_path orelse "In-memory", stats.provider, stats.model, @tagName(stats.api), @tagName(stats.thinking_level), stats.total_messages, stats.user_messages, stats.assistant_messages, stats.tool_calls, stats.tool_results, stats.active_leaf orelse "root" },
         );
         defer self.allocator.free(info);
-        try self.historyText(info, false);
+        try self.commandReportText(info);
     }
 
     pub fn costInfoErased(context: *anyopaque) anyerror!void {
@@ -1420,7 +1420,7 @@ pub const CliAdapter = struct {
                 try buf.print(self.allocator, "  {s}: ~{d} tok ({d} call(s))\n", .{ tb.name, tb.tokens, tb.calls });
             }
         }
-        try self.historyText(buf.items, false);
+        try self.commandReportText(buf.items);
     }
 
     pub fn contextInfoErased(context: *anyopaque, arg: []const u8) anyerror!void {
@@ -1432,7 +1432,7 @@ pub const CliAdapter = struct {
             defer scratch.deinit();
             const doc = try context_files.load(self.io, h.arena.allocator(), scratch.allocator(), h.cwd, .{ .flag = true });
             if (doc.files.len == 0) {
-                try self.historyText("No project context files (AGENTS.md/CLAUDE.md) found in workspace.\n", false);
+                try self.commandReportText("No project context files (AGENTS.md/CLAUDE.md) found in workspace.\n");
                 return;
             }
             const formatted = try context_files.formatPrompt(h.arena.allocator(), doc);
@@ -1447,34 +1447,34 @@ pub const CliAdapter = struct {
             for (doc.files) |f| try out.print(self.allocator, " {s}", .{f.name});
             if (save) try out.appendSlice(self.allocator, " (saved to .zpi/agent/settings.json)");
             try out.appendSlice(self.allocator, "]\n");
-            try self.historyText(out.items, false);
+            try self.commandReportText(out.items);
             return;
         }
         if (std.mem.startsWith(u8, arg, "mode")) {
             const val = std.mem.trim(u8, arg["mode".len..], " \t");
             if (val.len == 0) {
                 const st = h.contextModeStats();
-                const msg = try std.fmt.allocPrint(self.allocator, "Context Mode: {s} (threshold {d} KiB, {d} indexed, ~{d} tok saved)\nUsage: /context mode <auto|on|off>\n", .{ st.mode.name(), st.threshold_bytes / 1024, st.indexed_count, st.tokens_saved_estimate });
+                const msg = try self.allocator.print("Context Mode: {s} (threshold {d} KiB, {d} indexed, ~{d} tok saved)\nUsage: /context mode <auto|on|off>\n", .{ st.mode.name(), st.threshold_bytes / 1024, st.indexed_count, st.tokens_saved_estimate });
                 defer self.allocator.free(msg);
-                try self.historyText(msg, false);
+                try self.commandReportText(msg);
                 return;
             }
             const parsed_mode = zpi.context_store.Mode.parse(val) orelse {
-                try self.historyText("Invalid Context Mode. Use: /context mode <auto|on|off>\n", false);
+                try self.commandReportText("Invalid Context Mode. Use: /context mode <auto|on|off>\n");
                 return;
             };
             h.setContextMode(parsed_mode);
             const st = h.contextModeStats();
-            const msg = try std.fmt.allocPrint(self.allocator, "[context: mode set to {s} (threshold {d} KiB)]\n", .{ st.mode.name(), st.threshold_bytes / 1024 });
+            const msg = try self.allocator.print("[context: mode set to {s} (threshold {d} KiB)]\n", .{ st.mode.name(), st.threshold_bytes / 1024 });
             defer self.allocator.free(msg);
-            try self.historyText(msg, false);
+            try self.commandReportText(msg);
             return;
         }
         if (std.mem.eql(u8, arg, "list")) {
             const entries = try h.listContextEntriesAlloc(self.allocator);
             defer harness.Harness.freeContextEntries(self.allocator, entries);
             if (entries.len == 0) {
-                try self.historyText("Context Mode index is empty.\n", false);
+                try self.commandReportText("Context Mode index is empty.\n");
                 return;
             }
             var out: std.ArrayList(u8) = .empty;
@@ -1486,16 +1486,16 @@ pub const CliAdapter = struct {
                 if (entry.hint.len > 0) try out.print(self.allocator, " · {s}", .{entry.hint});
                 try out.append(self.allocator, '\n');
             }
-            try self.historyText(out.items, false);
+            try self.commandReportText(out.items);
             return;
         }
         if (std.mem.eql(u8, arg, "clear")) {
             h.clearContextStore();
-            try self.historyText("[context: cleared Context Mode index]\n", false);
+            try self.commandReportText("[context: cleared Context Mode index]\n");
             return;
         }
         if (arg.len > 0) {
-            try self.historyText("Usage: /context | /context mode <auto|on|off> | /context list | /context clear | /context trust [--save]\n", false);
+            try self.commandReportText("Usage: /context | /context mode <auto|on|off> | /context list | /context clear | /context trust [--save]\n");
             return;
         }
         const ctx = try h.contextSummary();
@@ -1566,13 +1566,13 @@ pub const CliAdapter = struct {
                 }
             }
         }
-        try self.historyText(buf.items, false);
+        try self.commandReportText(buf.items);
     }
 
     pub fn fullAccessErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         try self.harness.?.enableFullAccess();
-        try self.historyText("FULL ACCESS enabled for this process. Sandbox off. Child environment inherited.\n", false);
+        try self.commandReportText("FULL ACCESS enabled for this process. Sandbox off. Child environment inherited.\n");
     }
 
     pub fn securityInfoErased(context: *anyopaque) anyerror!void {
@@ -1584,7 +1584,7 @@ pub const CliAdapter = struct {
             "Security mode: {s}\nSandbox: {s} (network {s})\nChild environment: {s}\nAudit log: {s}\nPersistent policy: {s}\nChange startup settings with --security or settings.json, then restart Zpi.\n",
             .{ @tagName(h.security_policy.mode), h.sandbox.mode.name(), @tagName(h.sandbox.network), @tagName(h.sandbox.env_isolation), if (h.audit_sink.enabled()) "enabled" else "disabled", if (h.security_policy.active_scopes.persistent) "loaded" else "not loaded" },
         );
-        try self.historyText(text, false);
+        try self.commandReportText(text);
     }
 
     pub fn authInfoErased(context: *anyopaque) anyerror!void {
@@ -1603,7 +1603,7 @@ pub const CliAdapter = struct {
 
         var out: std.Io.Writer.Allocating = .init(a);
         try manage.runAuth(self.io, a, h.host_cwd, h.environ, args_list.items, null, &out.writer);
-        try self.historyText(out.written(), false);
+        try self.commandReportText(out.written());
     }
 
     pub fn authLoginErased(context: *anyopaque, raw_arg: []const u8) anyerror!void {
@@ -1627,8 +1627,8 @@ pub const CliAdapter = struct {
         try stdout.interface.flush();
 
         h.reloadAuth() catch {};
-        const notice = try std.fmt.allocPrint(a, "Authenticated provider '{s}' (saved to auth.json, mode 0600).\n", .{args_list.items[1]});
-        try self.historyText(notice, false);
+        const notice = try a.print("Authenticated provider '{s}' (saved to auth.json, mode 0600).\n", .{args_list.items[1]});
+        try self.commandReportText(notice);
     }
 
     pub fn authLogoutErased(context: *anyopaque, raw_arg: []const u8) anyerror!void {
@@ -1645,7 +1645,7 @@ pub const CliAdapter = struct {
         var out: std.Io.Writer.Allocating = .init(a);
         try manage.runAuth(self.io, a, h.host_cwd, h.environ, &.{ "logout", prov_z }, null, &out.writer);
         h.reloadAuth() catch {};
-        try self.historyText(out.written(), false);
+        try self.commandReportText(out.written());
     }
 
     pub fn sessionSourceErased(context: *anyopaque) anyerror!?tui.SessionSource {
@@ -1816,6 +1816,34 @@ pub const CliAdapter = struct {
             // work near one usable screen and cap redraw cost on tall terms.
             return @min(24, @max(4, @as(usize, rows) / 3));
         } else return 8;
+    }
+
+    /// Formats a local slash-command report or status notice with the active
+    /// TUI theme and writes it either through the active live writer or directly
+    /// to the transcript. Non-command text should use `historyTextOrLive`.
+    pub fn commandReportOrLive(self: *CliAdapter, text: []const u8) !void {
+        if (comptime build_options.enable_tui) if (self.live_writer) |writer| {
+            if (self.tui_theme.mode != .none) {
+                const styled = try tui.components.command_card.formatStructuredOutputAlloc(self.allocator, self.tui_theme, text);
+                defer self.allocator.free(styled);
+                return writer.write_segment(writer.context, styled, "", "");
+            }
+            return writer.write_segment(writer.context, "", text, "");
+        };
+        return self.commandReportText(text);
+    }
+
+    /// Formats a local slash-command report or status notice with the active
+    /// TUI theme. Arbitrary transcript or fallback text must call `historyText`.
+    pub fn commandReportText(self: *CliAdapter, text: []const u8) !void {
+        if (comptime build_options.enable_tui) {
+            if (self.tui_theme.mode != .none) {
+                const formatted = try tui.components.command_card.formatStructuredOutputAlloc(self.allocator, self.tui_theme, text);
+                defer self.allocator.free(formatted);
+                return self.historyText(formatted, true);
+            }
+        }
+        return self.historyText(text, false);
     }
 
     pub fn historyTextOrLive(self: *CliAdapter, text: []const u8) !void {
@@ -2200,7 +2228,7 @@ pub const CliAdapter = struct {
             view.clear();
             _ = try self.renderSessionHistory();
         }
-        try self.historyText("[new session]\n", false);
+        try self.commandReportText("[new session]\n");
     }
 
     pub fn resumeErased(context: *anyopaque, arg: []const u8) anyerror!void {
@@ -2212,7 +2240,7 @@ pub const CliAdapter = struct {
             const candidates = try h.listSessions(self.allocator);
             defer harness.freeSessionList(self.allocator, candidates);
             if (candidates.len == 0) {
-                try self.historyText("No matching sessions found.\n", false);
+                try self.commandReportText("No matching sessions found.\n");
                 return;
             }
             var out: std.ArrayList(u8) = .empty;
@@ -2227,7 +2255,7 @@ pub const CliAdapter = struct {
                     cand.preview,
                 });
             }
-            try self.historyText(out.items, false);
+            try self.commandReportText(out.items);
             return;
         }
         _ = try h.resumeSession(arg);
@@ -2243,13 +2271,13 @@ pub const CliAdapter = struct {
             view.thinking_expanded = thinking_expanded;
         }
         self.resetLiveUsageAndRefresh();
-        const notice = try std.fmt.allocPrint(self.allocator, "[resumed: {s}]\n", .{std.fs.path.basename(arg)});
+        const notice = try self.allocator.print("[resumed: {s}]\n", .{std.fs.path.basename(arg)});
         defer self.allocator.free(notice);
         if (self.fullscreen_view != null) {
             _ = try self.renderSessionHistory();
-            try self.historyText(notice, false);
+            try self.commandReportText(notice);
         } else {
-            try self.historyText(notice, false);
+            try self.commandReportText(notice);
             if (self.mode == .interactive) {
                 try self.historyText("\n", false);
                 _ = try self.renderSessionHistory();

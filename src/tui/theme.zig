@@ -99,6 +99,10 @@ pub const Theme = struct {
     pub const syn_type = ColorSpec{ .ansi16_fg = 36, .ansi256 = 180, .rgb = .{ .r = 229, .g = 192, .b = 123 } };
     pub const badge_secure = ColorSpec{ .ansi16_fg = 32, .ansi256 = 114, .rgb = .{ .r = 152, .g = 195, .b = 121 }, .bold = true };
     pub const selection = ColorSpec{ .ansi16_fg = 39, .ansi256 = 255, .rgb = .{ .r = 255, .g = 255, .b = 255 }, .reverse = true };
+    pub const selection_row = ColorSpec{ .ansi16_fg = 36, .ansi256 = 81, .rgb = .{ .r = 132, .g = 224, .b = 250 }, .bg_ansi256 = 24, .bg_rgb = .{ .r = 24, .g = 48, .b = 68 }, .bold = true };
+    pub const panel_title = ColorSpec{ .ansi16_fg = 36, .ansi256 = 81, .rgb = .{ .r = 103, .g = 212, .b = 242 }, .bold = true };
+    pub const panel_key = ColorSpec{ .ansi16_fg = 90, .ansi256 = 246, .rgb = .{ .r = 156, .g = 163, .b = 175 } };
+    pub const panel_value = ColorSpec{ .ansi16_fg = 39, .ansi256 = 253, .rgb = .{ .r = 230, .g = 233, .b = 239 } };
     pub const bold_only = ColorSpec{ .ansi16_fg = 39, .ansi256 = 255, .rgb = .{ .r = 255, .g = 255, .b = 255 }, .bold = true };
 
     pub fn init(mode: ColorMode) Theme {
@@ -110,16 +114,25 @@ pub const Theme = struct {
     }
 
     fn mapPresetSpec(self: Theme, spec: ColorSpec) ColorSpec {
-        if (self.preset == .default) return spec;
         var out = spec;
+        if (self.mode == .ansi16 and std.meta.eql(spec, selection_row)) {
+            out.reverse = true;
+        }
+        if (self.preset == .default) return out;
         switch (self.preset) {
             .default => {},
             .amber => {
                 // Obsidian × Zig Amber brand palette
-                if (std.meta.eql(spec, accent) or std.meta.eql(spec, md_heading) or std.meta.eql(spec, md_table_header) or std.meta.eql(spec, tool_input)) {
+                if (std.meta.eql(spec, accent) or std.meta.eql(spec, md_heading) or std.meta.eql(spec, md_table_header) or std.meta.eql(spec, tool_input) or std.meta.eql(spec, panel_title)) {
                     out.ansi16_fg = 33;
                     out.ansi256 = 214;
                     out.rgb = .{ .r = 247, .g = 164, .b = 29 };
+                } else if (std.meta.eql(spec, selection_row)) {
+                    out.ansi16_fg = 33;
+                    out.ansi256 = 221;
+                    out.rgb = .{ .r = 255, .g = 198, .b = 92 };
+                    out.bg_ansi256 = 236;
+                    out.bg_rgb = .{ .r = 45, .g = 35, .b = 21 };
                 } else if (std.meta.eql(spec, user_badge)) {
                     out.ansi16_fg = 33;
                     out.ansi256 = 221;
@@ -132,14 +145,20 @@ pub const Theme = struct {
                     out.rgb = .{ .r = 24, .g = 25, .b = 30 };
                 } else if (std.meta.eql(spec, border)) {
                     out.ansi256 = 239;
-                    out.rgb = .{ .r = 76, .g = 80, .b = 92 };
+                    out.rgb = .{ .r = 86, .g = 82, .b = 76 };
                 }
             },
             .nord => {
-                if (std.meta.eql(spec, accent) or std.meta.eql(spec, md_heading) or std.meta.eql(spec, md_table_header) or std.meta.eql(spec, tool_input)) {
+                if (std.meta.eql(spec, accent) or std.meta.eql(spec, md_heading) or std.meta.eql(spec, md_table_header) or std.meta.eql(spec, tool_input) or std.meta.eql(spec, panel_title)) {
                     out.ansi16_fg = 36;
                     out.ansi256 = 110;
                     out.rgb = .{ .r = 136, .g = 192, .b = 208 };
+                } else if (std.meta.eql(spec, selection_row)) {
+                    out.ansi16_fg = 36;
+                    out.ansi256 = 117;
+                    out.rgb = .{ .r = 143, .g = 188, .b = 187 };
+                    out.bg_ansi256 = 237;
+                    out.bg_rgb = .{ .r = 46, .g = 59, .b = 78 };
                 } else if (std.meta.eql(spec, user_badge)) {
                     out.ansi256 = 111;
                     out.rgb = .{ .r = 129, .g = 161, .b = 193 };
@@ -149,13 +168,22 @@ pub const Theme = struct {
                 } else if (std.meta.eql(spec, tool_panel)) {
                     out.ansi256 = 235;
                     out.rgb = .{ .r = 39, .g = 44, .b = 54 };
+                } else if (std.meta.eql(spec, border)) {
+                    out.ansi256 = 60;
+                    out.rgb = .{ .r = 76, .g = 86, .b = 106 };
                 }
             },
             .catppuccin => {
-                if (std.meta.eql(spec, accent) or std.meta.eql(spec, md_heading) or std.meta.eql(spec, md_table_header) or std.meta.eql(spec, tool_input)) {
+                if (std.meta.eql(spec, accent) or std.meta.eql(spec, md_heading) or std.meta.eql(spec, md_table_header) or std.meta.eql(spec, tool_input) or std.meta.eql(spec, panel_title)) {
                     out.ansi16_fg = 35;
                     out.ansi256 = 183;
                     out.rgb = .{ .r = 203, .g = 166, .b = 247 };
+                } else if (std.meta.eql(spec, selection_row)) {
+                    out.ansi16_fg = 35;
+                    out.ansi256 = 183;
+                    out.rgb = .{ .r = 203, .g = 166, .b = 247 };
+                    out.bg_ansi256 = 237;
+                    out.bg_rgb = .{ .r = 46, .g = 39, .b = 68 };
                 } else if (std.meta.eql(spec, user_badge)) {
                     out.ansi256 = 216;
                     out.rgb = .{ .r = 250, .g = 179, .b = 135 };
@@ -165,6 +193,9 @@ pub const Theme = struct {
                 } else if (std.meta.eql(spec, tool_panel)) {
                     out.ansi256 = 235;
                     out.rgb = .{ .r = 30, .g = 30, .b = 46 };
+                } else if (std.meta.eql(spec, border)) {
+                    out.ansi256 = 60;
+                    out.rgb = .{ .r = 88, .g = 91, .b = 112 };
                 }
             },
         }
