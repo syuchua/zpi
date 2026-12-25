@@ -3181,7 +3181,7 @@ pub const Harness = struct {
     pub fn isPlanModeSafeTool(tool: agent.Tool) bool {
         if (tool.read_only_concurrent) return true;
         const name = tool.definition.name;
-        return std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "ask_user");
+        return std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "ask_user");
     }
 
     pub fn setPlanMode(self: *Harness, enabled: bool) void {

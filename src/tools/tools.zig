@@ -149,7 +149,9 @@ fn definition(a: std.mem.Allocator, name: []const u8, description: []const u8, s
     const parsed = try std.json.parseFromSlice(std.json.Value, a, schema, .{});
     try agent.schema.validateDefinition(a, parsed.value);
     const capability: @import("agent").security.Capability = if (std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "ls") or std.mem.eql(u8, name, "get_content")) .filesystem_read else if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit")) .filesystem_write else if (std.mem.eql(u8, name, "bash") or std.mem.startsWith(u8, name, "bg_")) .process_exec else if (std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "web_search")) .network_connect else .process_exec;
-    const read_only_concurrent = std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "ls") or std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "get_content") or std.mem.eql(u8, name, "web_search");
+    // `web_fetch` mutates the shared page cache and triggers FIFO eviction, so
+    // it is intentionally excluded from `read_only_concurrent`.
+    const read_only_concurrent = std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "ls") or std.mem.eql(u8, name, "get_content") or std.mem.eql(u8, name, "web_search");
     return .{ .definition = .{ .name = name, .description = description, .parameters = parsed.value }, .capability = capability, .context = context, .execute = execute, .builtin = true, .read_only_concurrent = read_only_concurrent };
 }
 fn string(args: std.json.Value, key: []const u8) ![]const u8 {

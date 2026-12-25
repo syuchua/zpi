@@ -110,6 +110,17 @@ const NegotiatedCaps = struct {
 
 const ApprovalDecision = enum { pending, allow_once, allow_session, deny };
 
+const ApprovalResolution = enum { resolved, already_resolved, unknown };
+
+const ResolvedApprovalId = struct {
+    buf: [32]u8 = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const ResolvedApprovalId) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 const PendingApproval = struct {
     id_buf: [32]u8 = undefined,
     id_len: usize = 0,
@@ -118,6 +129,64 @@ const PendingApproval = struct {
 
     fn id(self: *const PendingApproval) []const u8 {
         return self.id_buf[0..self.id_len];
+    }
+};
+
+/// Bounded registry tracking in-flight and recently finalized approval requests
+/// so each request ID transitions out of `.pending` at most once.
+const ApprovalRegistry = struct {
+    pending: std.ArrayList(*PendingApproval) = .empty,
+    resolved_ring: [64]ResolvedApprovalId = @splat(.{}),
+    resolved_next: usize = 0,
+
+    fn deinit(self: *ApprovalRegistry, a: std.mem.Allocator) void {
+        self.pending.deinit(a);
+    }
+
+    fn count(self: *const ApprovalRegistry) usize {
+        return self.pending.items.len;
+    }
+
+    fn add(self: *ApprovalRegistry, a: std.mem.Allocator, entry: *PendingApproval) !void {
+        try self.pending.append(a, entry);
+    }
+
+    fn removeAndRecord(self: *ApprovalRegistry, entry: *PendingApproval) void {
+        self.recordResolved(entry.id());
+        for (self.pending.items, 0..) |item, i| {
+            if (item == entry) {
+                _ = self.pending.orderedRemove(i);
+                break;
+            }
+        }
+    }
+
+    fn resolve(self: *ApprovalRegistry, req_id: []const u8, decision: ApprovalDecision) ApprovalResolution {
+        for (self.pending.items) |entry| {
+            if (std.mem.eql(u8, entry.id(), req_id)) {
+                if (entry.decision != .pending) return .already_resolved;
+                entry.decision = decision;
+                return .resolved;
+            }
+        }
+        for (&self.resolved_ring) |*slot| {
+            if (slot.len > 0 and std.mem.eql(u8, slot.slice(), req_id)) {
+                return .already_resolved;
+            }
+        }
+        return .unknown;
+    }
+
+    fn recordResolved(self: *ApprovalRegistry, req_id: []const u8) void {
+        if (req_id.len == 0) return;
+        for (&self.resolved_ring) |*slot| {
+            if (slot.len > 0 and std.mem.eql(u8, slot.slice(), req_id)) return;
+        }
+        const n = @min(req_id.len, self.resolved_ring[0].buf.len);
+        var slot = &self.resolved_ring[self.resolved_next];
+        @memcpy(slot.buf[0..n], req_id[0..n]);
+        slot.len = n;
+        self.resolved_next = (self.resolved_next + 1) % self.resolved_ring.len;
     }
 };
 
@@ -159,7 +228,7 @@ const Server = struct {
     // Serializes complete stdout records, turn state, and approval coordination.
     mutex: std.Io.Mutex = .init,
     approval_cond: std.Io.Condition = .init,
-    pending_approvals: std.ArrayList(*PendingApproval) = .empty,
+    approvals: ApprovalRegistry = .{},
     approval_seq: u64 = 0,
     turn_seq: u64 = 0,
     eof_reached: bool = false,
@@ -171,7 +240,7 @@ const Server = struct {
     turn_stop_reason: ?zpi.model.StopReason = null,
 
     fn deinit(self: *Server) void {
-        self.pending_approvals.deinit(self.h.gpa);
+        self.approvals.deinit(self.h.gpa);
     }
 
     fn activeLeafLocked(self: *const Server) ?[]const u8 {
@@ -327,7 +396,7 @@ const Server = struct {
                 .activeLeaf = self.activeLeafLocked(),
                 .cwd = self.status.cwd,
                 .pendingMessageCount = pending_steering,
-                .pendingApprovalCount = self.pending_approvals.items.len,
+                .pendingApprovalCount = self.approvals.count(),
                 .planMode = self.h.plan_mode,
                 .todoCount = self.h.todoCount(),
                 .securityMode = @tagName(self.h.security_policy.mode),
@@ -388,17 +457,17 @@ const Server = struct {
 
         self.mutex.lockUncancelable(self.h.io);
         defer self.mutex.unlock(self.h.io);
-        for (self.pending_approvals.items) |pending| {
-            if (std.mem.eql(u8, pending.id(), req_id_val.string)) {
-                pending.decision = decision;
+        return switch (self.approvals.resolve(req_id_val.string, decision)) {
+            .resolved => blk: {
                 self.approval_cond.broadcast(self.h.io);
-                return self.writeResponseLocked(req, .{
+                break :blk self.writeResponseLocked(req, .{
                     .requestId = req_id_val.string,
                     .decision = decision_val.string,
                 });
-            }
-        }
-        return self.writeFailureLocked(req, "UnknownApprovalRequest", "Unknown approval request");
+            },
+            .already_resolved => self.writeFailureLocked(req, "ApprovalAlreadyResolved", "Approval request already resolved"),
+            .unknown => self.writeFailureLocked(req, "UnknownApprovalRequest", "Unknown approval request"),
+        };
     }
 
     fn prompt(self: *Server, req: Request, obj: std.json.ObjectMap) !void {
@@ -641,18 +710,13 @@ const Server = struct {
             return .denied;
         };
         pending.id_len = req_id.len;
-        self.pending_approvals.append(self.h.gpa, &pending) catch {
+        self.approvals.add(self.h.gpa, &pending) catch {
             self.mutex.unlock(self.h.io);
             return .denied;
         };
         defer {
             self.mutex.lockUncancelable(self.h.io);
-            for (self.pending_approvals.items, 0..) |item, i| {
-                if (item == &pending) {
-                    _ = self.pending_approvals.orderedRemove(i);
-                    break;
-                }
-            }
+            self.approvals.removeAndRecord(&pending);
             self.mutex.unlock(self.h.io);
         }
 
@@ -1326,4 +1390,59 @@ test "RPC positive integer parser handles number_string and rejects zero or nega
     try std.testing.expectEqual(@as(?usize, null), parsePositiveUsize(.{ .number_string = "0" }));
     try std.testing.expectEqual(@as(?usize, null), parsePositiveUsize(.{ .number_string = "-5" }));
     try std.testing.expectEqual(@as(?usize, null), parsePositiveUsize(.{ .string = "42" }));
+}
+
+test "ApprovalRegistry allows only one transition per request under concurrency and rejects late replies" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var registry = ApprovalRegistry{};
+    defer registry.deinit(a);
+
+    var pending = PendingApproval{ .capability = .process_exec };
+    const id_str = "apr-42";
+    @memcpy(pending.id_buf[0..id_str.len], id_str);
+    pending.id_len = id_str.len;
+    try registry.add(a, &pending);
+
+    const Shared = struct {
+        io: std.Io,
+        mutex: std.Io.Mutex = .init,
+        barrier_cond: std.Io.Condition = .init,
+        arrived: usize = 0,
+        registry: *ApprovalRegistry,
+        results: [2]ApprovalResolution = .{ .unknown, .unknown },
+
+        fn worker(self: *@This(), idx: usize, decision: ApprovalDecision) void {
+            self.mutex.lockUncancelable(self.io);
+            self.arrived += 1;
+            if (self.arrived < 2) {
+                while (self.arrived < 2) {
+                    self.barrier_cond.wait(self.io, &self.mutex) catch break;
+                }
+            } else {
+                self.barrier_cond.broadcast(self.io);
+            }
+            self.results[idx] = self.registry.resolve("apr-42", decision);
+            self.mutex.unlock(self.io);
+        }
+    };
+
+    var shared = Shared{ .io = io, .registry = &registry };
+    const t0 = try std.Thread.spawn(.{}, Shared.worker, .{ &shared, 0, .allow_once });
+    const t1 = try std.Thread.spawn(.{}, Shared.worker, .{ &shared, 1, .deny });
+    t0.join();
+    t1.join();
+
+    // Exactly one competitor won the single pending -> resolved transition.
+    const won0 = shared.results[0] == .resolved and shared.results[1] == .already_resolved;
+    const won1 = shared.results[1] == .resolved and shared.results[0] == .already_resolved;
+    try std.testing.expect(won0 or won1);
+    const expected_decision: ApprovalDecision = if (won0) .allow_once else .deny;
+    try std.testing.expectEqual(expected_decision, pending.decision);
+
+    // Late duplicate after removal still reports already_resolved, while unknown IDs report unknown.
+    registry.removeAndRecord(&pending);
+    try std.testing.expectEqual(ApprovalResolution.already_resolved, registry.resolve("apr-42", .allow_session));
+    try std.testing.expectEqual(ApprovalResolution.unknown, registry.resolve("apr-999", .deny));
 }

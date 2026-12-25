@@ -39,7 +39,7 @@ When the client negotiated `capabilities.errorCodes: true` via `initialize`, fai
 {"type":"response","id":"optional","command":"prompt","success":false,"error_code":"AgentBusy","error":"Agent is busy"}
 ```
 
-Common `error_code` values include `ParseError`, `FrameTooLarge`, `InvalidParams`, `UnsupportedCommand`, `AgentBusy`, `NotStreaming`, `CapabilityDenied`, `UnknownApprovalRequest`, `UnknownSessionEntry`, and Zig error names returned by the underlying harness.
+Common `error_code` values include `ParseError`, `FrameTooLarge`, `InvalidParams`, `UnsupportedCommand`, `AgentBusy`, `NotStreaming`, `CapabilityDenied`, `UnknownApprovalRequest`, `ApprovalAlreadyResolved`, `UnknownSessionEntry`, and Zig error names returned by the underlying harness.
 
 ## Commands
 
