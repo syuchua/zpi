@@ -122,6 +122,10 @@ pub const ToolSet = struct {
         self.runtime_ctx.request_unsandboxed_bash = cb;
     }
 
+    pub fn setUnsandboxedEscalationAllowed(self: *ToolSet, allowed: bool) void {
+        self.runtime_ctx.allow_unsandboxed_escalation = allowed;
+    }
+
     pub fn updateSandbox(self: *ToolSet, sb: sandbox_mod.Config) void {
         self.runtime_ctx.sandbox = sb;
         if (self.bg_manager) |mgr| mgr.sandbox = sb;
@@ -138,6 +142,7 @@ const RuntimeContext = struct {
     request_path_access: ?PathAccessCallback = null,
     unsandboxed_bash_ctx: ?*anyopaque = null,
     request_unsandboxed_bash: ?UnsandboxedBashCallback = null,
+    allow_unsandboxed_escalation: bool = true,
 };
 
 fn sandboxFromContext(context: ?*anyopaque) sandbox_mod.Config {
@@ -616,7 +621,7 @@ fn bash(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anye
     if (std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidCommand;
     if (ctx.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
     if (want_unsandboxed and sb.isConfined()) {
-        const cb = if (rt) |r| r.request_unsandboxed_bash else null;
+        const cb = if (rt) |r| (if (r.allow_unsandboxed_escalation) r.request_unsandboxed_bash else null) else null;
         if (cb == null) {
             return .{
                 .text = try ctx.allocator.dupe(u8, "Unsandboxed execution is unavailable in this session (non-interactive, strict/secure sandbox, or no approval channel). Do not retry with `unsandboxed: true`; explain the restriction to the user or ask them to adjust sandbox settings."),
@@ -1088,7 +1093,7 @@ fn shellRun(ctx: agent.ToolContext, rt: ?*RuntimeContext, temp_dir: []const u8, 
         acc.tail.deinit(ctx.allocator);
     }
 
-    const has_unsandboxed_cb = if (rt) |r| r.request_unsandboxed_bash != null else false;
+    const has_unsandboxed_cb = if (rt) |r| r.allow_unsandboxed_escalation and r.request_unsandboxed_bash != null else false;
     const sandbox_hint = if (!waited.success() and sb.isConfined() and
         (std.mem.indexOf(u8, text_out, "Operation not permitted") != null or
             std.mem.indexOf(u8, text_out, "Read-only file system") != null or

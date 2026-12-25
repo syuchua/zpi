@@ -28,7 +28,9 @@ pub fn runSandboxedShell(
     timeout_ms: u32,
     stdin_payload: []const u8,
     max_output_bytes: usize,
+    cancel: ?zpi.model.Cancel,
 ) !HookExecResult {
+    if (cancel) |c| if (c.isCanceled()) return error.Canceled;
     const shell = try @import("platform").shell.Shell.native();
     const invocation = try shell.command(allocator, command, "zpi-hook");
     defer invocation.deinit(allocator);
@@ -45,51 +47,102 @@ pub fn runSandboxedShell(
         child_process.stopGroup(pid, .kill);
         child.kill(io);
     };
-    if (child.stdin) |stdin_file| {
-        if (stdin_payload.len > 0) stdin_file.writeStreamingAll(io, stdin_payload) catch {};
-        stdin_file.close(io);
-        child.stdin = null;
-    }
     const Runner = struct {
-        fn drain(rio: std.Io, a: std.mem.Allocator, file: std.Io.File, cap: usize) anyerror![]u8 {
+        fn drainAndWait(
+            rio: std.Io,
+            a: std.mem.Allocator,
+            proc: *std.process.Child,
+            payload: []const u8,
+            cap: usize,
+        ) anyerror!HookExecResult {
+            if (proc.stdin) |stdin_file| {
+                if (payload.len > 0) stdin_file.writeStreamingAll(rio, payload) catch {};
+                stdin_file.close(rio);
+                proc.stdin = null;
+            }
+            const stdout = proc.stdout orelse return error.MissingChildStdout;
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(a);
             var buf: [4096]u8 = undefined;
-            while (out.items.len < cap) {
-                const n = file.readStreaming(rio, &.{&buf}) catch |err| switch (err) {
+            // Always drain stdout to EOF (discarding bytes past `cap`) so verbose
+            // hooks cannot deadlock on a full pipe buffer before exit.
+            while (true) {
+                const n = stdout.readStreaming(rio, &.{&buf}) catch |err| switch (err) {
                     error.EndOfStream => break,
                     else => return err,
                 };
                 if (n == 0) continue;
-                const take = @min(n, cap - out.items.len);
-                try out.appendSlice(a, buf[0..take]);
+                if (out.items.len < cap) {
+                    const take = @min(n, cap - out.items.len);
+                    try out.appendSlice(a, buf[0..take]);
+                }
             }
-            return out.toOwnedSlice(a);
+            const waited = try proc.wait(rio);
+            const code: u32 = switch (waited) {
+                .exited => |c| c,
+                .signal => |s| 128 + @as(u32, @intCast(@backingInt(s))),
+                .stopped, .unknown => 1,
+            };
+            return .{ .exit_code = code, .output = try out.toOwnedSlice(a) };
         }
         fn timer(rio: std.Io, ms: u32) std.Io.Cancelable!void {
             try rio.sleep(.fromMilliseconds(@intCast(ms)), .awake);
         }
+        fn waitCancel(rio: std.Io, c: zpi.model.Cancel) std.Io.Cancelable!void {
+            while (!c.isCanceled()) {
+                try rio.sleep(.fromMilliseconds(25), .awake);
+            }
+        }
     };
-    const stdout = child.stdout orelse return error.MissingChildStdout;
-    const Done = union(enum) { read: anyerror![]u8, timeout: std.Io.Cancelable!void };
-    var storage: [2]Done = undefined;
+    const Done = union(enum) {
+        process: anyerror!HookExecResult,
+        timeout: std.Io.Cancelable!void,
+        canceled: std.Io.Cancelable!void,
+    };
+    var storage: [3]Done = undefined;
     var sel = std.Io.Select(Done).init(io, &storage);
     defer sel.cancelDiscard();
-    try sel.concurrent(.read, Runner.drain, .{ io, allocator, stdout, max_output_bytes });
+    try sel.concurrent(.process, Runner.drainAndWait, .{ io, allocator, &child, stdin_payload, max_output_bytes });
     try sel.concurrent(.timeout, Runner.timer, .{ io, timeout_ms });
-    const output = switch (try sel.await()) {
-        .read => |r| try r,
-        .timeout => return error.Timeout,
+    if (cancel) |c| try sel.concurrent(.canceled, Runner.waitCancel, .{ io, c });
+    return switch (try sel.await()) {
+        .process => |r| blk: {
+            const res = try r;
+            completed = true;
+            break :blk res;
+        },
+        .timeout => blk: {
+            child_process.stopGroup(pid, .kill);
+            break :blk error.Timeout;
+        },
+        .canceled => blk: {
+            child_process.stopGroup(pid, .kill);
+            break :blk error.Canceled;
+        },
     };
-    errdefer allocator.free(output);
-    const waited = try child.wait(io);
-    completed = true;
-    const code: u32 = switch (waited) {
-        .exited => |c| c,
-        .signal => |s| 128 + @as(u32, @intCast(@backingInt(s))),
-        .stopped, .unknown => 1,
-    };
-    return .{ .exit_code = code, .output = output };
+}
+
+test "runSandboxedShell drains verbose stdout beyond cap and enforces timeout" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    // Emit ~128 KiB (> OS pipe buffer) while capping capture at 1 KiB — must not deadlock.
+    const verbose = try runSandboxedShell(
+        a,
+        io,
+        ".",
+        .{ .mode = .off },
+        "yes abcdefghijklmnop | head -n 8000",
+        5_000,
+        "",
+        1024,
+        null,
+    );
+    defer a.free(verbose.output);
+    try std.testing.expectEqual(@as(usize, 1024), verbose.output.len);
+
+    // Timeout interrupts a sleeping hook cleanly.
+    const timed = runSandboxedShell(a, io, ".", .{ .mode = .off }, "sleep 10", 150, "", 1024, null);
+    try std.testing.expectError(error.Timeout, timed);
 }
 
 pub fn renderSessionMarkdown(

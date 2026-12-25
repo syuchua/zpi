@@ -217,6 +217,17 @@ pub const FilteredList = struct {
     }
 };
 
+fn confirmFits(size: terminal.Size, options: Options) bool {
+    const cp = options.confirm_prompt orelse return false;
+    if (size.row < 2) return false;
+    const use_drawer = options.presentation == .drawer and size.col >= 40 and size.row >= 12;
+    if (use_drawer) {
+        const drawer_cols = @max(@as(usize, 5), @min(options.max_width, @as(usize, size.col) -| 2));
+        return drawer_cols >= cp.len + 5;
+    }
+    return size.col > cp.len;
+}
+
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -258,10 +269,7 @@ pub fn run(
     while (true) {
         const size = terminal.terminalSize(output);
         const use_drawer = options.presentation == .drawer and size.col >= 40 and size.row >= 12;
-        const can_confirm = if (options.confirm_prompt) |cp|
-            size.row >= 2 and size.col > cp.len
-        else
-            false;
+        const can_confirm = confirmFits(size, options);
         if (confirm_summary and !can_confirm) {
             confirm_summary = false;
             dirty = true;
@@ -482,11 +490,9 @@ pub fn run(
                                 },
                                 'y', 'Y' => {
                                     const current_size = terminal.terminalSize(output);
-                                    if (options.confirm_prompt) |cp| {
-                                        if (current_size.row >= 2 and current_size.col > cp.len) {
-                                            if (list.currentItemIndex()) |idx| {
-                                                return .{ .index = idx, .item = source.item(source.context, idx), .action = .summarize };
-                                            }
+                                    if (confirmFits(current_size, options)) {
+                                        if (list.currentItemIndex()) |idx| {
+                                            return .{ .index = idx, .item = source.item(source.context, idx), .action = .summarize };
                                         }
                                     }
                                 },
@@ -732,7 +738,10 @@ fn drawerLinesAlloc(
     try th.appendOpen(&top, allocator, theme.Theme.panel_title);
     _ = try terminal.appendClippedText(&top, allocator, options.title, title_width);
     try th.appendClose(&top, allocator);
-    const hint = "   ↑↓ move · enter select · esc close";
+    const hint = if (options.mode == .tree and options.title_hint.len > 0)
+        options.title_hint
+    else
+        "   ↑↓ move · enter select · esc close";
     const used = terminal.visibleWidth(top.items);
     const hint_width = if (cols >= used + hint.len + 3) hint.len else 0;
     if (hint_width > 0) {
@@ -809,9 +818,17 @@ fn drawerLinesAlloc(
         _ = try terminal.appendClippedText(&footer, allocator, options.confirm_prompt.?, cols -| 5);
         try th.appendClose(&footer, allocator);
     } else {
-        const footer_hint = if (list.filter.items.len > 0) " type to refine · backspace clear" else " type to filter · ↑↓ · enter · esc";
+        const footer_hint = if (list.filter.items.len > 0)
+            " type to refine · backspace clear"
+        else if (options.mode == .tree) blk: {
+            const avail = cols -| 5;
+            if (avail >= options.footer_full.len) break :blk options.footer_full;
+            if (avail >= options.footer_medium.len) break :blk options.footer_medium;
+            break :blk options.footer_narrow;
+        } else " type to filter · ↑↓ · enter · esc";
         try th.appendOpen(&footer, allocator, theme.Theme.muted);
-        _ = try terminal.appendClippedText(&footer, allocator, footer_hint, cols -| 5);
+        if (options.mode == .tree and list.filter.items.len == 0) try footer.append(allocator, ' ');
+        _ = try terminal.appendClippedText(&footer, allocator, footer_hint, cols -| 6);
         try th.appendClose(&footer, allocator);
     }
     const footer_width = terminal.visibleWidth(footer.items);
@@ -1117,4 +1134,51 @@ test "drawer and regular list stay width-bounded across all theme presets and CJ
         defer a.free(regular_row0);
         try std.testing.expect(std.mem.indexOf(u8, regular_row0, "vibe/deepseek/deepseek-flash") != null);
     }
+}
+
+test "select_list confirmFits accounts for drawer borders and tree drawer renders tree hints" {
+    const a = std.testing.allocator;
+    const prompt = "Send departed branch to provider? y/n"; // 37 chars
+    const opts = Options{
+        .title = "Session tree",
+        .title_hint = "  / filter · p prefill",
+        .mode = .tree,
+        .presentation = .drawer,
+        .footer_full = "Up/Down move  Enter switch  s summarize  Esc cancel",
+        .footer_medium = "Up/Down Enter s=summary Esc",
+        .footer_narrow = "Up/Down Enter Esc",
+        .confirm_prompt = prompt,
+        .max_width = 84,
+    };
+    // At 40..43 cols in drawer mode, drawer_cols is 38..41, leaving 33..36 < 37 -> must NOT allow confirm.
+    try std.testing.expect(!confirmFits(.{ .row = 20, .col = 40 }, opts));
+    try std.testing.expect(!confirmFits(.{ .row = 20, .col = 43 }, opts));
+    // At 44 cols, drawer_cols is 42, leaving 37 == prompt.len -> fits.
+    try std.testing.expect(confirmFits(.{ .row = 20, .col = 44 }, opts));
+
+    const items = [_]Item{
+        .{ .id = "1", .role = "user", .preview = "hello" },
+    };
+    const Adapter = struct {
+        fn item(ctx: *const anyopaque, idx: usize) Item {
+            const slice: *const [1]Item = @ptrCast(@alignCast(ctx));
+            return slice[idx];
+        }
+    };
+    const source = Source{ .context = &items, .len = items.len, .active = 0, .item = Adapter.item };
+    var list = FilteredList.init(a);
+    defer list.deinit();
+    try list.rebuild(source, true);
+    const th = theme.Theme.initWithPreset(.truecolor, .amber);
+    const drawer = try drawerLinesAlloc(a, source, &list, .{ 0, 1 }, 80, 1, false, false, opts, th);
+    defer {
+        for (drawer) |line| a.free(line);
+        a.free(drawer);
+    }
+    const top_plain = try terminal.stripAnsi(a, drawer[0]);
+    defer a.free(top_plain);
+    const foot_plain = try terminal.stripAnsi(a, drawer[drawer.len - 1]);
+    defer a.free(foot_plain);
+    try std.testing.expect(std.mem.indexOf(u8, top_plain, "/ filter") != null);
+    try std.testing.expect(std.mem.indexOf(u8, foot_plain, "s summarize") != null);
 }

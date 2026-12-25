@@ -71,17 +71,43 @@ pub fn formatNoticeAlloc(allocator: std.mem.Allocator, th: theme.Theme, raw: []c
     return out.toOwnedSlice(allocator);
 }
 
+/// Returns true iff `raw` is valid UTF-8 containing at least one CSI SGR
+/// sequence (`\x1b[...m`) and no disallowed control or non-SGR escape sequences.
+fn hasTrustedAnsiSgrOnly(raw: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(raw)) return false;
+    var saw_sgr = false;
+    var i: usize = 0;
+    while (i < raw.len) {
+        const b = raw[i];
+        if (b == 0x1b) {
+            if (i + 2 >= raw.len or raw[i + 1] != '[') return false;
+            var j = i + 2;
+            while (j < raw.len and ((raw[j] >= '0' and raw[j] <= '9') or raw[j] == ';')) : (j += 1) {}
+            if (j >= raw.len or raw[j] != 'm') return false;
+            saw_sgr = true;
+            i = j + 1;
+            continue;
+        }
+        if ((b < 0x20 and b != '\n' and b != '\t') or b == 0x7f) return false;
+        i += 1;
+    }
+    return saw_sgr;
+}
+
 /// Style structured local command output (`/cost`, `/session`, `/context`,
 /// `/security`, `/plugins`, `/settings`, `/sandbox`, `/model --list`, `/theme list`,
 /// etc.) with a cohesive left rail, themed section titles, key/value contrast,
 /// and semantic status coloring.
+/// Trusted pre-styled ANSI SGR output (valid UTF-8 with SGR-only escapes and no
+/// control characters) is preserved verbatim; all other input is sanitized via
+/// `terminal.safeUtf8Alloc` before styling.
 pub fn formatStructuredOutputAlloc(allocator: std.mem.Allocator, th: theme.Theme, raw: []const u8) ![]u8 {
+    if (th.mode != .none and hasTrustedAnsiSgrOnly(raw)) {
+        return allocator.dupe(u8, raw);
+    }
     const safe = try terminal.safeUtf8Alloc(allocator, raw);
     defer allocator.free(safe);
     if (th.mode == .none) return allocator.dupe(u8, safe);
-
-    // Preserve already-styled ANSI output verbatim.
-    if (std.mem.indexOfScalar(u8, safe, 0x1b) != null) return allocator.dupe(u8, safe);
 
     const has_trailing_nl = std.mem.endsWith(u8, safe, "\n");
     const content = if (has_trailing_nl) safe[0 .. safe.len - 1] else safe;
@@ -310,11 +336,16 @@ test "command_card handles indented key/value, empty lines, CJK, and pre-styled 
     const a = std.testing.allocator;
     const th = theme.Theme.initWithPreset(.truecolor, .nord);
 
-    // Pre-styled ANSI input passes through verbatim.
+    // Pre-styled ANSI SGR input passes through verbatim; non-SGR escape sequences are sanitized.
     const ansi_in = "\x1b[32mcustom\x1b[0m\n";
     const ansi_out = try formatStructuredOutputAlloc(a, th, ansi_in);
     defer a.free(ansi_out);
     try std.testing.expectEqualStrings(ansi_in, ansi_out);
+
+    const osc_in = "\x1b]0;evil\x07line\n";
+    const osc_out = try formatStructuredOutputAlloc(a, th, osc_in);
+    defer a.free(osc_out);
+    try std.testing.expect(std.mem.indexOf(u8, osc_out, "\x1b]0;") == null);
 
     // Empty lines, indented key/value, and multi-byte UTF-8 stay valid and uncorrupted.
     const report =

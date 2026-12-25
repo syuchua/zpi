@@ -78,7 +78,23 @@ jobs:
           source_sha="$(git rev-parse HEAD)"
           skip_ci=false
 
-          if [[ "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$DRY_RUN_RELEASE" == "true" ]]; then
+            # Dry-run always suppresses publication regardless of ref or refresh_release.
+            is_release=false
+            build_assets=true
+            if [[ -n "$REFRESH_RELEASE" ]]; then
+              release_tag="$REFRESH_RELEASE"
+            elif [[ "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
+              release_tag="$GITHUB_REF_SHORT"
+            else
+              zon_ver=$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon | head -n 1)
+              if [[ -z "$zon_ver" ]]; then
+                echo "Failed to extract version from build.zig.zon" >&2
+                exit 1
+              fi
+              release_tag="v${zon_ver}"
+            fi
+          elif [[ "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
             is_release=true
             build_assets=true
             release_tag="$GITHUB_REF_SHORT"
@@ -87,14 +103,6 @@ jobs:
             is_refresh=true
             build_assets=true
             release_tag="$REFRESH_RELEASE"
-          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$DRY_RUN_RELEASE" == "true" ]]; then
-            build_assets=true
-            zon_ver=$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon | head -n 1)
-            if [[ -z "$zon_ver" ]]; then
-              echo "Failed to extract version from build.zig.zon" >&2
-              exit 1
-            fi
-            release_tag="v${zon_ver}"
           fi
 
           if [[ "$build_assets" == "true" ]]; then

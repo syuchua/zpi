@@ -755,6 +755,7 @@ pub const Harness = struct {
             .sandbox = self.sandbox,
         });
         errdefer self.tool_set.deinit();
+        self.tool_set.setUnsandboxedEscalationAllowed(self.canEscalateUnsandboxedBash());
         if (self.tool_set.bg_manager) |mgr| {
             mgr.setWakeHook(.{ .context = self, .trigger = bgWakeErased });
         }
@@ -2635,7 +2636,7 @@ pub const Harness = struct {
             const auth = try self.authorizeTarget(.process_exec, .builtin_tool, .command, rule.command, null);
             if (!auth.result.allowed()) return error.CapabilityDenied;
         }
-        return harness_hooks.runSandboxedShell(allocator, self.io, self.cwd, self.sandbox, rule.command, rule.timeout_ms, payload_json, 16 * 1024);
+        return harness_hooks.runSandboxedShell(allocator, self.io, self.cwd, self.sandbox, rule.command, rule.timeout_ms, payload_json, 16 * 1024, self.runtime.cancel);
     }
 
     fn beforeToolGateErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value) anyerror!?agent.ToolResult {
@@ -2945,9 +2946,25 @@ pub const Harness = struct {
         var summary: std.ArrayList(u8) = .empty;
         defer summary.deinit(allocator);
         var failed_count: usize = 0;
+        var validator_idx: usize = 0;
+
+        const appendCapped = struct {
+            fn call(list: *std.ArrayList(u8), a: std.mem.Allocator, cap: usize, text: []const u8) !void {
+                if (list.items.len >= cap or text.len == 0) return;
+                const avail = cap - list.items.len;
+                if (text.len <= avail) {
+                    try list.appendSlice(a, text);
+                    return;
+                }
+                var cut = avail;
+                while (cut > 0 and (text[cut] & 0xc0) == 0x80) : (cut -= 1) {}
+                if (cut > 0) try list.appendSlice(a, text[0..cut]);
+            }
+        }.call;
 
         for (rules) |rule| {
             if (!rule.validate) continue;
+            validator_idx += 1;
             if (self.runtime.cancel) |c| if (c.isCanceled()) return error.Canceled;
 
             const payload = try std.json.Stringify.valueAlloc(self.gpa, .{
@@ -2960,9 +2977,9 @@ pub const Harness = struct {
             const res = self.runShellHookCommand(self.gpa, rule, payload) catch |err| {
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
                 failed_count += 1;
-                if (summary.items.len < max_feedback_bytes) {
-                    try summary.print(allocator, "\n- Hook failed to run ({s}): {s}", .{ @errorName(err), rule.command });
-                }
+                var hdr_buf: [128]u8 = undefined;
+                const hdr = std.fmt.bufPrint(&hdr_buf, "\n- Validator #{d} failed to run ({s})", .{ validator_idx, @errorName(err) }) catch "\n- Validator failed to run";
+                try appendCapped(&summary, allocator, max_feedback_bytes, hdr);
                 continue;
             };
             defer self.gpa.free(res.output);
@@ -2974,17 +2991,20 @@ pub const Harness = struct {
             const raw_text = clean_owned orelse res.output;
             const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
 
-            if (summary.items.len < max_feedback_bytes) {
-                try summary.print(allocator, "\n- Validator exited with code {d}", .{res.exit_code});
-                if (trimmed.len > 0) {
-                    const remaining = max_feedback_bytes -| summary.items.len;
-                    const take = @min(trimmed.len, @min(@as(usize, 1500), remaining));
-                    try summary.appendSlice(allocator, ":\n");
-                    try summary.appendSlice(allocator, trimmed[0..take]);
-                    if (take < trimmed.len) try summary.appendSlice(allocator, "\n...[truncated]");
-                } else {
-                    try summary.appendSlice(allocator, " (no stdout output)");
+            var hdr_buf: [128]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&hdr_buf, "\n- Validator #{d} exited with code {d}", .{ validator_idx, res.exit_code }) catch "\n- Validator failed";
+            try appendCapped(&summary, allocator, max_feedback_bytes, hdr);
+            if (trimmed.len > 0) {
+                try appendCapped(&summary, allocator, max_feedback_bytes, ":\n");
+                const per_rule_cap = @min(trimmed.len, @as(usize, 1500));
+                const prev_len = summary.items.len;
+                try appendCapped(&summary, allocator, max_feedback_bytes, trimmed[0..per_rule_cap]);
+                const written = summary.items.len - prev_len;
+                if (written < trimmed.len) {
+                    try appendCapped(&summary, allocator, max_feedback_bytes, "\n...[truncated]");
                 }
+            } else {
+                try appendCapped(&summary, allocator, max_feedback_bytes, " (no stdout output)");
             }
         }
 
@@ -3080,6 +3100,7 @@ pub const Harness = struct {
         self.sandbox_degraded = false;
         self.sandbox_summary = "off (full access)";
         self.tool_set.updateSandbox(self.sandbox);
+        self.tool_set.setUnsandboxedEscalationAllowed(self.canEscalateUnsandboxedBash());
         self.full_access = true;
     }
 

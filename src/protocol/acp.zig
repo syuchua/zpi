@@ -11,6 +11,22 @@ const default_permission_timeout_ms: i64 = 5 * 60 * 1000;
 const unsandboxed_command_preview_max: usize = 4096;
 const empty_object: std.json.Value = .{ .object = .empty };
 
+/// Return the longest valid UTF-8 prefix of `bytes` whose byte length is <= `max_bytes`.
+fn utf8Prefix(bytes: []const u8, max_bytes: usize) []const u8 {
+    if (bytes.len <= max_bytes) return bytes;
+    var end = max_bytes;
+    while (end > 0 and (bytes[end] & 0xc0) == 0x80) : (end -= 1) {}
+    return bytes[0..end];
+}
+
+const PermissionToolCall = struct {
+    title: []const u8,
+    kind: ?[]const u8 = null,
+    status: []const u8 = "in_progress",
+    raw_input_command: ?[]const u8 = null,
+    raw_input_truncated: bool = false,
+};
+
 const PermissionOption = enum {
     pending,
     allow_once,
@@ -1126,7 +1142,7 @@ const Server = struct {
         self: *Server,
         allowed: AllowedOptions,
         cancel_token: ?zpi.model.Cancel,
-        tool_call: anytype,
+        tool_call: PermissionToolCall,
         options: anytype,
     ) PermissionOption {
         var pending: Permission = .{ .allowed = allowed };
@@ -1153,16 +1169,45 @@ const Server = struct {
             self.mutex.unlock(self.h.io);
         }
 
-        self.writeLocked(.{
-            .jsonrpc = "2.0",
-            .id = request_id,
-            .method = "session/request_permission",
-            .params = .{
-                .sessionId = self.session_id orelse "",
-                .toolCall = tool_call,
-                .options = options,
-            },
-        }) catch {
+        const write_res = if (tool_call.raw_input_command) |cmd_preview|
+            self.writeLocked(.{
+                .jsonrpc = "2.0",
+                .id = request_id,
+                .method = "session/request_permission",
+                .params = .{
+                    .sessionId = self.session_id orelse "",
+                    .toolCall = .{
+                        .toolCallId = request_id,
+                        .title = tool_call.title,
+                        .kind = tool_call.kind,
+                        .status = tool_call.status,
+                        .rawInput = .{
+                            .command = cmd_preview,
+                            .truncated = tool_call.raw_input_truncated,
+                            .unsandboxed = true,
+                            .scope = "one_shot",
+                        },
+                    },
+                    .options = options,
+                },
+            })
+        else
+            self.writeLocked(.{
+                .jsonrpc = "2.0",
+                .id = request_id,
+                .method = "session/request_permission",
+                .params = .{
+                    .sessionId = self.session_id orelse "",
+                    .toolCall = .{
+                        .toolCallId = request_id,
+                        .title = tool_call.title,
+                        .kind = tool_call.kind,
+                        .status = tool_call.status,
+                    },
+                    .options = options,
+                },
+            });
+        write_res catch {
             return .reject_once;
         };
 
@@ -1185,7 +1230,7 @@ const Server = struct {
         const outcome = self.waitPermission(
             .{ .allow_once = true, .allow_always = true, .reject_once = true, .reject_always = true },
             null,
-            .{ .toolCallId = @tagName(request.capability), .title = @tagName(request.capability), .status = "in_progress" },
+            .{ .title = @tagName(request.capability) },
             .{
                 .{ .optionId = "allow_once", .name = "Allow once", .kind = "allow_once" },
                 .{ .optionId = "allow_always", .name = "Allow this capability for this session", .kind = "allow_always" },
@@ -1214,8 +1259,8 @@ const Server = struct {
         if (!self.h.canEscalateUnsandboxedBash()) return false;
         if (!self.h.sandbox.isConfined()) return true;
 
-        const truncated = command.len > unsandboxed_command_preview_max;
-        const preview = if (truncated) command[0..unsandboxed_command_preview_max] else command;
+        const preview = utf8Prefix(command, unsandboxed_command_preview_max);
+        const truncated = preview.len < command.len;
         const title = try std.fmt.allocPrint(
             a,
             "Run command outside OS sandbox (one-time): {s}{s}",
@@ -1227,16 +1272,10 @@ const Server = struct {
             .{ .allow_once = true, .allow_always = false, .reject_once = true, .reject_always = false },
             cancel_token,
             .{
-                .toolCallId = "bash_unsandboxed",
                 .title = title,
                 .kind = "execute",
-                .status = "in_progress",
-                .rawInput = .{
-                    .command = preview,
-                    .truncated = truncated,
-                    .unsandboxed = true,
-                    .scope = "one_shot",
-                },
+                .raw_input_command = preview,
+                .raw_input_truncated = truncated,
             },
             .{
                 .{ .optionId = "allow_once", .name = "Allow once outside OS sandbox", .kind = "allow_once" },
@@ -1437,4 +1476,18 @@ test "ACP PermissionRegistry resolves concurrent out-of-order requests, enforces
     try std.testing.expectEqual(PermissionOption.cancelled, s2.option);
     reg.unregisterLocked(&s1);
     reg.unregisterLocked(&s2);
+}
+
+test "ACP utf8Prefix never splits multibyte UTF-8 characters" {
+    // '中' is 3 bytes (e4 b8 ad); cutting at 2 or 4 bytes must step back to valid boundary.
+    const s = "a中文b"; // bytes: [a](1) [中](3) [文](3) [b](1) = 8 bytes
+    try std.testing.expectEqualStrings("a", utf8Prefix(s, 1));
+    try std.testing.expectEqualStrings("a", utf8Prefix(s, 2));
+    try std.testing.expectEqualStrings("a", utf8Prefix(s, 3));
+    try std.testing.expectEqualStrings("a中", utf8Prefix(s, 4));
+    try std.testing.expectEqualStrings("a中", utf8Prefix(s, 5));
+    try std.testing.expectEqualStrings("a中", utf8Prefix(s, 6));
+    try std.testing.expectEqualStrings("a中文", utf8Prefix(s, 7));
+    try std.testing.expectEqualStrings(s, utf8Prefix(s, 8));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(utf8Prefix(s, 5)));
 }

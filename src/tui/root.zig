@@ -4412,3 +4412,10 @@ test "detectInteractiveTtyShell identifies sudo, editors, and explicit tty prefi
     try std.testing.expect(!s4.interactive);
     try std.testing.expectEqualStrings("git status", s4.exec_cmd);
 }
+
+test {
+    _ = components.command_card;
+    _ = components.select_list;
+    _ = components.dialog;
+    _ = components.autocomplete;
+}
