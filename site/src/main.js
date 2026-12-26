@@ -1,6 +1,7 @@
 // Install command presets
 const installPresets = {
-  curl: "curl -fsSL https://zpiagent.com/install.sh | bash",
+  curl: "curl -fsSL https://zpiagent.com/install.sh | sh",
+  headless: "curl -fsSL https://zpiagent.com/install.sh | ZPI_HEADLESS=1 sh",
   brew: "brew install syuchua/tap/zpi",
   windows: "irm https://zpiagent.com/install.ps1 | iex",
   docker: "docker run --rm -it -e ANTHROPIC_API_KEY -v \"$PWD:/workspace\" ghcr.io/syuchua/zpi:latest",
@@ -108,59 +109,59 @@ document.querySelectorAll(".demo-tab").forEach((btn) => {
   });
 });
 
-// 5-way same-host benchmark data (Apple M4, macOS 27.2.1 arm64, 3 warmups + 20 samples, isolated HOME)
+// 5-way same-host benchmark data (Apple M4, macOS arm64, v0.6.4 measurement suite)
 const benchData = {
-  help_ms: {
-    unit: "ms",
-    noteEn: "CLI --help p50 wall time (lower is better). Codex measured directly on its Rust native binary (npm wrapper adds ~25 ms → 37.74 ms).",
-    noteZh: "CLI --help p50 耗时（越低越好）。Codex 直接测底层 Rust 原生二进制以保证公平（通过默认 npm 包装器启动为 37.74 ms）。",
+  mem32_mib: {
+    unit: "MiB",
+    noteEn: "Total physical memory footprint for 32 concurrent sessions (512 synthetic messages each, median of 31 samples, shared servers included, no inference; lower is better).",
+    noteZh: "同时运行 32 个会话（每个 512 条模拟消息）的总物理内存占用，31 次采样中位数，含共享服务、无模型推理（越低越好）。",
     rows: [
-      { name: "zpi 0.4.0", sub: "Zig 0.17.0 · Native", val: 2.85, p95: "p95 3.83 ms", isZpi: true },
-      { name: "codex 0.174.0", sub: "Rust · Native binary*", val: 12.49, p95: "p95 13.08 ms" },
-      { name: "opencode 2.4.5", sub: "Bun · Compiled JS", val: 40.92, p95: "p95 43.07 ms" },
-      { name: "claude 2.1.337", sub: "Bun · Compiled JS", val: 52.68, p95: "p95 54.37 ms" },
-      { name: "pi 1.7.0", sub: "Node.js 24 · TS/JS", val: 137.48, p95: "p95 143.99 ms" },
+      { name: "zpi 0.6.4", sub: "Zig 0.17.0 · Native", val: 87.2, p95: "0.086% idle CPU", isZpi: true },
+      { name: "codex 0.179.0", sub: "Rust · Native binary", val: 994.8, p95: "0.586% idle CPU" },
+      { name: "pi 1.10.0", sub: "Node.js 24 · TS/JS", val: 3091.2, p95: "0.040% idle CPU" },
+      { name: "opencode 2.5.1", sub: "Bun · Compiled JS", val: 4602.3, p95: "28.933% idle CPU" },
+      { name: "claude 2.1.337", sub: "Bun · Compiled JS", val: 5245.1, p95: "9.234% idle CPU" },
+    ],
+  },
+  echo_ms: {
+    unit: "ms",
+    noteEn: "Typing echo P95 latency across 96 terminal inputs under 32 concurrent sessions (lower is better).",
+    noteZh: "32 并发会话下 96 次终端输入的回显 P95 延迟（越低越好）。",
+    rows: [
+      { name: "zpi 0.6.4", sub: "Zig 0.17.0 · Native", val: 1.08, p95: "0.086% idle CPU", isZpi: true },
+      { name: "pi 1.10.0", sub: "Node.js 24 · TS/JS", val: 9.62, p95: "0.040% idle CPU" },
+      { name: "claude 2.1.337", sub: "Bun · Compiled JS", val: 14.11, p95: "9.234% idle CPU" },
+      { name: "opencode 2.5.1", sub: "Bun · Compiled JS", val: 14.39, p95: "28.933% idle CPU" },
+      { name: "codex 0.179.0", sub: "Rust · Native binary", val: 25.67, p95: "0.586% idle CPU" },
+    ],
+  },
+  resume_ms: {
+    unit: "ms",
+    noteEn: "Time to resume a synthetic 8,192-message session until the last reply is visible (3 warmups, median of 15 samples; lower is better).",
+    noteZh: "恢复 8,192 条模拟历史消息直至末条回复可见的耗时，预热 3 次取 15 次中位数（越低越好）。",
+    rows: [
+      { name: "zpi 0.6.4", sub: "Zig 0.17.0 · Native", val: 20.35, p95: "2.98 ms --version", isZpi: true },
+      { name: "claude 2.1.337", sub: "Bun · Compiled JS", val: 249.2, p95: "12.55 ms --version" },
+      { name: "pi 1.10.0", sub: "Node.js 24 · TS/JS", val: 267.15, p95: "107.81 ms --version" },
+      { name: "opencode 2.5.1", sub: "Bun · Compiled JS", val: 314.51, p95: "37.00 ms --version" },
+      { name: "codex 0.179.0", sub: "Rust · Native binary", val: 1621.81, p95: "34.41 ms --version" },
     ],
   },
   version_ms: {
     unit: "ms",
-    noteEn: "Fresh-process --version p50 wall time via Python wait4 (lower is better). Codex npm wrapper measured 38.15 ms.",
-    noteZh: "新进程 --version p50 耗时，基于 Python wait4 同机采样（越低越好）。Codex 通过默认 npm 包装器为 38.15 ms。",
+    noteEn: "Fresh-process --version p50 exit time (3 warmups, median of 15 samples; lower is better).",
+    noteZh: "新进程 --version 退出耗时，预热 3 次取 15 次中位数（越低越好）。",
     rows: [
-      { name: "zpi 0.4.0", sub: "Zig 0.17.0 · Native", val: 3.41, p95: "p95 4.27 ms", isZpi: true },
-      { name: "codex 0.174.0", sub: "Rust · Native binary*", val: 11.11, p95: "p95 11.50 ms" },
-      { name: "claude 2.1.337", sub: "Bun · Compiled JS", val: 14.61, p95: "p95 14.89 ms" },
-      { name: "opencode 2.4.5", sub: "Bun · Compiled JS", val: 41.83, p95: "p95 42.89 ms" },
-      { name: "pi 1.7.0", sub: "Node.js 24 · TS/JS", val: 115.4, p95: "p95 117.89 ms" },
-    ],
-  },
-  rss_mib: {
-    unit: "MiB",
-    noteEn: "Maximum sampled peak resident set size (ru_maxrss) during --help (lower is better).",
-    noteZh: "执行 --help 期间采样的峰值常驻内存 ru_maxrss（越低越好）。",
-    rows: [
-      { name: "zpi 0.4.0", sub: "Zig 0.17.0 · Native", val: 2.11, p95: "static exec", isZpi: true },
-      { name: "codex 0.174.0", sub: "Rust · Native binary", val: 18.53, p95: "Rust CLI" },
-      { name: "opencode 2.4.5", sub: "Bun · Compiled JS", val: 86.52, p95: "Bun VM" },
-      { name: "claude 2.1.337", sub: "Bun · Compiled JS", val: 88.38, p95: "Bun VM" },
-      { name: "pi 1.7.0", sub: "Node.js 24 · TS/JS", val: 126.2, p95: "V8 heap" },
-    ],
-  },
-  size_mb: {
-    unit: "MB",
-    noteEn: "Inode-deduplicated installed footprint on disk (macOS arm64). pi requires an external Node.js runtime on top of its 121 MB package.",
-    noteZh: "按 inode 去重后的本地磁盘占用（macOS arm64）。pi 在 121 MB 依赖包之外还需额外部署 Node.js 运行时。",
-    rows: [
-      { name: "zpi 0.4.0", sub: "Single Zig binary", val: 3.69, p95: "zero runtime deps", isZpi: true },
-      { name: "pi 1.7.0", sub: "npm package (+ Node)", val: 120.99, p95: "+ Node.js runtime" },
-      { name: "opencode 2.4.5", sub: "Bun single executable", val: 224.92, p95: "Mach-O arm64" },
-      { name: "codex 0.174.0", sub: "Rust native binary", val: 266.13, p95: "347.4 MB w/ npm pkg" },
-      { name: "claude 2.1.337", sub: "Bun single executable", val: 393.29, p95: "Mach-O arm64" },
+      { name: "zpi 0.6.4", sub: "Zig 0.17.0 · Native", val: 2.98, p95: "2.45 MB binary", isZpi: true },
+      { name: "claude 2.1.337", sub: "Bun · Compiled JS", val: 12.55, p95: "Bun single exec" },
+      { name: "codex 0.179.0", sub: "Rust · Native binary", val: 34.41, p95: "CLI entry" },
+      { name: "opencode 2.5.1", sub: "Bun · Compiled JS", val: 37.0, p95: "Bun single exec" },
+      { name: "pi 1.10.0", sub: "Node.js 24 · TS/JS", val: 107.81, p95: "Node.js runtime" },
     ],
   },
 };
 
-let activeMetric = "help_ms";
+let activeMetric = "mem32_mib";
 let currentLang = localStorage.getItem("zpi_lang") || "en";
 
 function renderBenchBars() {
@@ -218,25 +219,25 @@ const i18nZh = {
   "nav.changelog": "更新日志",
   "nav.quickstart": "快速上手",
   "nav.cta": "立即安装",
-  "hero.playground": "在线试玩 143 KB WASM 演练场 →",
-  "hero.pill": "纯 Zig 0.17.0 · Context Mode · Code Mode · OS 沙盒 · 零 Node.js 插件",
+  "hero.playground": "在线试玩 400 KiB WASM 演练场 →",
+  "hero.pill": "纯 Zig 0.17.0 · <3 MB 单文件 · Context Mode · Code Mode · OS 沙盒",
   "hero.title": "为原生速度而生的终端编程代理。",
-  "hero.sub": "单一独立 Zig 可执行文件。~2.8 ms 启动、~2.1 MiB 峰值内存，内置纯 Zig Context Mode (BM25)、OS 沙盒 Code Mode、缓存与成本观测，以及零 Node.js 官方 LSP / Memory / Render 插件。",
-  "kpi.1.lbl": "CLI --help 启动 (p50)",
-  "kpi.1.delta": "比 Claude Code 快 18.5× · 比 pi 快 48.2×",
-  "kpi.2.lbl": "峰值内存 RSS",
-  "kpi.2.delta": "比 OpenCode / Claude 小 41×+",
-  "kpi.3.lbl": "单一可执行体积",
-  "kpi.3.delta": "比 Codex / Claude 小 47×–70×",
-  "kpi.4.lbl": "官方 Zig LSP 插件",
-  "kpi.4.delta": "零 Node.js · SHA-256 自动校验",
-  "bench.kicker": "多维度同机实测基准",
-  "bench.title": "把启动耗时、内存与体积压缩到原生极限。",
-  "bench.desc": "基于同一台 Apple M4 (macOS arm64) 主机、独立临时 HOME 环境，与 Codex、Claude Code、OpenCode 和 pi 进行 20 次同口径对比实测。",
-  "bench.tab.help": "CLI --help 启动",
+  "hero.sub": "单一独立 Zig 可执行文件（macOS arm64 仅 2.45 MB，Linux 无头版 1.73 MB）。32 个并发会话总内存仅 87.2 MiB、回显 P95 1.08 ms、Context Mode 省 79.1% 请求体，内置 OS 沙盒、MCP/ACP/RPC 与零 Node.js 原生插件。",
+  "kpi.1.lbl": "单文件体积 (macOS arm64)",
+  "kpi.1.delta": "压缩包 1.30 MB · Linux 无头版 1.73 MB",
+  "kpi.2.lbl": "32 个并发会话总内存",
+  "kpi.2.delta": "比 Codex 省 11× · 比 Claude Code 省 60×",
+  "kpi.3.lbl": "输入回显 P95 (32 会话)",
+  "kpi.3.delta": "启动 2.98 ms · 恢复 8,192 条消息 20.35 ms",
+  "kpi.4.lbl": "Context Mode 请求正文",
+  "kpi.4.delta": "800 行日志排错单次少占 ~10,994 tokens",
+  "bench.kicker": "多维度同机实测基准 (v0.6.4)",
+  "bench.title": "更轻、更快、更省，把原生性能压到极限。",
+  "bench.desc": "基于同一台 Apple M4 (macOS arm64) 主机，与 Codex、Claude Code、OpenCode 和 pi 在 32 并发会话与长历史恢复场景下的同口径实测。",
+  "bench.tab.mem32": "32 会话总内存",
+  "bench.tab.echo": "输入回显 P95",
+  "bench.tab.resume": "恢复 8,192 条消息",
   "bench.tab.ver": "冷启动 --version",
-  "bench.tab.rss": "峰值内存 RSS",
-  "bench.tab.size": "磁盘体积 Footprint",
   "bench.deep.1": "大历史会话恢复 (RPC)",
   "bench.deep.2": "流式 SSE 与文件工具往返",
   "bench.deep.3": "Zpi 全屏原生 TUI 实测",

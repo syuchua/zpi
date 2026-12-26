@@ -80,12 +80,13 @@
       </a>
       <h1 data-i18n="hero.title">The terminal coding agent built for native speed.</h1>
       <p class="hero-sub" data-i18n="hero.sub">
-        Single standalone Zig executable. ~2.8 ms startup, ~2.1 MiB peak RSS, pure-Zig Context Mode BM25 indexing, OS-sandboxed Code Mode, prompt cache cost analytics, and zero-Node LSP, Memory &amp; Render plugins.
+        Single standalone Zig executable (2.45 MB on macOS arm64, 1.73 MB Linux headless). 87.2 MiB total memory across 32 sessions, 1.08 ms typing P95, -79.1% request bytes via Context Mode, OS-sandboxed Code Mode, and zero-Node native plugins.
       </p>
 
       <div class="install-wrap">
         <div class="install-tabs" role="tablist">
           <button class="install-tab active" data-install="curl" type="button">curl</button>
+          <button class="install-tab" data-install="headless" type="button">Linux Headless</button>
           <button class="install-tab" data-install="brew" type="button">Homebrew</button>
           <button class="install-tab" data-install="windows" type="button">Windows Preview</button>
           <button class="install-tab" data-install="docker" type="button">Docker (GHCR)</button>
@@ -93,7 +94,7 @@
         </div>
         <div class="install-bar">
           <div class="install-cmd">
-            <span class="prompt">$</span><code id="installCode">curl -fsSL https://zpiagent.com/install.sh | bash</code>
+            <span class="prompt">$</span><code id="installCode">curl -fsSL https://zpiagent.com/install.sh | sh</code>
           </div>
           <button class="copy-btn" id="copyInstallBtn" type="button">Copy</button>
         </div>
@@ -102,36 +103,36 @@
       <div class="hero-meta">
         <span>macOS arm64 / x64</span>
         <span>·</span>
-        <span>Linux glibc &amp; musl</span>
+        <span>Linux glibc &amp; musl (+ headless)</span>
         <span>·</span>
-        <span>SHA-256 Verified</span>
+        <span>Windows x64 Preview</span>
         <span>·</span>
         <span>Zero Node.js Runtime</span>
         <span>·</span>
-        <a href="/playground/" style="color:var(--amber);text-decoration:none;font-weight:600;" data-i18n="hero.playground">Try 143 KB WASM Playground →</a>
+        <a href="/playground/" style="color:var(--amber);text-decoration:none;font-weight:600;" data-i18n="hero.playground">Try 400 KiB WASM Playground →</a>
       </div>
 
       <!-- 4 Key Metric Highlights -->
       <div class="kpi-row">
         <div class="kpi-card">
-          <div class="kpi-value">2.85 <small>ms</small></div>
-          <div class="kpi-label" data-i18n="kpi.1.lbl">CLI --help Startup (p50)</div>
-          <div class="kpi-delta" data-i18n="kpi.1.delta">18.5× faster than Claude · 48.2× vs pi</div>
+          <div class="kpi-value">2.45 <small>MB</small></div>
+          <div class="kpi-label" data-i18n="kpi.1.lbl">Binary Size (macOS arm64)</div>
+          <div class="kpi-delta" data-i18n="kpi.1.delta">1.30 MB archive · 1.73 MB Linux headless</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-value">2.11 <small>MiB</small></div>
-          <div class="kpi-label" data-i18n="kpi.2.lbl">Peak Memory RSS</div>
-          <div class="kpi-delta" data-i18n="kpi.2.delta">41×+ smaller than OpenCode &amp; Claude</div>
+          <div class="kpi-value">87.2 <small>MiB</small></div>
+          <div class="kpi-label" data-i18n="kpi.2.lbl">32 Sessions Total Memory</div>
+          <div class="kpi-delta" data-i18n="kpi.2.delta">11× less than Codex · 60× less than Claude</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-value">4.5–5.6 <small>MB</small></div>
-          <div class="kpi-label" data-i18n="kpi.3.lbl">Standalone Binary Size</div>
-          <div class="kpi-delta" data-i18n="kpi.3.delta">47×–70× smaller than Codex / Claude</div>
+          <div class="kpi-value">1.08 <small>ms</small></div>
+          <div class="kpi-label" data-i18n="kpi.3.lbl">Typing Echo P95 (32 Sessions)</div>
+          <div class="kpi-delta" data-i18n="kpi.3.delta">2.98 ms startup · 20.35 ms 8,192-msg resume</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-value">459 <small>KB</small></div>
-          <div class="kpi-label" data-i18n="kpi.4.lbl">Official Zig LSP Plugin</div>
-          <div class="kpi-delta" data-i18n="kpi.4.delta">Zero Node.js · SHA-256 verified</div>
+          <div class="kpi-value">−79.1<small>%</small></div>
+          <div class="kpi-label" data-i18n="kpi.4.lbl">Context Mode Request Bytes</div>
+          <div class="kpi-delta" data-i18n="kpi.4.delta">~10,994 tokens saved on 800-line log fix</div>
         </div>
       </div>
 
@@ -161,21 +162,21 @@
 
     <!-- Multi-Dimensional Benchmarks -->
     <section class="section" id="benchmarks">
-      <div class="section-kicker" data-i18n="bench.kicker">Multi-Dimensional Benchmarks</div>
-      <h2 data-i18n="bench.title">Native startup, memory, and footprint pushed to the floor.</h2>
+      <div class="section-kicker" data-i18n="bench.kicker">Multi-Dimensional Benchmarks (v0.6.4)</div>
+      <h2 data-i18n="bench.title">Lighter, faster, and more efficient at native speed.</h2>
       <p class="section-desc" data-i18n="bench.desc">
-        Same-host 20-sample measurements on Apple M4 (macOS arm64, isolated HOME) comparing Zpi against Codex, Claude Code, OpenCode, and pi.
+        Same-host Apple M4 (macOS arm64) measurements comparing Zpi v0.6.4 against Codex, Claude Code, OpenCode, and pi across 32 concurrent sessions and 8,192-message history resume.
       </p>
 
       <div class="bench-panel">
         <div class="bench-controls">
           <div class="metric-tabs" role="tablist">
-            <button class="metric-tab active" data-metric="help_ms" type="button" data-i18n="bench.tab.help">CLI --help Startup</button>
+            <button class="metric-tab active" data-metric="mem32_mib" type="button" data-i18n="bench.tab.mem32">32 Sessions Memory</button>
+            <button class="metric-tab" data-metric="echo_ms" type="button" data-i18n="bench.tab.echo">Typing Echo P95</button>
+            <button class="metric-tab" data-metric="resume_ms" type="button" data-i18n="bench.tab.resume">8,192-Msg Resume</button>
             <button class="metric-tab" data-metric="version_ms" type="button" data-i18n="bench.tab.ver">Cold --version</button>
-            <button class="metric-tab" data-metric="rss_mib" type="button" data-i18n="bench.tab.rss">Peak RSS Memory</button>
-            <button class="metric-tab" data-metric="size_mb" type="button" data-i18n="bench.tab.size">Disk Footprint</button>
           </div>
-          <span class="bench-host-tag">Apple M4 · macOS arm64 · 3 warmups + 20 samples</span>
+          <span class="bench-host-tag">Apple M4 · macOS arm64 · 31-sample / 15-sample median</span>
         </div>
 
         <div class="bench-bars" id="benchBars"></div>
@@ -218,11 +219,11 @@
           <thead>
             <tr>
               <th>Dimension</th>
-              <th class="col-zpi">Zpi 0.4.0</th>
-              <th>Codex 0.174.0</th>
+              <th class="col-zpi">Zpi 0.6.4</th>
+              <th>Codex 0.179.0</th>
               <th>Claude Code 2.1</th>
-              <th>OpenCode 2.4.5</th>
-              <th>pi 1.7.0</th>
+              <th>OpenCode 2.5.1</th>
+              <th>pi 1.10.0</th>
             </tr>
           </thead>
           <tbody>
@@ -235,28 +236,36 @@
               <td>Node.js 22+ (TS/JS)</td>
             </tr>
             <tr>
-              <td class="dim-name">Disk Footprint</td>
-              <td class="col-zpi"><strong>3.69 MB</strong></td>
-              <td>266.1 MB (347 MB npm)</td>
-              <td>393.3 MB</td>
-              <td>224.9 MB</td>
-              <td>121.0 MB (+ Node)</td>
+              <td class="dim-name">Binary Size</td>
+              <td class="col-zpi"><strong>2.45 MB</strong> (1.73 MB headless)</td>
+              <td>~266 MB</td>
+              <td>~393 MB</td>
+              <td>~225 MB</td>
+              <td>~121 MB (+ Node)</td>
             </tr>
             <tr>
-              <td class="dim-name">--help Startup</td>
-              <td class="col-zpi"><strong>2.85 ms</strong> (p95 3.83)</td>
-              <td>12.49 ms* (37.7 npm)</td>
-              <td>52.68 ms (p95 54.4)</td>
-              <td>40.92 ms (p95 43.1)</td>
-              <td>137.48 ms (p95 144)</td>
+              <td class="dim-name">32 Sessions RAM</td>
+              <td class="col-zpi"><strong>87.2 MiB</strong></td>
+              <td>994.8 MiB</td>
+              <td>5,245.1 MiB</td>
+              <td>4,602.3 MiB</td>
+              <td>3,091.2 MiB</td>
             </tr>
             <tr>
-              <td class="dim-name">Peak RSS (--help)</td>
-              <td class="col-zpi"><strong>2.11 MiB</strong></td>
-              <td>18.53 MiB</td>
-              <td>88.38 MiB</td>
-              <td>86.52 MiB</td>
-              <td>126.20 MiB</td>
+              <td class="dim-name">Typing P95 / Idle CPU</td>
+              <td class="col-zpi"><strong>1.08 ms</strong> / 0.086%</td>
+              <td>25.67 ms / 0.586%</td>
+              <td>14.11 ms / 9.234%</td>
+              <td>14.39 ms / 28.933%</td>
+              <td>9.62 ms / 0.040%</td>
+            </tr>
+            <tr>
+              <td class="dim-name">8,192-Msg Resume</td>
+              <td class="col-zpi"><strong>20.35 ms</strong> (2.98 ms ver)</td>
+              <td>1,621.81 ms (34.41 ms)</td>
+              <td>249.20 ms (12.55 ms)</td>
+              <td>314.51 ms (37.00 ms)</td>
+              <td>267.15 ms (107.81 ms)</td>
             </tr>
             <tr>
               <td class="dim-name">Providers</td>

@@ -71,7 +71,10 @@
           <h2>Installation &amp; First Run</h2>
           <p>Zpi provides a SHA-256 verified native executable for macOS (arm64/x64), Linux (x64/arm64, glibc &amp; musl), and a Windows x64 preview with zero Node.js runtime dependencies. Code Mode and optional extensions have their own runtime requirements.</p>
 <pre><code># Shell installer (auto-detects OS/arch &amp; verifies SHA-256)
-curl -fsSL https://zpiagent.com/install.sh | bash
+curl -fsSL https://zpiagent.com/install.sh | sh
+
+# Smaller no-TUI headless build on Linux (1.73–2.15 MB binary, servers / CI / containers)
+curl -fsSL https://zpiagent.com/install.sh | ZPI_HEADLESS=1 sh
 
 # Homebrew (macOS &amp; Linux)
 brew install syuchua/tap/zpi
@@ -79,7 +82,7 @@ brew install syuchua/tap/zpi
 # Interactive setup wizard + environment diagnostics
 zpi init
 zpi doctor &amp;&amp; zpi</code></pre>
-          <p>The v0.6.0 Windows x64 preview includes a PowerShell installer. Use PowerShell 7 or Git Bash for agent shell commands.</p>
+          <p>The Windows x64 preview includes a PowerShell installer. Use PowerShell 7 or Git Bash for agent shell commands.</p>
 <pre><code>irm https://zpiagent.com/install.ps1 | iex
 zpi doctor
 zpi --shell pwsh</code></pre>

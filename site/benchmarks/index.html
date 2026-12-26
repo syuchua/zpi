@@ -50,83 +50,105 @@
     <div class="doc-hero">
       <div class="section-kicker">Performance Engineering</div>
       <h1>Reproducible Native Speed Benchmarks</h1>
-      <p>Same-host measurements on Apple M4 (macOS arm64, isolated temporary <code>HOME</code>, 3 warmups + 20 samples via Python <code>wait4</code>) comparing Zpi against Codex, Claude Code, OpenCode, and pi.</p>
+      <p>Same-host Apple M4 (macOS arm64) measurements comparing Zpi v0.6.4 against Codex, Claude Code, OpenCode, and pi across 32 concurrent sessions, typing echo latency, 8,192-message resume, binary size, and Context Mode token savings.</p>
     </div>
 
     <div class="doc-article" style="padding-bottom:64px;">
       <section>
-        <h2>Startup, Peak RSS &amp; Footprint</h2>
+        <h2>32 Concurrent Sessions, Typing Latency &amp; Launch/Resume</h2>
         <table class="doc-table">
           <thead>
             <tr>
               <th>Agent</th>
-              <th>Runtime</th>
-              <th><code>--help</code> p50</th>
-              <th><code>--version</code> p50</th>
-              <th>Peak RSS</th>
-              <th>Footprint</th>
+              <th>32 Sessions RAM</th>
+              <th>Idle CPU</th>
+              <th>Echo P95</th>
+              <th><code>--version</code></th>
+              <th>Resume 8,192 Msgs</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td><strong>zpi</strong></td>
-              <td>Zig 0.17.0 native</td>
-              <td><strong>2.8 ms</strong></td>
-              <td><strong>2.8 ms</strong></td>
-              <td><strong>2.1 MiB</strong></td>
-              <td><strong>~4.5–5.6 MB</strong></td>
+              <td><strong>zpi 0.6.4</strong></td>
+              <td><strong>87.2 MiB</strong></td>
+              <td>0.086%</td>
+              <td><strong>1.08 ms</strong></td>
+              <td><strong>2.98 ms</strong></td>
+              <td><strong>20.35 ms</strong></td>
             </tr>
             <tr>
-              <td>codex 0.174.0</td>
-              <td>Rust native*</td>
-              <td>12.5 ms</td>
-              <td>12.7 ms</td>
-              <td>~11 MiB</td>
-              <td>~238 MB</td>
+              <td>Codex 0.179.0</td>
+              <td>994.8 MiB</td>
+              <td>0.586%</td>
+              <td>25.67 ms</td>
+              <td>34.41 ms</td>
+              <td>1,621.81 ms</td>
             </tr>
             <tr>
-              <td>opencode 2.4.5</td>
-              <td>Bun compiled JS</td>
-              <td>40.9 ms</td>
-              <td>41.2 ms</td>
-              <td>~90 MiB</td>
-              <td>~150 MB</td>
+              <td>pi 1.10.0</td>
+              <td>3,091.2 MiB</td>
+              <td>0.040%</td>
+              <td>9.62 ms</td>
+              <td>107.81 ms</td>
+              <td>267.15 ms</td>
             </tr>
             <tr>
-              <td>claude 2.1.337</td>
-              <td>Bun compiled JS</td>
-              <td>52.7 ms</td>
-              <td>51.8 ms</td>
-              <td>~95 MiB</td>
-              <td>~350 MB</td>
+              <td>OpenCode 2.5.1</td>
+              <td>4,602.3 MiB</td>
+              <td>28.933%</td>
+              <td>14.39 ms</td>
+              <td>37.00 ms</td>
+              <td>314.51 ms</td>
             </tr>
             <tr>
-              <td>pi 1.7.0</td>
-              <td>Node.js 24 TS/JS</td>
-              <td>137.5 ms</td>
-              <td>135.0 ms</td>
-              <td>~78 MiB</td>
-              <td>~120 MB</td>
+              <td>Claude Code 2.1.337</td>
+              <td>5,245.1 MiB</td>
+              <td>9.234%</td>
+              <td>14.11 ms</td>
+              <td>12.55 ms</td>
+              <td>249.20 ms</td>
             </tr>
           </tbody>
         </table>
-        <p>*Codex was measured directly on its underlying Rust binary; invoking through the default npm wrapper adds ~25 ms.</p>
+        <p>32-session memory: 512 synthetic messages per session, median of 31 samples, shared backend servers included, no model inference. Typing latency: 96 terminal inputs; idle CPU: 3 × 10 s (100% = 1 core). Launch &amp; resume: 3 warmups, median of 15 samples until last reply visible.</p>
       </section>
 
       <section>
-        <h2>Long-Session Restore &amp; Smoke Gate</h2>
-        <p>Every CI build verifies startup latency and long-session JSONL restore throughput via <code>scripts/bench-smoke.py</code>:</p>
+        <h2>Release Binary Footprint (v0.6.4, <code>ReleaseSmall</code>)</h2>
+        <table class="doc-table">
+          <thead>
+            <tr>
+              <th>Target</th>
+              <th>Download Archive</th>
+              <th>Unpacked Binary</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>macOS arm64</strong></td><td>1.30 MB (<code>.tar.gz</code>)</td><td><strong>2.45 MB</strong></td></tr>
+            <tr><td><strong>Linux x64 (gnu / musl)</strong></td><td>1.29–1.30 MB (<code>.tar.gz</code>)</td><td><strong>2.75 MB</strong></td></tr>
+            <tr><td><strong>Linux arm64 (gnu / musl)</strong></td><td>1.31–1.32 MB (<code>.tar.gz</code>)</td><td><strong>2.18 MB</strong></td></tr>
+            <tr><td><strong>Linux x64 headless (<code>-Dtui=none</code>)</strong></td><td>1.01 MB (<code>.tar.gz</code>)</td><td><strong>2.14 MB</strong></td></tr>
+            <tr><td><strong>Linux arm64 headless (<code>-Dtui=none</code>)</strong></td><td>1.02 MB (<code>.tar.gz</code>)</td><td><strong>1.73 MB</strong></td></tr>
+            <tr><td><strong>Windows x64 preview</strong></td><td>1.41 MB (<code>.zip</code>)</td><td><strong>3.24 MB</strong></td></tr>
+            <tr><td><strong><code>zpi-core.wasm</code> (freestanding)</strong></td><td>399.7 KiB (0 imports)</td><td><strong>399.7 KiB</strong></td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Context Mode Savings &amp; CI Smoke Gate</h2>
+        <p>Every CI build verifies startup latency, binary budget, and 2,048-message JSONL RPC restore throughput via <code>benchmarks/bench-smoke.py</code>:</p>
         <ul>
-          <li><strong>2,048-message JSONL session restore (<code>--mode rpc</code>)</strong>: <strong>~5.0 ms p50</strong></li>
-          <li><strong>Fullscreen TUI 50-frame render throughput</strong>: sub-millisecond diff patching with zero flicker</li>
-          <li><strong>Context Mode BM25 index &amp; search</strong>: pure-Zig in-memory indexing cuts 40–50 KiB tool dumps down to ~2 KiB digests (~90–95% context token reduction) with sub-millisecond retrieval.</li>
+          <li><strong>Context Mode 800-line log fix (local replay)</strong>: <strong>−79.1% total request bytes</strong> (<code>139.3 kB</code> OFF → <code>29.1 kB</code> AUTO, including retrieval; ~10,994 tokens saved on initial digest).</li>
+          <li><strong>2,048-message JSONL session restore (<code>--mode rpc</code>)</strong>: <strong>~5.8 ms p50</strong> (budget: 150 ms).</li>
+          <li><strong>CLI <code>--version</code> / <code>--help</code></strong>: <strong>2.2–3.3 ms p50</strong> (budget: 50 ms).</li>
         </ul>
       </section>
 
       <section>
         <h2>Run Locally</h2>
-<pre><code>zig build -Doptimize=ReleaseSafe
-python3 scripts/bench-smoke.py --zpi ./zig-out/bin/zpi</code></pre>
+<pre><code>zig build -Doptimize=ReleaseSmall -Dstrip
+python3 benchmarks/bench-smoke.py --zpi ./zig-out/bin/zpi</code></pre>
         <p>Full benchmark methodology and raw tables are documented in <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/performance-baseline.md" target="_blank" rel="noopener">docs/spec/performance-baseline.md</a>.</p>
       </section>
     </div>

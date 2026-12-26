@@ -6,3 +6,4 @@ dist/
 .vite/
 public/install.sh
 public/wasm/zpi-core.wasm
+public/promo/
