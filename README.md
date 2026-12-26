@@ -8,7 +8,7 @@
 
 <p>
   <strong>An experimental terminal coding agent written in Zig 0.17.0.</strong><br />
-  4.5–5.6 MB standalone binary · 2.73 ms startup · 2.16 MiB peak RSS · OS-sandboxed · Zero-Node official plugins
+  2.18–3.24 MB standalone binary (1.73 MB Linux headless) · 2.98 ms startup · 87.2 MiB for 32 sessions · OS-sandboxed · Zero-Node official plugins
 </p>
 
 <p>
@@ -127,7 +127,7 @@ zig build -Dtui=none           # Headless binary for -p, --mode json, --mode rpc
 
 ### Optional browser UI (`zpi-web` plugin) &amp; Live WASM Playground
 
-- **Live in your browser (zero install)**: Try the 412 KiB (~143 KiB gzip, 0 host imports) freestanding Zig WASM kernel at **[zpiagent.com/playground](https://zpiagent.com/playground/)** — includes 1-click BM25 Context Mode, live DOM agent, state snapshot/compaction, Anthropic wire/cache demos, and BYOK mode.
+- **Live in your browser (zero install)**: Try the 399.7 KiB (0 host imports) freestanding Zig WASM kernel at **[zpiagent.com/playground](https://zpiagent.com/playground/)** — includes 1-click BM25 Context Mode, live DOM agent, state snapshot/compaction, Anthropic wire/cache demos, and BYOK mode.
 - **Local workspace (`zpi-web`)**: [Zpi Web](docs/zpi-web.md) is an optional **pure-Zig app plugin** (`~555 KB`, zero Node.js required) with safe Markdown rendering, collapsible Thinking blocks, live tool cards &amp; native approvals, Plan Mode / Compact / token telemetry, image attachments, session history, scoped file editing, Git diffs, and a standalone WASM Chromium extension exporter:
 
 ```sh
@@ -139,19 +139,19 @@ zpi web --workspace /path/to/project --open    # add --edit for manual file save
 
 ## Benchmarks
 
-### Multi-Agent CLI Snapshot (Same Host, Apple M4 / macOS arm64)
+### Multi-Agent Benchmark (Same Host, Apple M4 / macOS arm64)
 
-Measured on Apple M4, macOS 27.2.1 (`arm64`), isolated temporary `HOME`, 3 warmups + 20 samples via Python `wait4`. Disk sizes are inode-deduplicated:
+Measured on Apple M4 (`macOS arm64`) comparing **Zpi 0.6.4** against Codex, pi, OpenCode, and Claude Code across 32 concurrent sessions (512 synthetic messages each, median of 31 samples, shared backend servers included, no model inference), typing echo latency (96 inputs), idle CPU (3 × 10 s, 100% = 1 core), `--version` launch, and 8,192-message resume (3 warmups, median of 15 samples):
 
-| Agent | Runtime | Disk Footprint | `--version` p50 | `--help` p50 (p95) | Peak RSS (`--help`) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **Zpi 0.4.0** | **Zig 0.17.0 (Native)** | **3.69 MB** | **3.41 ms** | **2.85 ms** (3.83) | **2.11 MiB** |
-| **Codex 0.174.0** | Rust native binary\* | 266.1 MB (347 MB npm) | 11.11 ms\* | 12.49 ms\* (13.08) | 18.53 MiB |
-| **Claude Code 2.1.337** | Bun single executable | 393.3 MB | 14.61 ms | 52.68 ms (54.37) | 88.38 MiB |
-| **OpenCode 2.4.5** | Bun single executable | 224.9 MB | 41.83 ms | 40.92 ms (43.07) | 86.52 MiB |
-| **pi 1.7.0** | Node.js 24 (TS/JS) | 121.0 MB (+ Node) | 115.40 ms | 137.48 ms (143.99) | 126.20 MiB |
+| Agent | 32 Sessions RAM | Idle CPU | Echo P95 | `--version` | Resume 8,192 Msgs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Zpi 0.6.4** (`Zig 0.17.0`) | **87.2 MiB** | 0.086% | **1.08 ms** | **2.98 ms** | **20.35 ms** |
+| **Codex 0.179.0** | 994.8 MiB | 0.586% | 25.67 ms | 34.41 ms | 1,621.81 ms |
+| **pi 1.10.0** | 3,091.2 MiB | 0.040% | 9.62 ms | 107.81 ms | 267.15 ms |
+| **OpenCode 2.5.1** | 4,602.3 MiB | 28.933% | 14.39 ms | 37.00 ms | 314.51 ms |
+| **Claude Code 2.1.337** | 5,245.1 MiB | 9.234% | 14.11 ms | 12.55 ms | 249.20 ms |
 
-<sub>\*For fairness, Codex was timed directly on its underlying Rust native binary; launching via the default npm wrapper (`codex.js`) measured 38.15 ms (`--version`) / 37.74 ms (`--help`). CLI startup benchmarks measure process launch and initialization, not remote LLM API latency. Current `v0.6.0` stripped standalone binaries measure **4.46 MB** (macOS arm64), **5.28 MB** (macOS x64), **5.35 MB** (Linux x64), and **5.62 MB** (Windows x64).</sub>
+<sub>`v0.6.4` `ReleaseSmall` stripped standalone binaries: **2.45 MB** (macOS arm64, `1.30 MB` `.tar.gz`), **2.75 MB** (Linux x64 gnu/musl), **2.18 MB** (Linux arm64 gnu/musl), **2.14 MB / 1.73 MB** (Linux x64 / arm64 `-Dtui=none` headless), **3.24 MB** (Windows x64 preview), and **399.7 KiB** (`zpi-core.wasm`). Context Mode local 800-line log replay measured **−79.1% total request bytes** (`139.3 kB` OFF → `29.1 kB` AUTO, including retrieval). Full tables on [zpiagent.com/benchmarks](https://zpiagent.com/benchmarks/).</sub>
 
 ### Deep Session Restore, Streaming & Native TUI
 
@@ -271,7 +271,7 @@ In fullscreen mode, typing `/` opens a searchable command drawer. Enter accepts 
 
 | | Zpi | pi |
 | --- | --- | --- |
-| Runtime | Standalone Zig executable (`4.5–5.6 MB` stripped across macOS/Linux/Windows); zero Node required for core & Zig plugins | Node.js 22.19+ |
+| Runtime | Standalone Zig executable (`2.18–3.24 MB` full, `1.73–2.14 MB` Linux headless `-Dtui=none`); zero Node required for core & Zig plugins | Node.js 22.19+ |
 | Interactive UI | Fullscreen & native-scrollback Zig TUI, streaming, search, `/rewind`, `/goal`, OSC 7501 | Full-featured interactive TUI with broader extension UI |
 | Built-in Web & Jobs | Pure-Zig `web_search`, `web_fetch`, `get_content` (SSRF-hardened), `bg_run` / `bg_*` | Available via tool/extension ecosystem |
 | Plugins & Extensions | Native Zig/C executable workers (`lsp`, `memory`, `render`, `browser`), JS/TS workers, opt-in pi TS extension host | Broad TypeScript extension and package ecosystem |
@@ -288,7 +288,7 @@ Native CI covers macOS x64/arm64 and Linux x64/arm64 with Zig tests, offline int
 - **Website**: [zpiagent.com](https://zpiagent.com)
 - **Community**: [LINUX DO](https://linux.do) — shared & discussed with the LINUX DO community
 - **Guides & Operations**: [Install, upgrade & remove](docs/install.md) · [Configuration (`settings.json`)](docs/settings.md) · [Security notes](docs/security.md) · [Capability & audit contract](docs/spec/security-capabilities.md) · [Execution boundaries](docs/spec/security-boundaries.md)
-- **Specs & Benchmarks**: [Compatibility matrix](docs/spec/compatibility-matrix.md) · [Performance baseline](docs/spec/performance-baseline.md) · [Platform verification](docs/spec/platform-verification.md) · [Windows and web roadmap](docs/spec/windows-and-web.md) · [Zpi Web and RPC bridge](docs/zpi-web.md) · [Implementation spec](docs/spec/implementation-spec.md)
+- **Specs & Benchmarks**: [Compatibility matrix](docs/spec/compatibility-matrix.md) · [Performance baseline](docs/spec/performance-baseline.md) · [Platform verification](docs/spec/platform-verification.md) · [Windows and web roadmap](docs/spec/windows-and-web.md) · [Zpi Web and RPC bridge](docs/zpi-web.md) · [Implementation spec](docs/spec/implementation-spec.md) · [Coding style & contributing](docs/spec/coding-style-and-contributing.md)
 - **Plugins & Protocols**: [Zpi plugin contract](docs/spec/zpi-plugin-contract.md) · [Manifest schema](docs/spec/zpi-plugin-manifest.schema.json) · [Worker protocol](docs/spec/zpi-plugin-protocol.md) · [JSONL RPC v1](docs/spec/zpi-rpc-v1.md) · [Native C/Zig ABI](docs/spec/native-plugin-abi.md) · [TypeScript extension host](docs/spec/typescript-extension-host.md)
 - **Recent Releases**: [v0.6.4](docs/releases/v0.6.4.md) · [v0.6.3](docs/releases/v0.6.3.md) · [v0.6.2](docs/releases/v0.6.2.md) · [v0.6.1](docs/releases/v0.6.1.md) · [v0.6.0](docs/releases/v0.6.0.md) · [v0.5.9](docs/releases/v0.5.9.md) · [v0.5.8](docs/releases/v0.5.8.md) · [v0.5.7](docs/releases/v0.5.7.md) · [v0.5.6](docs/releases/v0.5.6.md) · [v0.5.5](docs/releases/v0.5.5.md) · [v0.5.4](docs/releases/v0.5.4.md) · [v0.5.3](docs/releases/v0.5.3.md) · [v0.5.2](docs/releases/v0.5.2.md) · [v0.5.1](docs/releases/v0.5.1.md) · [v0.5.0](docs/releases/v0.5.0.md) · [v0.4.4](docs/releases/v0.4.4.md) · [v0.4.3](docs/releases/v0.4.3.md) · [v0.4.2](docs/releases/v0.4.2.md) · [v0.4.1](docs/releases/v0.4.1.md) · [v0.4.0](docs/releases/v0.4.0.md) · [v0.3.7](docs/releases/v0.3.7.md) · [v0.3.6](docs/releases/v0.3.6.md) · [v0.3.5](docs/releases/v0.3.5.md) · [v0.3.4](docs/releases/v0.3.4.md) · [v0.3.3](docs/releases/v0.3.3.md) · [v0.3.2](docs/releases/v0.3.2.md) · [v0.3.1](docs/releases/v0.3.1.md) · [v0.3.0](docs/releases/v0.3.0.md) · [All releases](https://github.com/syuchua/zpi/releases)
 

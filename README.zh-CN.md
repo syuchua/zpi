@@ -8,7 +8,7 @@
 
 <p>
   <strong>一个用 Zig 0.17.0 编写的实验性终端编码 Agent。</strong><br />
-  4.5–5.6 MB 独立二进制 · 2.73 ms 启动 · 2.16 MiB 峰值 RSS · 操作系统级沙箱 · 零 Node 官方插件
+  2.18–3.24 MB 独立二进制（Linux 无头版 1.73 MB）· 2.98 ms 启动 · 32 会话仅 87.2 MiB · 操作系统级沙箱 · 零 Node 官方插件
 </p>
 
 <p>
@@ -127,7 +127,7 @@ zig build -Dtui=none           # 无头二进制，用于 -p、--mode json、--m
 
 ### 可选浏览器 UI（`zpi-web` 插件）与在线 WASM Playground
 
-- **在浏览器中直接体验（零安装）**：在 **[zpiagent.com/playground](https://zpiagent.com/playground/)** 试用 412 KiB（gzip 约 143 KiB，0 个 host import）的 freestanding Zig WASM 内核——包含一键 BM25 Context Mode、实时 DOM Agent、状态快照/压缩、Anthropic wire/cache 演示与 BYOK 模式。
+- **在浏览器中直接体验（零安装）**：在 **[zpiagent.com/playground](https://zpiagent.com/playground/)** 试用 399.7 KiB（0 个 host import）的 freestanding Zig WASM 内核——包含一键 BM25 Context Mode、实时 DOM Agent、状态快照/压缩、Anthropic wire/cache 演示与 BYOK 模式。
 - **本地工作区（`zpi-web`）**：[Zpi Web](docs/zpi-web.md) 是一个可选的**纯 Zig app 插件**（约 555 KB，完全不需要 Node.js），提供安全的 Markdown 渲染、可折叠的 Thinking 块、实时工具卡片与原生审批、Plan Mode / Compact / token 遥测、图片附件、会话历史、受限范围的文件编辑、Git diff，以及独立的 WASM Chromium 扩展导出器：
 
 ```sh
@@ -139,19 +139,19 @@ zpi web --workspace /path/to/project --open    # 加 --edit 可手动保存文�
 
 ## 基准测试
 
-### 多 Agent CLI 快照（同一主机，Apple M4 / macOS arm64）
+### 多 Agent 实测对比（同一主机，Apple M4 / macOS arm64）
 
-在 Apple M4、macOS 27.2.1（`arm64`）上测量，使用隔离的临时 `HOME`，3 次预热 + 20 个样本，通过 Python `wait4` 计时。磁盘占用已按 inode 去重：
+在 Apple M4（`macOS arm64`）上对比 **Zpi 0.6.4** 与 Codex、pi、OpenCode、Claude Code：32 并发会话内存（每会话 512 条合成消息，31 次采样中位数，包含共享后端服务，无模型推理）、终端输入回显延迟（96 次输入）、空闲 CPU（3 × 10 s，100% = 1 核）、`--version` 启动及 8,192 条消息恢复（3 次预热，15 次采样中位数）：
 
-| Agent | 运行时 | 磁盘占用 | `--version` p50 | `--help` p50（p95） | 峰值 RSS（`--help`） |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **Zpi 0.4.0** | **Zig 0.17.0（原生）** | **3.69 MB** | **3.41 ms** | **2.85 ms**（3.83） | **2.11 MiB** |
-| **Codex 0.174.0** | Rust 原生二进制\* | 266.1 MB（npm 版 347 MB） | 11.11 ms\* | 12.49 ms\*（13.08） | 18.53 MiB |
-| **Claude Code 2.1.337** | Bun 单文件可执行程序 | 393.3 MB | 14.61 ms | 52.68 ms（54.37） | 88.38 MiB |
-| **OpenCode 2.4.5** | Bun 单文件可执行程序 | 224.9 MB | 41.83 ms | 40.92 ms（43.07） | 86.52 MiB |
-| **pi 1.7.0** | Node.js 24（TS/JS） | 121.0 MB（另加 Node） | 115.40 ms | 137.48 ms（143.99） | 126.20 MiB |
+| Agent | 32 会话内存 | 空闲 CPU | 输入回显 P95 | `--version` | 恢复 8,192 条消息 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Zpi 0.6.4**（`Zig 0.17.0`） | **87.2 MiB** | 0.086% | **1.08 ms** | **2.98 ms** | **20.35 ms** |
+| **Codex 0.179.0** | 994.8 MiB | 0.586% | 25.67 ms | 34.41 ms | 1,621.81 ms |
+| **pi 1.10.0** | 3,091.2 MiB | 0.040% | 9.62 ms | 107.81 ms | 267.15 ms |
+| **OpenCode 2.5.1** | 4,602.3 MiB | 28.933% | 14.39 ms | 37.00 ms | 314.51 ms |
+| **Claude Code 2.1.337** | 5,245.1 MiB | 9.234% | 14.11 ms | 12.55 ms | 249.20 ms |
 
-<sub>\*为公平起见，Codex 直接在其底层 Rust 原生二进制上计时；经默认 npm wrapper（`codex.js`）启动的测量值为 38.15 ms（`--version`）/ 37.74 ms（`--help`）。CLI 启动基准测量的是进程启动与初始化，不含远程 LLM API 延迟。当前 `v0.6.0` strip 后的独立二进制大小为 **4.46 MB**（macOS arm64）、**5.28 MB**（macOS x64）、**5.35 MB**（Linux x64）与 **5.62 MB**（Windows x64）。</sub>
+<sub>`v0.6.4` `ReleaseSmall` strip 后的独立二进制大小：**2.45 MB**（macOS arm64，压缩包 `1.30 MB`）、**2.75 MB**（Linux x64 gnu/musl）、**2.18 MB**（Linux arm64 gnu/musl）、**2.14 MB / 1.73 MB**（Linux x64 / arm64 `-Dtui=none` 无头版）、**3.24 MB**（Windows x64 预览版）与 **399.7 KiB**（`zpi-core.wasm`）。Context Mode 本地 800 行日志回放实测**总请求字节数减少 79.1%**（关闭 `139.3 kB` → 自动 `29.1 kB`，含检索回合）。完整数据见 [zpiagent.com/benchmarks](https://zpiagent.com/benchmarks/)。</sub>
 
 ### 深度会话恢复、流式传输与原生 TUI
 
@@ -271,7 +271,7 @@ OpenAI Chat Completions 流失败时，运行 `ZPI_TRACE_PROVIDER=1 zpi`。该 t
 
 | | Zpi | pi |
 | --- | --- | --- |
-| 运行时 | 独立 Zig 可执行文件（macOS/Linux/Windows 上 strip 后 `4.5–5.6 MB`）；核心与 Zig 插件零 Node 依赖 | Node.js 22.19+ |
+| 运行时 | 独立 Zig 可执行文件（完整版 `2.18–3.24 MB`，Linux `-Dtui=none` 无头版 `1.73–2.14 MB`）；核心与 Zig 插件零 Node 依赖 | Node.js 22.19+ |
 | 交互 UI | 全屏与原生滚动回溯 Zig TUI、流式传输、搜索、`/rewind`、`/goal`、OSC 7501 | 功能完整的交互式 TUI，扩展 UI 更丰富 |
 | 内置 Web 与任务 | 纯 Zig `web_search`、`web_fetch`、`get_content`（SSRF 加固）、`bg_run` / `bg_*` | 通过工具/扩展生态提供 |
 | 插件与扩展 | 原生 Zig/C 可执行 worker（`lsp`、`memory`、`render`、`browser`）、JS/TS worker、可选开启的 pi TS 扩展宿主 | 丰富的 TypeScript 扩展与包生态 |
@@ -288,7 +288,7 @@ OpenAI Chat Completions 流失败时，运行 `ZPI_TRACE_PROVIDER=1 zpi`。该 t
 - **官网**：[zpiagent.com](https://zpiagent.com)
 - **社区**：[LINUX DO](https://linux.do) — 在 LINUX DO 社区分享与讨论
 - **指南与运维**：[安装、升级与移除](docs/install.md) · [配置（`settings.json`）](docs/settings.md) · [安全说明](docs/security.md) · [能力与审计契约](docs/spec/security-capabilities.md) · [执行边界](docs/spec/security-boundaries.md)
-- **规范与基准**：[兼容性矩阵](docs/spec/compatibility-matrix.md) · [性能基线](docs/spec/performance-baseline.md) · [平台验证](docs/spec/platform-verification.md) · [Windows 与 Web 路线图](docs/spec/windows-and-web.md) · [Zpi Web 与 RPC 桥](docs/zpi-web.md) · [实现规范](docs/spec/implementation-spec.md)
+- **规范与基准**：[兼容性矩阵](docs/spec/compatibility-matrix.md) · [性能基线](docs/spec/performance-baseline.md) · [平台验证](docs/spec/platform-verification.md) · [Windows 与 Web 路线图](docs/spec/windows-and-web.md) · [Zpi Web 与 RPC 桥](docs/zpi-web.md) · [实现规范](docs/spec/implementation-spec.md) · [Zig 代码风格与贡献指南](docs/spec/coding-style-and-contributing.md)
 - **插件与协议**：[Zpi 插件契约](docs/spec/zpi-plugin-contract.md) · [Manifest schema](docs/spec/zpi-plugin-manifest.schema.json) · [Worker 协议](docs/spec/zpi-plugin-protocol.md) · [JSONL RPC v1](docs/spec/zpi-rpc-v1.md) · [原生 C/Zig ABI](docs/spec/native-plugin-abi.md) · [TypeScript 扩展宿主](docs/spec/typescript-extension-host.md)
 - **近期版本**：[v0.6.4](docs/releases/v0.6.4.md) · [v0.6.3](docs/releases/v0.6.3.md) · [v0.6.2](docs/releases/v0.6.2.md) · [v0.6.1](docs/releases/v0.6.1.md) · [v0.6.0](docs/releases/v0.6.0.md) · [v0.5.9](docs/releases/v0.5.9.md) · [v0.5.8](docs/releases/v0.5.8.md) · [v0.5.7](docs/releases/v0.5.7.md) · [v0.5.6](docs/releases/v0.5.6.md) · [v0.5.5](docs/releases/v0.5.5.md) · [v0.5.4](docs/releases/v0.5.4.md) · [v0.5.3](docs/releases/v0.5.3.md) · [v0.5.2](docs/releases/v0.5.2.md) · [v0.5.1](docs/releases/v0.5.1.md) · [v0.5.0](docs/releases/v0.5.0.md) · [v0.4.4](docs/releases/v0.4.4.md) · [v0.4.3](docs/releases/v0.4.3.md) · [v0.4.2](docs/releases/v0.4.2.md) · [v0.4.1](docs/releases/v0.4.1.md) · [v0.4.0](docs/releases/v0.4.0.md) · [v0.3.7](docs/releases/v0.3.7.md) · [v0.3.6](docs/releases/v0.3.6.md) · [v0.3.5](docs/releases/v0.3.5.md) · [v0.3.4](docs/releases/v0.3.4.md) · [v0.3.3](docs/releases/v0.3.3.md) · [v0.3.2](docs/releases/v0.3.2.md) · [v0.3.1](docs/releases/v0.3.1.md) · [v0.3.0](docs/releases/v0.3.0.md) · [全部版本](https://github.com/syuchua/zpi/releases)
 
