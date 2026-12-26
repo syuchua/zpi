@@ -1,12 +1,13 @@
 #!/bin/sh
 # Verify a pre-built Zpi Unix release archive (.tar.gz + .sha256) on target OS/container.
 set -eu
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    printf '%s\n' 'Usage: sh scripts/verify-release-archive.sh ARCHIVE_PATH [EXPECTED_VERSION]' >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 3 ]; then
+    printf '%s\n' 'Usage: sh scripts/verify-release-archive.sh ARCHIVE_PATH [EXPECTED_VERSION] [full|runtime]' >&2
     exit 2
 fi
 archive_in=$1
 expected_version=${2:-${ZPI_RELEASE_VERSION:-}}
+smoke_mode=${3:-${ZPI_RELEASE_SMOKE_MODE:-full}}
 archive_dir=$(CDPATH= cd -- "$(dirname -- "$archive_in")" && pwd)
 name=$(basename -- "$archive_in")
 archive="$archive_dir/$name"
@@ -79,20 +80,22 @@ if [ -n "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ]; then
                     export PATH=/opt/python/cp312-cp312/bin:/opt/zpi:$PATH
                     ;;
                 musl)
-                    apk add --no-cache python3 ripgrep fd bash ca-certificates openssl nodejs
-                    node --version
+                    if [ "$4" = full ]; then
+                        apk add --no-cache python3 ripgrep fd bash ca-certificates openssl nodejs
+                        node --version
+                    fi
                     ;;
                 *) exit 2 ;;
             esac
-            sh /source/tests/e2e/smoke-release.sh "$2" "$3"
-            if [ "$1" = musl ] && [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ]; then
+            sh /source/tests/e2e/smoke-release.sh "$2" "$3" "$4"
+            if [ "$1" = musl ] && [ "$4" = full ] && [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ]; then
                 ZPI_TEST_BINARY="$2" python3 /source/tests/integration/test-zpi-plugin-cli.py --examples-only
             fi
-        ' sh "$runtime_kind" "/release/$root_name/bin/zpi" "$expected_version"
+        ' sh "$runtime_kind" "/release/$root_name/bin/zpi" "$expected_version" "$smoke_mode"
 else
-    sh tests/e2e/smoke-release.sh "$binary" "$expected_version"
+    sh tests/e2e/smoke-release.sh "$binary" "$expected_version" "$smoke_mode"
 fi
-if [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ] &&
+if [ "$smoke_mode" = full ] && [ "${ZPI_RELEASE_TEST_PLUGIN_EXAMPLES:-0}" = 1 ] &&
     { [ -z "${ZPI_RELEASE_CONTAINER_IMAGE:-}" ] || [ "$runtime_kind" = gnu ]; }; then
     ZPI_TEST_BINARY="$binary" python3 tests/integration/test-zpi-plugin-cli.py --examples-only
 fi

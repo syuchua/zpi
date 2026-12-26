@@ -128,6 +128,64 @@ def extract_binary_from_asset(asset: Path, fmt: str, root_name: str) -> bytes:
     raise ValueError(f"Unsupported format: {fmt}")
 
 
+def inspect_one_artifact(dist: Path, target: str, version: str, max_binary_bytes: int) -> dict[str, object]:
+    spec = next((s for s in EXPECTED_SPECS if s[0] == target), None)
+    if spec is None:
+        raise ValueError(f"Unknown release target: {target}")
+    _, fmt, bin_kind, expected_arch, expected_minos = spec
+    if fmt == "wasm":
+        filename = "zpi-core.wasm"
+        root_name = ""
+    else:
+        root_name = f"zpi-{version}-{target}"
+        filename = f"{root_name}.{fmt}"
+    asset = dist / filename
+    if not asset.is_file():
+        raise ValueError(f"Missing expected release artifact: {filename}")
+    digest = verify_sha256_sidecar(asset)
+    bin_bytes = extract_binary_from_asset(asset, fmt, root_name)
+    if bin_kind == "elf":
+        header = inspect_elf(bin_bytes, expected_arch)
+    elif bin_kind == "macho":
+        header = inspect_macho(bin_bytes, expected_arch, expected_minos)
+    elif bin_kind == "pe":
+        header = inspect_pe(bin_bytes, expected_arch)
+    else:
+        header = inspect_wasm(bin_bytes)
+
+    bin_mib = len(bin_bytes) / (1024 * 1024)
+    print(
+        f"  {target:16s}  archive={asset.stat().st_size:9d} B  "
+        f"binary={len(bin_bytes):9d} B ({bin_mib:.3f} MiB)  sha256={digest[:12]}  {header}"
+    )
+    if bin_kind != "wasm" and len(bin_bytes) > max_binary_bytes:
+        raise ValueError(f"Binary size budget exceeded: {target}: {bin_mib:.3f} MiB > {max_binary_bytes / (1024 * 1024):.2f} MiB")
+
+    return {
+        "target": target,
+        "filename": filename,
+        "checksum_filename": f"{filename}.sha256",
+        "sha256": digest,
+        "archive_bytes": asset.stat().st_size,
+        "binary_bytes": len(bin_bytes),
+        "header": header,
+    }
+
+
+def cmd_inspect_single(args: argparse.Namespace) -> int:
+    dist = Path(args.dir).resolve()
+    version = args.version.lstrip("v")
+    max_binary_bytes = int(args.max_binary_mb * 1024 * 1024)
+    targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    if not targets:
+        raise ValueError("Provide at least one target in --targets")
+    print(f"Inspecting target(s) {', '.join(targets)} in {dist} (version={version}, limit={args.max_binary_mb:.2f} MiB):")
+    for target in targets:
+        inspect_one_artifact(dist, target, version, max_binary_bytes)
+    print(f"[PASS] Inspected {len(targets)} target(s)")
+    return 0
+
+
 def cmd_build_manifest(args: argparse.Namespace) -> int:
     dist = Path(args.dir).resolve()
     version = args.version.lstrip("v")
@@ -136,47 +194,17 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
     size_failures = []
 
     print(f"Inspecting release artifacts in {dist} (version={version}, binary limit={args.max_binary_mb:.2f} MiB):")
-    for target, fmt, bin_kind, expected_arch, expected_minos in EXPECTED_SPECS:
-        if fmt == "wasm":
-            filename = "zpi-core.wasm"
-            root_name = ""
-        else:
-            root_name = f"zpi-{version}-{target}"
-            filename = f"{root_name}.{fmt}"
-        asset = dist / filename
-        if not asset.is_file():
-            raise ValueError(f"Missing expected release artifact: {filename}")
-        digest = verify_sha256_sidecar(asset)
-        bin_bytes = extract_binary_from_asset(asset, fmt, root_name)
-        if bin_kind == "elf":
-            header = inspect_elf(bin_bytes, expected_arch)
-        elif bin_kind == "macho":
-            header = inspect_macho(bin_bytes, expected_arch, expected_minos)
-        elif bin_kind == "pe":
-            header = inspect_pe(bin_bytes, expected_arch)
-        else:
-            header = inspect_wasm(bin_bytes)
-
-        bin_mib = len(bin_bytes) / (1024 * 1024)
-        print(
-            f"  {target:16s}  archive={asset.stat().st_size:9d} B  "
-            f"binary={len(bin_bytes):9d} B ({bin_mib:.3f} MiB)  sha256={digest[:12]}  {header}"
-        )
-        if bin_kind != "wasm" and len(bin_bytes) > max_binary_bytes:
-            size_failures.append(f"{target}: {bin_mib:.3f} MiB > {args.max_binary_mb:.2f} MiB")
-
-        entries.append({
-            "target": target,
-            "filename": filename,
-            "checksum_filename": f"{filename}.sha256",
-            "sha256": digest,
-            "archive_bytes": asset.stat().st_size,
-            "binary_bytes": len(bin_bytes),
-            "header": header,
-        })
+    for target, _, _, _, _ in EXPECTED_SPECS:
+        try:
+            entries.append(inspect_one_artifact(dist, target, version, max_binary_bytes))
+        except ValueError as exc:
+            if "Binary size budget exceeded:" in str(exc):
+                size_failures.append(str(exc))
+            else:
+                raise
 
     if size_failures:
-        raise ValueError("Binary size budget exceeded: " + "; ".join(size_failures))
+        raise ValueError("; ".join(size_failures))
 
     manifest = {
         "schema_version": 1,
@@ -258,6 +286,12 @@ def main() -> int:
     p_build.add_argument("--zig-version", default="0.17.0")
     p_build.add_argument("--max-binary-mb", type=float, default=8.0)
 
+    p_single = sub.add_parser("inspect-single")
+    p_single.add_argument("--dir", required=True)
+    p_single.add_argument("--targets", required=True)
+    p_single.add_argument("--version", required=True)
+    p_single.add_argument("--max-binary-mb", type=float, default=8.0)
+
     p_verify = sub.add_parser("verify-manifest")
     p_verify.add_argument("--dir", required=True)
     p_verify.add_argument("--expect-tag", default="")
@@ -268,6 +302,8 @@ def main() -> int:
     try:
         if args.command == "build-manifest":
             return cmd_build_manifest(args)
+        if args.command == "inspect-single":
+            return cmd_inspect_single(args)
         return cmd_verify_manifest(args)
     except (OSError, ValueError, KeyError, tarfile.TarError, zipfile.BadZipFile) as exc:
         print(f"error: {exc}", file=sys.stderr)
