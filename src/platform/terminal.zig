@@ -10,12 +10,20 @@ pub const hideEcho = impl.hideEcho;
 pub const restore = impl.restore;
 pub const size = impl.size;
 
+pub const ResizeWatch = if (@import("builtin").target.os.tag != .windows) impl.ResizeWatch else struct {
+    fd: ?std.Io.File.Handle = null,
+    pub fn init(_: std.Io.File) @This() {
+        return .{};
+    }
+    pub fn deinit(_: *@This()) void {}
+};
 pub const Sources = struct {
+    resize: ?*ResizeWatch = null,
     input: ?std.Io.File.Handle = null,
     cancel: ?std.Io.File.Handle = null,
     wake: ?std.Io.File.Handle = null,
 };
-pub const Ready = enum { input, cancel, wake, timeout };
+pub const Ready = enum { input, cancel, wake, resize, timeout };
 pub const wait = impl.wait;
 pub const read = impl.read;
 

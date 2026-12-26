@@ -43,6 +43,17 @@ pub const InputQueue = struct {
         wake: ?agent.model.Cancel,
         timeout_ms: i32,
     ) !?u8 {
+        return self.readPromptByte(fd, cancel, wake, null, timeout_ms);
+    }
+
+    pub fn readPromptByte(
+        self: *InputQueue,
+        fd: std.Io.File.Handle,
+        cancel: ?agent.model.Cancel,
+        wake: ?agent.model.Cancel,
+        resize: ?*native.ResizeWatch,
+        timeout_ms: i32,
+    ) !?u8 {
         if (cancel) |token| if (token.isCanceled()) return error.Canceled;
         if (wake) |token| if (token.isCanceled()) return null;
         if (self.hasBuffered()) {
@@ -54,6 +65,7 @@ pub const InputQueue = struct {
         while (true) {
             const ready = try native.wait(.{
                 .input = fd,
+                .resize = resize,
                 .cancel = if (cancel) |token| token.poll_fd else null,
                 .wake = if (wake) |token| token.poll_fd else null,
             }, timeout_ms);

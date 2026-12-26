@@ -2008,6 +2008,9 @@ fn readPromptLine(
     var in_paste = false;
     var skip_popup_refresh = false;
     var cols = terminalColumns(output);
+    const ResizeWatch = @import("platform").terminal.ResizeWatch;
+    var watch: ResizeWatch = if (submit.fullscreen) ResizeWatch.init(output) else .{};
+    defer watch.deinit();
     var last_size = terminalSize(output);
     var dirty = has_footer or dialog != null or submit.fullscreen;
     if (initial) |text| {
@@ -2105,7 +2108,14 @@ fn readPromptLine(
             dialog_on_screen = dialog_slices.len > 0;
             dirty = false;
         }
-        const b_opt = try queue.readByteWithCancelAndWake(input_fd, submit.cancel, submit.bg_wake, if (submit.fullscreen) 100 else -1);
+        // Keep the existing cadence for active gestures and transient UI.
+        // Idle prompts use the resize event plus a low-frequency safety check.
+        const pending_ui = if (submit.conversation_view) |view|
+            view.mouse_gesture != null or view.copy_notice_until_ms != null or view.transient_output_deadline_ms != null
+        else
+            false;
+        const idle_ms: i32 = if (!submit.fullscreen) -1 else if (watch.fd == null or pending_ui) 100 else 2000;
+        const b_opt = try queue.readPromptByte(input_fd, submit.cancel, submit.bg_wake, &watch, idle_ms);
         const b = b_opt orelse {
             if (!queue.eof) {
                 if (submit.fullscreen) {
