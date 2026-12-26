@@ -280,8 +280,8 @@ pub fn ls(a: std.mem.Allocator, io: std.Io, options: LsOptions) !Result {
         errdefer a.free(name);
         try names.append(a, name);
     }
-    std.mem.sort([]u8, names.items, {}, struct {
-        fn less(_: void, left: []u8, right: []u8) bool {
+    @import("sort").slice([]u8, names.items, struct {
+        fn less(left: []u8, right: []u8) bool {
             const order = std.ascii.orderIgnoreCase(left, right);
             return order == .lt or (order == .eq and std.mem.order(u8, left, right) == .lt);
         }

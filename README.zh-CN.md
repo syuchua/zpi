@@ -51,6 +51,9 @@
 # Shell 安装脚本（自动识别操作系统/架构/libc，SHA-256 校验，原子符号链接）
 curl -fsSL https://zpiagent.com/install.sh | bash
 
+# Linux 更轻量的无头版（无 TUI，适合服务器 / CI / 容器）
+curl -fsSL https://zpiagent.com/install.sh | ZPI_HEADLESS=1 bash
+
 # Homebrew（macOS 与 Linux）
 brew install syuchua/tap/zpi
 
@@ -58,7 +61,7 @@ brew install syuchua/tap/zpi
 docker run --rm -it -e ANTHROPIC_API_KEY -v "$PWD:/workspace" ghcr.io/syuchua/zpi:latest
 ```
 
-> Shell 安装脚本兼容 POSIX `sh`（`| sh` 同样可用）。可传 `--without-search-tools` 或 `--with-search-tools` 控制是否安装可选的 `rg` / `fd`。随时可用 `zpi update` 升级 Zpi（加 `--plugins` 同时更新受管插件，加 `--only-plugins` 则只更新插件）。
+> Shell 安装脚本兼容 POSIX `sh`（`| sh` 同样可用）。Linux 上可传 `--headless`（或 `ZPI_HEADLESS=1`）安装无 TUI 版本；可传 `--without-search-tools` 或 `--with-search-tools` 控制是否安装可选的 `rg` / `fd`。随时可用 `zpi update` 升级 Zpi（加 `--plugins` 同时更新受管插件，加 `--only-plugins` 则只更新插件）。
 
 在 Windows x64 上，通过 PowerShell 安装，并使用 PowerShell 7 或 Git Bash 执行 Agent 的 shell 命令。
 
@@ -116,7 +119,8 @@ zpi   # 直接进入 TUI，不出现首次运行向导
 需要 macOS、Linux 或 Windows x64 上的 **Zig 0.17.0**（`rg` 与 `fd`/`fdfind` 为 `grep`/`find` 的可选项）。
 
 ```sh
-zig build                      # ReleaseSafe 二进制 -> ./zig-out/bin/zpi
+zig build                      # ReleaseSafe 二进制 -> ./zig-out/bin/zpi（本地调试与问题排查推荐）
+zig build -Doptimize=ReleaseSmall -Dstrip  # 精简发布构建（GitHub Releases 默认）
 zig build -Doptimize=Debug     # Debug 构建
 zig build -Dtui=none           # 无头二进制，用于 -p、--mode json、--mode rpc、--mode acp
 ```

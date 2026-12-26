@@ -566,8 +566,8 @@ pub fn handleTab(editor: *EditorState, io: std.Io, context: CompletionContext, c
     } else return false;
 
     if (matches.items.len == 0) return false;
-    std.mem.sort([]u8, matches.items, {}, struct {
-        pub fn less(_: void, l: []u8, r: []u8) bool {
+    @import("sort").slice([]u8, matches.items, struct {
+        pub fn less(l: []u8, r: []u8) bool {
             return std.mem.order(u8, l, r) == .lt;
         }
     }.less);

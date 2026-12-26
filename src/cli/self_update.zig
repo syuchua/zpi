@@ -1,5 +1,6 @@
 //! Self-updater (`zpi update` and `zpi update --plugins`).
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const std = @import("std");
 const mcp_config = @import("mcp_config");
 const plugin_install = @import("plugin_install.zig");
@@ -62,25 +63,37 @@ pub fn parseArgs(args: []const [:0]const u8) !Options {
     return opts;
 }
 
-pub fn hostReleasePlatform() ![]const u8 {
-    return comptime switch (builtin.os.tag) {
-        .macos => switch (builtin.cpu.arch) {
+pub fn releasePlatformFor(
+    comptime os_tag: std.Target.Os.Tag,
+    comptime arch: std.Target.Cpu.Arch,
+    comptime abi: std.Target.Abi,
+    comptime enable_tui: bool,
+) ![]const u8 {
+    return comptime switch (os_tag) {
+        .macos => switch (arch) {
             .aarch64 => "macos-arm64",
             .x86_64 => "macos-x64",
             else => error.UnsupportedPlatform,
         },
-        .linux => switch (builtin.cpu.arch) {
-            .x86_64 => if (builtin.abi.isMusl()) "linux-x64-musl" else "linux-x64-gnu",
-            .aarch64 => if (builtin.abi.isMusl()) "linux-arm64-musl" else "linux-arm64-gnu",
-            else => error.UnsupportedPlatform,
+        .linux => blk: {
+            const base = switch (arch) {
+                .x86_64 => if (abi.isMusl()) "linux-x64-musl" else "linux-x64-gnu",
+                .aarch64 => if (abi.isMusl()) "linux-arm64-musl" else "linux-arm64-gnu",
+                else => break :blk error.UnsupportedPlatform,
+            };
+            break :blk if (enable_tui) base else base ++ "-headless";
         },
-        .windows => switch (builtin.cpu.arch) {
+        .windows => switch (arch) {
             .x86_64 => "windows-x64",
             .aarch64 => "windows-arm64",
             else => error.UnsupportedPlatform,
         },
         else => error.UnsupportedPlatform,
     };
+}
+
+pub fn hostReleasePlatform() ![]const u8 {
+    return releasePlatformFor(builtin.os.tag, builtin.cpu.arch, builtin.abi, build_options.enable_tui);
 }
 
 pub fn normalizeVersion(raw: []const u8) ![]const u8 {
@@ -377,4 +390,14 @@ test "parseArgs parses update flags cleanly" {
     const o3 = try parseArgs(&.{ "--version", "v0.3.4" });
     try std.testing.expectEqualStrings("v0.3.4", o3.version_override.?);
     try std.testing.expectError(error.InvalidUpdateArguments, parseArgs(&.{"--bogus"}));
+}
+
+test "releasePlatformFor preserves Linux headless variant during self-updates" {
+    try std.testing.expectEqualStrings("linux-x64-gnu", try releasePlatformFor(.linux, .x86_64, .gnu, true));
+    try std.testing.expectEqualStrings("linux-x64-gnu-headless", try releasePlatformFor(.linux, .x86_64, .gnu, false));
+    try std.testing.expectEqualStrings("linux-arm64-musl", try releasePlatformFor(.linux, .aarch64, .musl, true));
+    try std.testing.expectEqualStrings("linux-arm64-musl-headless", try releasePlatformFor(.linux, .aarch64, .musl, false));
+    try std.testing.expectEqualStrings("macos-arm64", try releasePlatformFor(.macos, .aarch64, .none, true));
+    try std.testing.expectEqualStrings("macos-arm64", try releasePlatformFor(.macos, .aarch64, .none, false));
+    try std.testing.expectEqualStrings("windows-x64", try releasePlatformFor(.windows, .x86_64, .gnu, true));
 }

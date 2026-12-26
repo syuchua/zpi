@@ -3,7 +3,7 @@
 const std = @import("std");
 
 pub const Edit = struct { oldText: []const u8, newText: []const u8 };
-const Match = struct { start: usize, end: usize, replacement: []const u8 };
+const Match = struct { start: usize, end: usize, order: usize, replacement: []const u8 };
 pub const ApplyResult = struct {
     content: []u8,
     diff: []u8,
@@ -26,19 +26,20 @@ pub fn applyWithDiff(allocator: std.mem.Allocator, original: []const u8, edits: 
     if (original.len > max_file_bytes) return error.FileTooLarge;
     const matches = try allocator.alloc(Match, edits.len);
     defer allocator.free(matches);
-    for (edits, matches) |edit, *match| {
+    for (edits, matches, 0..) |edit, *match, index| {
         if (edit.oldText.len == 0) return error.EmptyMatch;
         if (std.mem.indexOf(u8, original, edit.oldText)) |start| {
             if (std.mem.indexOf(u8, original[start + 1 ..], edit.oldText) != null) return error.AmbiguousMatch;
-            match.* = .{ .start = start, .end = start + edit.oldText.len, .replacement = edit.newText };
+            match.* = .{ .start = start, .end = start + edit.oldText.len, .order = index, .replacement = edit.newText };
         } else {
             const relaxed = try findUniqueRelaxedMatch(allocator, original, edit.oldText);
-            match.* = .{ .start = relaxed.start, .end = relaxed.end, .replacement = edit.newText };
+            match.* = .{ .start = relaxed.start, .end = relaxed.end, .order = index, .replacement = edit.newText };
         }
     }
-    std.mem.sort(Match, matches, {}, struct {
-        fn less(_: void, left: Match, right: Match) bool {
-            return left.start < right.start;
+    @import("sort").slice(Match, matches, struct {
+        fn less(left: Match, right: Match) bool {
+            if (left.start != right.start) return left.start < right.start;
+            return left.order < right.order;
         }
     }.less);
     for (matches[1..], matches[0 .. matches.len - 1]) |current, previous| {
@@ -482,4 +483,12 @@ test "relaxed fallback matches unique trailing-whitespace and CRLF differences a
         .oldText = "alpha",
         .newText = "gamma",
     }}));
+
+    // Equal-offset zero-length relaxed matches preserve original edit order.
+    const zero_len = try apply(a, "\na", &.{
+        .{ .oldText = " ", .newText = "X" },
+        .{ .oldText = "\t", .newText = "Y" },
+    });
+    defer a.free(zero_len);
+    try std.testing.expectEqualStrings("XY\na", zero_len);
 }

@@ -800,937 +800,55 @@ pub fn run(io: std.Io, options: Submit) !void {
             if (image_prompt.text.len > 0) try history.push(image_prompt.text);
         }
         if (!is_bg_wakeup and isBangMode(text) and submit.run_user_shell != null) {
-            const excluded = std.mem.startsWith(u8, text, "!!");
-            const prefix_len: usize = if (excluded) 2 else 1;
-            const command = std.mem.trim(u8, text[prefix_len..], " \t");
-            if (command.len == 0) {
-                try tc.write("Usage: !<command> runs with context; !!<command> runs without context (!sudo / !tty runs on host TTY).\n");
-                continue;
-            }
-            const tty_check = detectInteractiveTtyShell(command);
-            const is_secure = if (submit.status_info) |gi| gi(submit.context).secure_mode else false;
-            if (tty_check.interactive and !is_secure) {
-                const shell = try @import("platform").shell.Shell.native();
-                const invocation = try shell.command(submit.allocator, tty_check.exec_cmd, null);
-                defer invocation.deinit(submit.allocator);
-                var shell_prompt: std.ArrayList(u8) = .empty;
-                defer shell_prompt.deinit(submit.allocator);
-                try shell_prompt.appendSlice(submit.allocator, if (excluded) "!! " else "! ");
-                try shell_prompt.appendSlice(submit.allocator, command);
-                const panel = try components.message.formatUserEchoAlloc(submit.allocator, th, shell_prompt.items, terminalColumns(tc.file));
-                defer submit.allocator.free(panel);
-                const view = submit.conversation_view;
-                if (view) |conversation| {
-                    try conversation.appendUserMessage(shell_prompt.items, panel, if (th.mode == .none or terminalColumns(tc.file) < 5) 0 else 1);
-                } else try writeConversationText(tc.io, tc.file, view, panel);
-                try writeConversationText(tc.io, tc.file, view, "\n");
-
-                if (alternate_screen) {
-                    try output.writeStreamingAll(io, mouse.enhanced_keys_disable ++ mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
-                    painter.invalidate();
-                }
-                const header = try std.fmt.allocPrint(submit.allocator, "\r\n[zpi interactive shell] $ {s}\r\n", .{tty_check.exec_cmd});
-                defer submit.allocator.free(header);
-                try output.writeStreamingAll(io, header);
-
-                var exit_code: ?u32 = null;
-                var spawn_failed = false;
-                if (std.process.spawn(io, .{
-                    .argv = invocation.argv(),
-                    .cwd = if (submit.cwd) |c| .{ .path = c } else .inherit,
-                    .stdin = .inherit,
-                    .stdout = .inherit,
-                    .stderr = .inherit,
-                })) |child_val| {
-                    var child = child_val;
-                    const term = child.wait(io) catch |err| blk: {
-                        var err_buf: [128]u8 = undefined;
-                        const emsg = std.fmt.bufPrint(&err_buf, "\r\n[zpi] wait failed: {s}\r\n", .{@errorName(err)}) catch "\r\n[zpi] wait failed\r\n";
-                        output.writeStreamingAll(io, emsg) catch {};
-                        spawn_failed = true;
-                        break :blk std.process.Child.Term{ .unknown = 1 };
-                    };
-                    if (!spawn_failed) {
-                        exit_code = switch (term) {
-                            .exited => |code| code,
-                            .signal => |sig| 128 + @as(u32, @intCast(@backingInt(sig))),
-                            .stopped, .unknown => null,
-                        };
-                    }
-                } else |err| {
-                    spawn_failed = true;
-                    var err_buf: [128]u8 = undefined;
-                    const emsg = std.fmt.bufPrint(&err_buf, "\r\n[zpi] failed to launch shell: {s}\r\n", .{@errorName(err)}) catch "\r\n[zpi] failed to launch shell\r\n";
-                    output.writeStreamingAll(io, emsg) catch {};
-                }
-
-                if (alternate_screen) {
-                    var pause_buf: [128]u8 = undefined;
-                    const pause_msg = if (exit_code) |code|
-                        std.fmt.bufPrint(&pause_buf, "\r\n[zpi] Exited with code {d}. Press Enter to return to Zpi...", .{code}) catch "\r\n[zpi] Press Enter to return to Zpi..."
-                    else
-                        "\r\n[zpi] Press Enter to return to Zpi...";
-                    output.writeStreamingAll(io, pause_msg) catch {};
-                    var line_byte: [1]u8 = undefined;
-                    while (true) {
-                        const n = input.readStreaming(io, &.{&line_byte}) catch break;
-                        if (n == 0 or line_byte[0] == '\n' or line_byte[0] == '\r') break;
-                    }
-                    try output.writeStreamingAll(io, "\x1b[?1049h");
-                    painter.invalidate();
-                }
-
-                var summary_buf: [160]u8 = undefined;
-                const summary = if (exit_code) |code|
-                    std.fmt.bufPrint(&summary_buf, "[interactive shell exited with code {d}]\n", .{code}) catch "[interactive shell finished]\n"
-                else
-                    "[interactive shell finished]\n";
-                try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, summary);
-                if (!excluded) {
-                    const context_text = if (exit_code) |code|
-                        try submit.allocator.print("User ran interactive host shell command: {s}\nExit code: {d} (interactive TTY output was shown directly to the user).", .{ tty_check.exec_cmd, code })
-                    else
-                        try submit.allocator.print("User ran interactive host shell command: {s}\n(completed on host TTY).", .{tty_check.exec_cmd});
-                    defer submit.allocator.free(context_text);
-                    if (submit.record_user_shell) |record| try record(submit.context, context_text);
-                    try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, "[command summary added to conversation context]\n");
-                } else {
-                    try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, "[command excluded from agent context]\n");
-                }
-                continue;
-            }
-            var shell_prompt: std.ArrayList(u8) = .empty;
-            defer shell_prompt.deinit(submit.allocator);
-            try shell_prompt.appendSlice(submit.allocator, if (excluded) "!! " else "! ");
-            try shell_prompt.appendSlice(submit.allocator, command);
-            const panel = try components.message.formatUserEchoAlloc(submit.allocator, th, shell_prompt.items, terminalColumns(tc.file));
-            defer submit.allocator.free(panel);
-            const view = submit.conversation_view;
-            if (view) |conversation| {
-                try conversation.appendUserMessage(shell_prompt.items, panel, if (th.mode == .none or terminalColumns(tc.file) < 5) 0 else 1);
-            } else try writeConversationText(tc.io, tc.file, view, panel);
-            try writeConversationText(tc.io, tc.file, view, "\n");
-            var scratch = std.heap.ArenaAllocator.init(submit.allocator);
-            defer scratch.deinit();
-            const result = runLocalCommand(io, input.handle, output, &queue, submit, scratch.allocator(), null, command) catch |err| {
-                var error_buf: [160]u8 = undefined;
-                const line = std.fmt.bufPrint(&error_buf, "Shell command failed: {s}\n", .{@errorName(err)}) catch "Shell command failed.\n";
-                try writeThemedCommandText(submit.allocator, io, .stderr(), view, th, line);
-                continue;
+            var st = SlashState{
+                .submit = &submit,
+                .io = io,
+                .input = input,
+                .output = output,
+                .tc = tc,
+                .queue = &queue,
+                .history = &history,
+                .followups = &followups,
+                .bg_queue = &bg_queue,
+                .pasted_images = &pasted_images,
+                .carried_draft = &carried_draft,
+                .pending_dialog = &pending_dialog,
+                .pending_search = &pending_search,
+                .alternate_screen = &alternate_screen,
+                .painter = &painter,
+                .th = &th,
+                .color = color,
+                .use_sgr = use_sgr,
             };
-            const safe_output = try terminal.safeUtf8Alloc(scratch.allocator(), result.text);
-            const preview = try components.tool_card.formatBodyPreviewAlloc(submit.allocator, th, safe_output, ConversationView.compact_tool_rows, terminalColumns(tc.file));
-            defer submit.allocator.free(preview.text);
-            try writeConversationText(tc.io, tc.file, view, preview.text);
-            if (preview.truncated) {
-                var trunc_line: std.ArrayList(u8) = .empty;
-                defer trunc_line.deinit(submit.allocator);
-                try th.paint(&trunc_line, submit.allocator, theme.Theme.border, "│ ");
-                try th.paint(&trunc_line, submit.allocator, theme.Theme.muted, "... (local preview truncated)");
-                try trunc_line.append(submit.allocator, '\n');
-                try writeConversationText(tc.io, tc.file, view, trunc_line.items);
-            }
-            try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, if (result.is_error) "[command failed]\n" else "[command complete]\n");
-            if (excluded) {
-                try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, "[command output excluded from agent context]\n");
-                continue;
-            }
-            const context_text = try submit.allocator.print("User ran shell command: {s}\nExit outcome and output:\n{s}", .{ command, safe_output });
-            defer submit.allocator.free(context_text);
-            if (submit.record_user_shell) |record| try record(submit.context, context_text);
-            try writeThemedCommandText(submit.allocator, tc.io, tc.file, view, th, "[output added to conversation context]\n");
+            try @call(.never_inline, handleBangShell, .{ &st, text });
             continue;
         }
-        if (std.mem.eql(u8, text, "/search")) {
-            if (!submit.fullscreen or submit.conversation_view == null) {
-                try output.writeStreamingAll(io, "/search needs the fullscreen interface (--tui-mode fullscreen).\n");
-                continue;
+        if (text.len > 0 and text[0] == '/') {
+            var st = SlashState{
+                .submit = &submit,
+                .io = io,
+                .input = input,
+                .output = output,
+                .tc = tc,
+                .queue = &queue,
+                .history = &history,
+                .followups = &followups,
+                .bg_queue = &bg_queue,
+                .pasted_images = &pasted_images,
+                .carried_draft = &carried_draft,
+                .pending_dialog = &pending_dialog,
+                .pending_search = &pending_search,
+                .alternate_screen = &alternate_screen,
+                .painter = &painter,
+                .th = &th,
+                .color = color,
+                .use_sgr = use_sgr,
+            };
+            switch (try @call(.never_inline, handleSlashCommand, .{ &st, text })) {
+                .handled => continue,
+                .exit_tui => return,
+                .run_prompt => {},
             }
-            try tc.eraseSubmittedPromptLine();
-            pending_search = true;
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/help")) {
-            if (color) {
-                try tc.eraseSubmittedPromptLine();
-                pending_dialog = .help;
-            } else {
-                try tc.write("Enter a task to stream a response and run tools. /exit leaves the session.\nUse --session PATH to reopen; add --branch ENTRY-ID to continue from an earlier point.\nTab completes /commands and @paths; Up/Down navigates history; Alt+Enter or trailing \\ adds a newline.\nFullscreen: Ctrl-F or Esc on an empty prompt searches the transcript (/search).\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/hotkeys")) {
-            if (color) {
-                try tc.eraseSubmittedPromptLine();
-                pending_dialog = .hotkeys;
-            } else {
-                try tc.write(commands_util.plain_hotkeys_text);
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/model") or std.mem.startsWith(u8, text, "/model ")) {
-            const raw_arg = if (text.len > "/model".len) std.mem.trim(u8, text["/model".len..], " \t") else "";
-            if (submit.switch_model) |run_switch| {
-                var model_arg: ?[]u8 = null;
-                defer if (model_arg) |a| submit.allocator.free(a);
-                const arg = if (std.mem.eql(u8, raw_arg, "--list"))
-                    ""
-                else if (std.mem.eql(u8, raw_arg, "--all"))
-                    "--all"
-                else if (raw_arg.len == 0 and color and submit.model_source != null) blk: {
-                    tc.invalidate();
-                    try tc.eraseSubmittedPromptLine();
-                    var src = (submit.model_source.?(submit.context) catch |err| {
-                        var msg: [256]u8 = undefined;
-                        const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                        try tc.writeStderr(line);
-                        continue;
-                    }) orelse break :blk "";
-                    defer src.deinit(src.context);
-                    const picked = selectModel(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, src, th, submit.fullscreen) catch |err| switch (err) {
-                        error.Canceled => {
-                            queue.start = queue.end;
-                            continue;
-                        },
-                        else => return err,
-                    };
-                    if (queue.eof) return;
-                    const ref = picked orelse continue;
-                    model_arg = try submit.allocator.dupe(u8, ref);
-                    break :blk model_arg.?;
-                } else raw_arg;
-                run_switch(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else {
-                try tc.writeStderr("zpi: /model unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/thinking") or std.mem.startsWith(u8, text, "/thinking ")) {
-            var arg = if (text.len > "/thinking".len) std.mem.trim(u8, text["/thinking".len..], " \t") else "";
-            if (submit.set_thinking) |run_thinking| {
-                if (arg.len == 0 and color) {
-                    tc.invalidate();
-                    const picked = command_palette.selectMenuActive(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Thinking level", &command_palette.thinking, th, command_palette.indexForId(&command_palette.thinking, submit.thinking_level), submit.fullscreen) catch |err| switch (err) {
-                        error.Canceled => {
-                            queue.start = queue.end;
-                            continue;
-                        },
-                        else => return err,
-                    } orelse continue;
-                    if (queue.eof) return;
-                    arg = picked;
-                }
-                var applied = true;
-                run_thinking(submit.context, arg) catch |err| {
-                    applied = false;
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-                if (applied and arg.len > 0) submit.thinking_level = arg;
-            } else {
-                try tc.writeStderr("zpi: /thinking unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/tree") or std.mem.startsWith(u8, text, "/tree ")) {
-            const target = if (text.len > "/tree".len) std.mem.trim(u8, text["/tree".len..], " \t") else "";
-            if (submit.tree) |run_tree| {
-                var summary_arg: ?[]u8 = null;
-                defer if (summary_arg) |arg| submit.allocator.free(arg);
-                var prefill_text: ?[]const u8 = null;
-                var skip_tree_cmd = false;
-                const argument = if (target.len == 0 and color and submit.tree_source != null) blk: {
-                    tc.invalidate();
-                    try tc.eraseSubmittedPromptLine();
-                    const tree = submit.tree_source.?(submit.context);
-                    const choice = selectTree(io, input.handle, tc.file, &queue, submit, tree, th) catch |err| switch (err) {
-                        error.Canceled => {
-                            queue.start = queue.end;
-                            const prev_draft = carried_draft;
-                            carried_draft = null;
-                            defer if (prev_draft) |d| submit.allocator.free(d);
-                            carried_draft = try buildCarriedDraft(submit.allocator, &followups, prev_draft orelse "");
-                            continue;
-                        },
-                        else => return err,
-                    };
-                    if (queue.eof) return;
-                    const selected = choice orelse continue;
-                    if (selected.prefill) |pf| {
-                        prefill_text = pf;
-                        if (!selected.branch_to_parent) skip_tree_cmd = true;
-                        break :blk selected.id;
-                    }
-                    if (!selected.summarize) break :blk selected.id;
-                    summary_arg = try submit.allocator.print("--summary {s}", .{selected.id});
-                    break :blk summary_arg.?;
-                } else target;
-                if (!skip_tree_cmd) {
-                    run_tree(submit.context, argument) catch |err| {
-                        var msg: [256]u8 = undefined;
-                        const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                        try tc.writeStderr(line);
-                        continue;
-                    };
-                }
-                if (prefill_text) |pf| {
-                    if (carried_draft) |old| submit.allocator.free(old);
-                    carried_draft = try submit.allocator.dupe(u8, pf);
-                }
-            } else {
-                try tc.writeStderr("zpi: /tree unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/compact") or std.mem.startsWith(u8, text, "/compact ")) {
-            const focus = if (text.len > "/compact".len) std.mem.trim(u8, text["/compact".len..], " \t") else "";
-            if (submit.compact) |run_compact| {
-                if (color and submit.set_live_writer != null) {
-                    try runTurnWithLiveEditor(io, input.handle, tc.file, &queue, &history, submit, run_compact, focus, &.{}, .compacting, &followups, &bg_queue, &pasted_images, &carried_draft, use_sgr, th, tc.painter);
-                    continue;
-                }
-                run_compact(submit.context, focus) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else {
-                try tc.writeStderr("zpi: compaction unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/copy")) {
-            try copyLastReply(submit, tc);
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/session")) {
-            if (submit.session_info) |show| {
-                tc.invalidate();
-                try show(submit.context);
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/cost") or std.mem.eql(u8, text, "/stats")) {
-            if (submit.cost_info) |show| {
-                tc.invalidate();
-                try show(submit.context);
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/plan") or std.mem.startsWith(u8, text, "/plan ")) {
-            var arg = if (text.len > "/plan".len) std.mem.trim(u8, text["/plan".len..], " \t") else "";
-            if (submit.plan_cmd) |run_plan| {
-                if (arg.len == 0 and color) {
-                    tc.invalidate();
-                    const active_id = if (submit.plan_mode_active) "on" else "off";
-                    const picked = command_palette.selectMenuActive(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Plan Mode", &command_palette.plan, th, command_palette.indexForId(&command_palette.plan, active_id), submit.fullscreen) catch |err| switch (err) {
-                        error.Canceled => {
-                            queue.start = queue.end;
-                            continue;
-                        },
-                        else => return err,
-                    } orelse continue;
-                    if (queue.eof) return;
-                    arg = picked;
-                }
-                tc.invalidate();
-                var applied = true;
-                run_plan(submit.context, arg) catch |err| {
-                    applied = false;
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-                if (applied) {
-                    if (std.mem.eql(u8, arg, "on")) {
-                        submit.plan_mode_active = true;
-                    } else if (std.mem.eql(u8, arg, "off")) {
-                        submit.plan_mode_active = false;
-                    } else if (std.mem.eql(u8, arg, "toggle")) {
-                        submit.plan_mode_active = !submit.plan_mode_active;
-                    }
-                }
-            } else try tc.writeStderr("zpi: /plan unavailable\n");
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/todo")) {
-            if (submit.todo_cmd) |show_todo| {
-                tc.invalidate();
-                try show_todo(submit.context);
-            } else try tc.writeStderr("zpi: /todo unavailable\n");
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/diff") or std.mem.startsWith(u8, text, "/diff ")) {
-            const arg = if (text.len > "/diff".len) std.mem.trim(u8, text["/diff".len..], " \t") else "";
-            if (submit.diff_cmd) |run_diff| {
-                tc.invalidate();
-                run_diff(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else try tc.writeStderr("zpi: /diff unavailable\n");
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/export") or std.mem.startsWith(u8, text, "/export ")) {
-            const arg = if (text.len > "/export".len) std.mem.trim(u8, text["/export".len..], " \t") else "";
-            if (submit.export_cmd) |run_export| {
-                tc.invalidate();
-                run_export(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else try tc.writeStderr("zpi: /export unavailable\n");
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/history") or std.mem.startsWith(u8, text, "/history ")) {
-            const arg = if (text.len > "/history".len) std.mem.trim(u8, text["/history".len..], " \t") else "";
-            if (submit.history_cmd) |run_history| {
-                tc.invalidate();
-                run_history(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else try tc.writeStderr("zpi: /history unavailable\n");
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/context") or std.mem.startsWith(u8, text, "/context ")) {
-            var arg = if (text.len > "/context".len) std.mem.trim(u8, text["/context".len..], " \t") else "";
-            if (submit.context_info) |show| {
-                if (arg.len == 0 and color) {
-                    tc.invalidate();
-                    const mode_id = try std.fmt.allocPrint(submit.allocator, "mode {s}", .{submit.context_mode});
-                    defer submit.allocator.free(mode_id);
-                    const picked = command_palette.selectMenuActive(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Context", &command_palette.context, th, command_palette.indexForId(&command_palette.context, mode_id), submit.fullscreen) catch |err| switch (err) {
-                        error.Canceled => {
-                            queue.start = queue.end;
-                            continue;
-                        },
-                        else => return err,
-                    } orelse continue;
-                    if (queue.eof) return;
-                    arg = if (std.mem.eql(u8, picked, "view")) "" else picked;
-                }
-                tc.invalidate();
-                var applied = true;
-                show(submit.context, arg) catch |err| {
-                    applied = false;
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-                if (applied and std.mem.startsWith(u8, arg, "mode ")) {
-                    submit.context_mode = std.mem.trim(u8, arg["mode ".len..], " \t");
-                }
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/security") or std.mem.startsWith(u8, text, "/security ")) {
-            if (std.mem.eql(u8, text, "/security") and color and submit.security_info != null) {
-                tc.invalidate();
-                const action = command_palette.chooseSecurityAction(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, submit.sandbox_mode, th, submit.fullscreen) catch |err| switch (err) {
-                    error.Canceled => {
-                        queue.start = queue.end;
-                        continue;
-                    },
-                    else => return err,
-                } orelse continue;
-                if (queue.eof) return;
-                switch (action) {
-                    .status => {
-                        tc.invalidate();
-                        try submit.security_info.?(submit.context);
-                    },
-                    .full_access => if (submit.full_access_cmd) |enable| enable(submit.context) catch |err| {
-                        const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
-                        defer submit.allocator.free(message);
-                        try writeConversationText(io, output, submit.conversation_view, message);
-                    },
-                    .sandbox => |sandbox_action| if (submit.sandbox_cmd) |run_sandbox| run_sandbox(submit.context, sandbox_action) catch |err| {
-                        const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
-                        defer submit.allocator.free(message);
-                        try writeConversationText(io, output, submit.conversation_view, message);
-                    },
-                    .startup_secure => if (submit.conversation_view) |view| view.showNotice("Secure mode needs restart + audit log", std.Io.Timestamp.now(io, .awake).toMilliseconds()),
-                    .startup_compatibility => if (submit.conversation_view) |view| view.showNotice("Compatibility mode takes effect after restart", std.Io.Timestamp.now(io, .awake).toMilliseconds()),
-                }
-                continue;
-            }
-            if (!std.mem.eql(u8, text, "/security") and !std.mem.eql(u8, text, "/security status")) {
-                try writeConversationText(io, output, submit.conversation_view, "Usage: /security [status]. Change settings or CLI flags and restart Zpi to change the policy.\n");
-                continue;
-            }
-            if (submit.security_info) |show| {
-                tc.invalidate();
-                try show(submit.context);
-            } else try tc.writeStderr("zpi: /security unavailable\n");
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/auth") and color) {
-            tc.invalidate();
-            const action = command_palette.selectMenu(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Provider authentication", &command_palette.auth, th, submit.fullscreen) catch |err| switch (err) {
-                error.Canceled => {
-                    queue.start = queue.end;
-                    continue;
-                },
-                else => return err,
-            } orelse continue;
-            if (queue.eof) return;
-            if (std.mem.eql(u8, action, "status")) {
-                if (submit.auth_info) |show| {
-                    tc.invalidate();
-                    show(submit.context) catch |err| {
-                        const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
-                        defer submit.allocator.free(message);
-                        try writeConversationText(io, output, submit.conversation_view, message);
-                    };
-                } else try tc.writeStderr("zpi: /auth unavailable\n");
-            } else {
-                const login = std.mem.eql(u8, action, "login");
-                const callback = if (login) submit.auth_login else submit.auth_logout;
-                if (callback) |run_auth_action| {
-                    tc.invalidate();
-                    const title = if (login) "Login Provider" else "Logout Provider";
-                    if (login) submit.status_transport.report(io, output, .auth);
-                    defer if (login) submit.status_transport.report(io, output, .idle);
-                    const provider = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, title, th, submit.fullscreen) catch |err| switch (err) {
-                        error.Canceled => {
-                            queue.start = queue.end;
-                            continue;
-                        },
-                        else => return err,
-                    };
-                    if (queue.eof) return;
-                    const chosen = provider orelse continue;
-                    const was_alt = alternate_screen and login;
-                    if (was_alt) {
-                        try output.writeStreamingAll(io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
-                        alternate_screen = false;
-                    }
-                    run_auth_action(submit.context, chosen) catch |err| {
-                        const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
-                        defer submit.allocator.free(message);
-                        if (was_alt) {
-                            if (submit.conversation_view) |view| view.appendText(message) catch {};
-                        } else try writeConversationText(io, output, submit.conversation_view, message);
-                    };
-                    if (was_alt) {
-                        try output.writeStreamingAll(io, "\x1b[?1049h");
-                        alternate_screen = true;
-                        tc.invalidate();
-                    }
-                } else try tc.writeStderr(if (login) "zpi: /login unavailable\n" else "zpi: /logout unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/auth") or std.mem.eql(u8, text, "/auth status")) {
-            if (submit.auth_info) |show| {
-                tc.invalidate();
-                show(submit.context) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else {
-                try tc.writeStderr("zpi: /auth unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/login") or std.mem.startsWith(u8, text, "/login ")) {
-            const raw_arg = if (text.len > "/login".len) std.mem.trim(u8, text["/login".len..], " \t") else "";
-            if (submit.auth_login) |run_login| {
-                var picked_buf: ?[]u8 = null;
-                defer if (picked_buf) |b| submit.allocator.free(b);
-                const arg = if (raw_arg.len == 0 and color) blk: {
-                    tc.invalidate();
-                    try tc.eraseSubmittedPromptLine();
-                    submit.status_transport.report(io, output, .auth);
-                    defer submit.status_transport.report(io, output, .idle);
-                    const picked = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Login Provider", th, submit.fullscreen) catch |err| switch (err) {
-                        error.Canceled => {
-                            queue.start = queue.end;
-                            continue;
-                        },
-                        else => return err,
-                    };
-                    if (queue.eof) return;
-                    const chosen = picked orelse continue;
-                    picked_buf = try submit.allocator.dupe(u8, chosen);
-                    break :blk picked_buf.?;
-                } else raw_arg;
-                if (arg.len == 0) {
-                    try tc.write("Usage: /login <provider> [--manual] [--no-browser] [--code CODE]\n");
-                    continue;
-                }
-                submit.status_transport.report(io, output, .auth);
-                defer submit.status_transport.report(io, output, .idle);
-                tc.invalidate();
-                const was_alt = alternate_screen;
-                if (was_alt) {
-                    try output.writeStreamingAll(io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
-                    alternate_screen = false;
-                }
-                run_login(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    if (was_alt) {
-                        if (submit.conversation_view) |view| {
-                            view.appendText(line) catch {};
-                        }
-                    } else {
-                        try tc.writeStderr(line);
-                    }
-                };
-                if (was_alt) {
-                    try output.writeStreamingAll(io, "\x1b[?1049h");
-                    alternate_screen = true;
-                    tc.invalidate();
-                }
-            } else {
-                try tc.writeStderr("zpi: /login unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/logout") or std.mem.startsWith(u8, text, "/logout ")) {
-            const raw_arg = if (text.len > "/logout".len) std.mem.trim(u8, text["/logout".len..], " \t") else "";
-            if (submit.auth_logout) |run_logout| {
-                var picked_buf: ?[]u8 = null;
-                defer if (picked_buf) |b| submit.allocator.free(b);
-                const arg = if (raw_arg.len == 0 and color) blk: {
-                    tc.invalidate();
-                    try tc.eraseSubmittedPromptLine();
-                    submit.status_transport.report(io, output, .auth);
-                    defer submit.status_transport.report(io, output, .idle);
-                    const picked = selectAuthProvider(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Logout Provider", th, submit.fullscreen) catch |err| switch (err) {
-                        error.Canceled => {
-                            queue.start = queue.end;
-                            continue;
-                        },
-                        else => return err,
-                    };
-                    if (queue.eof) return;
-                    const chosen = picked orelse continue;
-                    picked_buf = try submit.allocator.dupe(u8, chosen);
-                    break :blk picked_buf.?;
-                } else raw_arg;
-                if (arg.len == 0) {
-                    try tc.write("Usage: /logout <provider>\n");
-                    continue;
-                }
-                tc.invalidate();
-                run_logout(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else {
-                try tc.writeStderr("zpi: /logout unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/jobs") or std.mem.startsWith(u8, text, "/jobs ")) {
-            const arg = if (text.len > "/jobs".len) std.mem.trim(u8, text["/jobs".len..], " \t") else "";
-            if (submit.jobs_info) |show_jobs| {
-                tc.invalidate();
-                show_jobs(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else {
-                try tc.writeStderr("zpi: /jobs unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/theme") or std.mem.startsWith(u8, text, "/theme ")) {
-            var raw_arg = if (text.len > "/theme".len) std.mem.trim(u8, text["/theme".len..], " \t") else "";
-            var selected_theme_arg: [64]u8 = undefined;
-            if (raw_arg.len == 0 and color) {
-                tc.invalidate();
-                const picked = command_palette.selectMenuActive(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Theme", &command_palette.themes, th, command_palette.indexForId(&command_palette.themes, th.preset.name()), submit.fullscreen) catch |err| switch (err) {
-                    error.Canceled => {
-                        queue.start = queue.end;
-                        continue;
-                    },
-                    else => return err,
-                } orelse continue;
-                if (queue.eof) return;
-                raw_arg = try std.fmt.bufPrint(&selected_theme_arg, "{s}", .{picked});
-            }
-            if (raw_arg.len == 0 or std.mem.eql(u8, raw_arg, "list") or std.mem.eql(u8, raw_arg, "--list")) {
-                const presets = [_]struct { p: theme.Preset, desc: []const u8 }{
-                    .{ .p = .amber, .desc = "Obsidian × Zig Amber (default)" },
-                    .{ .p = .default, .desc = "Classic Dark Cyan" },
-                    .{ .p = .nord, .desc = "Arctic Nord" },
-                    .{ .p = .catppuccin, .desc = "Catppuccin Mocha" },
-                };
-                var buf: std.ArrayList(u8) = .empty;
-                defer buf.deinit(submit.allocator);
-                try buf.appendSlice(submit.allocator, "Themes:\n");
-                for (presets) |item| {
-                    const mark: []const u8 = if (th.preset == item.p) "*" else " ";
-                    try buf.print(submit.allocator, "  {s} {s:<12} {s}\n", .{ mark, item.p.name(), item.desc });
-                }
-                try buf.appendSlice(submit.allocator, "Usage: /theme <amber|default|nord|catppuccin> [--save]\n");
-                try writeThemedCommandText(submit.allocator, io, output, submit.conversation_view, th, buf.items);
-                continue;
-            }
-            var tok = std.mem.tokenizeAny(u8, raw_arg, " \t");
-            var target_preset: ?theme.Preset = null;
-            var save_flag = false;
-            var invalid = false;
-            while (tok.next()) |part| {
-                if (std.mem.eql(u8, part, "--save")) {
-                    save_flag = true;
-                } else if (theme.Preset.parse(part)) |parsed_p| {
-                    target_preset = parsed_p;
-                } else {
-                    invalid = true;
-                    break;
-                }
-            }
-            if (invalid or target_preset == null) {
-                try writeThemedCommandText(submit.allocator, io, output, submit.conversation_view, th, "Usage: /theme <amber|default|nord|catppuccin> [--save]\n");
-                continue;
-            }
-            const next_preset = target_preset.?;
-            th.preset = next_preset;
-            submit.theme_preset = next_preset;
-            var saved_path: ?[]u8 = null;
-            defer if (saved_path) |sp| submit.allocator.free(sp);
-            if (submit.set_theme) |apply_theme| {
-                tc.invalidate();
-                saved_path = apply_theme(submit.context, next_preset, save_flag) catch |err| blk: {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                    break :blk null;
-                };
-            }
-            if (submit.fullscreen) {
-                if (submit.conversation_view) |view| {
-                    if (submit.render_fullscreen_history) |rerender| {
-                        view.clear();
-                        _ = rerender(submit.context, view) catch false;
-                    }
-                }
-            }
-            var notice_buf: [256]u8 = undefined;
-            const msg = if (saved_path) |sp|
-                try std.fmt.bufPrint(&notice_buf, "[theme: {s} (saved to {s})]\n", .{ next_preset.name(), sp })
-            else
-                try std.fmt.bufPrint(&notice_buf, "[theme: {s}]\n", .{next_preset.name()});
-            try writeThemedCommandText(submit.allocator, io, output, submit.conversation_view, th, msg);
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/rename") or std.mem.startsWith(u8, text, "/rename ")) {
-            const arg = if (text.len > "/rename".len) std.mem.trim(u8, text["/rename".len..], " \t") else "";
-            if (arg.len == 0) {
-                try writeConversationText(io, output, submit.conversation_view, "Usage: /rename <session title>\n");
-                continue;
-            }
-            if (submit.rename_session) |do_rename| {
-                tc.invalidate();
-                do_rename(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else {
-                try tc.writeStderr("zpi: /rename unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/changelog") or std.mem.startsWith(u8, text, "/changelog ")) {
-            const md_notes = if (submit.changelog_markdown.len > 0) submit.changelog_markdown else submit.startup_info.whats_new_markdown;
-            if (md_notes.len == 0) {
-                try writeConversationText(io, output, submit.conversation_view, "No embedded release notes available for this build.\n");
-            } else {
-                tc.invalidate();
-                _ = try renderChangelogBlock(io, output, submit.allocator, th, submit.conversation_view, null, md_notes);
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/full-access") or std.mem.startsWith(u8, text, "/full-access ")) {
-            if (!std.mem.eql(u8, text, "/full-access")) {
-                try writeConversationText(io, output, submit.conversation_view, "Usage: /full-access\n");
-            } else if (submit.full_access_cmd) |enable| {
-                tc.invalidate();
-                const confirm = command_palette.selectMenu(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Confirm Full Access", &command_palette.full_access_confirmation, th, submit.fullscreen) catch |err| switch (err) {
-                    error.Canceled => {
-                        queue.start = queue.end;
-                        continue;
-                    },
-                    else => return err,
-                } orelse continue;
-                if (queue.eof) return;
-                if (std.mem.eql(u8, confirm, "enable")) enable(submit.context) catch |err| {
-                    const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
-                    defer submit.allocator.free(message);
-                    try writeConversationText(io, output, submit.conversation_view, message);
-                };
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/sandbox") or std.mem.startsWith(u8, text, "/sandbox ")) {
-            var arg = if (text.len > "/sandbox".len) std.mem.trim(u8, text["/sandbox".len..], " \t") else "";
-            var selected_arg: ?[]const u8 = null;
-            defer if (selected_arg) |selected| submit.allocator.free(@constCast(selected));
-            if (arg.len == 0 and color and submit.sandbox_cmd != null) {
-                tc.invalidate();
-                const action = command_palette.chooseSandboxAction(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, submit.sandbox_mode, th, submit.fullscreen) catch |err| switch (err) {
-                    error.Canceled => {
-                        queue.start = queue.end;
-                        continue;
-                    },
-                    else => return err,
-                } orelse continue;
-                if (queue.eof) return;
-                selected_arg = try submit.allocator.dupe(u8, action);
-                arg = selected_arg.?;
-            }
-            if (submit.sandbox_cmd) |run_sandbox| {
-                tc.invalidate();
-                run_sandbox(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else {
-                try tc.writeStderr("zpi: /sandbox unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/settings") or std.mem.startsWith(u8, text, "/settings ")) {
-            const arg = if (text.len > "/settings".len) std.mem.trim(u8, text["/settings".len..], " \t") else "";
-            const action = if (arg.len > 0) arg else if (color) blk: {
-                tc.invalidate();
-                const selected = command_palette.selectMenu(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, "Settings", &command_palette.settings, th, submit.fullscreen) catch |err| switch (err) {
-                    error.Canceled => {
-                        queue.start = queue.end;
-                        continue;
-                    },
-                    else => return err,
-                } orelse continue;
-                if (queue.eof) return;
-                break :blk selected;
-            } else "general";
-            const callback = if (std.mem.eql(u8, action, "general")) submit.settings_info else if (std.mem.eql(u8, action, "auth")) submit.auth_info else if (std.mem.eql(u8, action, "plugins")) submit.plugins_info else if (std.mem.eql(u8, action, "security")) submit.security_info else null;
-            if (callback) |show| {
-                tc.invalidate();
-                show(submit.context) catch |err| {
-                    const message = try submit.allocator.print("zpi: {s}\n", .{@errorName(err)});
-                    defer submit.allocator.free(message);
-                    try writeConversationText(io, output, submit.conversation_view, message);
-                };
-            } else {
-                try tc.writeStderr("zpi: settings action unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/plugins") or std.mem.startsWith(u8, text, "/plugins ")) {
-            if (submit.plugins_info) |show_plugins| {
-                tc.invalidate();
-                show_plugins(submit.context) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else {
-                try tc.writeStderr("zpi: /plugins unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/mcp") or std.mem.startsWith(u8, text, "/mcp ")) {
-            const arg = if (text.len > "/mcp".len) std.mem.trim(u8, text["/mcp".len..], " \t") else "";
-            if (submit.mcp_info) |show_mcp| {
-                tc.invalidate();
-                show_mcp(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else {
-                try tc.writeStderr("zpi: /mcp unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/goal") or std.mem.startsWith(u8, text, "/goal ")) {
-            const arg = if (text.len > "/goal".len) std.mem.trim(u8, text["/goal".len..], " \t") else "";
-            if (arg.len == 0 or std.mem.eql(u8, arg, "help") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-                try writeConversationText(io, output, submit.conversation_view, "Usage: /goal [--max-iterations N] [--verify \"<cmd>\"] <objective>\n       /goal status\nRuns an autonomous multi-iteration loop until the agent emits <goal-complete/> (and optional --verify passes) or reaches max iterations (default 5, max 20).\n");
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "status") or std.mem.eql(u8, arg, "--status")) {
-                if (submit.goal_info) |show_goal| {
-                    tc.invalidate();
-                    show_goal(submit.context) catch |err| {
-                        var msg: [256]u8 = undefined;
-                        const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                        try tc.writeStderr(line);
-                    };
-                } else {
-                    try tc.writeStderr("zpi: /goal unavailable\n");
-                }
-                continue;
-            }
-            // `/goal <objective>` falls through to the live turn runner below.
-        }
-        if (std.mem.eql(u8, text, "/rewind") or std.mem.startsWith(u8, text, "/rewind ")) {
-            const arg = if (text.len > "/rewind".len) std.mem.trim(u8, text["/rewind".len..], " \t") else "";
-            if (submit.rewind) |run_rewind| {
-                tc.invalidate();
-                run_rewind(submit.context, arg) catch |err| {
-                    var msg: [256]u8 = undefined;
-                    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                    try tc.writeStderr(line);
-                };
-            } else {
-                try tc.writeStderr("zpi: /rewind unavailable\n");
-            }
-            continue;
-        }
-        if (std.mem.eql(u8, text, "/resume") or std.mem.startsWith(u8, text, "/resume ")) {
-            const raw_arg = if (text.len > "/resume".len) std.mem.trim(u8, text["/resume".len..], " \t") else "";
-            if (submit.resume_session) |run_resume| {
-                var path_arg: ?[]u8 = null;
-                defer if (path_arg) |a| submit.allocator.free(a);
-                const arg = if (std.mem.eql(u8, raw_arg, "--list"))
-                    ""
-                else if (raw_arg.len == 0 and color and submit.session_source != null) blk: {
-                    tc.invalidate();
-                    try tc.eraseSubmittedPromptLine();
-                    var src = (submit.session_source.?(submit.context) catch |err| {
-                        var msg: [256]u8 = undefined;
-                        const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
-                        try tc.writeStderr(line);
-                        continue;
-                    }) orelse break :blk "";
-                    defer src.deinit(src.context);
-                    const picked = selectSession(submit.allocator, io, input.handle, tc.file, &queue, submit.cancel, src, th, submit.fullscreen) catch |err| switch (err) {
-                        error.Canceled => {
-                            queue.start = queue.end;
-                            continue;
-                        },
-                        else => return err,
-                    };
-                    if (queue.eof) return;
-                    const chosen_path = picked orelse continue;
-                    path_arg = try submit.allocator.dupe(u8, chosen_path);
-                    break :blk path_arg.?;
-                } else raw_arg;
-                run_resume(submit.context, arg) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
-            } else {
-                try tc.writeStderr("zpi: /resume unavailable\n");
-            }
-            continue;
         }
         if (color and submit.set_live_writer != null) {
             try runTurnWithLiveEditor(io, input.handle, tc.file, &queue, &history, submit, submit.run, image_prompt.text, image_prompt.images(), .streaming, &followups, &bg_queue, &pasted_images, &carried_draft, use_sgr, th, tc.painter);
@@ -1740,6 +858,898 @@ pub fn run(io: std.Io, options: Submit) !void {
             runPrompt(submit, submit.run, image_prompt.text, image_prompt.images()) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
         }
     }
+}
+
+const SlashOutcome = enum { handled, exit_tui, run_prompt };
+
+const SlashState = struct {
+    submit: *Submit,
+    io: std.Io,
+    input: std.Io.File,
+    output: std.Io.File,
+    tc: ScreenIo,
+    queue: *InputQueue,
+    history: *History,
+    followups: *Followups,
+    bg_queue: *std.ArrayList([]u8),
+    pasted_images: *PastedImages,
+    carried_draft: *?[]u8,
+    pending_dialog: *?DialogKind,
+    pending_search: *bool,
+    alternate_screen: *bool,
+    painter: *renderer.FullscreenRenderer,
+    th: *theme.Theme,
+    color: bool,
+    use_sgr: bool,
+};
+
+fn writeNamedError(tc: ScreenIo, err: anyerror) !void {
+    var msg: [256]u8 = undefined;
+    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+    try tc.writeStderr(line);
+}
+
+fn writeNamedConversationError(st: *const SlashState, err: anyerror) !void {
+    var msg: [256]u8 = undefined;
+    const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+    try writeConversationText(st.io, st.output, st.submit.conversation_view, line);
+}
+
+fn trimSlashArg(text: []const u8, cmd_len: usize) []const u8 {
+    return if (text.len > cmd_len) std.mem.trim(u8, text[cmd_len..], " \t") else "";
+}
+
+fn runArgSlashCallback(
+    st: *const SlashState,
+    cb: ?*const fn (*anyopaque, []const u8) anyerror!void,
+    arg: []const u8,
+    unavailable_msg: []const u8,
+) !void {
+    if (cb) |func| {
+        st.tc.invalidate();
+        func(st.submit.context, arg) catch |err| try writeNamedError(st.tc, err);
+    } else {
+        try st.tc.writeStderr(unavailable_msg);
+    }
+}
+
+fn handleBangShell(st: *SlashState, text: []const u8) !void {
+    const excluded = std.mem.startsWith(u8, text, "!!");
+    const prefix_len: usize = if (excluded) 2 else 1;
+    const command = std.mem.trim(u8, text[prefix_len..], " \t");
+    if (command.len == 0) {
+        try st.tc.write("Usage: !<command> runs with context; !!<command> runs without context (!sudo / !tty runs on host TTY).\n");
+        return;
+    }
+    const tty_check = detectInteractiveTtyShell(command);
+    const is_secure = if (st.submit.status_info) |gi| gi(st.submit.context).secure_mode else false;
+    if (tty_check.interactive and !is_secure) {
+        try @call(.never_inline, runInteractiveBangShell, .{ st, excluded, command, tty_check.exec_cmd });
+        return;
+    }
+    try @call(.never_inline, runCapturedBangShell, .{ st, excluded, command });
+}
+
+fn runInteractiveBangShell(st: *SlashState, excluded: bool, command: []const u8, exec_cmd: []const u8) !void {
+    const submit = st.submit.*;
+    const shell = try @import("platform").shell.Shell.native();
+    const invocation = try shell.command(submit.allocator, exec_cmd, null);
+    defer invocation.deinit(submit.allocator);
+    var shell_prompt: std.ArrayList(u8) = .empty;
+    defer shell_prompt.deinit(submit.allocator);
+    try shell_prompt.appendSlice(submit.allocator, if (excluded) "!! " else "! ");
+    try shell_prompt.appendSlice(submit.allocator, command);
+    const panel = try components.message.formatUserEchoAlloc(submit.allocator, st.th.*, shell_prompt.items, terminalColumns(st.tc.file));
+    defer submit.allocator.free(panel);
+    const view = submit.conversation_view;
+    if (view) |conversation| {
+        try conversation.appendUserMessage(shell_prompt.items, panel, if (st.th.mode == .none or terminalColumns(st.tc.file) < 5) 0 else 1);
+    } else try writeConversationText(st.tc.io, st.tc.file, view, panel);
+    try writeConversationText(st.tc.io, st.tc.file, view, "\n");
+
+    if (st.alternate_screen.*) {
+        try st.output.writeStreamingAll(st.io, mouse.enhanced_keys_disable ++ mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
+        st.painter.invalidate();
+    }
+    const header = try std.fmt.allocPrint(submit.allocator, "\r\n[zpi interactive shell] $ {s}\r\n", .{exec_cmd});
+    defer submit.allocator.free(header);
+    try st.output.writeStreamingAll(st.io, header);
+
+    var exit_code: ?u32 = null;
+    var spawn_failed = false;
+    if (std.process.spawn(st.io, .{
+        .argv = invocation.argv(),
+        .cwd = if (submit.cwd) |c| .{ .path = c } else .inherit,
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    })) |child_val| {
+        var child = child_val;
+        const term = child.wait(st.io) catch |err| blk: {
+            var err_buf: [128]u8 = undefined;
+            const emsg = std.fmt.bufPrint(&err_buf, "\r\n[zpi] wait failed: {s}\r\n", .{@errorName(err)}) catch "\r\n[zpi] wait failed\r\n";
+            st.output.writeStreamingAll(st.io, emsg) catch {};
+            spawn_failed = true;
+            break :blk std.process.Child.Term{ .unknown = 1 };
+        };
+        if (!spawn_failed) {
+            exit_code = switch (term) {
+                .exited => |code| code,
+                .signal => |sig| 128 + @as(u32, @intCast(@backingInt(sig))),
+                .stopped, .unknown => null,
+            };
+        }
+    } else |err| {
+        spawn_failed = true;
+        var err_buf: [128]u8 = undefined;
+        const emsg = std.fmt.bufPrint(&err_buf, "\r\n[zpi] failed to launch shell: {s}\r\n", .{@errorName(err)}) catch "\r\n[zpi] failed to launch shell\r\n";
+        st.output.writeStreamingAll(st.io, emsg) catch {};
+    }
+
+    if (st.alternate_screen.*) {
+        var pause_buf: [128]u8 = undefined;
+        const pause_msg = if (exit_code) |code|
+            std.fmt.bufPrint(&pause_buf, "\r\n[zpi] Exited with code {d}. Press Enter to return to Zpi...", .{code}) catch "\r\n[zpi] Press Enter to return to Zpi..."
+        else
+            "\r\n[zpi] Press Enter to return to Zpi...";
+        st.output.writeStreamingAll(st.io, pause_msg) catch {};
+        var line_byte: [1]u8 = undefined;
+        while (true) {
+            const n = st.input.readStreaming(st.io, &.{&line_byte}) catch break;
+            if (n == 0 or line_byte[0] == '\n' or line_byte[0] == '\r') break;
+        }
+        try st.output.writeStreamingAll(st.io, "\x1b[?1049h");
+        st.painter.invalidate();
+    }
+
+    var summary_buf: [160]u8 = undefined;
+    const summary = if (exit_code) |code|
+        std.fmt.bufPrint(&summary_buf, "[interactive shell exited with code {d}]\n", .{code}) catch "[interactive shell finished]\n"
+    else
+        "[interactive shell finished]\n";
+    try writeThemedCommandText(submit.allocator, st.tc.io, st.tc.file, view, st.th.*, summary);
+    if (!excluded) {
+        const context_text = if (exit_code) |code|
+            try submit.allocator.print("User ran interactive host shell command: {s}\nExit code: {d} (interactive TTY output was shown directly to the user).", .{ exec_cmd, code })
+        else
+            try submit.allocator.print("User ran interactive host shell command: {s}\n(completed on host TTY).", .{exec_cmd});
+        defer submit.allocator.free(context_text);
+        if (submit.record_user_shell) |record| try record(submit.context, context_text);
+        try writeThemedCommandText(submit.allocator, st.tc.io, st.tc.file, view, st.th.*, "[command summary added to conversation context]\n");
+    } else {
+        try writeThemedCommandText(submit.allocator, st.tc.io, st.tc.file, view, st.th.*, "[command excluded from agent context]\n");
+    }
+}
+
+fn runCapturedBangShell(st: *SlashState, excluded: bool, command: []const u8) !void {
+    const submit = st.submit.*;
+    var shell_prompt: std.ArrayList(u8) = .empty;
+    defer shell_prompt.deinit(submit.allocator);
+    try shell_prompt.appendSlice(submit.allocator, if (excluded) "!! " else "! ");
+    try shell_prompt.appendSlice(submit.allocator, command);
+    const panel = try components.message.formatUserEchoAlloc(submit.allocator, st.th.*, shell_prompt.items, terminalColumns(st.tc.file));
+    defer submit.allocator.free(panel);
+    const view = submit.conversation_view;
+    if (view) |conversation| {
+        try conversation.appendUserMessage(shell_prompt.items, panel, if (st.th.mode == .none or terminalColumns(st.tc.file) < 5) 0 else 1);
+    } else try writeConversationText(st.tc.io, st.tc.file, view, panel);
+    try writeConversationText(st.tc.io, st.tc.file, view, "\n");
+    var scratch = std.heap.ArenaAllocator.init(submit.allocator);
+    defer scratch.deinit();
+    const result = runLocalCommand(st.io, st.input.handle, st.output, st.queue, submit, scratch.allocator(), null, command) catch |err| {
+        var error_buf: [160]u8 = undefined;
+        const line = std.fmt.bufPrint(&error_buf, "Shell command failed: {s}\n", .{@errorName(err)}) catch "Shell command failed.\n";
+        try writeThemedCommandText(submit.allocator, st.io, .stderr(), view, st.th.*, line);
+        return;
+    };
+    const safe_output = try terminal.safeUtf8Alloc(scratch.allocator(), result.text);
+    const preview = try components.tool_card.formatBodyPreviewAlloc(submit.allocator, st.th.*, safe_output, ConversationView.compact_tool_rows, terminalColumns(st.tc.file));
+    defer submit.allocator.free(preview.text);
+    try writeConversationText(st.tc.io, st.tc.file, view, preview.text);
+    if (preview.truncated) {
+        var trunc_line: std.ArrayList(u8) = .empty;
+        defer trunc_line.deinit(submit.allocator);
+        try st.th.paint(&trunc_line, submit.allocator, theme.Theme.border, "│ ");
+        try st.th.paint(&trunc_line, submit.allocator, theme.Theme.muted, "... (local preview truncated)");
+        try trunc_line.append(submit.allocator, '\n');
+        try writeConversationText(st.tc.io, st.tc.file, view, trunc_line.items);
+    }
+    try writeThemedCommandText(submit.allocator, st.tc.io, st.tc.file, view, st.th.*, if (result.is_error) "[command failed]\n" else "[command complete]\n");
+    if (excluded) {
+        try writeThemedCommandText(submit.allocator, st.tc.io, st.tc.file, view, st.th.*, "[command output excluded from agent context]\n");
+        return;
+    }
+    const context_text = try submit.allocator.print("User ran shell command: {s}\nExit outcome and output:\n{s}", .{ command, safe_output });
+    defer submit.allocator.free(context_text);
+    if (submit.record_user_shell) |record| try record(submit.context, context_text);
+    try writeThemedCommandText(submit.allocator, st.tc.io, st.tc.file, view, st.th.*, "[output added to conversation context]\n");
+}
+
+fn handleSlashCommand(st: *SlashState, text: []const u8) !SlashOutcome {
+    const submit = st.submit;
+    if (std.mem.eql(u8, text, "/search")) {
+        if (!submit.fullscreen or submit.conversation_view == null) {
+            try st.output.writeStreamingAll(st.io, "/search needs the fullscreen interface (--tui-mode fullscreen).\n");
+            return .handled;
+        }
+        try st.tc.eraseSubmittedPromptLine();
+        st.pending_search.* = true;
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/help")) {
+        if (st.color) {
+            try st.tc.eraseSubmittedPromptLine();
+            st.pending_dialog.* = .help;
+        } else {
+            try st.tc.write("Enter a task to stream a response and run tools. /exit leaves the session.\nUse --session PATH to reopen; add --branch ENTRY-ID to continue from an earlier point.\nTab completes /commands and @paths; Up/Down navigates history; Alt+Enter or trailing \\ adds a newline.\nFullscreen: Ctrl-F or Esc on an empty prompt searches the transcript (/search).\n");
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/hotkeys")) {
+        if (st.color) {
+            try st.tc.eraseSubmittedPromptLine();
+            st.pending_dialog.* = .hotkeys;
+        } else {
+            try st.tc.write(commands_util.plain_hotkeys_text);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/model") or std.mem.startsWith(u8, text, "/model ")) {
+        return @call(.never_inline, handleModelSlash, .{ st, trimSlashArg(text, "/model".len) });
+    }
+    if (std.mem.eql(u8, text, "/thinking") or std.mem.startsWith(u8, text, "/thinking ")) {
+        var arg = trimSlashArg(text, "/thinking".len);
+        if (submit.set_thinking) |run_thinking| {
+            if (arg.len == 0 and st.color) {
+                st.tc.invalidate();
+                const picked = command_palette.selectMenuActive(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, "Thinking level", &command_palette.thinking, st.th.*, command_palette.indexForId(&command_palette.thinking, submit.thinking_level), submit.fullscreen) catch |err| switch (err) {
+                    error.Canceled => {
+                        st.queue.start = st.queue.end;
+                        return .handled;
+                    },
+                    else => return err,
+                } orelse return .handled;
+                if (st.queue.eof) return .exit_tui;
+                arg = picked;
+            }
+            var applied = true;
+            run_thinking(submit.context, arg) catch |err| {
+                applied = false;
+                try writeNamedError(st.tc, err);
+            };
+            if (applied and arg.len > 0) submit.thinking_level = arg;
+        } else try st.tc.writeStderr("zpi: /thinking unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/tree") or std.mem.startsWith(u8, text, "/tree ")) {
+        return @call(.never_inline, handleTreeSlash, .{ st, trimSlashArg(text, "/tree".len) });
+    }
+    if (std.mem.eql(u8, text, "/compact") or std.mem.startsWith(u8, text, "/compact ")) {
+        const focus = trimSlashArg(text, "/compact".len);
+        if (submit.compact) |run_compact| {
+            if (st.color and submit.set_live_writer != null) {
+                try runTurnWithLiveEditor(st.io, st.input.handle, st.tc.file, st.queue, st.history, submit.*, run_compact, focus, &.{}, .compacting, st.followups, st.bg_queue, st.pasted_images, st.carried_draft, st.use_sgr, st.th.*, st.tc.painter);
+                return .handled;
+            }
+            run_compact(submit.context, focus) catch |err| try writeNamedError(st.tc, err);
+        } else try st.tc.writeStderr("zpi: compaction unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/copy")) {
+        try copyLastReply(submit.*, st.tc);
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/session")) {
+        if (submit.session_info) |show| {
+            st.tc.invalidate();
+            try show(submit.context);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/cost") or std.mem.eql(u8, text, "/stats")) {
+        if (submit.cost_info) |show| {
+            st.tc.invalidate();
+            try show(submit.context);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/plan") or std.mem.startsWith(u8, text, "/plan ")) {
+        var arg = trimSlashArg(text, "/plan".len);
+        if (submit.plan_cmd) |run_plan| {
+            if (arg.len == 0 and st.color) {
+                st.tc.invalidate();
+                const active_id = if (submit.plan_mode_active) "on" else "off";
+                const picked = command_palette.selectMenuActive(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, "Plan Mode", &command_palette.plan, st.th.*, command_palette.indexForId(&command_palette.plan, active_id), submit.fullscreen) catch |err| switch (err) {
+                    error.Canceled => {
+                        st.queue.start = st.queue.end;
+                        return .handled;
+                    },
+                    else => return err,
+                } orelse return .handled;
+                if (st.queue.eof) return .exit_tui;
+                arg = picked;
+            }
+            st.tc.invalidate();
+            var applied = true;
+            run_plan(submit.context, arg) catch |err| {
+                applied = false;
+                try writeNamedError(st.tc, err);
+            };
+            if (applied) {
+                if (std.mem.eql(u8, arg, "on")) {
+                    submit.plan_mode_active = true;
+                } else if (std.mem.eql(u8, arg, "off")) {
+                    submit.plan_mode_active = false;
+                } else if (std.mem.eql(u8, arg, "toggle")) {
+                    submit.plan_mode_active = !submit.plan_mode_active;
+                }
+            }
+        } else try st.tc.writeStderr("zpi: /plan unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/todo")) {
+        if (submit.todo_cmd) |show_todo| {
+            st.tc.invalidate();
+            try show_todo(submit.context);
+        } else try st.tc.writeStderr("zpi: /todo unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/diff") or std.mem.startsWith(u8, text, "/diff ")) {
+        try runArgSlashCallback(st, submit.diff_cmd, trimSlashArg(text, "/diff".len), "zpi: /diff unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/export") or std.mem.startsWith(u8, text, "/export ")) {
+        try runArgSlashCallback(st, submit.export_cmd, trimSlashArg(text, "/export".len), "zpi: /export unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/history") or std.mem.startsWith(u8, text, "/history ")) {
+        try runArgSlashCallback(st, submit.history_cmd, trimSlashArg(text, "/history".len), "zpi: /history unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/context") or std.mem.startsWith(u8, text, "/context ")) {
+        var arg = trimSlashArg(text, "/context".len);
+        if (submit.context_info) |show| {
+            if (arg.len == 0 and st.color) {
+                st.tc.invalidate();
+                const mode_id = try std.fmt.allocPrint(submit.allocator, "mode {s}", .{submit.context_mode});
+                defer submit.allocator.free(mode_id);
+                const picked = command_palette.selectMenuActive(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, "Context", &command_palette.context, st.th.*, command_palette.indexForId(&command_palette.context, mode_id), submit.fullscreen) catch |err| switch (err) {
+                    error.Canceled => {
+                        st.queue.start = st.queue.end;
+                        return .handled;
+                    },
+                    else => return err,
+                } orelse return .handled;
+                if (st.queue.eof) return .exit_tui;
+                arg = if (std.mem.eql(u8, picked, "view")) "" else picked;
+            }
+            st.tc.invalidate();
+            var applied = true;
+            show(submit.context, arg) catch |err| {
+                applied = false;
+                try writeNamedError(st.tc, err);
+            };
+            if (applied and std.mem.startsWith(u8, arg, "mode ")) {
+                submit.context_mode = std.mem.trim(u8, arg["mode ".len..], " \t");
+            }
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/security") or std.mem.startsWith(u8, text, "/security ")) {
+        return @call(.never_inline, handleSecuritySlash, .{ st, text });
+    }
+    if (std.mem.eql(u8, text, "/auth") and st.color) {
+        return @call(.never_inline, handleAuthSlash, .{st});
+    }
+    if (std.mem.eql(u8, text, "/auth") or std.mem.eql(u8, text, "/auth status")) {
+        if (submit.auth_info) |show| {
+            st.tc.invalidate();
+            show(submit.context) catch |err| try writeNamedError(st.tc, err);
+        } else try st.tc.writeStderr("zpi: /auth unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/login") or std.mem.startsWith(u8, text, "/login ")) {
+        return @call(.never_inline, handleLoginSlash, .{ st, trimSlashArg(text, "/login".len) });
+    }
+    if (std.mem.eql(u8, text, "/logout") or std.mem.startsWith(u8, text, "/logout ")) {
+        return @call(.never_inline, handleLogoutSlash, .{ st, trimSlashArg(text, "/logout".len) });
+    }
+    if (std.mem.eql(u8, text, "/jobs") or std.mem.startsWith(u8, text, "/jobs ")) {
+        try runArgSlashCallback(st, submit.jobs_info, trimSlashArg(text, "/jobs".len), "zpi: /jobs unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/theme") or std.mem.startsWith(u8, text, "/theme ")) {
+        return @call(.never_inline, handleThemeSlash, .{ st, trimSlashArg(text, "/theme".len) });
+    }
+    if (std.mem.eql(u8, text, "/rename") or std.mem.startsWith(u8, text, "/rename ")) {
+        const arg = trimSlashArg(text, "/rename".len);
+        if (arg.len == 0) {
+            try writeConversationText(st.io, st.output, submit.conversation_view, "Usage: /rename <session title>\n");
+            return .handled;
+        }
+        try runArgSlashCallback(st, submit.rename_session, arg, "zpi: /rename unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/changelog") or std.mem.startsWith(u8, text, "/changelog ")) {
+        const md_notes = if (submit.changelog_markdown.len > 0) submit.changelog_markdown else submit.startup_info.whats_new_markdown;
+        if (md_notes.len == 0) {
+            try writeConversationText(st.io, st.output, submit.conversation_view, "No embedded release notes available for this build.\n");
+        } else {
+            st.tc.invalidate();
+            _ = try renderChangelogBlock(st.io, st.output, submit.allocator, st.th.*, submit.conversation_view, null, md_notes);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/full-access") or std.mem.startsWith(u8, text, "/full-access ")) {
+        if (!std.mem.eql(u8, text, "/full-access")) {
+            try writeConversationText(st.io, st.output, submit.conversation_view, "Usage: /full-access\n");
+        } else if (submit.full_access_cmd) |enable| {
+            st.tc.invalidate();
+            const confirm = command_palette.selectMenu(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, "Confirm Full Access", &command_palette.full_access_confirmation, st.th.*, submit.fullscreen) catch |err| switch (err) {
+                error.Canceled => {
+                    st.queue.start = st.queue.end;
+                    return .handled;
+                },
+                else => return err,
+            } orelse return .handled;
+            if (st.queue.eof) return .exit_tui;
+            if (std.mem.eql(u8, confirm, "enable")) enable(submit.context) catch |err| try writeNamedConversationError(st, err);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/sandbox") or std.mem.startsWith(u8, text, "/sandbox ")) {
+        var arg = trimSlashArg(text, "/sandbox".len);
+        var selected_arg: ?[]const u8 = null;
+        defer if (selected_arg) |selected| submit.allocator.free(@constCast(selected));
+        if (arg.len == 0 and st.color and submit.sandbox_cmd != null) {
+            st.tc.invalidate();
+            const action = command_palette.chooseSandboxAction(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, submit.sandbox_mode, st.th.*, submit.fullscreen) catch |err| switch (err) {
+                error.Canceled => {
+                    st.queue.start = st.queue.end;
+                    return .handled;
+                },
+                else => return err,
+            } orelse return .handled;
+            if (st.queue.eof) return .exit_tui;
+            selected_arg = try submit.allocator.dupe(u8, action);
+            arg = selected_arg.?;
+        }
+        try runArgSlashCallback(st, submit.sandbox_cmd, arg, "zpi: /sandbox unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/settings") or std.mem.startsWith(u8, text, "/settings ")) {
+        const arg = trimSlashArg(text, "/settings".len);
+        const action = if (arg.len > 0) arg else if (st.color) blk: {
+            st.tc.invalidate();
+            const selected = command_palette.selectMenu(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, "Settings", &command_palette.settings, st.th.*, submit.fullscreen) catch |err| switch (err) {
+                error.Canceled => {
+                    st.queue.start = st.queue.end;
+                    return .handled;
+                },
+                else => return err,
+            } orelse return .handled;
+            if (st.queue.eof) return .exit_tui;
+            break :blk selected;
+        } else "general";
+        const callback = if (std.mem.eql(u8, action, "general")) submit.settings_info else if (std.mem.eql(u8, action, "auth")) submit.auth_info else if (std.mem.eql(u8, action, "plugins")) submit.plugins_info else if (std.mem.eql(u8, action, "security")) submit.security_info else null;
+        if (callback) |show| {
+            st.tc.invalidate();
+            show(submit.context) catch |err| try writeNamedConversationError(st, err);
+        } else try st.tc.writeStderr("zpi: settings action unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/plugins") or std.mem.startsWith(u8, text, "/plugins ")) {
+        if (submit.plugins_info) |show_plugins| {
+            st.tc.invalidate();
+            show_plugins(submit.context) catch |err| try writeNamedError(st.tc, err);
+        } else try st.tc.writeStderr("zpi: /plugins unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/mcp") or std.mem.startsWith(u8, text, "/mcp ")) {
+        try runArgSlashCallback(st, submit.mcp_info, trimSlashArg(text, "/mcp".len), "zpi: /mcp unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/goal") or std.mem.startsWith(u8, text, "/goal ")) {
+        const arg = trimSlashArg(text, "/goal".len);
+        if (arg.len == 0 or std.mem.eql(u8, arg, "help") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try writeConversationText(st.io, st.output, submit.conversation_view, "Usage: /goal [--max-iterations N] [--verify \"<cmd>\"] <objective>\n       /goal status\nRuns an autonomous multi-iteration loop until the agent emits <goal-complete/> (and optional --verify passes) or reaches max iterations (default 5, max 20).\n");
+            return .handled;
+        }
+        if (std.mem.eql(u8, arg, "status") or std.mem.eql(u8, arg, "--status")) {
+            if (submit.goal_info) |show_goal| {
+                st.tc.invalidate();
+                show_goal(submit.context) catch |err| try writeNamedError(st.tc, err);
+            } else try st.tc.writeStderr("zpi: /goal unavailable\n");
+            return .handled;
+        }
+        return .run_prompt;
+    }
+    if (std.mem.eql(u8, text, "/rewind") or std.mem.startsWith(u8, text, "/rewind ")) {
+        try runArgSlashCallback(st, submit.rewind, trimSlashArg(text, "/rewind".len), "zpi: /rewind unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/resume") or std.mem.startsWith(u8, text, "/resume ")) {
+        return @call(.never_inline, handleResumeSlash, .{ st, trimSlashArg(text, "/resume".len) });
+    }
+    return .run_prompt;
+}
+
+fn handleModelSlash(st: *SlashState, raw_arg: []const u8) !SlashOutcome {
+    const submit = st.submit;
+    if (submit.switch_model) |run_switch| {
+        var model_arg: ?[]u8 = null;
+        defer if (model_arg) |a| submit.allocator.free(a);
+        const arg = if (std.mem.eql(u8, raw_arg, "--list"))
+            ""
+        else if (std.mem.eql(u8, raw_arg, "--all"))
+            "--all"
+        else if (raw_arg.len == 0 and st.color and submit.model_source != null) blk: {
+            st.tc.invalidate();
+            try st.tc.eraseSubmittedPromptLine();
+            var src = (submit.model_source.?(submit.context) catch |err| {
+                try writeNamedError(st.tc, err);
+                return .handled;
+            }) orelse break :blk "";
+            defer src.deinit(src.context);
+            const picked = selectModel(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, src, st.th.*, submit.fullscreen) catch |err| switch (err) {
+                error.Canceled => {
+                    st.queue.start = st.queue.end;
+                    return .handled;
+                },
+                else => return err,
+            };
+            if (st.queue.eof) return .exit_tui;
+            const ref = picked orelse return .handled;
+            model_arg = try submit.allocator.dupe(u8, ref);
+            break :blk model_arg.?;
+        } else raw_arg;
+        run_switch(submit.context, arg) catch |err| try writeNamedError(st.tc, err);
+    } else {
+        try st.tc.writeStderr("zpi: /model unavailable\n");
+    }
+    return .handled;
+}
+
+fn handleTreeSlash(st: *SlashState, target: []const u8) !SlashOutcome {
+    const submit = st.submit;
+    if (submit.tree) |run_tree| {
+        var summary_arg: ?[]u8 = null;
+        defer if (summary_arg) |arg| submit.allocator.free(arg);
+        var prefill_text: ?[]const u8 = null;
+        var skip_tree_cmd = false;
+        const argument = if (target.len == 0 and st.color and submit.tree_source != null) blk: {
+            st.tc.invalidate();
+            try st.tc.eraseSubmittedPromptLine();
+            const tree = submit.tree_source.?(submit.context);
+            const choice = selectTree(st.io, st.input.handle, st.tc.file, st.queue, submit.*, tree, st.th.*) catch |err| switch (err) {
+                error.Canceled => {
+                    st.queue.start = st.queue.end;
+                    const prev_draft = st.carried_draft.*;
+                    st.carried_draft.* = null;
+                    defer if (prev_draft) |d| submit.allocator.free(d);
+                    st.carried_draft.* = try buildCarriedDraft(submit.allocator, st.followups, prev_draft orelse "");
+                    return .handled;
+                },
+                else => return err,
+            };
+            if (st.queue.eof) return .exit_tui;
+            const selected = choice orelse return .handled;
+            if (selected.prefill) |pf| {
+                prefill_text = pf;
+                if (!selected.branch_to_parent) skip_tree_cmd = true;
+                break :blk selected.id;
+            }
+            if (!selected.summarize) break :blk selected.id;
+            summary_arg = try submit.allocator.print("--summary {s}", .{selected.id});
+            break :blk summary_arg.?;
+        } else target;
+        if (!skip_tree_cmd) {
+            run_tree(submit.context, argument) catch |err| {
+                try writeNamedError(st.tc, err);
+                return .handled;
+            };
+        }
+        if (prefill_text) |pf| {
+            if (st.carried_draft.*) |old| submit.allocator.free(old);
+            st.carried_draft.* = try submit.allocator.dupe(u8, pf);
+        }
+    } else {
+        try st.tc.writeStderr("zpi: /tree unavailable\n");
+    }
+    return .handled;
+}
+
+fn handleSecuritySlash(st: *SlashState, text: []const u8) !SlashOutcome {
+    const submit = st.submit;
+    if (std.mem.eql(u8, text, "/security") and st.color and submit.security_info != null) {
+        st.tc.invalidate();
+        const action = command_palette.chooseSecurityAction(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, submit.sandbox_mode, st.th.*, submit.fullscreen) catch |err| switch (err) {
+            error.Canceled => {
+                st.queue.start = st.queue.end;
+                return .handled;
+            },
+            else => return err,
+        } orelse return .handled;
+        if (st.queue.eof) return .exit_tui;
+        switch (action) {
+            .status => {
+                st.tc.invalidate();
+                try submit.security_info.?(submit.context);
+            },
+            .full_access => if (submit.full_access_cmd) |enable| enable(submit.context) catch |err| try writeNamedConversationError(st, err),
+            .sandbox => |sandbox_action| if (submit.sandbox_cmd) |run_sandbox| run_sandbox(submit.context, sandbox_action) catch |err| try writeNamedConversationError(st, err),
+            .startup_secure => if (submit.conversation_view) |view| view.showNotice("Secure mode needs restart + audit log", std.Io.Timestamp.now(st.io, .awake).toMilliseconds()),
+            .startup_compatibility => if (submit.conversation_view) |view| view.showNotice("Compatibility mode takes effect after restart", std.Io.Timestamp.now(st.io, .awake).toMilliseconds()),
+        }
+        return .handled;
+    }
+    if (!std.mem.eql(u8, text, "/security") and !std.mem.eql(u8, text, "/security status")) {
+        try writeConversationText(st.io, st.output, submit.conversation_view, "Usage: /security [status]. Change settings or CLI flags and restart Zpi to change the policy.\n");
+        return .handled;
+    }
+    if (submit.security_info) |show| {
+        st.tc.invalidate();
+        try show(submit.context);
+    } else try st.tc.writeStderr("zpi: /security unavailable\n");
+    return .handled;
+}
+
+fn handleAuthSlash(st: *SlashState) !SlashOutcome {
+    const submit = st.submit;
+    st.tc.invalidate();
+    const action = command_palette.selectMenu(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, "Provider authentication", &command_palette.auth, st.th.*, submit.fullscreen) catch |err| switch (err) {
+        error.Canceled => {
+            st.queue.start = st.queue.end;
+            return .handled;
+        },
+        else => return err,
+    } orelse return .handled;
+    if (st.queue.eof) return .exit_tui;
+    if (std.mem.eql(u8, action, "status")) {
+        if (submit.auth_info) |show| {
+            st.tc.invalidate();
+            show(submit.context) catch |err| try writeNamedConversationError(st, err);
+        } else try st.tc.writeStderr("zpi: /auth unavailable\n");
+        return .handled;
+    }
+    const login = std.mem.eql(u8, action, "login");
+    const callback = if (login) submit.auth_login else submit.auth_logout;
+    if (callback) |run_auth_action| {
+        st.tc.invalidate();
+        const title = if (login) "Login Provider" else "Logout Provider";
+        if (login) submit.status_transport.report(st.io, st.output, .auth);
+        defer if (login) submit.status_transport.report(st.io, st.output, .idle);
+        const provider = selectAuthProvider(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, title, st.th.*, submit.fullscreen) catch |err| switch (err) {
+            error.Canceled => {
+                st.queue.start = st.queue.end;
+                return .handled;
+            },
+            else => return err,
+        };
+        if (st.queue.eof) return .exit_tui;
+        const chosen = provider orelse return .handled;
+        const was_alt = st.alternate_screen.* and login;
+        if (was_alt) {
+            try st.output.writeStreamingAll(st.io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
+            st.alternate_screen.* = false;
+        }
+        run_auth_action(submit.context, chosen) catch |err| {
+            var msg: [256]u8 = undefined;
+            const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+            if (was_alt) {
+                if (submit.conversation_view) |view| view.appendText(line) catch {};
+            } else try writeConversationText(st.io, st.output, submit.conversation_view, line);
+        };
+        if (was_alt) {
+            try st.output.writeStreamingAll(st.io, "\x1b[?1049h");
+            st.alternate_screen.* = true;
+            st.tc.invalidate();
+        }
+    } else try st.tc.writeStderr(if (login) "zpi: /login unavailable\n" else "zpi: /logout unavailable\n");
+    return .handled;
+}
+
+fn handleLoginSlash(st: *SlashState, raw_arg: []const u8) !SlashOutcome {
+    const submit = st.submit;
+    if (submit.auth_login) |run_login| {
+        var picked_buf: ?[]u8 = null;
+        defer if (picked_buf) |b| submit.allocator.free(b);
+        const arg = if (raw_arg.len == 0 and st.color) blk: {
+            st.tc.invalidate();
+            try st.tc.eraseSubmittedPromptLine();
+            submit.status_transport.report(st.io, st.output, .auth);
+            defer submit.status_transport.report(st.io, st.output, .idle);
+            const picked = selectAuthProvider(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, "Login Provider", st.th.*, submit.fullscreen) catch |err| switch (err) {
+                error.Canceled => {
+                    st.queue.start = st.queue.end;
+                    return .handled;
+                },
+                else => return err,
+            };
+            if (st.queue.eof) return .exit_tui;
+            const chosen = picked orelse return .handled;
+            picked_buf = try submit.allocator.dupe(u8, chosen);
+            break :blk picked_buf.?;
+        } else raw_arg;
+        if (arg.len == 0) {
+            try st.tc.write("Usage: /login <provider> [--manual] [--no-browser] [--code CODE]\n");
+            return .handled;
+        }
+        submit.status_transport.report(st.io, st.output, .auth);
+        defer submit.status_transport.report(st.io, st.output, .idle);
+        st.tc.invalidate();
+        const was_alt = st.alternate_screen.*;
+        if (was_alt) {
+            try st.output.writeStreamingAll(st.io, mouse.disable ++ "\x1b[?2004l\x1b[?1049l");
+            st.alternate_screen.* = false;
+        }
+        run_login(submit.context, arg) catch |err| {
+            var msg: [256]u8 = undefined;
+            const line = try std.fmt.bufPrint(&msg, "zpi: {s}\n", .{@errorName(err)});
+            if (was_alt) {
+                if (submit.conversation_view) |view| view.appendText(line) catch {};
+            } else {
+                try st.tc.writeStderr(line);
+            }
+        };
+        if (was_alt) {
+            try st.output.writeStreamingAll(st.io, "\x1b[?1049h");
+            st.alternate_screen.* = true;
+            st.tc.invalidate();
+        }
+    } else {
+        try st.tc.writeStderr("zpi: /login unavailable\n");
+    }
+    return .handled;
+}
+
+fn handleLogoutSlash(st: *SlashState, raw_arg: []const u8) !SlashOutcome {
+    const submit = st.submit;
+    if (submit.auth_logout) |run_logout| {
+        var picked_buf: ?[]u8 = null;
+        defer if (picked_buf) |b| submit.allocator.free(b);
+        const arg = if (raw_arg.len == 0 and st.color) blk: {
+            st.tc.invalidate();
+            try st.tc.eraseSubmittedPromptLine();
+            submit.status_transport.report(st.io, st.output, .auth);
+            defer submit.status_transport.report(st.io, st.output, .idle);
+            const picked = selectAuthProvider(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, "Logout Provider", st.th.*, submit.fullscreen) catch |err| switch (err) {
+                error.Canceled => {
+                    st.queue.start = st.queue.end;
+                    return .handled;
+                },
+                else => return err,
+            };
+            if (st.queue.eof) return .exit_tui;
+            const chosen = picked orelse return .handled;
+            picked_buf = try submit.allocator.dupe(u8, chosen);
+            break :blk picked_buf.?;
+        } else raw_arg;
+        if (arg.len == 0) {
+            try st.tc.write("Usage: /logout <provider>\n");
+            return .handled;
+        }
+        st.tc.invalidate();
+        run_logout(submit.context, arg) catch |err| try writeNamedError(st.tc, err);
+    } else {
+        try st.tc.writeStderr("zpi: /logout unavailable\n");
+    }
+    return .handled;
+}
+
+fn handleThemeSlash(st: *SlashState, initial_arg: []const u8) !SlashOutcome {
+    const submit = st.submit;
+    var raw_arg = initial_arg;
+    var selected_theme_arg: [64]u8 = undefined;
+    if (raw_arg.len == 0 and st.color) {
+        st.tc.invalidate();
+        const picked = command_palette.selectMenuActive(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, "Theme", &command_palette.themes, st.th.*, command_palette.indexForId(&command_palette.themes, st.th.preset.name()), submit.fullscreen) catch |err| switch (err) {
+            error.Canceled => {
+                st.queue.start = st.queue.end;
+                return .handled;
+            },
+            else => return err,
+        } orelse return .handled;
+        if (st.queue.eof) return .exit_tui;
+        raw_arg = try std.fmt.bufPrint(&selected_theme_arg, "{s}", .{picked});
+    }
+    if (raw_arg.len == 0 or std.mem.eql(u8, raw_arg, "list") or std.mem.eql(u8, raw_arg, "--list")) {
+        const presets = [_]struct { p: theme.Preset, desc: []const u8 }{
+            .{ .p = .amber, .desc = "Obsidian × Zig Amber (default)" },
+            .{ .p = .default, .desc = "Classic Dark Cyan" },
+            .{ .p = .nord, .desc = "Arctic Nord" },
+            .{ .p = .catppuccin, .desc = "Catppuccin Mocha" },
+        };
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(submit.allocator);
+        try buf.appendSlice(submit.allocator, "Themes:\n");
+        for (presets) |item| {
+            const mark: []const u8 = if (st.th.preset == item.p) "*" else " ";
+            try buf.print(submit.allocator, "  {s} {s:<12} {s}\n", .{ mark, item.p.name(), item.desc });
+        }
+        try buf.appendSlice(submit.allocator, "Usage: /theme <amber|default|nord|catppuccin> [--save]\n");
+        try writeThemedCommandText(submit.allocator, st.io, st.output, submit.conversation_view, st.th.*, buf.items);
+        return .handled;
+    }
+    var tok = std.mem.tokenizeAny(u8, raw_arg, " \t");
+    var target_preset: ?theme.Preset = null;
+    var save_flag = false;
+    var invalid = false;
+    while (tok.next()) |part| {
+        if (std.mem.eql(u8, part, "--save")) {
+            save_flag = true;
+        } else if (theme.Preset.parse(part)) |parsed_p| {
+            target_preset = parsed_p;
+        } else {
+            invalid = true;
+            break;
+        }
+    }
+    if (invalid or target_preset == null) {
+        try writeThemedCommandText(submit.allocator, st.io, st.output, submit.conversation_view, st.th.*, "Usage: /theme <amber|default|nord|catppuccin> [--save]\n");
+        return .handled;
+    }
+    const next_preset = target_preset.?;
+    st.th.preset = next_preset;
+    submit.theme_preset = next_preset;
+    var saved_path: ?[]u8 = null;
+    defer if (saved_path) |sp| submit.allocator.free(sp);
+    if (submit.set_theme) |apply_theme| {
+        st.tc.invalidate();
+        saved_path = apply_theme(submit.context, next_preset, save_flag) catch |err| blk: {
+            try writeNamedError(st.tc, err);
+            break :blk null;
+        };
+    }
+    if (submit.fullscreen) {
+        if (submit.conversation_view) |view| {
+            if (submit.render_fullscreen_history) |rerender| {
+                view.clear();
+                _ = rerender(submit.context, view) catch false;
+            }
+        }
+    }
+    var notice_buf: [256]u8 = undefined;
+    const msg = if (saved_path) |sp|
+        try std.fmt.bufPrint(&notice_buf, "[theme: {s} (saved to {s})]\n", .{ next_preset.name(), sp })
+    else
+        try std.fmt.bufPrint(&notice_buf, "[theme: {s}]\n", .{next_preset.name()});
+    try writeThemedCommandText(submit.allocator, st.io, st.output, submit.conversation_view, st.th.*, msg);
+    return .handled;
+}
+
+fn handleResumeSlash(st: *SlashState, raw_arg: []const u8) !SlashOutcome {
+    const submit = st.submit;
+    if (submit.resume_session) |run_resume| {
+        var path_arg: ?[]u8 = null;
+        defer if (path_arg) |a| submit.allocator.free(a);
+        const arg = if (std.mem.eql(u8, raw_arg, "--list"))
+            ""
+        else if (raw_arg.len == 0 and st.color and submit.session_source != null) blk: {
+            st.tc.invalidate();
+            try st.tc.eraseSubmittedPromptLine();
+            var src = (submit.session_source.?(submit.context) catch |err| {
+                try writeNamedError(st.tc, err);
+                return .handled;
+            }) orelse break :blk "";
+            defer src.deinit(src.context);
+            const picked = selectSession(submit.allocator, st.io, st.input.handle, st.tc.file, st.queue, submit.cancel, src, st.th.*, submit.fullscreen) catch |err| switch (err) {
+                error.Canceled => {
+                    st.queue.start = st.queue.end;
+                    return .handled;
+                },
+                else => return err,
+            };
+            if (st.queue.eof) return .exit_tui;
+            const chosen_path = picked orelse return .handled;
+            path_arg = try submit.allocator.dupe(u8, chosen_path);
+            break :blk path_arg.?;
+        } else raw_arg;
+        run_resume(submit.context, arg) catch |err| try reportTurnError(st.io, submit.conversation_view, st.use_sgr, err, submit.hintFor(err));
+    } else {
+        try st.tc.writeStderr("zpi: /resume unavailable\n");
+    }
+    return .handled;
 }
 
 fn selectTree(

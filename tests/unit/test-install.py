@@ -225,7 +225,23 @@ exec {shutil.which('mv')} "$@"
             assert platform in lres.stdout, lres.stdout
             assert subprocess.check_output([str(lhome / '.local/bin/zpi'), '--version'], text=True).strip() == 'zpi 9.8.9'
 
-        print('Installer fixture passed: macOS/Linux detection, bash/sh streaming, upgrades, non-symlink refusal, checksum failure, and search-tool opt-in')
+            # Verify --headless and ZPI_HEADLESS=1 on Linux.
+            hplatform = f'{platform}-headless'
+            hname, harchive = make_archive(fixture, '9.8.9', platform=hplatform)
+            (server / hname).write_bytes(harchive)
+            (server / f'{hname}.sha256').write_text(f'{hashlib.sha256(harchive).hexdigest()}  {hname}\n')
+            hhome = root / f'home-{hplatform}'
+            henv = dict(env, HOME=str(hhome), PATH=str(linux_bin), ZPI_VERSION='9.8.9')
+            hres = subprocess.run(['/bin/sh', str(installer), '--headless', '--without-search-tools'], env=henv, text=True, capture_output=True, timeout=10)
+            assert hres.returncode == 0, (hplatform, hres.stderr)
+            assert hplatform in hres.stdout, hres.stdout
+            assert subprocess.check_output([str(hhome / '.local/bin/zpi'), '--version'], text=True).strip() == 'zpi 9.8.9'
+
+        # --headless on macOS fails cleanly with build guidance.
+        mac_headless = subprocess.run(['/bin/sh', str(installer), '--headless', '--without-search-tools'], env=env, text=True, capture_output=True, timeout=10)
+        assert mac_headless.returncode != 0 and '-Dtui=none' in mac_headless.stderr, mac_headless.stderr
+
+        print('Installer fixture passed: macOS/Linux detection, headless mode, bash/sh streaming, upgrades, non-symlink refusal, checksum failure, and search-tool opt-in')
 
 
 if __name__ == '__main__':

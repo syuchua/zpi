@@ -22,8 +22,14 @@ pub fn build(b: *std.Build) void {
     const strip = b.option(bool, "strip", "Omit debug symbols from the installed executable") orelse false;
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_tui", tui_mode == .native);
+    const build_options_mod = build_options.createModule();
     const text_mod = b.addModule("text", .{
         .root_source_file = b.path("src/core/text.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const sort_mod = b.addModule("sort", .{
+        .root_source_file = b.path("src/core/sort.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -349,6 +355,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_manifest", .module = plugin_manifest },
         },
     });
+    manage.addImport("build_options", build_options_mod);
     const error_hint = b.createModule(.{ .root_source_file = b.path("src/cli/error_hint.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "zpi", .module = core }} });
     const plugins = b.createModule(.{
         .root_source_file = b.path("src/plugins/plugins.zig"),
@@ -356,6 +363,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "sandbox", .module = sandbox }, .{ .name = "security", .module = security }, .{ .name = "plugin_manifest", .module = plugin_manifest } },
+    });
+    const recent_session = b.createModule(.{
+        .root_source_file = b.path("src/cli/recent_session.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "platform", .module = platform }, .{ .name = "sort", .module = sort_mod } },
     });
     const harness = b.addModule("harness", .{
         .root_source_file = b.path("src/runtime/harness.zig"),
@@ -376,7 +389,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugin_manifest", .module = plugin_manifest },
             .{ .name = "worktree", .module = worktree },
             .{ .name = "system_prompt", .module = b.createModule(.{ .root_source_file = b.path("src/cli/system_prompt.zig"), .target = target, .optimize = optimize }) },
-            .{ .name = "recent_session", .module = b.createModule(.{ .root_source_file = b.path("src/cli/recent_session.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "platform", .module = platform }} }) },
+            .{ .name = "recent_session", .module = recent_session },
             .{ .name = "plan_tools", .module = b.createModule(.{ .root_source_file = b.path("src/tools/plan_tools.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "text", .module = text_mod } } }) },
         },
     });
@@ -398,6 +411,8 @@ pub fn build(b: *std.Build) void {
         mod.addImport("text", text_mod);
     for ([_]*std.Build.Module{ web_fetch, web_search, bg_tasks, code_mode, context_store, tools }) |mod|
         mod.addImport("json_args", json_args);
+    for ([_]*std.Build.Module{ context_store, replacements, search, harness, pi_session, tui }) |mod|
+        mod.addImport("sort", sort_mod);
     const acp = b.createModule(.{
         .root_source_file = b.path("src/protocol/acp.zig"),
         .target = target,
@@ -417,6 +432,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .unwind_tables = if (strip and target.result.os.tag != .windows) .none else null,
+        .error_tracing = if (strip) false else null,
         .imports = if (tui_mode == .native) &.{
             .{ .name = "zpi", .module = core },
             .{ .name = "harness", .module = harness },
@@ -450,7 +467,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mcp_server", .module = mcp_server },
         },
     });
-    exe_module.addOptions("build_options", build_options);
+    exe_module.addImport("build_options", build_options_mod);
     const exe = b.addExecutable(.{
         .name = "zpi",
         .linkage = .dynamic,
@@ -487,6 +504,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run zpi");
     run_step.dependOn(&run_cmd.step);
 
+    const sort_tests = b.addTest(.{ .name = "sort-tests", .root_module = sort_mod });
     const lib_tests = b.addTest(.{ .name = "core-tests", .root_module = core });
     const exe_tests = std.Build.Step.Compile.create(b, .{ .name = "cli-tests", .kind = .@"test", .linkage = .dynamic, .root_module = exe.root_module });
     const harness_tests = b.addTest(.{ .name = "harness-tests", .root_module = harness });
@@ -757,6 +775,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&extension_test_run.step);
     test_step.dependOn(&b.addRunArtifact(anthropic_tests).step);
     test_step.dependOn(&b.addRunArtifact(anthropic_edge_tests).step);
+    test_step.dependOn(&b.addRunArtifact(sort_tests).step);
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
     test_step.dependOn(&b.addRunArtifact(harness_tests).step);
@@ -884,11 +903,19 @@ pub fn build(b: *std.Build) void {
         .optimize = wasm_optimize,
         .imports = &.{.{ .name = "model", .module = wasm_model }},
     });
+    const wasm_sort = b.createModule(.{
+        .root_source_file = b.path("src/core/sort.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+    });
     const wasm_context_store = b.createModule(.{
         .root_source_file = b.path("src/core/context_store.zig"),
         .target = wasm_target,
         .optimize = wasm_optimize,
-        .imports = &.{.{ .name = "context_budget", .module = wasm_context_budget }},
+        .imports = &.{
+            .{ .name = "context_budget", .module = wasm_context_budget },
+            .{ .name = "sort", .module = wasm_sort },
+        },
     });
     const wasm_openai = b.createModule(.{
         .root_source_file = b.path("src/providers/openai.zig"),

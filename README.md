@@ -51,6 +51,9 @@ Supports **macOS (`arm64` / `x64`)**, **Linux (`x64` / `arm64`, both `glibc` and
 # Shell installer (auto-detects OS/Arch/libc, SHA-256 verified, atomic symlink)
 curl -fsSL https://zpiagent.com/install.sh | bash
 
+# Smaller no-TUI headless build on Linux (servers / CI / containers)
+curl -fsSL https://zpiagent.com/install.sh | ZPI_HEADLESS=1 bash
+
 # Homebrew (macOS & Linux)
 brew install syuchua/tap/zpi
 
@@ -58,7 +61,7 @@ brew install syuchua/tap/zpi
 docker run --rm -it -e ANTHROPIC_API_KEY -v "$PWD:/workspace" ghcr.io/syuchua/zpi:latest
 ```
 
-> The shell installer is POSIX `sh`-compatible (`| sh` also works). Pass `--without-search-tools` or `--with-search-tools` to control optional `rg` / `fd` installation. Upgrade Zpi anytime with `zpi update` (add `--plugins` to also update managed plugins, or `--only-plugins` for plugins only).
+> The shell installer is POSIX `sh`-compatible (`| sh` also works). Pass `--headless` (or `ZPI_HEADLESS=1`) on Linux for the no-TUI build, and `--without-search-tools` or `--with-search-tools` to control optional `rg` / `fd` installation. Upgrade Zpi anytime with `zpi update` (add `--plugins` to also update managed plugins, or `--only-plugins` for plugins only).
 
 On Windows x64, install from PowerShell and use PowerShell 7 or Git Bash for agent shell commands.
 
@@ -116,7 +119,8 @@ See [docs/settings.md](docs/settings.md) for full `settings.json` and `models.js
 Requires **Zig 0.17.0** on macOS, Linux, or Windows x64 (`rg` and `fd`/`fdfind` are optional for `grep`/`find`).
 
 ```sh
-zig build                      # ReleaseSafe binary -> ./zig-out/bin/zpi
+zig build                      # ReleaseSafe binary -> ./zig-out/bin/zpi (recommended for local debugging)
+zig build -Doptimize=ReleaseSmall -Dstrip  # Compact release binary (default for GitHub Releases)
 zig build -Doptimize=Debug     # Debug build
 zig build -Dtui=none           # Headless binary for -p, --mode json, --mode rpc, --mode acp
 ```

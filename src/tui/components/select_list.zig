@@ -182,8 +182,8 @@ pub const FilteredList = struct {
                 try matches.append(self.allocator, .{ .index = idx, .score = s });
             }
         }
-        std.mem.sort(Scored, matches.items, {}, struct {
-            fn less(_: void, l: Scored, r: Scored) bool {
+        @import("sort").slice(Scored, matches.items, struct {
+            fn less(l: Scored, r: Scored) bool {
                 if (l.score != r.score) return l.score > r.score;
                 return l.index < r.index;
             }

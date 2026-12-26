@@ -250,12 +250,12 @@ pub const Popup = struct {
             const desc: []const u8 = if (std.mem.startsWith(u8, cmd, "/plugin:")) "Plugin command" else if (std.mem.startsWith(u8, cmd, "/skill:")) "Skill" else "Template";
             try self.appendUniqueCommand(cmd, desc, score);
         }
-        std.mem.sort(Candidate, self.items.items, {}, struct {
-            fn less(_: void, l: Candidate, r: Candidate) bool {
-                if (l.score != r.score) return l.score > r.score;
-                return std.mem.order(u8, l.label, r.label) == .lt;
-            }
-        }.less);
+        @import("sort").slice(Candidate, self.items.items, candidateLess);
+    }
+
+    fn candidateLess(l: Candidate, r: Candidate) bool {
+        if (l.score != r.score) return l.score > r.score;
+        return std.mem.order(u8, l.label, r.label) == .lt;
     }
 
     fn rankCommand(query: []const u8, name: []const u8, prefix_only: bool) ?i32 {
@@ -364,12 +364,7 @@ pub const Popup = struct {
             self.appendFdMatches(io, scan_dir, leaf_part) catch {};
         }
 
-        std.mem.sort(Candidate, self.items.items, {}, struct {
-            fn less(_: void, l: Candidate, r: Candidate) bool {
-                if (l.score != r.score) return l.score > r.score;
-                return std.mem.order(u8, l.label, r.label) == .lt;
-            }
-        }.less);
+        @import("sort").slice(Candidate, self.items.items, candidateLess);
     }
 
     fn appendFdMatches(self: *Popup, io: std.Io, base_dir: []const u8, query: []const u8) !void {

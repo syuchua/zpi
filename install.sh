@@ -50,8 +50,9 @@ warn() {
 }
 
 usage() {
-    printf '%s\n' 'Usage: install.sh [--with-search-tools | --without-search-tools]' \
-        'Set ZPI_VERSION to select a release. The default is the latest stable release.'
+    printf '%s\n' 'Usage: install.sh [--headless] [--with-search-tools | --without-search-tools]' \
+        'Set ZPI_VERSION to select a release. The default is the latest stable release.' \
+        'Set ZPI_HEADLESS=1 or pass --headless on Linux to install the smaller no-TUI build.'
 }
 
 fail() {
@@ -64,16 +65,22 @@ fail() {
 }
 
 search_tools=ask
-case $# in
-    0) ;;
-    1) case $1 in
+headless=0
+case ${ZPI_HEADLESS:-} in
+    1|true|yes) headless=1 ;;
+    ''|0|false|no) ;;
+    *) fail 'Expected ZPI_HEADLESS to be 1/true or 0/false.' ;;
+esac
+while [ "$#" -gt 0 ]; do
+    case $1 in
         --with-search-tools) search_tools=install ;;
         --without-search-tools) search_tools=skip ;;
+        --headless) headless=1 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
-    esac ;;
-    *) usage >&2; exit 2 ;;
-esac
+    esac
+    shift
+done
 
 banner
 
@@ -84,7 +91,12 @@ case $(uname -m) in
 esac
 os=$(uname -s)
 case $os in
-    Darwin) platform=macos-$arch ;;
+    Darwin)
+        if [ "$headless" = 1 ]; then
+            fail 'Prebuilt headless archives are published for Linux only. On macOS, build with: zig build -Dtui=none'
+        fi
+        platform=macos-$arch
+        ;;
     Linux)
         if getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
             libc=gnu
@@ -97,6 +109,9 @@ case $os in
             esac
         fi
         platform=linux-$arch-$libc
+        if [ "$headless" = 1 ]; then
+            platform=$platform-headless
+        fi
         ;;
     *) fail 'Supported operating systems are macOS and Linux.' ;;
 esac

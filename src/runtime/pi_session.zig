@@ -291,9 +291,19 @@ fn appendSystemPrompt(a: Allocator, messages: *std.ArrayList(model.Message), val
     }
     if (value.object.get("sections")) |sections| {
         if (sections != .object) return error.InvalidPiSessionRecord;
-        const keys = try a.dupe([]const u8, sections.object.keys());
-        std.mem.sort([]const u8, keys, {}, sectionLessThan);
-        for (keys) |key| switch (sections.object.get(key).?) {
+        const raw_keys = sections.object.keys();
+        const SectionKey = struct { key: []const u8, index: u32, order: usize };
+        const keys = try a.alloc(SectionKey, raw_keys.len);
+        for (raw_keys, keys, 0..) |key, *entry, idx| {
+            entry.* = .{ .key = key, .index = sectionIndex(key), .order = idx };
+        }
+        @import("sort").slice(SectionKey, keys, struct {
+            fn less(left: SectionKey, right: SectionKey) bool {
+                if (left.index != right.index) return left.index < right.index;
+                return left.order < right.order;
+            }
+        }.less);
+        for (keys) |entry| switch (sections.object.get(entry.key).?) {
             .null => {},
             .string => |text| if (text.len > 0) try parts.append(a, .{ .text = text }),
             else => return error.InvalidPiSessionRecord,
@@ -315,10 +325,6 @@ fn joinParts(a: Allocator, parts: []const model.Content, separator: []const u8) 
 }
 
 // JavaScript Object.values enumerates array-index keys before other keys.
-fn sectionLessThan(_: void, left: []const u8, right: []const u8) bool {
-    return sectionIndex(left) < sectionIndex(right);
-}
-
 fn sectionIndex(key: []const u8) u32 {
     const non_index = std.math.maxInt(u32);
     if (key.len == 0 or (key.len > 1 and key[0] == '0')) return non_index;

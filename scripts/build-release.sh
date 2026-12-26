@@ -31,7 +31,17 @@ if [ "$version" != 0.17.0 ]; then
     printf 'Release builds require Zig 0.17.0 (found %s).\n' "$version" >&2
     exit 1
 fi
-set -- -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip --prefix "$stage/prefix" --summary all
+release_optimize=${ZPI_RELEASE_OPTIMIZE:-ReleaseSmall}
+release_tui=${ZPI_RELEASE_TUI:-native}
+case "$release_optimize" in
+    ReleaseSmall|ReleaseSafe|ReleaseFast) ;;
+    *) printf 'Unsupported ZPI_RELEASE_OPTIMIZE: %s\n' "$release_optimize" >&2; exit 2 ;;
+esac
+case "$release_tui" in
+    native|none) ;;
+    *) printf 'Unsupported ZPI_RELEASE_TUI: %s\n' "$release_tui" >&2; exit 2 ;;
+esac
+set -- "-Doptimize=$release_optimize" -Dcpu=baseline -Dstrip "-Dtui=$release_tui" --prefix "$stage/prefix" --summary all
 if [ -n "${ZPI_RELEASE_TARGET:-}" ]; then
     set -- "$@" "-Dtarget=$ZPI_RELEASE_TARGET"
 fi
@@ -57,7 +67,9 @@ python3 scripts/package-release.py "$stage/prefix" "$stage/$name" --root-name "$
 if [ "${ZPI_RELEASE_BUILD_ONLY:-0}" != 1 ]; then
     case "$name" in
         *.tar.gz)
-            sh scripts/verify-release-archive.sh "$stage/$name" "${ZPI_RELEASE_VERSION:-}"
+            smoke_mode=full
+            if [ "$release_tui" = none ]; then smoke_mode=runtime; fi
+            sh scripts/verify-release-archive.sh "$stage/$name" "${ZPI_RELEASE_VERSION:-}" "$smoke_mode"
             ;;
         *.zip)
             printf '%s\n' 'Set ZPI_RELEASE_BUILD_ONLY=1 when cross-building Windows .zip archives on Unix.' >&2

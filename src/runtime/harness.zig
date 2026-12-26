@@ -460,51 +460,7 @@ pub const Harness = struct {
             (effective_sandbox_mode == .off or effective_env_isolation != .strict)) return error.PluginRequiresConfinement;
         self.audit_sink = try zpi.audit.Sink.init(gpa, io, options.audit_log);
         errdefer self.audit_sink.deinit();
-        const file_grants = if (options.security_policy_file) |path| blk: {
-            if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null or !std.unicode.utf8ValidateSlice(path)) return error.InvalidSecurityPolicy;
-            const absolute = try std.fs.path.resolveAlloc(a, &.{ options.host_cwd, path });
-            const file = try @import("platform").filesystem.openNoFollow(io, .cwd(), absolute, .read);
-            defer file.close(io);
-            const stat = try file.stat(io);
-            if (!zpi.audit.isPrivateFile(file, stat)) return error.InsecureSecurityPolicyPermissions;
-            if (stat.size > zpi.security.max_policy_bytes) return error.SecurityPolicyTooLarge;
-            const bytes = try a.alloc(u8, @intCast(stat.size));
-            defer a.free(bytes);
-            if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.SecurityPolicyChanged;
-            const after = try file.stat(io);
-            if (!zpi.audit.isPrivateFile(file, after) or after.size != stat.size or after.nlink != stat.nlink or after.permissions != stat.permissions or after.mtime.nanoseconds != stat.mtime.nanoseconds or after.ctime.nanoseconds != stat.ctime.nanoseconds) return error.SecurityPolicyChanged;
-            break :blk try zpi.security.parsePolicy(a, bytes);
-        } else try a.alloc(zpi.security.Grant, 0);
-        const user_approval_grants = if (options.security_mode == .secure and !options.unattended)
-            harness_security.loadUserApprovalRules(a, io, options.host_cwd, environ) catch &[_]zpi.security.Grant{}
-        else
-            &[_]zpi.security.Grant{};
-        const grant_count = file_grants.len + user_approval_grants.len + options.allow_capabilities.len + options.session_capabilities.len + options.request_capabilities.len;
-        const grants = try a.alloc(zpi.security.Grant, grant_count);
-        @memcpy(grants[0..file_grants.len], file_grants);
-        var grant_index = file_grants.len;
-        @memcpy(grants[grant_index..][0..user_approval_grants.len], user_approval_grants);
-        grant_index += user_approval_grants.len;
-        for (options.allow_capabilities) |capability| {
-            grants[grant_index] = .{ .capability = capability, .scope = .invocation };
-            grant_index += 1;
-        }
-        for (options.session_capabilities) |capability| {
-            grants[grant_index] = .{ .capability = capability, .scope = .session };
-            grant_index += 1;
-        }
-        for (options.request_capabilities) |capability| {
-            grants[grant_index] = .{ .capability = capability, .scope = .request };
-            grant_index += 1;
-        }
-        self.grants = grants;
-        self.request_grants = try a.alloc(bool, grants.len);
-        @memset(self.request_grants, false);
-        self.security_policy = .{
-            .mode = options.security_mode,
-            .grants = grants,
-            .active_scopes = .{ .request = true, .invocation = true, .session = true, .persistent = options.security_policy_file != null or user_approval_grants.len > 0 },
-        };
+        try @call(.never_inline, initPolicyAndGrants, .{ self, a, io, environ, options });
 
         const host_cwd = try a.dupe(u8, options.host_cwd);
         const home = if (@import("platform").env.homeDir(environ)) |h| try a.dupe(u8, h) else null;
@@ -592,132 +548,22 @@ pub const Harness = struct {
         if (self.store.pending_create) try self.store.setSessionConfig(sessionConfig(self.selection, self.thinking_level, self.explicit_thinking));
         self.compaction_settings = try self.settings.compactionFor(a, self.selection.provider, self.selection.model);
 
-        const proxy_policy: zpi.openai.ProxyPolicy = if (options.no_proxy) .none else .system;
-        const resp_proxy: zpi.openai_responses.ProxyPolicy = if (options.no_proxy) .none else .system;
-        const anth_proxy: zpi.anthropic.ProxyPolicy = if (options.no_proxy) .none else .system;
-        const gem_proxy: zpi.gemini.ProxyPolicy = if (options.no_proxy) .none else .system;
-
-        self.openai_client = .{
-            .io = io,
-            .config = .{
-                .endpoint = self.selection.endpoint,
-                .model_id = self.selection.model,
-                .api_key = self.selection.api_key,
-                .headers = self.selection.headers,
-                .max_tokens = self.selection.max_tokens,
-                .context_window = self.selection.context_window,
-                .thinking_level = self.thinking_level,
-                .compat = self.selection.openai_compat,
-            },
-            .environ = environ,
-            .proxy_policy = proxy_policy,
-            .http_pool = &self.http_pool,
-            .cancel = options.cancel_token,
-        };
-        self.refreshPromptCacheKey();
-        self.responses_client = .{
-            .io = io,
-            .config = .{
-                .endpoint = self.selection.endpoint,
-                .model_id = self.selection.model,
-                .api_key = self.selection.api_key,
-                .headers = self.selection.headers,
-                .max_tokens = self.selection.max_tokens,
-                .context_window = self.selection.context_window,
-                .thinking_level = self.thinking_level,
-                .codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex"),
-                .prompt_cache_key = self.promptCacheKey(),
-            },
-            .environ = environ,
-            .proxy_policy = resp_proxy,
-            .http_pool = &self.http_pool,
-            .cancel = options.cancel_token,
-        };
-        self.anthropic_client = .{
-            .io = io,
-            .config = .{
-                .endpoint = self.selection.endpoint,
-                .model_id = self.selection.model,
-                .api_key = self.selection.api_key,
-                .use_oauth_bearer = self.selection.use_oauth_bearer,
-                .headers = self.selection.headers,
-                .max_tokens = self.selection.max_tokens,
-                .context_window = self.selection.context_window,
-                .thinking_level = self.thinking_level,
-            },
-            .environ = environ,
-            .proxy_policy = anth_proxy,
-            .http_pool = &self.http_pool,
-            .cancel = options.cancel_token,
-        };
-        self.gemini_client = .{
-            .io = io,
-            .config = .{
-                .endpoint = self.selection.endpoint,
-                .model_id = self.selection.model,
-                .api_key = self.selection.api_key,
-                .use_oauth_bearer = self.selection.use_oauth_bearer,
-                .headers = self.selection.headers,
-                .max_tokens = self.selection.max_tokens,
-                .context_window = self.selection.context_window,
-                .thinking_level = self.thinking_level,
-            },
-            .environ = environ,
-            .proxy_policy = gem_proxy,
-            .http_pool = &self.http_pool,
-            .cancel = options.cancel_token,
-        };
-        self.provider = switch (self.selection.api) {
-            .openai_completions => self.openai_client.provider(),
-            .openai_responses => self.responses_client.provider(),
-            .anthropic_messages => self.anthropic_client.provider(),
-            .gemini_generate_content => self.gemini_client.provider(),
-        };
-
-        const env_allow = try a.alloc([]const u8, options.env_allow.len);
-        for (options.env_allow, env_allow) |entry, *dst| {
-            if (!zpi.sandbox.validateEnvVarName(entry)) return error.InvalidEnvAllowlist;
-            dst.* = try a.dupe(u8, entry);
-        }
-        const extra_reads = try a.alloc([]const u8, options.sandbox_extra_read_paths.len);
-        for (options.sandbox_extra_read_paths, extra_reads) |entry, *dst| {
-            dst.* = try a.dupe(u8, entry);
-        }
-        const extra_writes = try a.alloc([]const u8, options.sandbox_extra_write_paths.len);
-        for (options.sandbox_extra_write_paths, extra_writes) |entry, *dst| {
-            dst.* = try a.dupe(u8, entry);
-        }
-        const canonical_workspace = zpi.sandbox.canonicalizePath(a, io, host_cwd, cwd, false) catch try a.dupe(u8, cwd);
-        self.sandbox = .{
-            .mode = effective_sandbox_mode,
-            .network = effective_sandbox_network,
-            .backend = options.sandbox_backend,
-            .env_isolation = effective_env_isolation,
-            .restrict_reads = strict_sandbox,
-            .workspace = canonical_workspace,
-            .extra_read_paths = extra_reads,
-            .extra_write_paths = extra_writes,
-            .env_allow = env_allow,
-            .parent_environ = environ,
-        };
-        self.sandbox_degraded = sandbox_degraded;
-        self.require_sandbox = options.require_sandbox;
-        self.sandbox_summary = if (sandbox_degraded)
-            "unavailable (unconfined fallback)"
-        else if (effective_sandbox_mode == .off)
-            "off"
-        else if (resolved_backend) |backend| blk: {
-            if (!strict_sandbox and effective_sandbox_mode == .workspace_write) {
-                break :blk try std.fmt.allocPrint(a, "workspace-write + /tmp ({s}{s})", .{
-                    @tagName(backend),
-                    if (options.require_sandbox) ", required" else "",
-                });
-            }
-            break :blk try std.fmt.allocPrint(a, "{s} ({s}, strict)", .{
-                effective_sandbox_mode.name(),
-                @tagName(backend),
-            });
-        } else effective_sandbox_mode.name();
+        @call(.never_inline, initProviderClients, .{ self, io, environ, options });
+        try @call(.never_inline, initSandboxConfig, .{
+            self,
+            a,
+            io,
+            environ,
+            host_cwd,
+            cwd,
+            options,
+            strict_sandbox,
+            effective_sandbox_mode,
+            effective_sandbox_network,
+            effective_env_isolation,
+            resolved_backend,
+            sandbox_degraded,
+        });
 
         self.mcp_clients = try a.alloc(zpi.mcp.Client, options.mcp_servers.len);
         errdefer for (self.mcp_clients[0..self.mcp_started]) |*client| client.deinit();
@@ -832,6 +678,316 @@ pub const Harness = struct {
             break :blk try system_prompt.compose(a, base, additions);
         } else null;
 
+        registered_tools = try @call(.never_inline, initMcpServers, .{ self, a, gpa, io, environ, cwd, options, registered_tools });
+
+        if (self.discovered_skills.len > 0) {
+            const skill_refs = try a.alloc(zpi.skill_tools.SkillRef, self.discovered_skills.len);
+            for (self.discovered_skills, skill_refs) |sk, *dst| {
+                dst.* = .{ .name = sk.name, .base_dir = sk.base_dir };
+            }
+            registered_tools = try zpi.skill_tools.combine(a, io, skill_refs, self.sandbox, registered_tools);
+        }
+
+        errdefer if (self.extension_host) |*host| {
+            host.shutdown() catch {};
+            host.deinit();
+        };
+        if (options.extensions.len > 0) {
+            registered_tools = try @call(.never_inline, initExtensions, .{ self, a, gpa, io, host_cwd, cwd, options, registered_tools });
+        }
+
+        errdefer self.closePlugins();
+        if (manifests.len > 0) {
+            registered_tools = try @call(.never_inline, initWorkerPlugins, .{ self, a, gpa, io, environ, host_cwd, options, manifests, registered_tools });
+        }
+        const candidates = try a.alloc(tool_selection.Candidate, registered_tools.len);
+        for (registered_tools, candidates) |tool, *candidate| {
+            candidate.* = .{ .name = tool.definition.name, .builtin = tool.builtin };
+        }
+        const saved_selection: tool_selection.Selection = .{
+            .tools = if (options.tools) |t| try a.dupe(u8, t) else null,
+            .exclude = if (options.exclude_tools) |e| try a.dupe(u8, e) else null,
+            .default_tools = self.settings.default_tools,
+            .no_tools = options.no_tools,
+            .no_builtin_tools = options.no_builtin_tools,
+        };
+        self.tool_selection = saved_selection;
+        const selected = try tool_selection.select(a, candidates, saved_selection);
+        self.enabled_tools = try a.alloc(agent.Tool, selected.len);
+        for (selected, self.enabled_tools) |index, *tool| tool.* = registered_tools[index];
+        self.base_enabled_tools = self.enabled_tools;
+        self.all_enabled_tools = self.enabled_tools;
+        var plan_list: std.ArrayList(agent.Tool) = .empty;
+        for (self.enabled_tools) |t| {
+            if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
+        }
+        self.plan_tools_slice = try plan_list.toOwnedSlice(a);
+        self.base_plan_tools_slice = self.plan_tools_slice;
+
+        self.runtime = agent.Agent.init(gpa, io, self.provider, self.enabled_tools, cwd);
+        self.configureSecurity(&self.runtime);
+        self.runtime.cancel = options.cancel_token;
+        if (self.max_turns_override) |limit| self.runtime.max_turns = limit;
+        self.runtime.retry = self.settings.retry;
+        self.runtime.observation_masking = self.settings.observation_masking;
+        self.runtime.compaction_hook = .{
+            .context = self,
+            .before_turn = beforeTurnCompactErased,
+            .recover_overflow = recoverOverflowErased,
+        };
+        self.runtime.steering_hook = .{
+            .context = self,
+            .pop_steering = popSteeringErased,
+        };
+        self.runtime.before_tool_context = self;
+        self.runtime.before_tool_execute = beforeToolExecuteErased;
+        self.runtime.before_tool_gate = beforeToolGateErased;
+        self.runtime.after_tool_execute = afterToolExecuteErased;
+        self.runtime.tool_result_filter = filterToolResultErased;
+        self.runtime.on_turn_stop = onTurnStopErased;
+        self.runtime.on_stop_validate = onStopValidateErased;
+        errdefer self.runtime.deinit();
+
+        if (self.extension_host) |*host| {
+            host.event_context = self;
+            host.on_event = extensionEventErased;
+        }
+
+        try loadStoredMessages(&self.runtime, previous);
+        if (options.branch) |id| try self.store.branch(id);
+        if (self.runtime.messages.items.len == 0) {
+            try self.runtime.append(.{ .role = .system, .content = &.{.{ .text = activeDefaultPrompt() }} });
+            _ = try self.store.appendMessage(self.runtime.messages.items[0]);
+        }
+
+        try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
+        if (instructions_update) |instructions| {
+            try self.runtime.append(.{ .role = .system, .content = &.{.{ .text = instructions }}, .system_prompt_replace = true });
+            try agentEmitErased(self, .{ .message_appended = self.runtime.messages.items[self.runtime.messages.items.len - 1] });
+        }
+        try self.attachSkills(&self.runtime);
+
+        if (options.cancel_token) |token| if (token.isShutdown()) return error.Canceled;
+        self.openPluginScope("startup");
+        arena_active = false;
+        return self;
+    }
+
+    fn initPolicyAndGrants(
+        self: *Harness,
+        a: std.mem.Allocator,
+        io: std.Io,
+        environ: *const std.process.Environ.Map,
+        options: Options,
+    ) !void {
+        const file_grants = if (options.security_policy_file) |path| blk: {
+            if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null or !std.unicode.utf8ValidateSlice(path)) return error.InvalidSecurityPolicy;
+            const absolute = try std.fs.path.resolveAlloc(a, &.{ options.host_cwd, path });
+            const file = try @import("platform").filesystem.openNoFollow(io, .cwd(), absolute, .read);
+            defer file.close(io);
+            const stat = try file.stat(io);
+            if (!zpi.audit.isPrivateFile(file, stat)) return error.InsecureSecurityPolicyPermissions;
+            if (stat.size > zpi.security.max_policy_bytes) return error.SecurityPolicyTooLarge;
+            const bytes = try a.alloc(u8, @intCast(stat.size));
+            defer a.free(bytes);
+            if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.SecurityPolicyChanged;
+            const after = try file.stat(io);
+            if (!zpi.audit.isPrivateFile(file, after) or after.size != stat.size or after.nlink != stat.nlink or after.permissions != stat.permissions or after.mtime.nanoseconds != stat.mtime.nanoseconds or after.ctime.nanoseconds != stat.ctime.nanoseconds) return error.SecurityPolicyChanged;
+            break :blk try zpi.security.parsePolicy(a, bytes);
+        } else try a.alloc(zpi.security.Grant, 0);
+        const user_approval_grants = if (options.security_mode == .secure and !options.unattended)
+            harness_security.loadUserApprovalRules(a, io, options.host_cwd, environ) catch &[_]zpi.security.Grant{}
+        else
+            &[_]zpi.security.Grant{};
+        const grant_count = file_grants.len + user_approval_grants.len + options.allow_capabilities.len + options.session_capabilities.len + options.request_capabilities.len;
+        const grants = try a.alloc(zpi.security.Grant, grant_count);
+        @memcpy(grants[0..file_grants.len], file_grants);
+        var grant_index = file_grants.len;
+        @memcpy(grants[grant_index..][0..user_approval_grants.len], user_approval_grants);
+        grant_index += user_approval_grants.len;
+        for (options.allow_capabilities) |capability| {
+            grants[grant_index] = .{ .capability = capability, .scope = .invocation };
+            grant_index += 1;
+        }
+        for (options.session_capabilities) |capability| {
+            grants[grant_index] = .{ .capability = capability, .scope = .session };
+            grant_index += 1;
+        }
+        for (options.request_capabilities) |capability| {
+            grants[grant_index] = .{ .capability = capability, .scope = .request };
+            grant_index += 1;
+        }
+        self.grants = grants;
+        self.request_grants = try a.alloc(bool, grants.len);
+        @memset(self.request_grants, false);
+        self.security_policy = .{
+            .mode = options.security_mode,
+            .grants = grants,
+            .active_scopes = .{ .request = true, .invocation = true, .session = true, .persistent = options.security_policy_file != null or user_approval_grants.len > 0 },
+        };
+    }
+
+    fn initProviderClients(
+        self: *Harness,
+        io: std.Io,
+        environ: *const std.process.Environ.Map,
+        options: Options,
+    ) void {
+        const proxy_policy: zpi.openai.ProxyPolicy = if (options.no_proxy) .none else .system;
+        const resp_proxy: zpi.openai_responses.ProxyPolicy = if (options.no_proxy) .none else .system;
+        const anth_proxy: zpi.anthropic.ProxyPolicy = if (options.no_proxy) .none else .system;
+        const gem_proxy: zpi.gemini.ProxyPolicy = if (options.no_proxy) .none else .system;
+
+        self.openai_client = .{
+            .io = io,
+            .config = .{
+                .endpoint = self.selection.endpoint,
+                .model_id = self.selection.model,
+                .api_key = self.selection.api_key,
+                .headers = self.selection.headers,
+                .max_tokens = self.selection.max_tokens,
+                .context_window = self.selection.context_window,
+                .thinking_level = self.thinking_level,
+                .compat = self.selection.openai_compat,
+            },
+            .environ = environ,
+            .proxy_policy = proxy_policy,
+            .http_pool = &self.http_pool,
+            .cancel = options.cancel_token,
+        };
+        self.refreshPromptCacheKey();
+        self.responses_client = .{
+            .io = io,
+            .config = .{
+                .endpoint = self.selection.endpoint,
+                .model_id = self.selection.model,
+                .api_key = self.selection.api_key,
+                .headers = self.selection.headers,
+                .max_tokens = self.selection.max_tokens,
+                .context_window = self.selection.context_window,
+                .thinking_level = self.thinking_level,
+                .codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex"),
+                .prompt_cache_key = self.promptCacheKey(),
+            },
+            .environ = environ,
+            .proxy_policy = resp_proxy,
+            .http_pool = &self.http_pool,
+            .cancel = options.cancel_token,
+        };
+        self.anthropic_client = .{
+            .io = io,
+            .config = .{
+                .endpoint = self.selection.endpoint,
+                .model_id = self.selection.model,
+                .api_key = self.selection.api_key,
+                .use_oauth_bearer = self.selection.use_oauth_bearer,
+                .headers = self.selection.headers,
+                .max_tokens = self.selection.max_tokens,
+                .context_window = self.selection.context_window,
+                .thinking_level = self.thinking_level,
+            },
+            .environ = environ,
+            .proxy_policy = anth_proxy,
+            .http_pool = &self.http_pool,
+            .cancel = options.cancel_token,
+        };
+        self.gemini_client = .{
+            .io = io,
+            .config = .{
+                .endpoint = self.selection.endpoint,
+                .model_id = self.selection.model,
+                .api_key = self.selection.api_key,
+                .use_oauth_bearer = self.selection.use_oauth_bearer,
+                .headers = self.selection.headers,
+                .max_tokens = self.selection.max_tokens,
+                .context_window = self.selection.context_window,
+                .thinking_level = self.thinking_level,
+            },
+            .environ = environ,
+            .proxy_policy = gem_proxy,
+            .http_pool = &self.http_pool,
+            .cancel = options.cancel_token,
+        };
+        self.provider = switch (self.selection.api) {
+            .openai_completions => self.openai_client.provider(),
+            .openai_responses => self.responses_client.provider(),
+            .anthropic_messages => self.anthropic_client.provider(),
+            .gemini_generate_content => self.gemini_client.provider(),
+        };
+    }
+
+    fn initSandboxConfig(
+        self: *Harness,
+        a: std.mem.Allocator,
+        io: std.Io,
+        environ: *const std.process.Environ.Map,
+        host_cwd: []const u8,
+        cwd: []const u8,
+        options: Options,
+        strict_sandbox: bool,
+        effective_sandbox_mode: zpi.sandbox.Mode,
+        effective_sandbox_network: zpi.sandbox.Network,
+        effective_env_isolation: zpi.sandbox.EnvIsolation,
+        resolved_backend: ?zpi.sandbox.ResolvedBackend,
+        sandbox_degraded: bool,
+    ) !void {
+        const env_allow = try a.alloc([]const u8, options.env_allow.len);
+        for (options.env_allow, env_allow) |entry, *dst| {
+            if (!zpi.sandbox.validateEnvVarName(entry)) return error.InvalidEnvAllowlist;
+            dst.* = try a.dupe(u8, entry);
+        }
+        const extra_reads = try a.alloc([]const u8, options.sandbox_extra_read_paths.len);
+        for (options.sandbox_extra_read_paths, extra_reads) |entry, *dst| {
+            dst.* = try a.dupe(u8, entry);
+        }
+        const extra_writes = try a.alloc([]const u8, options.sandbox_extra_write_paths.len);
+        for (options.sandbox_extra_write_paths, extra_writes) |entry, *dst| {
+            dst.* = try a.dupe(u8, entry);
+        }
+        const canonical_workspace = zpi.sandbox.canonicalizePath(a, io, host_cwd, cwd, false) catch try a.dupe(u8, cwd);
+        self.sandbox = .{
+            .mode = effective_sandbox_mode,
+            .network = effective_sandbox_network,
+            .backend = options.sandbox_backend,
+            .env_isolation = effective_env_isolation,
+            .restrict_reads = strict_sandbox,
+            .workspace = canonical_workspace,
+            .extra_read_paths = extra_reads,
+            .extra_write_paths = extra_writes,
+            .env_allow = env_allow,
+            .parent_environ = environ,
+        };
+        self.sandbox_degraded = sandbox_degraded;
+        self.require_sandbox = options.require_sandbox;
+        self.sandbox_summary = if (sandbox_degraded)
+            "unavailable (unconfined fallback)"
+        else if (effective_sandbox_mode == .off)
+            "off"
+        else if (resolved_backend) |backend| blk: {
+            if (!strict_sandbox and effective_sandbox_mode == .workspace_write) {
+                break :blk try std.fmt.allocPrint(a, "workspace-write + /tmp ({s}{s})", .{
+                    @tagName(backend),
+                    if (options.require_sandbox) ", required" else "",
+                });
+            }
+            break :blk try std.fmt.allocPrint(a, "{s} ({s}, strict)", .{
+                effective_sandbox_mode.name(),
+                @tagName(backend),
+            });
+        } else effective_sandbox_mode.name();
+    }
+
+    fn initMcpServers(
+        self: *Harness,
+        a: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        environ: *const std.process.Environ.Map,
+        cwd: []const u8,
+        options: Options,
+        initial_tools: []const agent.Tool,
+    ) ![]const agent.Tool {
+        var registered_tools = initial_tools;
         const mcp_names = try a.alloc([]const u8, options.mcp_servers.len);
         var mcp_prompts_list: std.ArrayList(zpi.mcp_tools.DiscoveredPrompt) = .empty;
         for (options.mcp_servers, mcp_names, self.mcp_clients) |server, *mname, *client| {
@@ -928,246 +1084,184 @@ pub const Harness = struct {
         self.base_discovered_mcp_prompts = self.discovered_mcp_prompts;
         self.session_mcp_cancel = options.cancel_token;
         self.allow_loopback_web_fetch = options.allow_loopback_web_fetch;
+        return registered_tools;
+    }
 
-        if (self.discovered_skills.len > 0) {
-            const skill_refs = try a.alloc(zpi.skill_tools.SkillRef, self.discovered_skills.len);
-            for (self.discovered_skills, skill_refs) |sk, *dst| {
-                dst.* = .{ .name = sk.name, .base_dir = sk.base_dir };
-            }
-            registered_tools = try zpi.skill_tools.combine(a, io, skill_refs, self.sandbox, registered_tools);
-        }
-
-        errdefer if (self.extension_host) |*host| {
-            host.shutdown() catch {};
-            host.deinit();
+    fn initExtensions(
+        self: *Harness,
+        a: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        host_cwd: []const u8,
+        cwd: []const u8,
+        options: Options,
+        registered_tools: []const agent.Tool,
+    ) ![]const agent.Tool {
+        const ext_names = try a.alloc([]const u8, options.extensions.len);
+        for (options.extensions, ext_names) |epath, *ename| ename.* = std.fs.path.basename(epath);
+        self.extension_names = ext_names;
+        const sdk_directory = try std.fs.path.resolveAlloc(a, &.{ host_cwd, options.pi_sdk.? });
+        const script = if (options.extension_host) |path|
+            try std.fs.path.resolveAlloc(a, &.{ host_cwd, path })
+        else blk: {
+            const exe_dir = try std.process.executableDirPathAlloc(io, a);
+            break :blk try std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", "ts-host.mjs" });
         };
-        if (options.extensions.len > 0) {
-            const ext_names = try a.alloc([]const u8, options.extensions.len);
-            for (options.extensions, ext_names) |epath, *ename| ename.* = std.fs.path.basename(epath);
-            self.extension_names = ext_names;
-            const sdk_directory = try std.fs.path.resolveAlloc(a, &.{ host_cwd, options.pi_sdk.? });
-            const script = if (options.extension_host) |path|
-                try std.fs.path.resolveAlloc(a, &.{ host_cwd, path })
-            else blk: {
-                const exe_dir = try std.process.executableDirPathAlloc(io, a);
-                break :blk try std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", "ts-host.mjs" });
-            };
-            const paths = try a.alloc([]const u8, options.extensions.len);
-            for (options.extensions, paths) |path, *resolved| {
-                resolved.* = try std.fs.path.resolveAlloc(a, &.{ host_cwd, path });
-            }
-            const ext_read_dirs = try a.alloc([]const u8, paths.len);
-            for (paths, ext_read_dirs) |p, *dst| {
-                dst.* = std.fs.path.dirname(p) orelse p;
-            }
-            const extension_auth = try self.authorize(.extension_load, .typescript, .plugin, null);
-            if (!extension_auth.result.allowed()) return error.CapabilityDenied;
-            const process_auth = try self.authorizeTarget(.process_exec, .typescript, .command, "node", extension_auth.event_id);
-            if (!process_auth.result.allowed()) return error.CapabilityDenied;
-            if (options.extension_host == null) {
-                const sdk_stat = std.Io.Dir.cwd().statFile(io, sdk_directory, .{}) catch {
-                    try self.auditOutcome(.failed, extension_auth);
-                    return error.InvalidExtensionConfig;
-                };
-                if (sdk_stat.kind != .directory) {
-                    try self.auditOutcome(.failed, extension_auth);
-                    return error.InvalidExtensionConfig;
-                }
-                const sdk_pkg = try std.fs.path.join(a, &.{ sdk_directory, "package.json" });
-                const sdk_pkg_stat = std.Io.Dir.cwd().statFile(io, sdk_pkg, .{}) catch {
-                    try self.auditOutcome(.failed, extension_auth);
-                    return error.InvalidExtensionConfig;
-                };
-                if (sdk_pkg_stat.kind != .file) {
-                    try self.auditOutcome(.failed, extension_auth);
-                    return error.InvalidExtensionConfig;
-                }
-                const script_stat = std.Io.Dir.cwd().statFile(io, script, .{}) catch {
-                    try self.auditOutcome(.failed, extension_auth);
-                    return error.InvalidExtensionConfig;
-                };
-                if (script_stat.kind != .file) {
-                    try self.auditOutcome(.failed, extension_auth);
-                    return error.InvalidExtensionConfig;
-                }
-                for (paths) |resolved| {
-                    const estat = std.Io.Dir.cwd().statFile(io, resolved, .{}) catch {
-                        try self.auditOutcome(.failed, extension_auth);
-                        return error.InvalidExtensionPaths;
-                    };
-                    if (estat.kind != .file) {
-                        try self.auditOutcome(.failed, extension_auth);
-                        return error.InvalidExtensionPaths;
-                    }
-                }
-            }
-            self.extension_host = zpi.extensions.Host.start(gpa, io, .{
-                .host_script = script,
-                .sdk_directory = sdk_directory,
-                .cwd = cwd,
-                .sandbox = self.sandbox,
-                .extra_read_paths = ext_read_dirs,
-            }) catch |err| {
-                try self.auditOutcome(.failed, process_auth);
-                try self.auditOutcome(.failed, extension_auth);
-                return err;
-            };
-            self.extension_host.?.cancel = options.cancel_token;
-            try self.auditOutcome(.allowed, process_auth);
-            var ready = self.extension_host.?.load(paths) catch |err| {
-                try self.auditOutcome(.unknown, extension_auth);
-                return err;
-            };
-            defer ready.deinit();
-            try self.auditOutcome(.allowed, extension_auth);
-            registered_tools = try zpi.extension_tools.combine(a, &self.extension_host.?, ready.value(), registered_tools);
+        const paths = try a.alloc([]const u8, options.extensions.len);
+        for (options.extensions, paths) |path, *resolved| {
+            resolved.* = try std.fs.path.resolveAlloc(a, &.{ host_cwd, path });
         }
+        const ext_read_dirs = try a.alloc([]const u8, paths.len);
+        for (paths, ext_read_dirs) |p, *dst| {
+            dst.* = std.fs.path.dirname(p) orelse p;
+        }
+        const extension_auth = try self.authorize(.extension_load, .typescript, .plugin, null);
+        if (!extension_auth.result.allowed()) return error.CapabilityDenied;
+        const process_auth = try self.authorizeTarget(.process_exec, .typescript, .command, "node", extension_auth.event_id);
+        if (!process_auth.result.allowed()) return error.CapabilityDenied;
+        if (options.extension_host == null) {
+            const sdk_stat = std.Io.Dir.cwd().statFile(io, sdk_directory, .{}) catch {
+                try self.auditOutcome(.failed, extension_auth);
+                return error.InvalidExtensionConfig;
+            };
+            if (sdk_stat.kind != .directory) {
+                try self.auditOutcome(.failed, extension_auth);
+                return error.InvalidExtensionConfig;
+            }
+            const sdk_pkg = try std.fs.path.join(a, &.{ sdk_directory, "package.json" });
+            const sdk_pkg_stat = std.Io.Dir.cwd().statFile(io, sdk_pkg, .{}) catch {
+                try self.auditOutcome(.failed, extension_auth);
+                return error.InvalidExtensionConfig;
+            };
+            if (sdk_pkg_stat.kind != .file) {
+                try self.auditOutcome(.failed, extension_auth);
+                return error.InvalidExtensionConfig;
+            }
+            const script_stat = std.Io.Dir.cwd().statFile(io, script, .{}) catch {
+                try self.auditOutcome(.failed, extension_auth);
+                return error.InvalidExtensionConfig;
+            };
+            if (script_stat.kind != .file) {
+                try self.auditOutcome(.failed, extension_auth);
+                return error.InvalidExtensionConfig;
+            }
+            for (paths) |resolved| {
+                const estat = std.Io.Dir.cwd().statFile(io, resolved, .{}) catch {
+                    try self.auditOutcome(.failed, extension_auth);
+                    return error.InvalidExtensionPaths;
+                };
+                if (estat.kind != .file) {
+                    try self.auditOutcome(.failed, extension_auth);
+                    return error.InvalidExtensionPaths;
+                }
+            }
+        }
+        self.extension_host = zpi.extensions.Host.start(gpa, io, .{
+            .host_script = script,
+            .sdk_directory = sdk_directory,
+            .cwd = cwd,
+            .sandbox = self.sandbox,
+            .extra_read_paths = ext_read_dirs,
+        }) catch |err| {
+            try self.auditOutcome(.failed, process_auth);
+            try self.auditOutcome(.failed, extension_auth);
+            return err;
+        };
+        self.extension_host.?.cancel = options.cancel_token;
+        try self.auditOutcome(.allowed, process_auth);
+        var ready = self.extension_host.?.load(paths) catch |err| {
+            try self.auditOutcome(.unknown, extension_auth);
+            return err;
+        };
+        defer ready.deinit();
+        try self.auditOutcome(.allowed, extension_auth);
+        return zpi.extension_tools.combine(a, &self.extension_host.?, ready.value(), registered_tools);
+    }
 
-        errdefer self.closePlugins();
-        if (manifests.len > 0) {
-            const first_plugin_tool = registered_tools.len;
-            var needs_node = false;
-            for (manifests) |manifest| {
-                if (manifest.runtime == .node) {
-                    needs_node = true;
-                    break;
-                }
+    fn initWorkerPlugins(
+        self: *Harness,
+        a: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        environ: *const std.process.Environ.Map,
+        host_cwd: []const u8,
+        options: Options,
+        manifests: []const plugin_manifest.Manifest,
+        initial_tools: []const agent.Tool,
+    ) ![]const agent.Tool {
+        var registered_tools = initial_tools;
+        const first_plugin_tool = registered_tools.len;
+        var needs_node = false;
+        for (manifests) |manifest| {
+            if (manifest.runtime == .node) {
+                needs_node = true;
+                break;
             }
-            const script: ?[]const u8 = if (needs_node) blk: {
-                const exe_dir = try std.process.executableDirPathAlloc(io, a);
-                const resolved = try std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", "zpi-plugin-host.mjs" });
-                if ((std.Io.Dir.cwd().statFile(io, resolved, .{}) catch return error.PluginHostMissing).kind != .file) return error.PluginHostMissing;
-                break :blk resolved;
+        }
+        const script: ?[]const u8 = if (needs_node) blk: {
+            const exe_dir = try std.process.executableDirPathAlloc(io, a);
+            const resolved = try std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", "zpi-plugin-host.mjs" });
+            if ((std.Io.Dir.cwd().statFile(io, resolved, .{}) catch return error.PluginHostMissing).kind != .file) return error.PluginHostMissing;
+            break :blk resolved;
+        } else null;
+        self.plugin_workers = try a.alloc(plugins.Worker, manifests.len);
+        const authorizations = try a.alloc(struct { load: Authorization, process: Authorization }, manifests.len);
+        for (manifests, authorizations) |manifest, *auth| {
+            auth.load = try self.authorizeTarget(.extension_load, .typescript, .plugin, manifest.id, null);
+            if (!auth.load.result.allowed()) return error.CapabilityDenied;
+            const exec_target = if (manifest.runtime == .node) "node" else manifest.entry;
+            auth.process = try self.authorizeTarget(.process_exec, .typescript, .command, exec_target, auth.load.event_id);
+            if (!auth.process.result.allowed()) return error.CapabilityDenied;
+        }
+        if (needs_node and !plugins.nodeAvailable(io, environ)) return error.PluginNodeMissing;
+        var plugin_cache = plugins.cache.Store.load(a, io, host_cwd, environ);
+        for (manifests, authorizations, self.plugin_workers) |manifest, auth, *worker| {
+            const cached_catalog = plugin_cache.lookup(io, manifest);
+            const lazy_hooks: ?plugins.Hooks = if (cached_catalog) |cat| blk: {
+                const parsed_hooks = plugins.Hooks.parse(cat.object.get("hooks")) catch break :blk null;
+                break :blk if (parsed_hooks.known and !parsed_hooks.session_open) parsed_hooks else null;
             } else null;
-            self.plugin_workers = try a.alloc(plugins.Worker, manifests.len);
-            const authorizations = try a.alloc(struct { load: Authorization, process: Authorization }, manifests.len);
-            for (manifests, authorizations) |manifest, *auth| {
-                auth.load = try self.authorizeTarget(.extension_load, .typescript, .plugin, manifest.id, null);
-                if (!auth.load.result.allowed()) return error.CapabilityDenied;
-                const exec_target = if (manifest.runtime == .node) "node" else manifest.entry;
-                auth.process = try self.authorizeTarget(.process_exec, .typescript, .command, exec_target, auth.load.event_id);
-                if (!auth.process.result.allowed()) return error.CapabilityDenied;
-            }
-            if (needs_node and !plugins.nodeAvailable(io, environ)) return error.PluginNodeMissing;
-            var plugin_cache = plugins.cache.Store.load(a, io, host_cwd, environ);
-            for (manifests, authorizations, self.plugin_workers) |manifest, auth, *worker| {
-                const cached_catalog = plugin_cache.lookup(io, manifest);
-                const lazy_hooks: ?plugins.Hooks = if (cached_catalog) |cat| blk: {
-                    const parsed_hooks = plugins.Hooks.parse(cat.object.get("hooks")) catch break :blk null;
-                    break :blk if (parsed_hooks.known and !parsed_hooks.session_open) parsed_hooks else null;
-                } else null;
-                if (lazy_hooks) |hooks| {
-                    worker.* = plugins.Worker.initLazy(gpa, io, .{
-                        .node = "node",
-                        .script = script,
-                        .cwd = self.cwd,
-                        .sandbox = self.sandbox,
-                        .manifest = manifest,
-                        .process_auth = auth.process,
-                        .load_auth = auth.load,
-                    }, hooks);
-                    self.plugin_count += 1;
-                    registered_tools = plugins.combine(a, worker, &self.plugin_scope, manifest, cached_catalog.?, registered_tools, &self.plugin_commands) catch |err| {
-                        try self.auditOutcome(.failed, auth.load);
-                        return err;
-                    };
-                    try self.auditOutcome(.allowed, auth.load);
-                    continue;
-                }
-                worker.* = plugins.Worker.start(gpa, io, "node", script, self.cwd, self.sandbox, manifest, auth.process, auth.load, options.cancel_token) catch |err| {
-                    try self.auditOutcome(.failed, auth.process);
-                    return if (err == error.FileNotFound and manifest.runtime == .node) error.PluginNodeMissing else err;
-                };
+            if (lazy_hooks) |hooks| {
+                worker.* = plugins.Worker.initLazy(gpa, io, .{
+                    .node = "node",
+                    .script = script,
+                    .cwd = self.cwd,
+                    .sandbox = self.sandbox,
+                    .manifest = manifest,
+                    .process_auth = auth.process,
+                    .load_auth = auth.load,
+                }, hooks);
                 self.plugin_count += 1;
-                try self.auditOutcome(.allowed, auth.process);
-                const reply = worker.setup(manifest, options.cancel_token) catch |err| {
-                    try self.auditOutcome(.unknown, auth.load);
-                    return err;
-                };
-                defer reply.deinit();
-                registered_tools = plugins.combine(a, worker, &self.plugin_scope, manifest, reply.result(), registered_tools, &self.plugin_commands) catch |err| {
+                registered_tools = plugins.combine(a, worker, &self.plugin_scope, manifest, cached_catalog.?, registered_tools, &self.plugin_commands) catch |err| {
                     try self.auditOutcome(.failed, auth.load);
                     return err;
                 };
                 try self.auditOutcome(.allowed, auth.load);
-                if (agent.cloneValue(a, reply.result(), 0)) |cloned| {
-                    plugin_cache.put(a, io, manifest, cloned);
-                } else |_| {}
+                continue;
             }
-            plugin_cache.save(a, io);
-            self.plugin_tools = registered_tools[first_plugin_tool..];
+            worker.* = plugins.Worker.start(gpa, io, "node", script, self.cwd, self.sandbox, manifest, auth.process, auth.load, options.cancel_token) catch |err| {
+                try self.auditOutcome(.failed, auth.process);
+                return if (err == error.FileNotFound and manifest.runtime == .node) error.PluginNodeMissing else err;
+            };
+            self.plugin_count += 1;
+            try self.auditOutcome(.allowed, auth.process);
+            const reply = worker.setup(manifest, options.cancel_token) catch |err| {
+                try self.auditOutcome(.unknown, auth.load);
+                return err;
+            };
+            defer reply.deinit();
+            registered_tools = plugins.combine(a, worker, &self.plugin_scope, manifest, reply.result(), registered_tools, &self.plugin_commands) catch |err| {
+                try self.auditOutcome(.failed, auth.load);
+                return err;
+            };
+            try self.auditOutcome(.allowed, auth.load);
+            if (agent.cloneValue(a, reply.result(), 0)) |cloned| {
+                plugin_cache.put(a, io, manifest, cloned);
+            } else |_| {}
         }
-        const candidates = try a.alloc(tool_selection.Candidate, registered_tools.len);
-        for (registered_tools, candidates) |tool, *candidate| {
-            candidate.* = .{ .name = tool.definition.name, .builtin = tool.builtin };
-        }
-        const saved_selection: tool_selection.Selection = .{
-            .tools = if (options.tools) |t| try a.dupe(u8, t) else null,
-            .exclude = if (options.exclude_tools) |e| try a.dupe(u8, e) else null,
-            .default_tools = self.settings.default_tools,
-            .no_tools = options.no_tools,
-            .no_builtin_tools = options.no_builtin_tools,
-        };
-        self.tool_selection = saved_selection;
-        const selected = try tool_selection.select(a, candidates, saved_selection);
-        self.enabled_tools = try a.alloc(agent.Tool, selected.len);
-        for (selected, self.enabled_tools) |index, *tool| tool.* = registered_tools[index];
-        self.base_enabled_tools = self.enabled_tools;
-        self.all_enabled_tools = self.enabled_tools;
-        var plan_list: std.ArrayList(agent.Tool) = .empty;
-        for (self.enabled_tools) |t| {
-            if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
-        }
-        self.plan_tools_slice = try plan_list.toOwnedSlice(a);
-        self.base_plan_tools_slice = self.plan_tools_slice;
-
-        self.runtime = agent.Agent.init(gpa, io, self.provider, self.enabled_tools, cwd);
-        self.configureSecurity(&self.runtime);
-        self.runtime.cancel = options.cancel_token;
-        if (self.max_turns_override) |limit| self.runtime.max_turns = limit;
-        self.runtime.retry = self.settings.retry;
-        self.runtime.observation_masking = self.settings.observation_masking;
-        self.runtime.compaction_hook = .{
-            .context = self,
-            .before_turn = beforeTurnCompactErased,
-            .recover_overflow = recoverOverflowErased,
-        };
-        self.runtime.steering_hook = .{
-            .context = self,
-            .pop_steering = popSteeringErased,
-        };
-        self.runtime.before_tool_context = self;
-        self.runtime.before_tool_execute = beforeToolExecuteErased;
-        self.runtime.before_tool_gate = beforeToolGateErased;
-        self.runtime.after_tool_execute = afterToolExecuteErased;
-        self.runtime.tool_result_filter = filterToolResultErased;
-        self.runtime.on_turn_stop = onTurnStopErased;
-        self.runtime.on_stop_validate = onStopValidateErased;
-        errdefer self.runtime.deinit();
-
-        if (self.extension_host) |*host| {
-            host.event_context = self;
-            host.on_event = extensionEventErased;
-        }
-
-        try loadStoredMessages(&self.runtime, previous);
-        if (options.branch) |id| try self.store.branch(id);
-        if (self.runtime.messages.items.len == 0) {
-            try self.runtime.append(.{ .role = .system, .content = &.{.{ .text = activeDefaultPrompt() }} });
-            _ = try self.store.appendMessage(self.runtime.messages.items[0]);
-        }
-
-        try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
-        if (instructions_update) |instructions| {
-            try self.runtime.append(.{ .role = .system, .content = &.{.{ .text = instructions }}, .system_prompt_replace = true });
-            try agentEmitErased(self, .{ .message_appended = self.runtime.messages.items[self.runtime.messages.items.len - 1] });
-        }
-        try self.attachSkills(&self.runtime);
-
-        if (options.cancel_token) |token| if (token.isShutdown()) return error.Canceled;
-        self.openPluginScope("startup");
-        arena_active = false;
-        return self;
+        plugin_cache.save(a, io);
+        self.plugin_tools = registered_tools[first_plugin_tool..];
+        return registered_tools;
     }
 
     pub fn deinit(self: *Harness) void {
@@ -2886,10 +2980,11 @@ pub const Harness = struct {
                 try buckets.append(allocator, .{ .name = name, .tokens = tok, .calls = 1 });
             }
         }
-        std.mem.sort(ToolTokenBucket, buckets.items, {}, struct {
-            fn greater(_: void, lhs: ToolTokenBucket, rhs: ToolTokenBucket) bool {
+        @import("sort").slice(ToolTokenBucket, buckets.items, struct {
+            fn greater(lhs: ToolTokenBucket, rhs: ToolTokenBucket) bool {
                 if (lhs.tokens != rhs.tokens) return lhs.tokens > rhs.tokens;
-                return lhs.calls > rhs.calls;
+                if (lhs.calls != rhs.calls) return lhs.calls > rhs.calls;
+                return std.mem.lessThan(u8, lhs.name, rhs.name);
             }
         }.greater);
         return buckets.toOwnedSlice(allocator);

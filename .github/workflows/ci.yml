@@ -225,30 +225,37 @@ jobs:
             zig_target: x86_64-linux-gnu.2.17
             ext: tar.gz
             build_wasm: true
+            build_headless: true
           - platform: linux-arm64-gnu
             zig_target: aarch64-linux-gnu.2.17
             ext: tar.gz
             build_wasm: false
+            build_headless: true
           - platform: linux-x64-musl
             zig_target: x86_64-linux-musl
             ext: tar.gz
             build_wasm: false
+            build_headless: true
           - platform: linux-arm64-musl
             zig_target: aarch64-linux-musl
             ext: tar.gz
             build_wasm: false
+            build_headless: true
           - platform: macos-x64
             zig_target: x86_64-macos.10.15
             ext: tar.gz
             build_wasm: false
+            build_headless: false
           - platform: macos-arm64
             zig_target: aarch64-macos.11.0
             ext: tar.gz
             build_wasm: false
+            build_headless: false
           - platform: windows-x64
             zig_target: x86_64-windows-gnu
             ext: zip
             build_wasm: false
+            build_headless: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -286,6 +293,7 @@ jobs:
           ZIG_TARGET: ${{ matrix.zig_target }}
           EXT: ${{ matrix.ext }}
           BUILD_WASM: ${{ matrix.build_wasm }}
+          BUILD_HEADLESS: ${{ matrix.build_headless }}
         run: |
           set -euo pipefail
           if [[ "$BUILD_WASM" == "true" ]]; then
@@ -305,11 +313,21 @@ jobs:
           sh scripts/build-release.sh "$archive" "$out"
 
           inspect_targets="$PLATFORM"
+          if [[ "$BUILD_HEADLESS" == "true" ]]; then
+            headless_archive="zpi-${RELEASE_VERSION}-${PLATFORM}-headless.${EXT}"
+            ZPI_RELEASE_VERSION="$RELEASE_VERSION" \
+            ZPI_RELEASE_TARGET="$ZIG_TARGET" \
+            ZPI_RELEASE_TUI=none \
+            ZPI_RELEASE_BUILD_ONLY=1 \
+            ZPI_RELEASE_SKIP_PRECHECKS=1 \
+            sh scripts/build-release.sh "$headless_archive" "$out"
+            inspect_targets="${inspect_targets},${PLATFORM}-headless"
+          fi
           if [[ "$BUILD_WASM" == "true" ]]; then
             zig build wasm --summary all
             cp zig-out/bin/zpi-core.wasm "$out/zpi-core.wasm"
             (cd "$out" && sha256sum zpi-core.wasm > zpi-core.wasm.sha256)
-            inspect_targets="${PLATFORM},wasm"
+            inspect_targets="${inspect_targets},wasm"
           fi
 
           python3 scripts/check-release-artifacts.py inspect-single \
@@ -352,7 +370,7 @@ jobs:
             gnu_container_image: quay.io/pypa/manylinux2014_x86_64@sha256:8a79ff36ce155d8f242dc8013d73c5e8bbe937defb15de7d7afb342c1ab537f4
             musl_container_image: alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
             container_platform: linux/amd64
-            verify_targets: linux-x64-gnu,linux-x64-musl
+            verify_targets: linux-x64-gnu,linux-x64-gnu-headless,linux-x64-musl,linux-x64-musl-headless
           - os: '["ubuntu-24.04-arm"]'
             platform: linux-arm64
             machine: aarch64
@@ -361,7 +379,7 @@ jobs:
             gnu_container_image: quay.io/pypa/manylinux2014_aarch64@sha256:382236bfd11d86894d9792a6fa5286190b8dd3d075a7032284e123c288711e4f
             musl_container_image: alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
             container_platform: linux/arm64
-            verify_targets: linux-arm64-gnu,linux-arm64-musl
+            verify_targets: linux-arm64-gnu,linux-arm64-gnu-headless,linux-arm64-musl,linux-arm64-musl-headless
           - os: '["macos-15-intel"]'
             platform: macos-x64
             machine: x86_64
@@ -573,16 +591,28 @@ jobs:
 
           if [[ "$PLATFORM" == linux-* ]]; then
             gnu_archive="$dist/zpi-${RELEASE_VERSION}-${PLATFORM}-gnu.tar.gz"
+            gnu_headless_archive="$dist/zpi-${RELEASE_VERSION}-${PLATFORM}-gnu-headless.tar.gz"
             musl_archive="$dist/zpi-${RELEASE_VERSION}-${PLATFORM}-musl.tar.gz"
+            musl_headless_archive="$dist/zpi-${RELEASE_VERSION}-${PLATFORM}-musl-headless.tar.gz"
             ZPI_RELEASE_CONTAINER_IMAGE="$GNU_CONTAINER_IMAGE" \
             ZPI_RELEASE_CONTAINER_PLATFORM="$CONTAINER_PLATFORM" \
             ZPI_RELEASE_TEST_PLUGIN_EXAMPLES="$test_plugins" \
             sh scripts/verify-release-archive.sh "$gnu_archive" "$RELEASE_VERSION" "$smoke_mode"
 
+            ZPI_RELEASE_CONTAINER_IMAGE="$GNU_CONTAINER_IMAGE" \
+            ZPI_RELEASE_CONTAINER_PLATFORM="$CONTAINER_PLATFORM" \
+            ZPI_RELEASE_TEST_PLUGIN_EXAMPLES=0 \
+            sh scripts/verify-release-archive.sh "$gnu_headless_archive" "$RELEASE_VERSION" runtime
+
             ZPI_RELEASE_CONTAINER_IMAGE="$MUSL_CONTAINER_IMAGE" \
             ZPI_RELEASE_CONTAINER_PLATFORM="$CONTAINER_PLATFORM" \
             ZPI_RELEASE_TEST_PLUGIN_EXAMPLES="$test_plugins" \
             sh scripts/verify-release-archive.sh "$musl_archive" "$RELEASE_VERSION" "$smoke_mode"
+
+            ZPI_RELEASE_CONTAINER_IMAGE="$MUSL_CONTAINER_IMAGE" \
+            ZPI_RELEASE_CONTAINER_PLATFORM="$CONTAINER_PLATFORM" \
+            ZPI_RELEASE_TEST_PLUGIN_EXAMPLES=0 \
+            sh scripts/verify-release-archive.sh "$musl_headless_archive" "$RELEASE_VERSION" runtime
 
             tar -xzf "$gnu_archive" -C "$unpack"
             printf 'ZPI_E2E_BINARY=%s\n' "$unpack/zpi-${RELEASE_VERSION}-${PLATFORM}-gnu/bin/zpi" >> "$GITHUB_ENV"
@@ -818,7 +848,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/release-assets
 
-      - name: Assemble 16-file manifest and publish release atomically
+      - name: Assemble 24-file manifest and publish release atomically
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -853,7 +883,7 @@ jobs:
               print(a["filename"])
               print(a["checksum_filename"])
           ' "$dist/manifest.json")
-          test "${#assets[@]}" -eq 16
+          test "${#assets[@]}" -eq 24
 
           if [[ "$IS_REFRESH" == "true" ]]; then
             gh release view "$RELEASE_TAG" --json tagName --jq .tagName >/dev/null

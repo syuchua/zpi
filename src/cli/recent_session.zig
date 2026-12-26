@@ -265,8 +265,8 @@ pub fn list(a: std.mem.Allocator, io: std.Io, directory: []const u8, cwd: []cons
         });
     }
 
-    std.mem.sort(SessionCandidate, candidates.items, {}, struct {
-        fn less(_: void, l: SessionCandidate, r: SessionCandidate) bool {
+    @import("sort").slice(SessionCandidate, candidates.items, struct {
+        fn less(l: SessionCandidate, r: SessionCandidate) bool {
             if (l.mtime_ns != r.mtime_ns) return l.mtime_ns > r.mtime_ns;
             return std.mem.lessThan(u8, l.path, r.path);
         }

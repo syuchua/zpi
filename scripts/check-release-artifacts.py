@@ -13,9 +13,13 @@ from pathlib import Path
 
 EXPECTED_SPECS = [
     ("linux-x64-gnu", "tar.gz", "elf", 62, None),
+    ("linux-x64-gnu-headless", "tar.gz", "elf", 62, None),
     ("linux-arm64-gnu", "tar.gz", "elf", 183, None),
+    ("linux-arm64-gnu-headless", "tar.gz", "elf", 183, None),
     ("linux-x64-musl", "tar.gz", "elf", 62, None),
+    ("linux-x64-musl-headless", "tar.gz", "elf", 62, None),
     ("linux-arm64-musl", "tar.gz", "elf", 183, None),
+    ("linux-arm64-musl-headless", "tar.gz", "elf", 183, None),
     ("macos-x64", "tar.gz", "macho", 0x01000007, "10.15"),
     ("macos-arm64", "tar.gz", "macho", 0x0100000C, "11.0"),
     ("windows-x64", "zip", "pe", 0x8664, None),
@@ -155,7 +159,7 @@ def inspect_one_artifact(dist: Path, target: str, version: str, max_binary_bytes
 
     bin_mib = len(bin_bytes) / (1024 * 1024)
     print(
-        f"  {target:16s}  archive={asset.stat().st_size:9d} B  "
+        f"  {target:24s}  archive={asset.stat().st_size:9d} B  "
         f"binary={len(bin_bytes):9d} B ({bin_mib:.3f} MiB)  sha256={digest[:12]}  {header}"
     )
     if bin_kind != "wasm" and len(bin_bytes) > max_binary_bytes:

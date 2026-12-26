@@ -585,8 +585,8 @@ pub const ContextStore = struct {
             );
         }
 
-        std.mem.sort(Scored, scored.items, {}, struct {
-            fn greater(_: void, lhs: Scored, rhs: Scored) bool {
+        @import("sort").slice(Scored, scored.items, struct {
+            fn greater(lhs: Scored, rhs: Scored) bool {
                 if (lhs.score != rhs.score) return lhs.score > rhs.score;
                 return lhs.chunk_idx < rhs.chunk_idx;
             }
