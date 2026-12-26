@@ -1,7 +1,7 @@
 # Zpi native Windows installer (PowerShell 7+ or Windows PowerShell)
 # Usage:
 #   irm https://zpiagent.com/install.ps1 | iex
-#   $env:ZPI_VERSION="0.6.3"; irm https://zpiagent.com/install.ps1 | iex
+#   $env:ZPI_VERSION="0.6.4"; irm https://zpiagent.com/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 
 $Repo = if ($env:ZPI_REPO) { $env:ZPI_REPO } else { 'syuchua/zpi' }

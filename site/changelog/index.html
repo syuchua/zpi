@@ -56,8 +56,20 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.6.3 — Unified TUI Theme, Concurrent ACP Approvals &amp; Stop Validators</h2>
+          <h2>v0.6.4 — ~50% Smaller Binaries, Linux Headless Releases &amp; 5x Faster CI</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li>Cut release binary sizes by 43–50% via <code>ReleaseSmall</code>, stripped unwind/error-trace tables on Unix, a single shared O(n log n) type-erased sort (<code>src/core/sort.zig</code>), and splitting giant TUI/Harness functions (<code>macos-arm64</code> 2.45 MB / 1.30 MB gz, <code>linux-x64</code> 2.75 MB / 1.29 MB gz, <code>linux-arm64</code> 2.18 MB, <code>windows-x64</code> 3.24 MB, <code>zpi-core.wasm</code> 399.7 KiB).</li>
+          <li>Added 4 prebuilt Linux no-TUI headless release archives (<code>linux-{x64,arm64}-{gnu,musl}-headless.tar.gz</code>, 1.73–2.15 MB binary / ~1.01 MB download), <code>install.sh --headless</code> / <code>ZPI_HEADLESS=1</code> support, and headless-preserving <code>zpi update</code>.</li>
+          <li>Parallelized 7-way Linux cross-builds and added automatic fast tag verification for version-only release commits over green <code>main</code> CI, dropping end-to-end release wall-clock time from ~27 minutes to ~5–6 minutes.</li>
+          <li>See the <a href="https://github.com/syuchua/zpi/blob/main/docs/releases/v0.6.4.md">release notes</a>.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.6.3 — Unified TUI Theme, Concurrent ACP Approvals &amp; Stop Validators</h2>
         </div>
         <ul>
           <li>Unified TUI theme styling across local command reports (<code>/session</code>, <code>/cost</code>, <code>/context</code>, <code>/sandbox</code>, <code>/model --list</code>, etc.), floating <code>select_list</code> drawers, <code>/hotkeys</code> dialogs, and <code>/</code> autocomplete, plus a <code>panel_value</code> SGR emission fix and tree-mode drawer controls.</li>
