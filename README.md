@@ -33,9 +33,9 @@
 
 <p>
   <a href="https://media.zpiagent.com/zpi-en-16x9.mp4">
-    <img alt="Watch the 50-second Zpi film — 32-session memory benchmark, Context Mode, Code Mode, OS sandbox, and 399.7 KiB WASM kernel" src="assets/promo-en.jpg" width="840" />
+    <img alt="Zpi animated preview — 32-session memory race (87.2 MiB), 20.35 ms 8,192-message resume, and -79.1% Context Mode; click for full 50s HD film" src="assets/promo-en.gif" width="840" />
   </a><br />
-  <sub>Click to watch the 50s film (<a href="https://media.zpiagent.com/zpi-en-16x9.mp4">English MP4</a> · <a href="https://media.zpiagent.com/zpi-zh-16x9.mp4">中文版 MP4</a>) · Or try the zero-install <a href="https://zpiagent.com/playground/">399.7 KiB WASM Playground</a></sub>
+  <sub>Auto-playing preview — click for the full 50s HD film with audio (<a href="https://media.zpiagent.com/zpi-en-16x9.mp4">English MP4</a> · <a href="https://media.zpiagent.com/zpi-zh-16x9.mp4">中文版 MP4</a>) · Or try the zero-install <a href="https://zpiagent.com/playground/">399.7 KiB WASM Playground</a></sub>
 </p>
 
 </div>
@@ -137,8 +137,8 @@ zig build -Dtui=none                       # Headless binary (-p / json / rpc / 
 - **MCP, RPC, Zed ACP v1 & 399.7 KiB WASM**: Persistent stdio/HTTP/SSE MCP client + sandboxed OAuth 2.1 MCP server ([![syuchua/zpi MCP server](https://glama.ai/mcp/servers/syuchua/zpi/badges/score.svg)](https://glama.ai/mcp/servers/syuchua/zpi)), schema-backed JSONL RPC with zero-dep [TS](packages/zpi-rpc-sdk/) / [Python](packages/zpi-rpc-sdk-py/) SDKs, native Zed ACP v1 ([Zig SDK](packages/zpi-acp-sdk/README.md)), live [WASM Playground](https://zpiagent.com/playground/), and opt-in [pi TS extension host & v3 session import](docs/spec/typescript-extension-host.md).
 
 <p align="center">
-  <img alt="Zpi interactive TUI demo — OS sandbox, inline diff, settings drawer, BM25 Context Mode, and /cost cache analytics" src="assets/hero.gif" width="840" /><br />
-  <sub><code>zpi doctor</code> · fullscreen TUI · inline diff · settings drawer · BM25 Context Mode (<code>ctx -631</code>) · live <code>/cost</code> cache analytics</sub>
+  <img alt="Zpi v0.6.6 terminal demo — instant 8,192-message session resume, sandboxed edit/test, and side-by-side TrueColor /diff review" src="assets/hero.gif" width="840" /><br />
+  <sub>Instant 8,192-message session resume (<code>1.8M</code> JSONL) · OS-sandboxed <code>edit</code> &amp; tests · side-by-side TrueColor inline <code>/diff</code> review (<code>Ctrl+O</code> expand)</sub>
 </p>
 
 ---

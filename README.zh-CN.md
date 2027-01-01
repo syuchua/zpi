@@ -33,9 +33,9 @@
 
 <p>
   <a href="https://media.zpiagent.com/zpi-zh-16x9.mp4">
-    <img alt="观看 Zpi 50 秒宣传片 — 32 会话内存横评、Context Mode、Code Mode、操作系统沙箱与 399.7 KiB WASM 内核" src="assets/promo-zh.jpg" width="840" />
+    <img alt="Zpi 动态预览 — 32 会话内存横评（87.2 MiB）、20.35 ms 恢复 8,192 条消息与 Context Mode −79.1%；点击观看完整 50 秒高清宣传片" src="assets/promo-zh.gif" width="840" />
   </a><br />
-  <sub>点击观看 50 秒宣传片（<a href="https://media.zpiagent.com/zpi-zh-16x9.mp4">中文版 MP4</a> · <a href="https://media.zpiagent.com/zpi-en-16x9.mp4">English MP4</a>）· 或零安装体验 <a href="https://zpiagent.com/playground/">399.7 KiB WASM Playground</a></sub>
+  <sub>首屏自动循环预览 —— 点击观看完整 50 秒高清有声版（<a href="https://media.zpiagent.com/zpi-zh-16x9.mp4">中文版 MP4</a> · <a href="https://media.zpiagent.com/zpi-en-16x9.mp4">English MP4</a>）· 或零安装体验 <a href="https://zpiagent.com/playground/">399.7 KiB WASM Playground</a></sub>
 </p>
 
 </div>
@@ -137,8 +137,8 @@ zig build -Dtui=none                       # 无头二进制（-p / json / rpc /
 - **MCP、RPC、Zed ACP v1 与 399.7 KiB WASM**：持久 stdio/HTTP/SSE MCP 客户端 + 沙箱化 OAuth 2.1 MCP 服务端（[![syuchua/zpi MCP server](https://glama.ai/mcp/servers/syuchua/zpi/badges/score.svg)](https://glama.ai/mcp/servers/syuchua/zpi)）、带零依赖 [TS](packages/zpi-rpc-sdk/) / [Python](packages/zpi-rpc-sdk-py/) SDK 的 JSONL RPC、原生 Zed ACP v1（[Zig SDK](packages/zpi-acp-sdk/README.md)）、在线 [WASM Playground](https://zpiagent.com/playground/)，以及可选的 [pi TS 扩展宿主与 v3 会话导入](docs/spec/typescript-extension-host.md)。
 
 <p align="center">
-  <img alt="Zpi 交互式 TUI 演示 — 操作系统沙箱、内联 diff、设置抽屉、BM25 Context Mode 与 /cost 缓存分析" src="assets/hero.gif" width="840" /><br />
-  <sub><code>zpi doctor</code> · 全屏 TUI · 内联 diff · 设置抽屉 · BM25 Context Mode（<code>ctx -631</code>）· 实时 <code>/cost</code> 缓存分析</sub>
+  <img alt="Zpi v0.6.6 终端实录 — 秒开 8,192 条长会话、沙箱内编辑与测试，以及左右分栏 TrueColor /diff 审查" src="assets/hero.gif" width="840" /><br />
+  <sub>秒开 8,192 条消息长会话（<code>1.8M</code> JSONL）· 操作系统沙箱内 <code>edit</code> 与单测 · 左右分栏 TrueColor 内联 <code>/diff</code> 审查（<code>Ctrl+O</code> 展开）</sub>
 </p>
 
 ---
