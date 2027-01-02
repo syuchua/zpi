@@ -225,6 +225,8 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     }
 
     var configured_base_explicit = false;
+    var compat_prompt_cache_key_explicit = false;
+    var compat_prompt_cache_retention_explicit = false;
     // Provider credentials and headers bind to provider.baseUrl; model-level
     // headers and modelOverrides bind to that model's effective base URL.
     var provider_binding: ?[]const u8 = null;
@@ -361,10 +363,10 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
             explicit_max_tokens = override_max_tokens orelse model_max_tokens;
             explicit_context_window = override_context_window orelse model_context_window;
             explicit_cost = override_cost orelse model_cost;
-            if (result.api == .openai_completions) {
-                try applyCompat(&result.openai_compat, provider_compat);
-                try applyCompat(&result.openai_compat, model_compat);
-                try applyCompat(&result.openai_compat, override_compat);
+            if (result.api == .openai_completions or result.api == .openai_responses) {
+                try applyCompat(&result.openai_compat, provider_compat, &compat_prompt_cache_key_explicit, &compat_prompt_cache_retention_explicit);
+                try applyCompat(&result.openai_compat, model_compat, &compat_prompt_cache_key_explicit, &compat_prompt_cache_retention_explicit);
+                try applyCompat(&result.openai_compat, override_compat, &compat_prompt_cache_key_explicit, &compat_prompt_cache_retention_explicit);
             }
             if (builtin_prov == null and entry.object.get("baseUrl") == null and effective_endpoint == null)
                 return error.MissingProviderEndpoint;
@@ -508,6 +510,17 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
         configured_headers;
     try validateCredential(result.api_key);
     try validateModelId(result.model);
+    if (isOfficialOpenAiEndpoint(result.endpoint)) {
+        if (result.api == .openai_completions and !compat_prompt_cache_key_explicit) {
+            result.openai_compat.supports_prompt_cache_key = true;
+        }
+        if ((result.api == .openai_completions or result.api == .openai_responses) and
+            !compat_prompt_cache_retention_explicit and
+            modelSupportsOpenAiCacheRetention(result.model))
+        {
+            result.openai_compat.supports_prompt_cache_retention = true;
+        }
+    }
     result.base_endpoint = try allocator.dupe(u8, result.endpoint);
     result.endpoint = try resolveApiEndpoint(allocator, result.endpoint, result.api, result.model);
     result.provider = try allocator.dupe(u8, result.provider);
@@ -1593,7 +1606,40 @@ fn contextWindowLimit(value: std.json.Value) !u32 {
     }
 }
 
-fn applyCompat(result: *OpenAiCompat, value: ?std.json.Value) !void {
+fn isOfficialOpenAiEndpoint(endpoint: []const u8) bool {
+    const uri = std.Uri.parse(endpoint) catch return false;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
+    if (uri.user != null or uri.password != null) return false;
+    if (uri.port) |port| if (port != 443) return false;
+    const host = switch (uri.host orelse return false) {
+        .raw, .percent_encoded => |s| s,
+    };
+    return std.ascii.eqlIgnoreCase(host, "api.openai.com");
+}
+
+fn modelSupportsOpenAiCacheRetention(model_id: []const u8) bool {
+    // OpenAI supports extended `prompt_cache_retention` (`"24h"` / `"in_memory"`)
+    // on GPT-5 family and GPT-4.1 family models; legacy GPT-4o and o-series
+    // reject `"24h"` with HTTP 400 unless explicitly opted in via `compat`.
+    const prefixes = [_][]const u8{ "gpt-5", "gpt-4.1" };
+    for (prefixes) |prefix| {
+        if (std.ascii.eqlIgnoreCase(model_id, prefix)) return true;
+        if (model_id.len > prefix.len and
+            std.ascii.startsWithIgnoreCase(model_id, prefix) and
+            (model_id[prefix.len] == '-' or model_id[prefix.len] == '.'))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn applyCompat(
+    result: *OpenAiCompat,
+    value: ?std.json.Value,
+    prompt_cache_key_explicit: *bool,
+    prompt_cache_retention_explicit: *bool,
+) !void {
     const compat = value orelse return;
     if (compat != .object) return error.InvalidOpenAiCompat;
     if (compat.object.get("maxTokensField")) |token_field| {
@@ -1627,6 +1673,16 @@ fn applyCompat(result: *OpenAiCompat, value: ?std.json.Value) !void {
     if (compat.object.get("supportsStore")) |supported| {
         if (supported != .bool) return error.InvalidOpenAiCompat;
         result.supports_store = supported.bool;
+    }
+    if (compat.object.get("supportsPromptCacheKey")) |supported| {
+        if (supported != .bool) return error.InvalidOpenAiCompat;
+        result.supports_prompt_cache_key = supported.bool;
+        prompt_cache_key_explicit.* = true;
+    }
+    if (compat.object.get("supportsPromptCacheRetention")) |supported| {
+        if (supported != .bool) return error.InvalidOpenAiCompat;
+        result.supports_prompt_cache_retention = supported.bool;
+        prompt_cache_retention_explicit.* = true;
     }
 }
 
@@ -3445,4 +3501,93 @@ test "standalone --models-file and ZPI_MODELS_FILE never inherit or bind legacy 
     try std.testing.expectEqualStrings("sk-legacy-secret", via_default.api_key);
     const auth_after_default = try tmp.dir.readFileAlloc(io, "auth.json", a, .limited(64 * 1024));
     try std.testing.expect(std.mem.indexOf(u8, auth_after_default, "legit.example") != null);
+}
+
+test "official openai auto-enables cache key/retention strictly by HTTPS host and model compatibility" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    try std.testing.expect(isOfficialOpenAiEndpoint("https://api.openai.com/v1"));
+    try std.testing.expect(isOfficialOpenAiEndpoint("HTTPS://API.OPENAI.COM:443/v1"));
+    try std.testing.expect(!isOfficialOpenAiEndpoint("http://api.openai.com/v1"));
+    try std.testing.expect(!isOfficialOpenAiEndpoint("https://api.openai.com:8443/v1"));
+    try std.testing.expect(!isOfficialOpenAiEndpoint("https://user@api.openai.com/v1"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const models_path = try std.fs.path.join(a, &.{ dir, "models.json" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "models.json",
+        .data =
+        \\{
+        \\  "providers": {
+        \\    "relay": {
+        \\      "api": "openai-completions",
+        \\      "baseUrl": "https://relay.example/v1",
+        \\      "apiKey": "k",
+        \\      "models": [
+        \\        {"id": "default-off"},
+        \\        {"id": "opt-in", "compat": {"supportsPromptCacheKey": true, "supportsPromptCacheRetention": true}}
+        \\      ]
+        \\    },
+        \\    "resp_relay": {
+        \\      "api": "openai-responses",
+        \\      "baseUrl": "https://relay.example/v1",
+        \\      "apiKey": "k",
+        \\      "models": [
+        \\        {"id": "gpt-5.2"},
+        \\        {"id": "gpt-5.2-opt", "compat": {"supportsPromptCacheRetention": true}}
+        \\      ]
+        \\    },
+        \\    "openai": {
+        \\      "api": "openai-completions",
+        \\      "models": [
+        \\        {"id": "gpt-4o-mini"},
+        \\        {"id": "gpt-5"},
+        \\        {"id": "no-cache-key", "compat": {"supportsPromptCacheKey": false}},
+        \\        {"id": "gpt-5-no-ret", "compat": {"supportsPromptCacheRetention": false}}
+        \\      ]
+        \\    }
+        \\  }
+        \\}
+        ,
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PI_CODING_AGENT_DIR", dir);
+    try env.put("OPENAI_API_KEY", "sk-test");
+
+    // Official OpenAI gpt-4o-mini: key ON, 24h retention OFF (unsupported model).
+    const oai_4o = try load(a, io, &env, .{ .provider = "openai", .model = "gpt-4o-mini", .models_file = models_path });
+    try std.testing.expect(oai_4o.openai_compat.supports_prompt_cache_key);
+    try std.testing.expect(!oai_4o.openai_compat.supports_prompt_cache_retention);
+
+    // Official OpenAI gpt-5: key ON, 24h retention ON; explicit false overrides it.
+    const oai_5 = try load(a, io, &env, .{ .provider = "openai", .model = "gpt-5", .models_file = models_path });
+    try std.testing.expect(oai_5.openai_compat.supports_prompt_cache_key);
+    try std.testing.expect(oai_5.openai_compat.supports_prompt_cache_retention);
+
+    const oai_5_no_ret = try load(a, io, &env, .{ .provider = "openai", .model = "gpt-5-no-ret", .models_file = models_path });
+    try std.testing.expect(!oai_5_no_ret.openai_compat.supports_prompt_cache_retention);
+
+    const oai_off = try load(a, io, &env, .{ .provider = "openai", .model = "no-cache-key", .models_file = models_path });
+    try std.testing.expect(!oai_off.openai_compat.supports_prompt_cache_key);
+
+    // Custom completions & responses relays default to OFF and respect explicit opt-in.
+    const relay_off = try load(a, io, &env, .{ .provider = "relay", .model = "default-off", .models_file = models_path });
+    try std.testing.expect(!relay_off.openai_compat.supports_prompt_cache_key);
+    try std.testing.expect(!relay_off.openai_compat.supports_prompt_cache_retention);
+
+    const relay_on = try load(a, io, &env, .{ .provider = "relay", .model = "opt-in", .models_file = models_path });
+    try std.testing.expect(relay_on.openai_compat.supports_prompt_cache_key);
+    try std.testing.expect(relay_on.openai_compat.supports_prompt_cache_retention);
+
+    const resp_off = try load(a, io, &env, .{ .provider = "resp_relay", .model = "gpt-5.2", .models_file = models_path });
+    try std.testing.expect(!resp_off.openai_compat.supports_prompt_cache_retention);
+
+    const resp_on = try load(a, io, &env, .{ .provider = "resp_relay", .model = "gpt-5.2-opt", .models_file = models_path });
+    try std.testing.expect(resp_on.openai_compat.supports_prompt_cache_retention);
 }

@@ -13,6 +13,17 @@ const http_transport = if (is_wasm) struct {
 } else @import("http_transport");
 const context_budget = @import("context_budget");
 
+pub const CacheTtl = enum {
+    @"5m",
+    @"1h",
+
+    pub fn parse(value: []const u8) ?CacheTtl {
+        if (std.mem.eql(u8, value, "5m") or std.mem.eql(u8, value, "default")) return .@"5m";
+        if (std.mem.eql(u8, value, "1h")) return .@"1h";
+        return null;
+    }
+};
+
 pub const ProxyPolicy = http_transport.ProxyPolicy;
 pub const Config = struct {
     endpoint: []const u8,
@@ -24,6 +35,12 @@ pub const Config = struct {
     context_window: u32 = 0,
     thinking_level: model.ThinkingLevel = .off,
     prompt_cache: bool = true,
+    prompt_cache_ttl: CacheTtl = .@"5m",
+    /// Optional stable prefix of the system prompt (e.g. core SYSTEM.md /
+    /// built-in prompt before session-dynamic overlays). When matched on a
+    /// `\n\n` boundary, `system` splits into 2 cached blocks so overlay edits
+    /// do not invalidate the static base prompt cache.
+    static_system_prefix: ?[]const u8 = null,
     timeout_ms: i64 = http_transport.default_request_timeout_ms,
 };
 
@@ -39,11 +56,15 @@ fn thinkingBudget(level: model.ThinkingLevel) ?u32 {
     };
 }
 
-fn writeCacheControl(json: *std.json.Stringify) !void {
+fn writeCacheControl(json: *std.json.Stringify, ttl: CacheTtl) !void {
     try json.objectField("cache_control");
     try json.beginObject();
     try json.objectField("type");
     try json.write("ephemeral");
+    if (ttl == .@"1h") {
+        try json.objectField("ttl");
+        try json.write("1h");
+    }
     try json.endObject();
 }
 
@@ -197,7 +218,7 @@ pub const Client = struct {
             extra_headers[header_count] = header;
             header_count += 1;
         }
-        var decoder = Decoder.init(allocator, sink);
+        var decoder = Decoder.initWithTtl(allocator, sink, if (self.config.prompt_cache) self.config.prompt_cache_ttl else .@"5m");
         defer decoder.deinit();
         const transport_started = model.Timing.start(self.timing, self.io);
         try http_transport.postSseWithFlags(allocator, self.io, .{
@@ -289,7 +310,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
             try json.write(message.is_error);
             try json.objectField("content");
             try writeTextContent(&json, message.content);
-            if (cache_msg_idx != null and cache_msg_idx.? == msg_idx) try writeCacheControl(&json);
+            if (cache_msg_idx != null and cache_msg_idx.? == msg_idx) try writeCacheControl(&json, config.prompt_cache_ttl);
             try json.endObject();
             tool_result_count += 1;
             continue;
@@ -304,7 +325,8 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
             if (conversation_started) return error.MidConversationSystemUnsupported;
             for (message.content) |part| switch (part) {
                 .text => |text| {
-                    if (system.items.len > 0) try system.append(a, '\n');
+                    if (text.len == 0) continue;
+                    if (system.items.len > 0) try system.appendSlice(a, "\n\n");
                     try system.appendSlice(a, text);
                 },
                 else => return error.UnsupportedContent,
@@ -338,7 +360,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
                     try json.write("text");
                     try json.objectField("text");
                     try json.write(text);
-                    if (mark_cache) try writeCacheControl(&json);
+                    if (mark_cache) try writeCacheControl(&json, config.prompt_cache_ttl);
                     try json.endObject();
                 },
                 .thinking => |thk| {
@@ -365,7 +387,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
                 },
                 .image => |image| {
                     if (message.role != .user) return error.InvalidImageRole;
-                    try writeImageBlock(&json, image, mark_cache);
+                    try writeImageBlock(&json, image, mark_cache, config.prompt_cache_ttl);
                 },
                 .tool_call => |call| {
                     if (message.role != .assistant or call.arguments != .object) return error.InvalidToolArguments;
@@ -378,7 +400,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
                     try json.write(call.name);
                     try json.objectField("input");
                     try json.write(call.arguments);
-                    if (mark_cache) try writeCacheControl(&json);
+                    if (mark_cache) try writeCacheControl(&json, config.prompt_cache_ttl);
                     try json.endObject();
                 },
             }
@@ -393,17 +415,47 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
     if (pending_tool_uses.items.len != 0) return error.MissingToolResult;
     // Close array before writing top-level fields.
     try json.endArray();
-    if (system.items.len > 0) {
+    const has_non_ws_system = std.mem.trim(u8, system.items, " \t\r\n").len > 0;
+    if (has_non_ws_system) {
         try json.objectField("system");
         if (config.prompt_cache) {
             try json.beginArray();
-            try json.beginObject();
-            try json.objectField("type");
-            try json.write("text");
-            try json.objectField("text");
-            try json.write(system.items);
-            try writeCacheControl(&json);
-            try json.endObject();
+            const split_dynamic: ?struct { static: []const u8, dynamic: []const u8 } = blk: {
+                const prefix = config.static_system_prefix orelse break :blk null;
+                if (std.mem.trim(u8, prefix, " \t\r\n").len == 0) break :blk null;
+                if (system.items.len <= prefix.len + 2) break :blk null;
+                if (!std.mem.startsWith(u8, system.items, prefix)) break :blk null;
+                if (!std.mem.startsWith(u8, system.items[prefix.len..], "\n\n")) break :blk null;
+                const dyn = system.items[prefix.len + 2 ..];
+                if (std.mem.trim(u8, dyn, " \t\r\n").len == 0) break :blk null;
+                break :blk .{ .static = prefix, .dynamic = dyn };
+            };
+            if (split_dynamic) |parts| {
+                // Block 1: static core prompt (survives dynamic overlay changes).
+                try json.beginObject();
+                try json.objectField("type");
+                try json.write("text");
+                try json.objectField("text");
+                try json.write(parts.static);
+                try writeCacheControl(&json, config.prompt_cache_ttl);
+                try json.endObject();
+                // Block 2: session-scoped overlays (project context, skills, plugins).
+                try json.beginObject();
+                try json.objectField("type");
+                try json.write("text");
+                try json.objectField("text");
+                try json.write(parts.dynamic);
+                try writeCacheControl(&json, config.prompt_cache_ttl);
+                try json.endObject();
+            } else {
+                try json.beginObject();
+                try json.objectField("type");
+                try json.write("text");
+                try json.objectField("text");
+                try json.write(system.items);
+                try writeCacheControl(&json, config.prompt_cache_ttl);
+                try json.endObject();
+            }
             try json.endArray();
         } else {
             try json.write(system.items);
@@ -420,7 +472,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
             try json.write(tool.description);
             try json.objectField("input_schema");
             try json.write(tool.parameters);
-            if (config.prompt_cache and tool_idx + 1 == tools.len) try writeCacheControl(&json);
+            if (config.prompt_cache and tool_idx + 1 == tools.len) try writeCacheControl(&json, config.prompt_cache_ttl);
             try json.endObject();
         }
         try json.endArray();
@@ -428,7 +480,7 @@ pub fn encodeRequest(a: std.mem.Allocator, config: Config, messages: []const mod
     try json.endObject();
     return out.toOwnedSlice();
 }
-fn writeImageBlock(json: *std.json.Stringify, image: model.Image, mark_cache: bool) !void {
+fn writeImageBlock(json: *std.json.Stringify, image: model.Image, mark_cache: bool, ttl: CacheTtl) !void {
     try json.beginObject();
     try json.objectField("type");
     try json.write("image");
@@ -441,7 +493,7 @@ fn writeImageBlock(json: *std.json.Stringify, image: model.Image, mark_cache: bo
     try json.objectField("data");
     try image.writeBase64(json, false);
     try json.endObject();
-    if (mark_cache) try writeCacheControl(json);
+    if (mark_cache) try writeCacheControl(json, ttl);
     try json.endObject();
 }
 
@@ -456,7 +508,7 @@ fn writeTextContent(json: *std.json.Stringify, content: []const model.Content) !
             try json.write(text);
             try json.endObject();
         },
-        .image => |image| try writeImageBlock(json, image, false),
+        .image => |image| try writeImageBlock(json, image, false, .@"5m"),
         else => return error.UnsupportedContent,
     };
     try json.endArray();
@@ -504,10 +556,16 @@ pub const Decoder = struct {
     output_tokens: u64 = 0,
     cache_read: u64 = 0,
     cache_write: u64 = 0,
+    cache_write_1h: u64 = 0,
+    saw_cache_creation_breakdown: bool = false,
+    request_ttl: CacheTtl = .@"5m",
     bytes: usize = 0,
     ended_blocks: [256]bool = @splat(false),
     pub fn init(a: std.mem.Allocator, sink: model.EventSink) Decoder {
         return .{ .allocator = a, .sink = sink };
+    }
+    pub fn initWithTtl(a: std.mem.Allocator, sink: model.EventSink, ttl: CacheTtl) Decoder {
+        return .{ .allocator = a, .sink = sink, .request_ttl = ttl };
     }
     pub fn deinit(self: *Decoder) void {
         for (self.blocks.items) |*maybe| if (maybe.*) |*b| switch (b.*) {
@@ -711,12 +769,25 @@ pub const Decoder = struct {
                 target.* = try uint(v);
             };
         }
+        if (value.object.get("cache_creation")) |cc| if (cc == .object) {
+            self.saw_cache_creation_breakdown = true;
+            if (cc.object.get("ephemeral_1h_input_tokens")) |v1h| if (v1h != .null) {
+                self.cache_write_1h = try uint(v1h);
+            };
+        };
+        const effective_write_1h = if (self.saw_cache_creation_breakdown)
+            @min(self.cache_write_1h, self.cache_write)
+        else if (self.request_ttl == .@"1h")
+            self.cache_write
+        else
+            0;
         try self.emit(.{ .usage = .{
             .input_tokens = self.input_tokens,
             .output_tokens = self.output_tokens,
             .total_tokens = self.input_tokens +| self.output_tokens +| self.cache_read +| self.cache_write,
             .cache_read_tokens = self.cache_read,
             .cache_write_tokens = self.cache_write,
+            .cache_write_1h_tokens = effective_write_1h,
         } });
     }
 };

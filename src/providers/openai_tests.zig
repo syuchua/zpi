@@ -1013,3 +1013,77 @@ test "post-finish empty structured content and reasoning deltas are accepted whi
     try late_reasoning.feed("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
     try std.testing.expectError(error.DataAfterFinish, late_reasoning.feed("{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":{\"text\":\"late\"}},\"finish_reason\":\"stop\"}]}"));
 }
+
+test "openai completions gates prompt_cache_key and retention independently and honors prompt_cache=false" {
+    const a = std.testing.allocator;
+    const msgs = [_]model.Message{.{ .role = .user, .content = &.{.{ .text = "hi" }} }};
+
+    // Disabled by default for generic relays so strict third-party endpoints never receive unknown keys.
+    const relay_body = try openai.encodeRequest(a, .{
+        .endpoint = "http://127.0.0.1/v1/chat/completions",
+        .model_id = "m",
+        .api_key = "",
+        .prompt_cache_key = "zpi-1234",
+        .prompt_cache_retention = "24h",
+    }, &msgs, &.{});
+    defer a.free(relay_body);
+    var relay_parsed = try std.json.parseFromSlice(std.json.Value, a, relay_body, .{});
+    defer relay_parsed.deinit();
+    try std.testing.expect(relay_parsed.value.object.get("prompt_cache_key") == null);
+    try std.testing.expect(relay_parsed.value.object.get("prompt_cache_retention") == null);
+
+    // Key-only relay emits prompt_cache_key without forcing prompt_cache_retention.
+    const key_only_body = try openai.encodeRequest(a, .{
+        .endpoint = "https://relay.example/v1/chat/completions",
+        .model_id = "m",
+        .api_key = "",
+        .prompt_cache_key = "zpi-1234",
+        .prompt_cache_retention = "24h",
+        .compat = .{ .supports_prompt_cache_key = true, .supports_prompt_cache_retention = false },
+    }, &msgs, &.{});
+    defer a.free(key_only_body);
+    var key_only = try std.json.parseFromSlice(std.json.Value, a, key_only_body, .{});
+    defer key_only.deinit();
+    try std.testing.expectEqualStrings("zpi-1234", key_only.value.object.get("prompt_cache_key").?.string);
+    try std.testing.expect(key_only.value.object.get("prompt_cache_retention") == null);
+
+    // Both enabled: emits both and suppresses extra_body duplicates.
+    var dup_extra = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"prompt_cache_key":"override","prompt_cache_retention":"in_memory","keep":1}
+    , .{});
+    defer dup_extra.deinit();
+    const oai_body = try openai.encodeRequest(a, .{
+        .endpoint = "https://api.openai.com/v1/chat/completions",
+        .model_id = "gpt-5",
+        .api_key = "",
+        .prompt_cache_key = "zpi-1234",
+        .prompt_cache_retention = "24h",
+        .extra_body = dup_extra.value,
+        .compat = .{ .supports_prompt_cache_key = true, .supports_prompt_cache_retention = true },
+    }, &msgs, &.{});
+    defer a.free(oai_body);
+    var oai_parsed = try std.json.parseFromSlice(std.json.Value, a, oai_body, .{});
+    defer oai_parsed.deinit();
+    try std.testing.expectEqualStrings("zpi-1234", oai_parsed.value.object.get("prompt_cache_key").?.string);
+    try std.testing.expectEqualStrings("24h", oai_parsed.value.object.get("prompt_cache_retention").?.string);
+    try std.testing.expectEqual(@as(i64, 1), oai_parsed.value.object.get("keep").?.integer);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, oai_body, "\"prompt_cache_key\""));
+
+    // prompt_cache = false suppresses both Zpi-managed AND extra_body cache keys.
+    const disabled_body = try openai.encodeRequest(a, .{
+        .endpoint = "https://api.openai.com/v1/chat/completions",
+        .model_id = "gpt-5",
+        .api_key = "",
+        .prompt_cache = false,
+        .prompt_cache_key = "zpi-1234",
+        .prompt_cache_retention = "24h",
+        .extra_body = dup_extra.value,
+        .compat = .{ .supports_prompt_cache_key = true, .supports_prompt_cache_retention = true },
+    }, &msgs, &.{});
+    defer a.free(disabled_body);
+    var off_parsed = try std.json.parseFromSlice(std.json.Value, a, disabled_body, .{});
+    defer off_parsed.deinit();
+    try std.testing.expect(off_parsed.value.object.get("prompt_cache_key") == null);
+    try std.testing.expect(off_parsed.value.object.get("prompt_cache_retention") == null);
+    try std.testing.expectEqual(@as(i64, 1), off_parsed.value.object.get("keep").?.integer);
+}

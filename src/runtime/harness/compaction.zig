@@ -40,7 +40,7 @@ pub fn runCompaction(self: *Harness, custom_instructions: ?[]const u8, automatic
     const summary: []u8 = blk: {
         try self.checkExecutionBudget();
         if (self.settings.routing.compaction) |route_spec| {
-            if (self.resolveRouteClient(route_spec)) |route| {
+            if (self.resolveOneShotRouteClient(route_spec)) |route| {
                 defer route.destroy(self.gpa);
                 var routed_usage: zpi.model.Usage = .{};
                 if (zpi.compaction.summarizeWithUsageOut(
@@ -65,9 +65,32 @@ pub fn runCompaction(self: *Harness, custom_instructions: ?[]const u8, automatic
         }
         try self.checkExecutionBudget();
         var primary_usage: zpi.model.Usage = .{};
+        var one_shot_chat: zpi.openai.Client = undefined;
+        var one_shot_resp: zpi.openai_responses.Client = undefined;
+        var one_shot_anth: zpi.anthropic.Client = undefined;
+        var one_shot_gem: zpi.gemini.Client = undefined;
+        const primary_provider: zpi.model.Provider = if (self.usesBuiltinClientProvider()) provider_blk: {
+            self.configureClientBundleWithCache(
+                self.selection,
+                self.thinking_level,
+                self.runtime.cancel,
+                null,
+                false,
+                &one_shot_chat,
+                &one_shot_resp,
+                &one_shot_anth,
+                &one_shot_gem,
+            );
+            break :provider_blk switch (self.selection.api) {
+                .openai_completions => one_shot_chat.provider(),
+                .openai_responses => one_shot_resp.provider(),
+                .anthropic_messages => one_shot_anth.provider(),
+                .gemini_generate_content => one_shot_gem.provider(),
+            };
+        } else self.provider;
         const r = zpi.compaction.summarizeWithUsageOut(
             self.gpa,
-            self.provider,
+            primary_provider,
             msgs[plan.summarize_start..plan.cut_index],
             plan.previous_summary,
             custom_instructions,
@@ -222,7 +245,7 @@ pub fn summarizeBranch(self: *Harness, departing: []const zpi.session.EntryView)
     var routed_ok = false;
     try self.checkExecutionBudget();
     if (self.settings.routing.compaction) |route_spec| {
-        if (self.resolveRouteClient(route_spec)) |route| {
+        if (self.resolveOneShotRouteClient(route_spec)) |route| {
             defer route.destroy(self.gpa);
             if (route.provider().run(self.gpa, &input, &.{}, .{ .context = &capture, .emit = harness_tree.BranchSummaryCapture.emit })) {
                 if (capture.reason == .stop and std.mem.trim(u8, capture.text.items, " \t\r\n").len > 0) {
@@ -256,7 +279,30 @@ pub fn summarizeBranch(self: *Harness, departing: []const zpi.session.EntryView)
     }
     if (!routed_ok) {
         try self.checkExecutionBudget();
-        self.provider.run(self.gpa, &input, &.{}, .{ .context = &capture, .emit = harness_tree.BranchSummaryCapture.emit }) catch |err| {
+        var one_shot_chat: zpi.openai.Client = undefined;
+        var one_shot_resp: zpi.openai_responses.Client = undefined;
+        var one_shot_anth: zpi.anthropic.Client = undefined;
+        var one_shot_gem: zpi.gemini.Client = undefined;
+        const primary_provider: zpi.model.Provider = if (self.usesBuiltinClientProvider()) provider_blk: {
+            self.configureClientBundleWithCache(
+                self.selection,
+                self.thinking_level,
+                self.runtime.cancel,
+                null,
+                false,
+                &one_shot_chat,
+                &one_shot_resp,
+                &one_shot_anth,
+                &one_shot_gem,
+            );
+            break :provider_blk switch (self.selection.api) {
+                .openai_completions => one_shot_chat.provider(),
+                .openai_responses => one_shot_resp.provider(),
+                .anthropic_messages => one_shot_anth.provider(),
+                .gemini_generate_content => one_shot_gem.provider(),
+            };
+        } else self.provider;
+        primary_provider.run(self.gpa, &input, &.{}, .{ .context = &capture, .emit = harness_tree.BranchSummaryCapture.emit }) catch |err| {
             if (hasBillableUsage(capture.usage)) {
                 self.recordCompactionUsageWithSelection(self.selection, capture.usage, 1);
             }

@@ -87,9 +87,15 @@ In the TUI or an ACP session, `/reload` rereads the current provider and literal
     "reserveTokens": 16384,
     "keepRecentTokens": 20000
   },
+  "promptCache": {
+    "enabled": true,
+    "ttl": "5m",
+    "retention": null
+  },
   "observationMasking": {
     "enabled": true,
     "keepRecentToolResults": 6,
+    "batchStep": 16,
     "keepRecentImages": 3
   },
 
@@ -233,12 +239,22 @@ Controls Zpi's off-context indexing for large tool outputs (see [docs/context-mo
 | `contextMode.previewTailBytes` | `integer` | `600` | UTF-8-safe trailing bytes retained in the compact digest (`0`–`32768`). |
 | `contextMode.maxEntries` | `integer` | `128` | Maximum stored `ctx_N` entries per session before FIFO eviction (`1`–`1024`). |
 
+#### `promptCache`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `promptCache` | `boolean \| object` | `{ "enabled": true, "ttl": "5m", "retention": null }` | Controls provider prompt caching. Set `false` to disable Anthropic `cache_control` breakpoints and OpenAI `prompt_cache_key` / `prompt_cache_retention` fields (including suppressing them from `extra_body`). One-shot compaction and branch summaries always disable caching automatically. |
+| `promptCache.enabled` | `boolean` | `true` | Enables Anthropic ephemeral breakpoints (including static/dynamic system prompt splitting) and session-stable OpenAI `prompt_cache_key` routing. |
+| `promptCache.ttl` | `string` | `"5m"` | Anthropic ephemeral cache TTL: `"5m"` (or `"default"`, omits `ttl` for maximum relay compatibility; 1.25× write rate) or `"1h"` (emits `cache_control.ttl = "1h"` for longer idle windows; billed by Anthropic at 2.0× base input write rate, tracked in `/cost` and `--max-cost`). |
+| `promptCache.retention` | `string \| null` | `null` | Optional OpenAI prompt cache retention policy: `null` / `"default"` (omitted), `"in_memory"`, or `"24h"`. Automatically enabled only on official `https://api.openai.com` endpoints with compatible models (`gpt-5*`, `gpt-4.1*`), omitted on Codex backends, and configurable per-provider/model in `models.json` via `compat.supportsPromptCacheKey` and `compat.supportsPromptCacheRetention`. |
+
 #### `observationMasking`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `observationMasking.enabled` | `boolean` | `true` | Fold bulky older `tool_result` outputs and prune older multimodal images in outbound provider requests while keeping persisted transcripts intact. |
 | `observationMasking.keepRecentToolResults` | `integer` | `6` | Number of most recent tool results kept unmasked (`0`–`256`). |
+| `observationMasking.batchStep` | `integer` | `16` | Quantizes the text masking cutoff down to multiples of `batchStep` (`0`–`256`) so the outbound message prefix stays append-only between batches instead of busting provider KV prompt caches every turn. Set to `1` (or `0`) for per-turn sliding masking. |
 | `observationMasking.keepRecentImages` | `integer` | `3` | Number of most recent multimodal image attachments kept intact across `user` and `tool_result` messages (`0`–`64`); older images are replaced with compact text placeholders to protect context and prompt cache. |
 | `observationMasking.minTotalToolBytes` | `integer` | `24576` | Minimum total tool result bytes before masking activates (`0`–`67108864`). |
 | `observationMasking.minEntryBytes` | `integer` | `1536` | Minimum individual tool result size eligible for masking (`0`–`4194304`). |

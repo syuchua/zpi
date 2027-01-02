@@ -30,6 +30,11 @@ pub const Config = struct {
     /// when `endpoint` contains `/codex/responses`.
     codex_backend: bool = false,
     prompt_cache_key: ?[]const u8 = null,
+    /// Optional OpenAI Responses prompt cache retention policy (`"in_memory"` or
+    /// `"24h"`). Emitted only when `supports_prompt_cache_retention` is true
+    /// and the endpoint is not a Codex backend.
+    prompt_cache_retention: ?[]const u8 = null,
+    supports_prompt_cache_retention: bool = false,
     timeout_ms: i64 = http_transport.default_request_timeout_ms,
 };
 
@@ -207,6 +212,14 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
         if (cache_key.len > 0) {
             try json.objectField("prompt_cache_key");
             try json.write(cache_key);
+        }
+    }
+    if (!is_codex and config.supports_prompt_cache_retention) {
+        if (config.prompt_cache_retention) |retention| {
+            if (retention.len > 0) {
+                try json.objectField("prompt_cache_retention");
+                try json.write(retention);
+            }
         }
     }
     try json.objectField("input");

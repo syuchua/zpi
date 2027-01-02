@@ -9,6 +9,11 @@ pub const Policy = struct {
     enabled: bool = true,
     /// Keep the most recent N tool_result messages completely unmasked.
     keep_recent_tool_results: usize = 6,
+    /// Quantize the text masking cutoff down to multiples of `batch_step`
+    /// so the outbound message prefix stays append-only between batches
+    /// instead of mutating an older tool_result on every turn and busting
+    /// provider KV prompt caches. Set to `0` or `1` for per-turn sliding masking.
+    batch_step: usize = 16,
     /// Keep the most recent N multimodal image attachments intact across user
     /// and tool_result messages; older images are replaced with compact text notes.
     keep_recent_images: usize = 3,
@@ -46,7 +51,15 @@ pub fn apply(a: std.mem.Allocator, messages: []const model.Message, policy: Poli
             }
         }
     }
-    const do_text_mask = total_tr > policy.keep_recent_tool_results and total_tr_bytes >= policy.min_total_tool_bytes;
+    const raw_mask_cutoff = if (total_tr > policy.keep_recent_tool_results and total_tr_bytes >= policy.min_total_tool_bytes)
+        total_tr - policy.keep_recent_tool_results
+    else
+        0;
+    const mask_cutoff = if (policy.batch_step > 1)
+        (raw_mask_cutoff / policy.batch_step) * policy.batch_step
+    else
+        raw_mask_cutoff;
+    const do_text_mask = mask_cutoff > 0;
     const do_image_prune = total_images > policy.keep_recent_images;
     if (!do_text_mask and !do_image_prune) {
         return .{ .messages = messages };
@@ -103,7 +116,6 @@ pub fn apply(a: std.mem.Allocator, messages: []const model.Message, policy: Poli
     }
 
     if (do_text_mask) {
-        const mask_cutoff = total_tr - policy.keep_recent_tool_results;
         const active_msgs = if (copy) |c| c else messages;
         var tr_idx: usize = 0;
 
@@ -114,7 +126,16 @@ pub fn apply(a: std.mem.Allocator, messages: []const model.Message, policy: Poli
             if (current_tr >= mask_cutoff) continue;
             if (msg.is_error) continue;
 
+            // Check `has_image` against the original unpruned message so pruning
+            // an older image never flips text-masking eligibility mid-batch or
+            // overwrites the `[earlier image omitted ...]` placeholder.
             var has_image = false;
+            for (messages[msg_idx].content) |orig_part| {
+                if (orig_part == .image) {
+                    has_image = true;
+                    break;
+                }
+            }
             var text_bytes: usize = 0;
             var line_count: usize = 0;
             var first_text: []const u8 = "";
@@ -201,6 +222,7 @@ test "observation masking folds old bulky tool results while preserving recent, 
     const view = try apply(a, &msgs, .{
         .enabled = true,
         .keep_recent_tool_results = 2,
+        .batch_step = 1,
         .min_total_tool_bytes = 4096,
         .min_entry_bytes = 512,
     });
@@ -248,4 +270,87 @@ test "observation masking prunes older multimodal images while keeping recent on
     try std.testing.expect(view.messages[3].content[1] == .image);
     // Original messages slice untouched.
     try std.testing.expect(msgs[0].content[1] == .image);
+}
+
+test "observation masking batch_step preserves append-only prefix between batch boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const big_body = try a.alloc(u8, 4096);
+    @memset(big_body, 'z');
+
+    var msgs: std.ArrayList(model.Message) = .empty;
+    try msgs.append(a, .{ .role = .user, .content = &.{.{ .text = "start" }} });
+    for (0..12) |i| {
+        const id = try a.print("c{d}", .{i});
+        try msgs.append(a, .{ .role = .tool_result, .tool_call_id = id, .tool_name = "read", .content = &.{.{ .text = big_body }} });
+    }
+
+    const policy: Policy = .{
+        .enabled = true,
+        .keep_recent_tool_results = 2,
+        .batch_step = 4,
+        .min_total_tool_bytes = 4096,
+        .min_entry_bytes = 512,
+    };
+
+    // 5 tool_results -> raw_cutoff = 3, quantized to 0 -> prefix untouched!
+    const v5 = try apply(a, msgs.items[0..6], policy);
+    try std.testing.expectEqual(@as(usize, 0), v5.masked_count);
+
+    // 6 tool_results -> raw_cutoff = 4, quantized to 4 -> folds first 4 tool_results.
+    const v6 = try apply(a, msgs.items[0..7], policy);
+    try std.testing.expectEqual(@as(usize, 4), v6.masked_count);
+
+    // 7, 8, 9 tool_results -> raw_cutoff = 5, 6, 7, ALL quantize to 4 ->
+    // prefix [0..7] remains byte-identical across turns (zero KV cache invalidation)!
+    for ([_]usize{ 8, 9, 10 }) |slice_len| {
+        const vn = try apply(a, msgs.items[0..slice_len], policy);
+        try std.testing.expectEqual(@as(usize, 4), vn.masked_count);
+        for (0..7) |idx| {
+            try std.testing.expectEqualStrings(v6.messages[idx].content[0].text, vn.messages[idx].content[0].text);
+        }
+    }
+
+    // 10 tool_results -> raw_cutoff = 8, quantized to 8 -> folds next batch of 4.
+    const v10 = try apply(a, msgs.items[0..11], policy);
+    try std.testing.expectEqual(@as(usize, 8), v10.masked_count);
+
+    // batch_step = 0 behaves as per-turn sliding window without division by zero.
+    var sliding = policy;
+    sliding.batch_step = 0;
+    const vs = try apply(a, msgs.items[0..6], sliding);
+    try std.testing.expectEqual(@as(usize, 3), vs.masked_count);
+}
+
+test "observation masking preserves pruned image placeholder instead of overwriting via text mask" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const big_text = try a.alloc(u8, 4096);
+    @memset(big_text, 't');
+    const fake_png = try a.alloc(u8, 4096);
+    @memset(fake_png, 0x42);
+    const img: model.Image = .{ .mime_type = "image/png", .bytes = fake_png };
+
+    const msgs = [_]model.Message{
+        .{ .role = .tool_result, .tool_call_id = "s1", .tool_name = "browser", .content = &.{ .{ .text = big_text }, .{ .image = img } } },
+        .{ .role = .tool_result, .tool_call_id = "s2", .tool_name = "browser", .content = &.{ .{ .text = "shot 2" }, .{ .image = img } } },
+        .{ .role = .tool_result, .tool_call_id = "s3", .tool_name = "browser", .content = &.{ .{ .text = "shot 3" }, .{ .image = img } } },
+    };
+
+    const view = try apply(a, &msgs, .{
+        .enabled = true,
+        .keep_recent_tool_results = 1,
+        .batch_step = 1,
+        .keep_recent_images = 2,
+        .min_total_tool_bytes = 1024,
+        .min_entry_bytes = 512,
+    });
+    try std.testing.expectEqual(@as(usize, 1), view.images_pruned);
+    try std.testing.expectEqual(@as(usize, 0), view.masked_count);
+    try std.testing.expectEqual(@as(usize, 2), view.messages[0].content.len);
+    try std.testing.expect(std.mem.indexOf(u8, view.messages[0].content[1].text, "[earlier image omitted (image/png") != null);
 }

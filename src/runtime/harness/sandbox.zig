@@ -201,6 +201,17 @@ pub fn formatSettingsStatusAlloc(self: *Harness, a: std.mem.Allocator) ![]u8 {
         self.settings.compaction.reserve_tokens,
         self.settings.compaction.keep_recent_tokens,
     });
+    try out.print(a, "  Prompt Cache: {s} (ttl: {s}, retention: {s})\n", .{
+        if (self.settings.prompt_cache.enabled) "on" else "off",
+        @tagName(self.settings.prompt_cache.ttl),
+        self.settings.prompt_cache.retention.wireValue() orelse "default",
+    });
+    try out.print(a, "  Observation Masking: {s} (keep {d} tools, batch {d}, keep {d} images)\n", .{
+        if (self.runtime.observation_masking.enabled) "on" else "off",
+        self.runtime.observation_masking.keep_recent_tool_results,
+        self.runtime.observation_masking.batch_step,
+        self.runtime.observation_masking.keep_recent_images,
+    });
     const cm_stats = self.context_store.stats();
     try out.print(a, "  Context Mode: {s} (threshold {d} KiB, {d} indexed, ~{d} tok saved)\n", .{
         cm_stats.mode.name(),

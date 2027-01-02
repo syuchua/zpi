@@ -819,6 +819,7 @@ def test_v032_harness_features(zpi_bin: Path, tmp: Path):
     sdata["observationMasking"] = {
         "enabled": True,
         "keepRecentToolResults": 1,
+        "batchStep": 1,
         "minTotalToolBytes": 2048,
         "minEntryBytes": 512,
     }

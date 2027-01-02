@@ -65,6 +65,11 @@ pub const CoreSession = struct {
     thinking_level: model.ThinkingLevel = .off,
     browser_direct: bool = true,
     openai_compat: openai.Compat = .{},
+    prompt_cache: bool = true,
+    prompt_cache_ttl: anthropic.CacheTtl = .@"5m",
+    prompt_cache_key: []u8 = &.{},
+    prompt_cache_retention: []u8 = &.{},
+    static_system_prefix: []u8 = &.{},
 
     tools: std.ArrayList(OwnedToolDef) = .empty,
     messages: std.ArrayList(OwnedMessage) = .empty,
@@ -124,6 +129,7 @@ pub const CoreSession = struct {
         var mask_policy: observation_mask.Policy = .{};
         if (getUsize(obj, "keep_recent_images")) |v| mask_policy.keep_recent_images = v;
         if (getUsize(obj, "keep_recent_tool_results")) |v| mask_policy.keep_recent_tool_results = v;
+        if (getUsize(obj, "batch_step")) |v| mask_policy.batch_step = v;
 
         var compaction_settings: compaction.Settings = .{};
         if (obj.get("compaction")) |cv| switch (cv) {
@@ -151,6 +157,36 @@ pub const CoreSession = struct {
             if (getBool(cv.object, "supports_usage_in_streaming")) |b| openai_compat.supports_usage_in_streaming = b;
             if (getBool(cv.object, "supports_finish_reason")) |b| openai_compat.supports_finish_reason = b;
             if (getBool(cv.object, "supports_store")) |b| openai_compat.supports_store = b;
+            if (getBool(cv.object, "supports_prompt_cache_key")) |b| openai_compat.supports_prompt_cache_key = b;
+            if (getBool(cv.object, "supports_prompt_cache_retention")) |b| openai_compat.supports_prompt_cache_retention = b;
+        };
+
+        var prompt_cache_enabled = true;
+        var prompt_cache_ttl: anthropic.CacheTtl = .@"5m";
+        var prompt_cache_key: []u8 = &.{};
+        errdefer if (prompt_cache_key.len > 0) allocator.free(prompt_cache_key);
+        var prompt_cache_retention: []u8 = &.{};
+        errdefer if (prompt_cache_retention.len > 0) allocator.free(prompt_cache_retention);
+        var static_system_prefix: []u8 = &.{};
+        errdefer if (static_system_prefix.len > 0) allocator.free(static_system_prefix);
+        if (obj.get("prompt_cache")) |pv| switch (pv) {
+            .bool => |b| prompt_cache_enabled = b,
+            .object => |po| {
+                if (getBool(po, "enabled")) |b| prompt_cache_enabled = b;
+                if (getString(po, "ttl")) |s| if (anthropic.CacheTtl.parse(s)) |t| {
+                    prompt_cache_ttl = t;
+                };
+                if (getString(po, "key")) |s| if (s.len > 0) {
+                    prompt_cache_key = try allocator.dupe(u8, s);
+                };
+                if (getString(po, "retention")) |s| if (s.len > 0) {
+                    prompt_cache_retention = try allocator.dupe(u8, s);
+                };
+                if (getString(po, "static_system_prefix")) |s| if (s.len > 0) {
+                    static_system_prefix = try allocator.dupe(u8, s);
+                };
+            },
+            else => {},
         };
 
         const store_io = if (is_wasm) {} else std.Io.Threaded.global_single_threaded.io();
@@ -166,6 +202,11 @@ pub const CoreSession = struct {
             .thinking_level = parseThinkingLevel(getString(obj, "thinking_level") orelse "off"),
             .browser_direct = getBool(obj, "browser_direct") orelse true,
             .openai_compat = openai_compat,
+            .prompt_cache = prompt_cache_enabled,
+            .prompt_cache_ttl = prompt_cache_ttl,
+            .prompt_cache_key = prompt_cache_key,
+            .prompt_cache_retention = prompt_cache_retention,
+            .static_system_prefix = static_system_prefix,
             .store = context_store.ContextStore.init(allocator, store_io, ctx_policy),
             .mask_policy = mask_policy,
             .compaction_settings = compaction_settings,
@@ -231,6 +272,9 @@ pub const CoreSession = struct {
         a.free(self.endpoint);
         a.free(self.model_id);
         a.free(self.api_key);
+        if (self.prompt_cache_key.len > 0) a.free(self.prompt_cache_key);
+        if (self.prompt_cache_retention.len > 0) a.free(self.prompt_cache_retention);
+        if (self.static_system_prefix.len > 0) a.free(self.static_system_prefix);
         for (self.tools.items) |*t| t.deinit(a);
         self.tools.deinit(a);
         for (self.messages.items) |*m| m.deinit(a);
@@ -369,6 +413,7 @@ pub const CoreSession = struct {
         if (getBool(obj, "browser_direct")) |bd| self.browser_direct = bd;
         if (getUsize(obj, "keep_recent_images")) |v| self.mask_policy.keep_recent_images = v;
         if (getUsize(obj, "keep_recent_tool_results")) |v| self.mask_policy.keep_recent_tool_results = v;
+        if (getUsize(obj, "batch_step")) |v| self.mask_policy.batch_step = v;
         if (getUsize(obj, "output_schema_max_retries")) |v| self.output_schema_max_retries = @intCast(@min(v, 5));
         if (getUsize(obj, "max_tool_output_bytes")) |v| self.max_tool_output_bytes = @max(v, 4096);
 
@@ -376,6 +421,49 @@ pub const CoreSession = struct {
             if (getBool(cv.object, "supports_usage_in_streaming")) |b| self.openai_compat.supports_usage_in_streaming = b;
             if (getBool(cv.object, "supports_finish_reason")) |b| self.openai_compat.supports_finish_reason = b;
             if (getBool(cv.object, "supports_store")) |b| self.openai_compat.supports_store = b;
+            if (getBool(cv.object, "supports_prompt_cache_key")) |b| self.openai_compat.supports_prompt_cache_key = b;
+            if (getBool(cv.object, "supports_prompt_cache_retention")) |b| self.openai_compat.supports_prompt_cache_retention = b;
+        };
+
+        if (obj.get("prompt_cache")) |pv| switch (pv) {
+            .bool => |b| self.prompt_cache = b,
+            .object => |po| {
+                if (getBool(po, "enabled")) |b| self.prompt_cache = b;
+                if (getString(po, "ttl")) |s| if (anthropic.CacheTtl.parse(s)) |t| {
+                    self.prompt_cache_ttl = t;
+                };
+                if (po.get("key")) |kv| {
+                    if (kv == .null) {
+                        if (self.prompt_cache_key.len > 0) a.free(self.prompt_cache_key);
+                        self.prompt_cache_key = &.{};
+                    } else if (kv == .string) {
+                        const dup = if (kv.string.len > 0) try a.dupe(u8, kv.string) else @as([]u8, &.{});
+                        if (self.prompt_cache_key.len > 0) a.free(self.prompt_cache_key);
+                        self.prompt_cache_key = dup;
+                    }
+                }
+                if (po.get("retention")) |rv| {
+                    if (rv == .null) {
+                        if (self.prompt_cache_retention.len > 0) a.free(self.prompt_cache_retention);
+                        self.prompt_cache_retention = &.{};
+                    } else if (rv == .string) {
+                        const dup = if (rv.string.len > 0) try a.dupe(u8, rv.string) else @as([]u8, &.{});
+                        if (self.prompt_cache_retention.len > 0) a.free(self.prompt_cache_retention);
+                        self.prompt_cache_retention = dup;
+                    }
+                }
+                if (po.get("static_system_prefix")) |sv| {
+                    if (sv == .null) {
+                        if (self.static_system_prefix.len > 0) a.free(self.static_system_prefix);
+                        self.static_system_prefix = &.{};
+                    } else if (sv == .string) {
+                        const dup = if (sv.string.len > 0) try a.dupe(u8, sv.string) else @as([]u8, &.{});
+                        if (self.static_system_prefix.len > 0) a.free(self.static_system_prefix);
+                        self.static_system_prefix = dup;
+                    }
+                }
+            },
+            else => {},
         };
 
         if (obj.get("compaction")) |cv| switch (cv) {
@@ -840,6 +928,11 @@ pub const CoreSession = struct {
         }
         const tool_defs = try tmp.alloc(model.ToolDefinition, self.tools.items.len);
         for (self.tools.items, 0..) |*t, i| tool_defs[i] = t.asModel();
+        std.mem.sort(model.ToolDefinition, tool_defs, {}, struct {
+            fn lessThan(_: void, lhs: model.ToolDefinition, rhs: model.ToolDefinition) bool {
+                return std.mem.lessThan(u8, lhs.name, rhs.name);
+            }
+        }.lessThan);
 
         if (!try compaction.shouldCompact(tmp, raw_msgs, tool_defs, self.context_window, self.compaction_settings)) {
             return false;
@@ -891,6 +984,11 @@ pub const CoreSession = struct {
         }
         const tool_defs = try tmp.alloc(model.ToolDefinition, self.tools.items.len);
         for (self.tools.items, 0..) |*t, i| tool_defs[i] = t.asModel();
+        std.mem.sort(model.ToolDefinition, tool_defs, {}, struct {
+            fn lessThan(_: void, lhs: model.ToolDefinition, rhs: model.ToolDefinition) bool {
+                return std.mem.lessThan(u8, lhs.name, rhs.name);
+            }
+        }.lessThan);
 
         const est_before = try context_budget.estimateInputTokens(tmp, raw_msgs, tool_defs);
         if (!force) {
@@ -972,6 +1070,9 @@ pub const CoreSession = struct {
         messages: []const model.Message,
         tool_defs: []const model.ToolDefinition,
     ) ![]u8 {
+        const cache_key: ?[]const u8 = if (self.prompt_cache and self.prompt_cache_key.len > 0) self.prompt_cache_key else null;
+        const cache_retention: ?[]const u8 = if (self.prompt_cache and self.prompt_cache_retention.len > 0) self.prompt_cache_retention else null;
+        const static_prefix: ?[]const u8 = if (self.prompt_cache and self.static_system_prefix.len > 0) self.static_system_prefix else null;
         return switch (self.provider) {
             .openai => try openai.encodeRequest(tmp, .{
                 .endpoint = self.endpoint,
@@ -980,6 +1081,9 @@ pub const CoreSession = struct {
                 .max_tokens = self.max_tokens,
                 .context_window = self.context_window,
                 .thinking_level = self.thinking_level,
+                .prompt_cache = self.prompt_cache,
+                .prompt_cache_key = cache_key,
+                .prompt_cache_retention = cache_retention,
                 .compat = self.openai_compat,
             }, messages, tool_defs),
             .openai_responses => try openai_responses.encodeRequest(tmp, .{
@@ -989,6 +1093,9 @@ pub const CoreSession = struct {
                 .max_tokens = self.max_tokens,
                 .context_window = self.context_window,
                 .thinking_level = self.thinking_level,
+                .prompt_cache_key = cache_key,
+                .prompt_cache_retention = cache_retention,
+                .supports_prompt_cache_retention = self.openai_compat.supports_prompt_cache_retention,
             }, messages, tool_defs),
             .anthropic => try anthropic.encodeRequest(tmp, .{
                 .endpoint = self.endpoint,
@@ -997,6 +1104,9 @@ pub const CoreSession = struct {
                 .max_tokens = self.max_tokens,
                 .context_window = self.context_window,
                 .thinking_level = self.thinking_level,
+                .prompt_cache = self.prompt_cache,
+                .prompt_cache_ttl = self.prompt_cache_ttl,
+                .static_system_prefix = static_prefix,
             }, messages, tool_defs),
             .gemini => try gemini.encodeRequest(tmp, .{
                 .endpoint = self.endpoint,
@@ -1093,6 +1203,11 @@ pub const CoreSession = struct {
 
         const tool_defs = try tmp.alloc(model.ToolDefinition, self.tools.items.len);
         for (self.tools.items, 0..) |*t, i| tool_defs[i] = t.asModel();
+        std.mem.sort(model.ToolDefinition, tool_defs, {}, struct {
+            fn lessThan(_: void, lhs: model.ToolDefinition, rhs: model.ToolDefinition) bool {
+                return std.mem.lessThan(u8, lhs.name, rhs.name);
+            }
+        }.lessThan);
 
         const body = try self.encodeProviderRequest(tmp, masked.messages, tool_defs);
         return self.emitHttpRequestActionAlloc(tmp, body, "turn");
@@ -1581,6 +1696,11 @@ pub const CoreSession = struct {
         }
         const tool_defs = try tmp.alloc(model.ToolDefinition, self.tools.items.len);
         for (self.tools.items, 0..) |*t, i| tool_defs[i] = t.asModel();
+        std.mem.sort(model.ToolDefinition, tool_defs, {}, struct {
+            fn lessThan(_: void, lhs: model.ToolDefinition, rhs: model.ToolDefinition) bool {
+                return std.mem.lessThan(u8, lhs.name, rhs.name);
+            }
+        }.lessThan);
         const est_tokens = try context_budget.estimateInputTokens(tmp, raw_msgs, tool_defs);
         const cs = self.store.stats();
 

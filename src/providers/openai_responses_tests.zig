@@ -493,3 +493,53 @@ test "responses decoder captures encrypted_content and encoder replays reasoning
     try std.testing.expectEqualStrings("rs_42", input[1].object.get("id").?.string);
     try std.testing.expectEqualStrings("enc_blob_abc", input[1].object.get("encrypted_content").?.string);
 }
+
+test "responses encoder gates prompt_cache_retention via supports flag and always omits on codex backend" {
+    const a = std.testing.allocator;
+    const msgs = [_]model.Message{.{ .role = .user, .content = &.{.{ .text = "hi" }} }};
+
+    // Omitted by default when supports_prompt_cache_retention is false (protects third-party relays).
+    const relay_body = try openai_responses.encodeRequest(a, .{
+        .endpoint = "https://relay.example/v1/responses",
+        .model_id = "gpt-5.2",
+        .api_key = "k",
+        .prompt_cache_key = "zpi-abc",
+        .prompt_cache_retention = "24h",
+    }, &msgs, &.{});
+    defer a.free(relay_body);
+    var parsed_relay = try std.json.parseFromSlice(std.json.Value, a, relay_body, .{});
+    defer parsed_relay.deinit();
+    try std.testing.expectEqualStrings("zpi-abc", parsed_relay.value.object.get("prompt_cache_key").?.string);
+    try std.testing.expect(parsed_relay.value.object.get("prompt_cache_retention") == null);
+
+    // Emitted when supports_prompt_cache_retention is true on non-Codex endpoints.
+    const std_body = try openai_responses.encodeRequest(a, .{
+        .endpoint = "https://api.openai.com/v1/responses",
+        .model_id = "gpt-5.2",
+        .api_key = "k",
+        .prompt_cache_key = "zpi-abc",
+        .prompt_cache_retention = "24h",
+        .supports_prompt_cache_retention = true,
+    }, &msgs, &.{});
+    defer a.free(std_body);
+    var parsed_std = try std.json.parseFromSlice(std.json.Value, a, std_body, .{});
+    defer parsed_std.deinit();
+    try std.testing.expectEqualStrings("zpi-abc", parsed_std.value.object.get("prompt_cache_key").?.string);
+    try std.testing.expectEqualStrings("24h", parsed_std.value.object.get("prompt_cache_retention").?.string);
+
+    // Always omitted on Codex backend even if supports_prompt_cache_retention is true.
+    const codex_body = try openai_responses.encodeRequest(a, .{
+        .endpoint = "https://chatgpt.com/backend-api/codex/responses",
+        .model_id = "gpt-5.2-codex",
+        .api_key = "k",
+        .codex_backend = true,
+        .prompt_cache_key = "zpi-abc",
+        .prompt_cache_retention = "24h",
+        .supports_prompt_cache_retention = true,
+    }, &msgs, &.{});
+    defer a.free(codex_body);
+    var parsed_codex = try std.json.parseFromSlice(std.json.Value, a, codex_body, .{});
+    defer parsed_codex.deinit();
+    try std.testing.expectEqualStrings("zpi-abc", parsed_codex.value.object.get("prompt_cache_key").?.string);
+    try std.testing.expect(parsed_codex.value.object.get("prompt_cache_retention") == null);
+}

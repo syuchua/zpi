@@ -2350,6 +2350,8 @@ test "harness aggregates invocation cost across session resets and enforces max_
 
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("USERPROFILE", root);
     try env.put("PI_CODING_AGENT_DIR", agent_dir);
     var timed_out = std.atomic.Value(bool).init(false);
 
@@ -2427,6 +2429,8 @@ test "harness pins CLI --api-key and --endpoint to startup override_provider acr
 
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("USERPROFILE", root);
     try env.put("PI_CODING_AGENT_DIR", agent_dir);
 
     {
@@ -2530,6 +2534,8 @@ test "harness persisted subagent sessions never implicitly load pre-existing sa_
     defer a.free(parent_sess);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("USERPROFILE", root);
     try env.put("PI_CODING_AGENT_DIR", agent_dir);
 
     const h = try Harness.create(a, io, &env, .{
@@ -2562,4 +2568,89 @@ test "harness persisted subagent sessions never implicitly load pre-existing sa_
             Harness.loadStoredMessages,
         ),
     );
+}
+
+test "harness refreshes prompt_cache_key on /new and /resume and disables caching on one-shot routes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const agent_dir = try std.fs.path.join(a, &.{ root, "agent" });
+    defer a.free(agent_dir);
+    try tmp.dir.createDirPath(io, "agent");
+    try tmp.dir.createDirPath(io, "sessions");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/models.json",
+        .data =
+        \\{"providers":{"oai":{"api":"openai-responses","baseUrl":"https://api.openai.com/v1","apiKey":"k","models":[{"id":"gpt-5"}]}}}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/settings.json",
+        .data =
+        \\{"promptCache":{"enabled":true,"ttl":"1h","retention":"24h"}}
+        ,
+    });
+
+    const sess_a = try std.fs.path.join(a, &.{ root, "sessions", "a.jsonl" });
+    defer a.free(sess_a);
+    const sess_b = try std.fs.path.join(a, &.{ root, "sessions", "b.jsonl" });
+    defer a.free(sess_b);
+    {
+        var st = try zpi.session.Store.create(a, io, sess_b, root);
+        defer st.deinit();
+        _ = try st.appendMessage(.{ .role = .user, .content = &.{.{ .text = "saved" }} });
+    }
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("USERPROFILE", root);
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .cwd = root,
+        .session = sess_a,
+        .provider = "oai",
+        .model = "gpt-5",
+        .append_system_prompt = &.{"per-invocation suffix"},
+        .no_proxy = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    const key_a = try a.dupe(u8, h.responses_client.config.prompt_cache_key.?);
+    defer a.free(key_a);
+    // static_system_prefix excludes per-invocation --append-system-prompt.
+    try std.testing.expect(std.mem.indexOf(u8, h.anthropic_client.config.static_system_prefix.?, "per-invocation suffix") == null);
+
+    // /resume updates prompt_cache_key even when the resumed session has no saved session_config.
+    _ = try h.resumeSession(sess_b);
+    const key_b = try a.dupe(u8, h.responses_client.config.prompt_cache_key.?);
+    defer a.free(key_b);
+    try std.testing.expect(!std.mem.eql(u8, key_a, key_b));
+    try std.testing.expectEqualStrings(key_b, h.openai_client.config.prompt_cache_key.?);
+
+    // /new creates a fresh session and refreshes prompt_cache_key again.
+    _ = try h.newSession();
+    const key_new = h.responses_client.config.prompt_cache_key.?;
+    try std.testing.expect(!std.mem.eql(u8, key_b, key_new));
+
+    // One-shot compaction route disables prompt caching; normal fallback route keeps it enabled.
+    const one_shot = try h.resolveOneShotRouteClient("oai/gpt-5");
+    defer one_shot.destroy(a);
+    try std.testing.expect(!one_shot.anthropic_client.config.prompt_cache);
+    try std.testing.expect(!one_shot.openai_client.config.prompt_cache);
+    try std.testing.expect(one_shot.responses_client.config.prompt_cache_key == null);
+    try std.testing.expect(one_shot.responses_client.config.prompt_cache_retention == null);
+
+    const normal = try h.resolveRouteClient("oai/gpt-5");
+    defer normal.destroy(a);
+    try std.testing.expect(normal.anthropic_client.config.prompt_cache);
+    try std.testing.expectEqualStrings(key_new, normal.responses_client.config.prompt_cache_key.?);
+    try std.testing.expectEqualStrings("24h", normal.responses_client.config.prompt_cache_retention.?);
 }

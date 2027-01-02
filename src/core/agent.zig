@@ -270,6 +270,14 @@ pub const Agent = struct {
                 definition_count += 1;
             }
             const definitions = definition_buffer[0..definition_count];
+            // Sort tool definitions deterministically by name so provider KV
+            // prefix caches (`tools -> system -> messages`) stay stable across
+            // plugin/MCP reconnects and session resumes.
+            std.mem.sort(model.ToolDefinition, definitions, {}, struct {
+                fn lessThan(_: void, lhs: model.ToolDefinition, rhs: model.ToolDefinition) bool {
+                    return std.mem.lessThan(u8, lhs.name, rhs.name);
+                }
+            }.lessThan);
             var collected = Collector{ .allocator = turn_alloc, .sink = sink };
             var continue_midstream = false;
             var last_retry_hint: ?model.RetryHint = null;

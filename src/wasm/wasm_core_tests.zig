@@ -606,3 +606,48 @@ test "wasm_core finishStreamAlloc rolls back cleanly on OOM across built-in cont
         }
     }
 }
+
+test "wasm core sorts outbound tools deterministically and honors prompt_cache & batch_step updates" {
+    const a = std.testing.allocator;
+    const cfg =
+        \\{
+        \\  "provider": "openai",
+        \\  "endpoint": "https://api.openai.com/v1/chat/completions",
+        \\  "model": "gpt-5",
+        \\  "api_key": "k",
+        \\  "context_mode": "off",
+        \\  "batch_step": 12,
+        \\  "compat": { "supports_prompt_cache_key": true, "supports_prompt_cache_retention": true },
+        \\  "prompt_cache": { "enabled": true, "key": "wasm-k1", "retention": "24h" },
+        \\  "tools": [
+        \\    { "name": "zeta", "description": "z", "parameters": { "type": "object", "properties": {} } },
+        \\    { "name": "alpha", "description": "a", "parameters": { "type": "object", "properties": {} } }
+        \\  ]
+        \\}
+    ;
+    var sess = try CoreSession.createFromJson(a, cfg);
+    defer sess.deinit();
+    try std.testing.expectEqual(@as(usize, 12), sess.mask_policy.batch_step);
+
+    try sess.pushUser("hello");
+    const req1 = try sess.stepAlloc();
+    defer a.free(req1);
+    var p1 = try std.json.parseFromSlice(std.json.Value, a, req1, .{});
+    defer p1.deinit();
+    const body1 = p1.value.object.get("body").?.string;
+    var b1 = try std.json.parseFromSlice(std.json.Value, a, body1, .{});
+    defer b1.deinit();
+    try std.testing.expectEqualStrings("wasm-k1", b1.value.object.get("prompt_cache_key").?.string);
+    try std.testing.expectEqualStrings("24h", b1.value.object.get("prompt_cache_retention").?.string);
+    const wire_tools = b1.value.object.get("tools").?.array.items;
+    try std.testing.expectEqualStrings("alpha", wire_tools[0].object.get("function").?.object.get("name").?.string);
+    try std.testing.expectEqualStrings("zeta", wire_tools[1].object.get("function").?.object.get("name").?.string);
+
+    // Abort in-flight stream to return to idle before hot-updating config.
+    const ab = try sess.abortAlloc("{}");
+    defer a.free(ab);
+    const upd = try sess.updateConfigAlloc("{\"batch_step\":4,\"prompt_cache\":{\"enabled\":false}}");
+    defer a.free(upd);
+    try std.testing.expectEqual(@as(usize, 4), sess.mask_policy.batch_step);
+    try std.testing.expect(!sess.prompt_cache);
+}

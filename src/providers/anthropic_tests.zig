@@ -398,3 +398,137 @@ test "Anthropic client aborts stalled stream promptly on interrupt" {
     try trig_task.await(std.testing.io);
     try std.testing.expect(capture.done == null);
 }
+
+test "anthropic prompt cache supports 1h TTL, static/dynamic system split, whitespace guards, and 1h usage parsing" {
+    const static_base = "You are a coding assistant.";
+    const full_system = static_base ++ "\n\n<project-context>repo notes</project-context>";
+    const msgs = [_]model.Message{
+        .{ .role = .system, .content = &.{.{ .text = full_system }} },
+        .{ .role = .user, .content = &.{.{ .text = "hello" }} },
+    };
+    const empty_schema: std.json.Value = .{ .object = .empty };
+    const tools = [_]model.ToolDefinition{
+        .{ .name = "read", .description = "Read file", .parameters = empty_schema },
+    };
+
+    // 1h TTL + static/dynamic system split + tools -> exactly 4 cache_control breakpoints (Anthropic cap).
+    const split_body = try anthropic.encodeRequest(a, .{
+        .endpoint = "https://api.anthropic.com/v1/messages",
+        .model_id = "claude-sonnet-4-6",
+        .api_key = "k",
+        .prompt_cache = true,
+        .prompt_cache_ttl = .@"1h",
+        .static_system_prefix = static_base,
+    }, &msgs, &tools);
+    defer a.free(split_body);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, split_body, "\"cache_control\""));
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, split_body, .{});
+    defer parsed.deinit();
+    const sys_blocks = parsed.value.object.get("system").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), sys_blocks.len);
+    try std.testing.expectEqualStrings(static_base, sys_blocks[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("1h", sys_blocks[0].object.get("cache_control").?.object.get("ttl").?.string);
+    try std.testing.expectEqualStrings("<project-context>repo notes</project-context>", sys_blocks[1].object.get("text").?.string);
+    try std.testing.expectEqualStrings("1h", sys_blocks[1].object.get("cache_control").?.object.get("ttl").?.string);
+    const user_blocks = parsed.value.object.get("messages").?.array.items[0].object.get("content").?.array.items;
+    try std.testing.expectEqualStrings("1h", user_blocks[0].object.get("cache_control").?.object.get("ttl").?.string);
+
+    // Multi-message system joins with "\n\n" so subagent extra system prompts also split cleanly.
+    const multi_sys_msgs = [_]model.Message{
+        .{ .role = .system, .content = &.{.{ .text = static_base }} },
+        .{ .role = .system, .content = &.{.{ .text = "Subagent focus" }} },
+        .{ .role = .user, .content = &.{.{ .text = "go" }} },
+    };
+    const multi_body = try anthropic.encodeRequest(a, .{
+        .endpoint = "https://api.anthropic.com/v1/messages",
+        .model_id = "claude-sonnet-4-6",
+        .api_key = "k",
+        .prompt_cache = true,
+        .static_system_prefix = static_base,
+    }, &multi_sys_msgs, &.{});
+    defer a.free(multi_body);
+    var parsed_multi = try std.json.parseFromSlice(std.json.Value, a, multi_body, .{});
+    defer parsed_multi.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed_multi.value.object.get("system").?.array.items.len);
+
+    // Whitespace-only system is omitted completely (never emits whitespace block with cache_control).
+    const ws_msgs = [_]model.Message{
+        .{ .role = .system, .content = &.{.{ .text = "   \n\t " }} },
+        .{ .role = .user, .content = &.{.{ .text = "hi" }} },
+    };
+    const ws_body = try anthropic.encodeRequest(a, .{
+        .endpoint = "https://api.anthropic.com/v1/messages",
+        .model_id = "claude-sonnet-4-6",
+        .api_key = "k",
+        .prompt_cache = true,
+        .static_system_prefix = "   \n",
+    }, &ws_msgs, &.{});
+    defer a.free(ws_body);
+    var parsed_ws = try std.json.parseFromSlice(std.json.Value, a, ws_body, .{});
+    defer parsed_ws.deinit();
+    try std.testing.expect(parsed_ws.value.object.get("system") == null);
+
+    // Whitespace-only dynamic suffix does NOT emit a second whitespace block with cache_control.
+    const ws_dyn_msgs = [_]model.Message{
+        .{ .role = .system, .content = &.{.{ .text = static_base ++ "\n\n   \t\n" }} },
+        .{ .role = .user, .content = &.{.{ .text = "hi" }} },
+    };
+    const ws_dyn_body = try anthropic.encodeRequest(a, .{
+        .endpoint = "https://api.anthropic.com/v1/messages",
+        .model_id = "claude-sonnet-4-6",
+        .api_key = "k",
+        .prompt_cache = true,
+        .static_system_prefix = static_base,
+    }, &ws_dyn_msgs, &.{});
+    defer a.free(ws_dyn_body);
+    var parsed_ws_dyn = try std.json.parseFromSlice(std.json.Value, a, ws_dyn_body, .{});
+    defer parsed_ws_dyn.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed_ws_dyn.value.object.get("system").?.array.items.len);
+
+    // Mismatched static prefix falls back safely to a single cached system block (5m omits ttl).
+    const fallback_body = try anthropic.encodeRequest(a, .{
+        .endpoint = "https://api.anthropic.com/v1/messages",
+        .model_id = "claude-sonnet-4-6",
+        .api_key = "k",
+        .prompt_cache = true,
+        .prompt_cache_ttl = .@"5m",
+        .static_system_prefix = "Different base prompt",
+    }, &msgs, &.{});
+    defer a.free(fallback_body);
+    var parsed_fb = try std.json.parseFromSlice(std.json.Value, a, fallback_body, .{});
+    defer parsed_fb.deinit();
+    const fb_blocks = parsed_fb.value.object.get("system").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), fb_blocks.len);
+    try std.testing.expect(fb_blocks[0].object.get("cache_control").?.object.get("ttl") == null);
+
+    // Disabling prompt_cache emits plain system string and omits cache_control.
+    const disabled_body = try anthropic.encodeRequest(a, .{
+        .endpoint = "https://api.anthropic.com/v1/messages",
+        .model_id = "claude-sonnet-4-6",
+        .api_key = "k",
+        .prompt_cache = false,
+        .prompt_cache_ttl = .@"1h",
+        .static_system_prefix = static_base,
+    }, &msgs, &.{});
+    defer a.free(disabled_body);
+    var parsed_off = try std.json.parseFromSlice(std.json.Value, a, disabled_body, .{});
+    defer parsed_off.deinit();
+    try std.testing.expectEqualStrings(full_system, parsed_off.value.object.get("system").?.string);
+
+    // Decoder parses usage.cache_creation.ephemeral_1h_input_tokens and falls back on 1h TTL without breakdown.
+    var cap1: Capture = .{};
+    defer cap1.deinit();
+    var dec1 = anthropic.Decoder.initWithTtl(a, cap1.sink(), .@"1h");
+    defer dec1.deinit();
+    try dec1.feed("message_start", "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0,\"cache_creation_input_tokens\":500,\"cache_creation\":{\"ephemeral_5m_input_tokens\":100,\"ephemeral_1h_input_tokens\":400}}}}");
+    try std.testing.expectEqual(@as(u64, 500), cap1.usage.cache_write_tokens);
+    try std.testing.expectEqual(@as(u64, 400), cap1.usage.cache_write_1h_tokens);
+
+    var cap2: Capture = .{};
+    defer cap2.deinit();
+    var dec2 = anthropic.Decoder.initWithTtl(a, cap2.sink(), .@"1h");
+    defer dec2.deinit();
+    try dec2.feed("message_start", "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0,\"cache_creation_input_tokens\":300}}}");
+    try std.testing.expectEqual(@as(u64, 300), cap2.usage.cache_write_tokens);
+    try std.testing.expectEqual(@as(u64, 300), cap2.usage.cache_write_1h_tokens);
+}

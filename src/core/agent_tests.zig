@@ -1513,8 +1513,8 @@ test "request snapshot keeps unavailable enabled tools for stale calls but not t
             switch (self.turn) {
                 1 => {
                     try std.testing.expectEqual(@as(usize, 2), definitions.len);
-                    try std.testing.expectEqualStrings("stable", definitions[0].name);
-                    try std.testing.expectEqualStrings("flaky", definitions[1].name);
+                    try std.testing.expectEqualStrings("flaky", definitions[0].name);
+                    try std.testing.expectEqualStrings("stable", definitions[1].name);
                     try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "crash", .name = "flaky", .arguments = args.value } } });
                     try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 1, .call = .{ .id = "stale-same", .name = "flaky", .arguments = args.value } } });
                     try sink.emit(sink.context, .{ .done = .tool_use });
@@ -1703,4 +1703,40 @@ test "parallel read-only batch commits completed workers on partial cancel and c
         try std.testing.expectEqualStrings("p-1", rt.messages.items[2].tool_call_id.?);
         try std.testing.expectEqualStrings("p-2", rt.messages.items[3].tool_call_id.?);
     }
+}
+
+test "agent sorts outbound tool definitions lexicographically for stable KV prompt caching" {
+    const Provider = struct {
+        seen_names: [3][]const u8 = .{ "", "", "" },
+        seen_count: usize = 0,
+        fn run(ctx: *anyopaque, _: std.mem.Allocator, _: []const model.Message, defs: []const model.ToolDefinition, sink: model.EventSink) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.seen_count = defs.len;
+            for (defs, 0..) |d, i| if (i < self.seen_names.len) {
+                self.seen_names[i] = d.name;
+            };
+            try sink.emit(sink.context, .{ .text_delta = "ok" });
+            try sink.emit(sink.context, .{ .done = .stop });
+        }
+    };
+    const StubTool = struct {
+        fn exec(_: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            return .{ .text = "ok" };
+        }
+    };
+    const empty_schema: std.json.Value = .{ .object = .empty };
+    const tools = [_]agent.Tool{
+        .{ .definition = .{ .name = "zeta", .description = "z", .parameters = empty_schema }, .execute = StubTool.exec },
+        .{ .definition = .{ .name = "alpha", .description = "a", .parameters = empty_schema }, .execute = StubTool.exec },
+        .{ .definition = .{ .name = "mid", .description = "m", .parameters = empty_schema }, .execute = StubTool.exec },
+    };
+    var provider = Provider{};
+    var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &provider, .run_fn = Provider.run }, &tools, "/tmp");
+    defer rt.deinit();
+    var events = Events{};
+    try rt.prompt("hi", .{ .context = &events, .emit = Events.emit });
+    try std.testing.expectEqual(@as(usize, 3), provider.seen_count);
+    try std.testing.expectEqualStrings("alpha", provider.seen_names[0]);
+    try std.testing.expectEqualStrings("mid", provider.seen_names[1]);
+    try std.testing.expectEqualStrings("zeta", provider.seen_names[2]);
 }

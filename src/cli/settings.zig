@@ -53,6 +53,33 @@ pub const Routing = struct {
     }
 };
 
+pub const PromptCacheRetention = enum {
+    default,
+    in_memory,
+    @"24h",
+
+    pub fn parse(value: []const u8) ?PromptCacheRetention {
+        if (std.mem.eql(u8, value, "default")) return .default;
+        if (std.mem.eql(u8, value, "in_memory")) return .in_memory;
+        if (std.mem.eql(u8, value, "24h")) return .@"24h";
+        return null;
+    }
+
+    pub fn wireValue(self: PromptCacheRetention) ?[]const u8 {
+        return switch (self) {
+            .default => null,
+            .in_memory => "in_memory",
+            .@"24h" => "24h",
+        };
+    }
+};
+
+pub const PromptCacheConfig = struct {
+    enabled: bool = true,
+    ttl: zpi.anthropic.CacheTtl = .@"5m",
+    retention: PromptCacheRetention = .default,
+};
+
 pub const SkillPromptMode = enum { auto, full, tiered, off };
 
 pub const SkillsConfig = struct {
@@ -91,6 +118,7 @@ pub const Settings = struct {
     subagent_isolation: ?SubagentIsolation = null,
     compaction: zpi.compaction.Settings = .{},
     compaction_overrides: []const ModelCompactionEntry = &.{},
+    prompt_cache: PromptCacheConfig = .{},
     observation_masking: zpi.agent.observation_mask.Policy = .{},
     context_mode: zpi.context_store.Policy = .{},
     retry: zpi.agent.RetryPolicy = .{},
@@ -410,6 +438,31 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
             out.hooks.max_stop_retries = @intCast(n);
         }
     }
+    if (obj.get("promptCache")) |v| {
+        switch (v) {
+            .bool => |b| out.prompt_cache.enabled = b,
+            .object => |po| {
+                if (po.get("enabled")) |e| {
+                    if (e != .bool) return error.InvalidSettings;
+                    out.prompt_cache.enabled = e.bool;
+                }
+                if (po.get("ttl")) |tv| {
+                    if (tv != .string) return error.InvalidSettings;
+                    out.prompt_cache.ttl = zpi.anthropic.CacheTtl.parse(tv.string) orelse return error.InvalidSettings;
+                }
+                if (po.get("retention")) |rv| {
+                    if (rv == .null) {
+                        out.prompt_cache.retention = .default;
+                    } else if (rv == .string) {
+                        out.prompt_cache.retention = PromptCacheRetention.parse(rv.string) orelse return error.InvalidSettings;
+                    } else {
+                        return error.InvalidSettings;
+                    }
+                }
+            },
+            else => return error.InvalidSettings,
+        }
+    }
     if (obj.get("observationMasking")) |v| {
         if (v != .object) return error.InvalidSettings;
         if (v.object.get("enabled")) |e| {
@@ -420,6 +473,11 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
             const val = try parseNonNegativeInt(k);
             if (val > 256) return error.InvalidSettings;
             out.observation_masking.keep_recent_tool_results = @intCast(val);
+        }
+        if (v.object.get("batchStep")) |b| {
+            const val = try parseNonNegativeInt(b);
+            if (val > 256) return error.InvalidSettings;
+            out.observation_masking.batch_step = @intCast(val);
         }
         if (v.object.get("keepRecentImages")) |k| {
             const val = try parseNonNegativeInt(k);
@@ -926,4 +984,69 @@ test "settings parses skills config defaults, overrides, and rejects invalid val
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = json_text });
         try std.testing.expectError(error.InvalidSettings, load(arena.allocator(), std.testing.io, ".", &env));
     }
+}
+
+test "settings parses promptCache and observationMasking.batchStep with validation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "settings.json",
+        .data =
+        \\{
+        \\  "promptCache": {
+        \\    "enabled": true,
+        \\    "ttl": "1h",
+        \\    "retention": "24h"
+        \\  },
+        \\  "observationMasking": {
+        \\    "batchStep": 8
+        \\  }
+        \\}
+        ,
+    });
+    const dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(dir);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", dir);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const s = try load(arena.allocator(), std.testing.io, ".", &env);
+    try std.testing.expect(s.prompt_cache.enabled);
+    try std.testing.expectEqual(zpi.anthropic.CacheTtl.@"1h", s.prompt_cache.ttl);
+    try std.testing.expectEqual(PromptCacheRetention.@"24h", s.prompt_cache.retention);
+    try std.testing.expectEqualStrings("24h", s.prompt_cache.retention.wireValue().?);
+    try std.testing.expectEqual(@as(usize, 8), s.observation_masking.batch_step);
+
+    // Boolean shorthand disables prompt caching cleanly.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = "{\"promptCache\": false}" });
+    const off = try load(arena.allocator(), std.testing.io, ".", &env);
+    try std.testing.expect(!off.prompt_cache.enabled);
+    try std.testing.expectEqual(@as(usize, 16), off.observation_masking.batch_step);
+
+    for ([_][]const u8{
+        "{\"promptCache\": \"1h\"}",
+        "{\"promptCache\": {\"ttl\": \"2h\"}}",
+        "{\"promptCache\": {\"retention\": \"7d\"}}",
+        "{\"observationMasking\": {\"batchStep\": 257}}",
+    }) |bad| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = bad });
+        try std.testing.expectError(error.InvalidSettings, load(arena.allocator(), std.testing.io, ".", &env));
+    }
+
+    // Project-scoped settings cannot override promptCache or observationMasking.
+    try tmp.dir.createDirPath(std.testing.io, "proj/.zpi/agent");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "proj/.zpi/agent/settings.json",
+        .data = "{\"loadProjectContext\": true, \"promptCache\": {\"enabled\": false, \"ttl\": \"1h\", \"retention\": \"24h\"}, \"observationMasking\": {\"enabled\": false, \"batchStep\": 1}}",
+    });
+    const proj_dir = try std.fs.path.join(arena.allocator(), &.{ dir, "proj" });
+    const proj = try loadProjectScoped(arena.allocator(), std.testing.io, proj_dir, &env);
+    try std.testing.expect(proj.load_project_context);
+    try std.testing.expect(proj.prompt_cache.enabled);
+    try std.testing.expectEqual(zpi.anthropic.CacheTtl.@"5m", proj.prompt_cache.ttl);
+    try std.testing.expectEqual(PromptCacheRetention.default, proj.prompt_cache.retention);
+    try std.testing.expect(proj.observation_masking.enabled);
+    try std.testing.expectEqual(@as(usize, 16), proj.observation_masking.batch_step);
 }

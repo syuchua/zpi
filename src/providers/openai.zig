@@ -33,6 +33,9 @@ pub const Config = struct {
     /// Managed request keys are ignored so extra_body cannot replace messages,
     /// tools, limits, or the selected model.
     extra_body: ?std.json.Value = null,
+    prompt_cache: bool = true,
+    prompt_cache_key: ?[]const u8 = null,
+    prompt_cache_retention: ?[]const u8 = null,
     compat: Compat = .{},
     timeout_ms: i64 = http_transport.default_request_timeout_ms,
 };
@@ -69,6 +72,8 @@ pub const Compat = struct {
     supports_usage_in_streaming: bool = true,
     supports_finish_reason: bool = true,
     supports_store: bool = false,
+    supports_prompt_cache_key: bool = false,
+    supports_prompt_cache_retention: bool = false,
 };
 
 pub const Client = struct {
@@ -233,6 +238,16 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
         try json.objectField("reasoning_effort");
         try json.write(effort);
     }
+    const emit_cache_key = config.prompt_cache and config.compat.supports_prompt_cache_key and config.prompt_cache_key != null and config.prompt_cache_key.?.len > 0;
+    const emit_cache_retention = config.prompt_cache and config.compat.supports_prompt_cache_retention and config.prompt_cache_retention != null and config.prompt_cache_retention.?.len > 0;
+    if (emit_cache_key) {
+        try json.objectField("prompt_cache_key");
+        try json.write(config.prompt_cache_key.?);
+    }
+    if (emit_cache_retention) {
+        try json.objectField("prompt_cache_retention");
+        try json.write(config.prompt_cache_retention.?);
+    }
     try json.objectField("messages");
     try json.beginArray();
     var previous_role: ?model.Role = null;
@@ -346,7 +361,7 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
         }
         try json.endArray();
     }
-    try writeExtraBody(&json, config.extra_body);
+    try writeExtraBody(&json, config.extra_body, emit_cache_key or !config.prompt_cache, emit_cache_retention or !config.prompt_cache);
     try json.endObject();
     return out.toOwnedSlice();
 }
@@ -401,12 +416,14 @@ fn validateExtraBodyValue(value: std.json.Value, depth: usize) !void {
     }
 }
 
-fn writeExtraBody(json: *std.json.Stringify, extra_body: ?std.json.Value) !void {
+fn writeExtraBody(json: *std.json.Stringify, extra_body: ?std.json.Value, has_cache_key: bool, has_cache_retention: bool) !void {
     const body = extra_body orelse return;
     if (body != .object) return error.InvalidExtraBody;
     var it = body.object.iterator();
     while (it.next()) |entry| {
         if (isManagedRequestField(entry.key_ptr.*)) continue;
+        if (has_cache_key and std.ascii.eqlIgnoreCase(entry.key_ptr.*, "prompt_cache_key")) continue;
+        if (has_cache_retention and std.ascii.eqlIgnoreCase(entry.key_ptr.*, "prompt_cache_retention")) continue;
         try validateExtraBodyValue(entry.value_ptr.*, 1);
         try json.objectField(entry.key_ptr.*);
         try json.write(entry.value_ptr.*);

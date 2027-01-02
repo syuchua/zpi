@@ -233,11 +233,19 @@ pub const RoutedUsageSummary = struct {
         self.usage.output_tokens +|= u.output_tokens;
         self.usage.cache_read_tokens +|= u.cache_read_tokens;
         self.usage.cache_write_tokens +|= u.cache_write_tokens;
+        self.usage.cache_write_1h_tokens +|= u.cache_write_1h_tokens;
         self.usage.total_tokens +|= u.total_tokens;
         self.requests +|= reqs;
         self.total_tokens +|= totalTokensForApi(api, u);
         if (cost) |pricing| {
-            self.estimated_usd += pricing.estimateUsdForApi(api, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens);
+            self.estimated_usd += pricing.estimateUsdForApiWith1h(
+                api,
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_tokens,
+                u.cache_write_tokens,
+                u.cache_write_1h_tokens,
+            );
         } else if (reqs > 0 or u.input_tokens > 0 or u.output_tokens > 0) {
             self.has_unpriced = true;
         }
@@ -317,6 +325,7 @@ pub const SessionUsageTracker = struct {
             .output_tokens = usage.output_tokens,
             .cache_read_tokens = usage.cache_read_tokens,
             .cache_write_tokens = usage.cache_write_tokens,
+            .cache_write_1h_tokens = usage.cache_write_1h_tokens,
             .total_tokens = usage.total_tokens,
         };
     }
@@ -328,8 +337,12 @@ pub const SessionUsageTracker = struct {
                 self.fallback.add(api, self.req_cost, self.req_usage, 0, true);
             } else {
                 self.primary.add(api, self.req_cost, self.req_usage, 0, false);
-                if (self.req_cost) |pricing| if (self.req_usage.cache_read_tokens > 0) {
-                    const sav = pricing.estimateCacheSavingsUsd(self.req_usage.cache_read_tokens, self.req_usage.cache_write_tokens);
+                if (self.req_cost) |pricing| if (self.req_usage.cache_read_tokens > 0 or self.req_usage.cache_write_tokens > 0) {
+                    const sav = pricing.estimateCacheSavingsUsdWith1h(
+                        self.req_usage.cache_read_tokens,
+                        self.req_usage.cache_write_tokens,
+                        self.req_usage.cache_write_1h_tokens,
+                    );
                     self.primary_cache_gross_usd += sav.gross_usd;
                     self.primary_cache_net_usd += sav.net_usd;
                 };
@@ -358,8 +371,12 @@ pub const SessionUsageTracker = struct {
                 fb.add(api, self.req_cost, self.req_usage, 0, true);
             } else {
                 prim.add(api, self.req_cost, self.req_usage, 0, false);
-                if (self.req_cost) |pricing| if (self.req_usage.cache_read_tokens > 0) {
-                    const sav = pricing.estimateCacheSavingsUsd(self.req_usage.cache_read_tokens, self.req_usage.cache_write_tokens);
+                if (self.req_cost) |pricing| if (self.req_usage.cache_read_tokens > 0 or self.req_usage.cache_write_tokens > 0) {
+                    const sav = pricing.estimateCacheSavingsUsdWith1h(
+                        self.req_usage.cache_read_tokens,
+                        self.req_usage.cache_write_tokens,
+                        self.req_usage.cache_write_1h_tokens,
+                    );
                     sav_gross += sav.gross_usd;
                     sav_net += sav.net_usd;
                 };
@@ -558,6 +575,10 @@ pub const Harness = struct {
     project_context: ?[]const u8 = null,
     /// Arena-backed default system prompt (user SYSTEM.md / APPEND_SYSTEM.md or built-in default).
     default_system_prompt: []const u8 = "",
+    /// Arena-backed static base prompt (built-in / SYSTEM.md / --system-prompt)
+    /// excluding per-invocation CLI additions (--append-system-prompt / --output-schema)
+    /// so Anthropic static/dynamic system caching splits cleanly at the stable base.
+    static_system_prompt: []const u8 = "",
     /// Arena-backed prompt used to initialize fresh sessions via `/new` or RPC `new_session`.
     new_session_system_prompt: []const u8 = "",
     /// Active in-memory `<plugin-context>` overlay (never persisted to session.jsonl).
@@ -739,6 +760,7 @@ pub const Harness = struct {
             // never read, validate, or persist profile prompts for this invocation.
             self.default_system_prompt = activeDefaultPrompt();
             const cli_base = if (rep.len == 0) activeDefaultPrompt() else rep;
+            self.static_system_prompt = cli_base;
             self.new_session_system_prompt = if (additions.len > 0)
                 try system_prompt.compose(a, cli_base, additions)
             else
@@ -746,6 +768,7 @@ pub const Harness = struct {
         } else {
             const user_prompts = try system_prompt.loadUserPrompts(a, io, host_cwd, home, environ.get("PI_CODING_AGENT_DIR"));
             self.default_system_prompt = try system_prompt.composeProfilePrompt(a, activeDefaultPrompt(), user_prompts);
+            self.static_system_prompt = self.default_system_prompt;
             self.new_session_system_prompt = if (additions.len > 0)
                 try system_prompt.compose(a, self.default_system_prompt, additions)
             else
@@ -1201,6 +1224,10 @@ pub const Harness = struct {
         };
     }
 
+    fn isCodexProvider(provider: []const u8) bool {
+        return std.mem.eql(u8, provider, "openai-codex") or std.mem.eql(u8, provider, "codex");
+    }
+
     pub fn configureClientBundle(
         self: *Harness,
         sel: Selection,
@@ -1212,10 +1239,39 @@ pub const Harness = struct {
         anthropic_out: *zpi.anthropic.Client,
         gemini_out: *zpi.gemini.Client,
     ) void {
+        self.configureClientBundleWithCache(
+            sel,
+            thinking,
+            cancel,
+            prompt_cache_key,
+            self.settings.prompt_cache.enabled,
+            openai_out,
+            responses_out,
+            anthropic_out,
+            gemini_out,
+        );
+    }
+
+    pub fn configureClientBundleWithCache(
+        self: *Harness,
+        sel: Selection,
+        thinking: zpi.model.ThinkingLevel,
+        cancel: ?zpi.model.Cancel,
+        prompt_cache_key: ?[]const u8,
+        cache_enabled: bool,
+        openai_out: *zpi.openai.Client,
+        responses_out: *zpi.openai_responses.Client,
+        anthropic_out: *zpi.anthropic.Client,
+        gemini_out: *zpi.gemini.Client,
+    ) void {
         const proxy_policy: zpi.openai.ProxyPolicy = if (self.no_proxy) .none else .system;
         const resp_proxy: zpi.openai_responses.ProxyPolicy = if (self.no_proxy) .none else .system;
         const anth_proxy: zpi.anthropic.ProxyPolicy = if (self.no_proxy) .none else .system;
         const gem_proxy: zpi.gemini.ProxyPolicy = if (self.no_proxy) .none else .system;
+
+        const effective_cache_key = if (cache_enabled) prompt_cache_key else null;
+        const effective_cache_retention = if (cache_enabled) self.settings.prompt_cache.retention.wireValue() else null;
+        const static_system_prefix = if (cache_enabled) self.staticSystemPrefix() else null;
 
         openai_out.* = .{
             .io = self.io,
@@ -1231,6 +1287,9 @@ pub const Harness = struct {
                 .top_p = sel.top_p,
                 .reasoning_effort_aliases = sel.reasoning_effort_aliases,
                 .extra_body = sel.extra_body,
+                .prompt_cache = cache_enabled,
+                .prompt_cache_key = effective_cache_key,
+                .prompt_cache_retention = effective_cache_retention,
                 .compat = sel.openai_compat,
             },
             .environ = self.environ,
@@ -1248,8 +1307,10 @@ pub const Harness = struct {
                 .max_tokens = sel.max_tokens,
                 .context_window = sel.context_window,
                 .thinking_level = thinking,
-                .codex_backend = std.mem.eql(u8, sel.provider, "openai-codex"),
-                .prompt_cache_key = prompt_cache_key,
+                .codex_backend = isCodexProvider(sel.provider),
+                .prompt_cache_key = effective_cache_key,
+                .prompt_cache_retention = effective_cache_retention,
+                .supports_prompt_cache_retention = sel.openai_compat.supports_prompt_cache_retention,
             },
             .environ = self.environ,
             .proxy_policy = resp_proxy,
@@ -1267,6 +1328,9 @@ pub const Harness = struct {
                 .max_tokens = sel.max_tokens,
                 .context_window = sel.context_window,
                 .thinking_level = thinking,
+                .prompt_cache = cache_enabled,
+                .prompt_cache_ttl = self.settings.prompt_cache.ttl,
+                .static_system_prefix = static_system_prefix,
             },
             .environ = self.environ,
             .proxy_policy = anth_proxy,
@@ -2134,6 +2198,12 @@ pub const Harness = struct {
         self.store.deinit();
         self.store = next;
         self.runtime = staged;
+        {
+            self.model_mutex.lockUncancelable(self.io);
+            defer self.model_mutex.unlock(self.io);
+            self.refreshPromptCacheKey();
+            self.syncClients();
+        }
         if (self.plugin_context_prompt) |old| {
             self.gpa.free(old);
             self.plugin_context_prompt = null;
@@ -2246,16 +2316,19 @@ pub const Harness = struct {
         self.store = next_store;
         self.store.flushTail() catch {};
         self.runtime = staged;
-        if (saved) |value| {
+        {
             self.model_mutex.lockUncancelable(self.io);
             defer self.model_mutex.unlock(self.io);
-            const previous = self.model_storage;
-            defer previous.release();
-            self.model_storage = storage.?;
-            self.selection = selection;
-            self.thinking_level = value.thinking;
-            self.explicit_thinking = value.explicit_thinking;
-            self.compaction_settings = next_compaction;
+            self.refreshPromptCacheKey();
+            if (saved) |value| {
+                const previous = self.model_storage;
+                defer previous.release();
+                self.model_storage = storage.?;
+                self.selection = selection;
+                self.thinking_level = value.thinking;
+                self.explicit_thinking = value.explicit_thinking;
+                self.compaction_settings = next_compaction;
+            }
             self.syncClients();
         }
         perf_trace.report(self.io, self.trace_perf, "resume.replace_runtime", phase_started);
@@ -2409,12 +2482,13 @@ pub const Harness = struct {
         defer self.subagent_usage_mutex.unlock(self.io);
         if (self.session_generation != launched_generation) {
             if (sel.cost) |pricing| {
-                self.invocation_prior_usd += pricing.estimateUsdForApi(
+                self.invocation_prior_usd += pricing.estimateUsdForApiWith1h(
                     sel.api,
                     usage.input_tokens,
                     usage.output_tokens,
                     usage.cache_read_tokens,
                     usage.cache_write_tokens,
+                    usage.cache_write_1h_tokens,
                 );
             }
             return;
@@ -2865,6 +2939,12 @@ pub const Harness = struct {
     fn promptCacheKey(self: *const Harness) ?[]const u8 {
         if (self.prompt_cache_key_len == 0) return null;
         return self.prompt_cache_key_buf[0..self.prompt_cache_key_len];
+    }
+
+    fn staticSystemPrefix(self: *const Harness) ?[]const u8 {
+        if (self.static_system_prompt.len > 0) return self.static_system_prompt;
+        if (self.default_system_prompt.len > 0) return self.default_system_prompt;
+        return null;
     }
 
     fn beforeToolGateErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value) anyerror!?agent.ToolResult {
@@ -3531,6 +3611,10 @@ pub const Harness = struct {
     }
 
     fn syncClients(self: *Harness) void {
+        const cache_enabled = self.settings.prompt_cache.enabled;
+        const effective_cache_key = if (cache_enabled) self.promptCacheKey() else null;
+        const effective_cache_retention = if (cache_enabled) self.settings.prompt_cache.retention.wireValue() else null;
+
         self.openai_client.config.endpoint = self.selection.endpoint;
         self.openai_client.config.model_id = self.selection.model;
         self.openai_client.config.api_key = self.selection.api_key;
@@ -3542,6 +3626,9 @@ pub const Harness = struct {
         self.openai_client.config.top_p = self.selection.top_p;
         self.openai_client.config.reasoning_effort_aliases = self.selection.reasoning_effort_aliases;
         self.openai_client.config.extra_body = self.selection.extra_body;
+        self.openai_client.config.prompt_cache = cache_enabled;
+        self.openai_client.config.prompt_cache_key = effective_cache_key;
+        self.openai_client.config.prompt_cache_retention = effective_cache_retention;
         self.openai_client.config.compat = self.selection.openai_compat;
 
         self.responses_client.config.endpoint = self.selection.endpoint;
@@ -3551,8 +3638,10 @@ pub const Harness = struct {
         self.responses_client.config.max_tokens = self.selection.max_tokens;
         self.responses_client.config.context_window = self.selection.context_window;
         self.responses_client.config.thinking_level = self.thinking_level;
-        self.responses_client.config.codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex");
-        self.responses_client.config.prompt_cache_key = self.promptCacheKey();
+        self.responses_client.config.codex_backend = isCodexProvider(self.selection.provider);
+        self.responses_client.config.prompt_cache_key = effective_cache_key;
+        self.responses_client.config.prompt_cache_retention = effective_cache_retention;
+        self.responses_client.config.supports_prompt_cache_retention = self.selection.openai_compat.supports_prompt_cache_retention;
 
         self.anthropic_client.config.endpoint = self.selection.endpoint;
         self.anthropic_client.config.model_id = self.selection.model;
@@ -3562,6 +3651,9 @@ pub const Harness = struct {
         self.anthropic_client.config.max_tokens = self.selection.max_tokens;
         self.anthropic_client.config.context_window = self.selection.context_window;
         self.anthropic_client.config.thinking_level = self.thinking_level;
+        self.anthropic_client.config.prompt_cache = cache_enabled;
+        self.anthropic_client.config.prompt_cache_ttl = self.settings.prompt_cache.ttl;
+        self.anthropic_client.config.static_system_prefix = self.staticSystemPrefix();
 
         self.gemini_client.config.endpoint = self.selection.endpoint;
         self.gemini_client.config.model_id = self.selection.model;
@@ -3817,7 +3909,23 @@ pub const Harness = struct {
         }
     };
 
+    pub fn usesBuiltinClientProvider(self: *const Harness) bool {
+        const ctx: usize = @intFromPtr(self.provider.context);
+        return ctx == @intFromPtr(&self.openai_client) or
+            ctx == @intFromPtr(&self.responses_client) or
+            ctx == @intFromPtr(&self.anthropic_client) or
+            ctx == @intFromPtr(&self.gemini_client);
+    }
+
     pub fn resolveRouteClient(self: *Harness, spec: []const u8) !*RouteClients {
+        return self.resolveRouteClientWithCache(spec, self.settings.prompt_cache.enabled);
+    }
+
+    pub fn resolveOneShotRouteClient(self: *Harness, spec: []const u8) !*RouteClients {
+        return self.resolveRouteClientWithCache(spec, false);
+    }
+
+    fn resolveRouteClientWithCache(self: *Harness, spec: []const u8, allow_prompt_cache: bool) !*RouteClients {
         const route = try self.gpa.create(RouteClients);
         errdefer self.gpa.destroy(route);
         route.arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -3840,11 +3948,12 @@ pub const Harness = struct {
 
         route.selection = sel;
         route.label = label;
-        self.configureClientBundle(
+        self.configureClientBundleWithCache(
             sel,
             thinking,
             self.runtime.cancel,
-            self.promptCacheKey(),
+            if (allow_prompt_cache) self.promptCacheKey() else null,
+            allow_prompt_cache,
             &route.openai_client,
             &route.responses_client,
             &route.anthropic_client,

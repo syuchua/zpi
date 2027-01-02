@@ -404,6 +404,7 @@ pub fn summarizeWithUsageOut(
                     self.usage.output_tokens = u.output_tokens;
                     self.usage.cache_read_tokens = u.cache_read_tokens;
                     self.usage.cache_write_tokens = u.cache_write_tokens;
+                    self.usage.cache_write_1h_tokens = u.cache_write_1h_tokens;
                     self.usage.total_tokens = if (u.total_tokens > 0) u.total_tokens else (u.input_tokens +| u.output_tokens);
                 },
                 .done => |r| self.reason = r,

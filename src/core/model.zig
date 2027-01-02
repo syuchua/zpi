@@ -113,6 +113,9 @@ pub const Usage = struct {
     total_tokens: u64 = 0,
     cache_read_tokens: u64 = 0,
     cache_write_tokens: u64 = 0,
+    /// Subset of `cache_write_tokens` billed at extended 1h TTL rate (e.g.
+    /// Anthropic `usage.cache_creation.ephemeral_1h_input_tokens`, 2.0x input).
+    cache_write_1h_tokens: u64 = 0,
 };
 pub const Message = struct {
     role: Role,
